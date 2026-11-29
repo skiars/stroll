@@ -19,7 +19,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, InteractiveElementExt as _, MODAL_POPUP_PRIORITY,
     PopupFrame, PopupMotion, PopupMotionKind, Selectable as _, StyleSized as _, StyledExt as _,
     ThemeStyled as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     popover::Popover,
@@ -1441,7 +1441,7 @@ impl Workspace {
             return quiet_button("open-repository-trigger")
                 .h(px(28.))
                 .px_2()
-                .icon(IconName::FolderOpen)
+                .icon(icon(IconName::FolderOpen, colors.repository_icon, 15.))
                 .label(t!("repository.open"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1461,6 +1461,17 @@ impl Workspace {
         let label = format!("{name} · {branch}");
         let branch_hover = ui.branch_hover.clone();
         let dismissible = ui.opening.is_none();
+        let hover = colors.nav_hover.unwrap_or(cx.theme().secondary_hover);
+        let open_opacity = if cx.theme().mode.is_dark() {
+            0.16
+        } else {
+            0.48
+        };
+        let open_background = colors
+            .nav_hover
+            .map_or(cx.theme().secondary_active, |hover| {
+                hover.alpha(open_opacity)
+            });
         Popover::new("repository-menu")
             .dropdown_motion()
             .anchor(Anchor::TopLeft)
@@ -1504,6 +1515,13 @@ impl Workspace {
             .trigger(
                 quiet_button("repository-menu-trigger")
                     .debug_selector(|| "repository-menu-trigger".into())
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .hover(hover)
+                            // The same press can close the popover and activate the trigger.
+                            .active(if ui.menu_open { open_background } else { hover }),
+                    )
+                    .when(!ui.picker_open, |button| button.cursor_pointer())
                     .disabled(ui.picker_open)
                     .input_h(gpui_component::Size::default())
                     .label_size(cx.theme().control_font_size)
@@ -1512,7 +1530,7 @@ impl Workspace {
                     .accessibility_label(t!("repository.switch"))
                     .tooltip(label)
                     .track_focus(&ui.trigger_focus)
-                    .child(icon(IconName::FolderGit2, colors.muted, 15.))
+                    .child(icon(IconName::FolderGit2, colors.repository_icon, 15.))
                     .child(
                         div()
                             .min_w_0()

@@ -308,6 +308,9 @@ pub(crate) struct Palette {
     nav_track: Hsla,
     nav_hover: Option<Hsla>,
     nav_selected: Hsla,
+    repository_icon: Hsla,
+    locator_icon: Hsla,
+    topbar_action_icon: Hsla,
     pub(crate) soft: Hsla,
     pub(crate) hover: Hsla,
     pub(crate) border: Hsla,
@@ -406,6 +409,11 @@ impl Palette {
             ],
         }
         .map(|color| rgb(color).into());
+        let [repository_icon, locator_icon, topbar_action_icon] = match mode {
+            ThemeMode::Dark => [0xc0b4f4, 0xceb5ff, 0xaab9d4],
+            ThemeMode::Light => [0x4e4d9f, 0x633db1, 0x526480],
+        }
+        .map(|color| rgb(color).into());
         Self {
             bg,
             elevated,
@@ -426,6 +434,9 @@ impl Palette {
             } else {
                 elevated
             },
+            repository_icon,
+            locator_icon,
+            topbar_action_icon,
             soft,
             hover,
             border,
@@ -5174,7 +5185,7 @@ impl Workspace {
         colors: Palette,
         project_gradient: bool,
     ) -> impl IntoElement {
-        let actions = self.topbar_actions(cx);
+        let actions = self.topbar_actions(cx, colors);
         let row = if self.repository.is_some() {
             centered_topbar(cx.entity(), actions, colors).into_any_element()
         } else {
@@ -5260,7 +5271,7 @@ impl Workspace {
             )
     }
 
-    fn topbar_actions(&self, cx: &Context<Self>) -> Div {
+    fn topbar_actions(&self, cx: &Context<Self>, colors: Palette) -> Div {
         titlebar_actions()
             .debug_selector(|| "workspace-topbar-actions".into())
             .gap(px(4.))
@@ -5268,8 +5279,8 @@ impl Workspace {
                 tools
                     .child(
                         icon_button(
-                            "search",
-                            IconName::Search,
+                            "quick-locate",
+                            Icon::new(IconName::LocateFixed).text_color(colors.locator_icon),
                             t!(
                                 "locator.shortcut",
                                 keys = if cfg!(target_os = "macos") {
@@ -5282,24 +5293,28 @@ impl Workspace {
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.open_locator(window, cx))),
                     )
-                    .child(self.theme_button(cx))
+                    .child(self.theme_button(cx, colors))
             })
             .child(
-                icon_button("open-settings", IconName::Settings, t!("common.settings"))
-                    .when(self.config.load_error.is_some(), |button| {
-                        button.tooltip(t!("workspace.settings_read_failed"))
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_settings(&ToggleSettings, window, cx)
-                    })),
+                icon_button(
+                    "open-settings",
+                    Icon::new(IconName::Settings).text_color(colors.topbar_action_icon),
+                    t!("common.settings"),
+                )
+                .when(self.config.load_error.is_some(), |button| {
+                    button.tooltip(t!("workspace.settings_read_failed"))
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_settings(&ToggleSettings, window, cx)
+                })),
             )
     }
 
-    pub(super) fn theme_button(&self, cx: &Context<Self>) -> Button {
+    pub(super) fn theme_button(&self, cx: &Context<Self>, colors: Palette) -> Button {
         let theme = self.config.current().appearance.theme;
         icon_button(
             "theme",
-            theme.icon(),
+            theme.icon().text_color(colors.topbar_action_icon),
             t!("settings.theme_label", theme = theme.label()).into_owned(),
         )
         .tooltip(
@@ -7039,7 +7054,7 @@ fn nav_item(
                     ButtonCustomVariant::new(cx)
                         .foreground(colors.muted)
                         .hover(hover)
-                        .active(hover.alpha(0.40)),
+                        .active(hover.alpha(hover.a + 0.10)),
                 )
                 .cursor_pointer()
         })
@@ -7703,7 +7718,7 @@ mod layout_tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let workspace = self.0.clone();
                 let colors = Palette::for_mode(cx.theme().mode);
-                let actions = workspace.update(cx, |this, cx| this.topbar_actions(cx));
+                let actions = workspace.update(cx, |this, cx| this.topbar_actions(cx, colors));
                 TitleBar::new()
                     .h(px(36.))
                     .pl(px(80.))

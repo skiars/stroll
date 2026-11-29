@@ -102,11 +102,11 @@ impl ProjectGradient {
     }
 
     pub(super) fn controls(mut colors: Palette, mode: ThemeMode) -> Palette {
+        colors.nav_hover = Some(Hsla::white().opacity(if mode.is_dark() { 0.10 } else { 0.30 }));
         let (muted, accent) = if mode.is_dark() {
             (0xb6b7be, 0xa8b7ff)
         } else {
             colors.nav_track = colors.ink.opacity(0.06);
-            colors.nav_hover = Some(Hsla::white().opacity(0.30));
             (0x525c70, 0x314dcc)
         };
         colors.muted = rgb(muted).into();

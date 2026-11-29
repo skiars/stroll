@@ -701,7 +701,7 @@ impl Workspace {
                     )
                 },
             )
-            .child(self.theme_button(cx));
+            .child(self.theme_button(cx, colors));
         TitleBar::new()
             .h(px(36.))
             .bg(colors.bg)

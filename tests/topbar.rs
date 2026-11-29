@@ -3,9 +3,9 @@
 use std::{fs, path::PathBuf, process::Command, sync::Arc};
 
 use gpui::{
-    AppContext as _, Background, Bounds, HeadlessAppContext, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, ScaledPixels, WindowBounds, WindowDecorations,
-    point, px, rgb, size,
+    App, AppContext as _, Background, Bounds, HeadlessAppContext, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScaledPixels,
+    Window, WindowBounds, WindowDecorations, point, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, Root, ThemeMode, TitleBar};
 use stroll::{
@@ -13,6 +13,91 @@ use stroll::{
     repository::{Location, Store},
     workspace::{SwitchWorkspaceView, ToggleTerminal, Workspace, WorkspaceView, apply_theme},
 };
+
+fn move_pointer(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+}
+
+fn assert_repository_trigger_backgrounds(
+    window: &mut Window,
+    cx: &mut App,
+    bar: Bounds<ScaledPixels>,
+    hover: Hsla,
+    open: Hsla,
+) {
+    let scale = window.scale_factor();
+    let position = point(px(bar.left().0 / scale + 24.), px(bar.center().y.0 / scale));
+    let sample = position.map(|coordinate| coordinate.scale(scale));
+    let backgrounds = |window: &Window| {
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.bounds.size.height < bar.size.height
+                    && quad.bounds.contains(&sample)
+                    && quad.content_mask.bounds.contains(&sample)
+            })
+            .filter_map(|quad| quad.background.as_solid().filter(|color| color.a > 0.))
+            .collect::<Vec<_>>()
+    };
+    let press = || {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        })
+    };
+    let release = || {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        })
+    };
+    let away = point(position.x, px(bar.top().0 / scale + 1.));
+    move_pointer(window, cx, position);
+    assert_eq!(backgrounds(window), [hover], "closed trigger on hover");
+
+    window.dispatch_event(press(), cx);
+    window.dispatch_event(release(), cx);
+    move_pointer(window, cx, away);
+    assert_eq!(backgrounds(window), [open], "open trigger off hover");
+    move_pointer(window, cx, position);
+    assert_eq!(backgrounds(window), [open], "open trigger on hover");
+
+    window.dispatch_event(press(), cx);
+    window.draw(cx).clear(cx);
+    assert_eq!(
+        backgrounds(window),
+        [hover],
+        "trigger while pressing to close"
+    );
+    window.dispatch_event(release(), cx);
+    window.draw(cx).clear(cx);
+    assert_eq!(
+        backgrounds(window),
+        [hover],
+        "trigger after releasing to close"
+    );
+    move_pointer(window, cx, away);
+    assert!(backgrounds(window).is_empty(), "closed trigger off hover");
+
+    // Finish the popup's exit before the caller samples other parts of the window.
+    let reduce_motion = cx.reduce_motion();
+    cx.set_reduce_motion(true);
+    window.refresh();
+    window.draw(cx).clear(cx);
+    cx.set_reduce_motion(reduce_motion);
+}
 
 #[test]
 fn compact_topbar_highlights_and_clicks_from_the_outer_hit_area() -> anyhow::Result<()> {
@@ -94,6 +179,10 @@ fn compact_topbar_highlights_and_clicks_from_the_outer_hit_area() -> anyhow::Res
                 .bounds
         })?;
         assert_eq!(bar.size.height, ScaledPixels(72.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            let (hover, open) = (cx.theme().secondary_hover, cx.theme().secondary_active);
+            assert_repository_trigger_backgrounds(window, cx, bar, hover, open);
+        })?;
 
         for (index, name) in ["minimize", "maximize", "close"].into_iter().enumerate() {
             let center = point(
@@ -280,7 +369,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
         (ThemeMode::Light, "light", [255, 255, 255, 255]),
         (ThemeMode::Dark, "dark", [20, 21, 24, 255]),
     ] {
-        let (edge, top, nav, bar_x) = cx.update_window(handle.into(), |_, window, cx| {
+        let (edge, top, nav, bar_x, bar) = cx.update_window(handle.into(), |_, window, cx| {
             apply_theme(mode, cx);
             window.refresh();
             window.draw(cx).clear(cx);
@@ -394,6 +483,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
                 corner.bounds.top().0 as u32,
                 navigation.bounds,
                 bar_end.bounds.right().0 as u32 - 24,
+                bar.bounds,
             )
         })?;
         if let Some(output) = &screenshots {
@@ -415,31 +505,31 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
             }
             screenshot.save(output.join(format!("project-gradient-{theme}.png")))?;
         }
-        if mode == ThemeMode::Light {
-            cx.update_window(handle.into(), |_, window, cx| {
-                let move_to = |window: &mut gpui::Window, cx: &mut gpui::App, position| {
-                    window.dispatch_event(
-                        PlatformInput::MouseMove(MouseMoveEvent {
-                            position,
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    window.draw(cx).clear(cx);
-                };
-                move_to(
-                    window,
-                    cx,
-                    point(px(nav.left().0 / 2. + 8.), px(nav.center().y.0 / 2.)),
-                );
-                assert!(window.painted_quads().iter().any(|quad| {
-                    quad.bounds.left() == nav.left() + ScaledPixels(6.)
-                        && quad.bounds.center().y == nav.center().y
-                        && quad.background.as_solid() == Some(gpui::Hsla::white().opacity(0.30))
-                }));
-                move_to(window, cx, point(px(0.), px(0.)));
-            })?;
-        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            let (hover, open) = if mode.is_dark() {
+                (0.10, 0.16)
+            } else {
+                (0.30, 0.48)
+            };
+            let white = Hsla::white();
+            move_pointer(
+                window,
+                cx,
+                point(px(nav.left().0 / 2. + 8.), px(nav.center().y.0 / 2.)),
+            );
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds.left() == nav.left() + ScaledPixels(6.)
+                    && quad.bounds.center().y == nav.center().y
+                    && quad.background.as_solid() == Some(white.opacity(hover))
+            }));
+            assert_repository_trigger_backgrounds(
+                window,
+                cx,
+                bar,
+                white.opacity(hover),
+                white.opacity(open),
+            );
+        })?;
     }
 
     let click = |window: &mut gpui::Window, cx: &mut gpui::App, position| {
