@@ -29,7 +29,7 @@ pub(super) struct CommitSummaryLayout {
     has_visible_files: bool,
     whitespace: bool,
     show_details: bool,
-    message: Option<Rope>,
+    message: Option<(Rope, usize)>,
 }
 
 pub(super) struct PendingEditorOpen {
@@ -933,7 +933,7 @@ impl GitPanel {
             self.diff.update(cx, |diff, cx| diff.set_files([], cx));
             self.tree_scroll = UniformListScrollHandle::new();
             self.tree_before_filter = None;
-            self.tree_followed_file = None;
+            self.tree_followed_row = None;
             self.empty_review_scroll = ScrollHandle::new();
             self.commit_caret.set(None);
             self.show_details = false;
@@ -2996,13 +2996,47 @@ impl GitPanel {
     }
 
     pub(super) fn review_panel(
+        &self,
+        layout: PaneLayout,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let panel = cx.weak_entity();
+        canvas(
+            move |bounds, window, cx| {
+                // Measure the preamble at the width assigned by the window and pane layout.
+                let mut content = panel
+                    .update(cx, |panel, cx| {
+                        panel
+                            .render_review(layout, bounds.size.width, colors, window, cx)
+                            .into_any_element()
+                    })
+                    .ok()?;
+                content.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                Some(content)
+            },
+            |_, content, window, cx| {
+                if let Some(mut content) = content {
+                    content.paint(window, cx);
+                }
+            },
+        )
+        .size_full()
+    }
+
+    fn render_review(
         &mut self,
         layout: PaneLayout,
+        width: Pixels,
         colors: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let width = layout.center;
         let summary_height = if let Some(review) = &self.review
             && self.snapshot.is_none()
         {
@@ -3016,9 +3050,11 @@ impl GitPanel {
                 has_visible_files: !self.diff.read(cx).files().is_empty(),
                 whitespace: self.whitespace,
                 show_details: self.show_details,
-                message: self
-                    .current_worktree()
-                    .then(|| self.commit_message.read(cx).text().clone()),
+                message: self.current_worktree().then(|| {
+                    let input = self.commit_message.read(cx);
+                    // The textarea updates its auto-grow height once layout wraps the draft.
+                    (input.text().clone(), input.display_map().wrap_row_count())
+                }),
             };
             if let Some((cached, height)) = &review.summary_layout
                 && *cached == layout
@@ -3403,6 +3439,7 @@ impl GitPanel {
                     .gap_2()
                     .child(
                         div()
+                            .debug_selector(|| "git-review-subject".into())
                             .flex_1()
                             .min_w_0()
                             .font_semibold()
@@ -3428,18 +3465,26 @@ impl GitPanel {
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "git-review-metadata".into())
                     .w_full()
                     .gap_2()
                     .min_w_0()
                     .text_size(GIT_TEXT_SIZE)
                     .text_color(colors.muted)
                     .when(!subtitle.is_empty(), |row| {
-                        row.child(div().min_w_0().truncate().child(subtitle))
+                        row.child(
+                            div()
+                                .debug_selector(|| "git-review-author-date".into())
+                                .min_w_0()
+                                .truncate()
+                                .child(subtitle),
+                        )
                     })
                     .when_some(commit, |row, commit| {
                         let short = commit.short.clone();
                         row.child(
                             quiet_button("git-copy-sha")
+                                .debug_selector(|| "git-copy-sha".into())
                                 .xsmall()
                                 .label(commit.short.clone())
                                 .tooltip(t!("git.copy_short_commit_id"))
@@ -3450,6 +3495,7 @@ impl GitPanel {
                     })
                     .child(
                         div()
+                            .debug_selector(|| "git-review-file-count".into())
                             .flex_shrink_0()
                             .child(file_count(review.detail.files.len())),
                     )
@@ -3466,7 +3512,13 @@ impl GitPanel {
             .when_some(commit, |panel, commit| {
                 panel
                     .when(!commit.body.is_empty(), |panel| {
-                        panel.child(commit_message(commit, colors, !self.show_details, cx))
+                        panel.child(commit_message(
+                            &commit.oid,
+                            StyledText::new(commit.body.clone()),
+                            colors,
+                            !self.show_details,
+                            cx,
+                        ))
                     })
                     .when(self.show_details, |panel| {
                         panel.child(self.commit_details(commit, cx, colors))
@@ -3513,6 +3565,7 @@ impl GitPanel {
     ) -> impl IntoElement {
         v_flex()
             .id("git-commit-details-body")
+            .debug_selector(|| "git-commit-details-body".into())
             .w_full()
             .min_h_0()
             .gap_1()
@@ -4250,7 +4303,13 @@ impl GitPanel {
 
 const MESSAGE_PREVIEW_LINES: usize = 8;
 
-fn commit_message(commit: &Commit, colors: Palette, preview: bool, cx: &App) -> impl IntoElement {
+fn commit_message(
+    oid: &str,
+    body: StyledText,
+    colors: Palette,
+    preview: bool,
+    cx: &App,
+) -> Stateful<Div> {
     let line_height = px((text_base_size(cx) * MESSAGE_LINE_HEIGHT).round());
     div()
         .id((
@@ -4259,7 +4318,7 @@ fn commit_message(commit: &Commit, colors: Palette, preview: bool, cx: &App) -> 
             } else {
                 "git-full-commit-message"
             }),
-            SharedString::from(commit.oid.clone()),
+            SharedString::from(oid.to_owned()),
         ))
         .debug_selector(|| {
             if preview {
@@ -4278,7 +4337,7 @@ fn commit_message(commit: &Commit, colors: Palette, preview: bool, cx: &App) -> 
                 .text_ellipsis()
                 .max_h(line_height * MESSAGE_PREVIEW_LINES)
         })
-        .child(commit.body.clone())
+        .child(body)
 }
 
 pub(super) fn display_date(date: &str) -> String {

@@ -43,6 +43,69 @@ fn test_context() -> TestAppContext {
     cx
 }
 
+#[::core::prelude::v1::test]
+fn commit_message_preview_preserves_the_unclamped_text_and_line_positions() {
+    let mut app = test_context();
+    let visual = app.add_empty_window();
+    let opening = "The opening paragraph stays visible.\n\n";
+    let body = format!(
+        "{opening}{}",
+        "This part of the message wraps across several lines. ".repeat(14)
+    );
+    for width in [px(347.), px(538.)] {
+        let layout = |visual: &mut VisualTestContext, body: &str, preview| {
+            let text = StyledText::new(body.to_owned());
+            let layout = text.layout().clone();
+            visual.draw(
+                point(px(16.), px(24.)),
+                size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+                |_, cx| {
+                    commit_message(
+                        "fixture",
+                        text,
+                        Palette::for_mode(cx.theme().mode),
+                        preview,
+                        cx,
+                    )
+                },
+            );
+            layout
+        };
+        let preview = layout(visual, &body, true);
+        let full = layout(visual, &body, false);
+        let truncated = preview.text();
+        let prefix = truncated
+            .strip_suffix('…')
+            .expect("Preview should end in an ellipsis");
+        assert!(prefix.starts_with(opening));
+        assert!(body.starts_with(prefix));
+        assert!(prefix.len() < body.len());
+        assert_eq!(full.text(), body);
+
+        let preview_text = preview.wrapped_text();
+        let full_text = full.wrapped_text();
+        assert_eq!(preview_text.lines().count(), MESSAGE_PREVIEW_LINES);
+        for (preview, full) in preview_text
+            .lines()
+            .zip(full_text.lines())
+            .take(MESSAGE_PREVIEW_LINES - 1)
+        {
+            assert_eq!(preview, full);
+        }
+        assert_eq!(preview.bounds().origin, full.bounds().origin);
+        assert_eq!(preview.line_height(), full.line_height());
+        let paragraph_end = opening.find('\n').unwrap();
+        for index in [0, paragraph_end, opening.len()] {
+            let position = preview
+                .position_for_index(index)
+                .expect("Opening text is laid out");
+            assert!(preview.bounds().contains(&position));
+            assert_eq!(Some(position), full.position_for_index(index));
+        }
+        assert!(preview.bounds().size.height < full.bounds().size.height);
+    }
+}
+
 fn settle(visual: &mut VisualTestContext) {
     for _ in 0..5 {
         visual.run_until_parked();

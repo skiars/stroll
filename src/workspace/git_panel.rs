@@ -312,9 +312,7 @@ impl Render for GitPane {
                             layout.history_corner,
                         )
                         .into_any_element(),
-                    PaneKind::Review => panel
-                        .review_panel(layout, colors, window, cx)
-                        .into_any_element(),
+                    PaneKind::Review => panel.review_panel(layout, colors, cx).into_any_element(),
                     PaneKind::Tree => panel
                         .tree_panel(layout.tree, colors, window, cx)
                         .into_any_element(),
@@ -404,7 +402,7 @@ pub(super) struct GitPanel {
     diff_vim: vim::DiffVim,
     tree_scroll: UniformListScrollHandle,
     tree_before_filter: Option<tree::TreeScrollAnchor>,
-    tree_followed_file: Option<String>,
+    tree_followed_row: Option<(bool, String)>,
     worktree_directories: Arc<BTreeSet<String>>,
     worktree_collapsed_files: Arc<BTreeSet<String>>,
     query: String,
@@ -678,7 +676,7 @@ impl GitPanel {
             diff_vim: vim::DiffVim::new(editor.vim_edit_guard(workspace.clone())),
             tree_scroll: UniformListScrollHandle::new(),
             tree_before_filter: None,
-            tree_followed_file: None,
+            tree_followed_row: None,
             worktree_directories: session
                 .git
                 .as_ref()
@@ -2211,7 +2209,7 @@ impl Render for GitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
         let layout = self.layout(width);
-        if !layout.show_tree && self.tree_followed_file.take().is_some() {
+        if !layout.show_tree && self.tree_followed_row.take().is_some() {
             App::notify(cx, self.tree_pane.entity_id());
         }
         let mode = if self.split && layout.center >= px(580.) {
@@ -2392,8 +2390,9 @@ mod tests {
     #[::core::prelude::v1::test]
     fn git_tree_follows_the_review_and_respects_manual_browsing() {
         fn draw(visual: &mut VisualTestContext) {
-            for _ in 0..5 {
+            for _ in 0..8 {
                 visual.run_until_parked();
+                visual.executor().advance_clock(Duration::from_millis(32));
                 visual.update(|window, cx| {
                     window.simulate_next_frame(cx);
                     window.draw(cx).clear(cx);
@@ -2534,7 +2533,13 @@ mod tests {
                     .directories
                     .contains("folder")
             );
-            assert!(panel.tree_followed_file.is_none());
+            assert_eq!(
+                panel
+                    .tree_followed_row
+                    .as_ref()
+                    .map(|(directory, path)| (*directory, path.as_str())),
+                Some((true, "folder"))
+            );
         });
         assert_eq!(active(visual).as_deref(), Some(target));
         visual.simulate_click(folder, Modifiers::default());
@@ -2552,7 +2557,7 @@ mod tests {
         set_filter(visual, "outside");
         assert_eq!(active(visual).as_deref(), Some(target));
         assert_eq!(tree(visual).offset().y, px(0.));
-        visual.update(|_, cx| assert!(panel.read(cx).tree_followed_file.is_none()));
+        visual.update(|_, cx| assert!(panel.read(cx).tree_followed_row.is_none()));
         set_filter(visual, "");
         assert!(tree(visual).offset().y < px(0.));
 

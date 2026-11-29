@@ -1839,6 +1839,160 @@ fn hunk_arrows_align_under_the_pointer_across_files_in_both_layouts() {
 }
 
 #[::core::prelude::v1::test]
+fn git_tree_follow_highlights_the_nearest_folded_directory() {
+    for split in [false, true] {
+        check_folded_directory_highlight(split);
+    }
+}
+
+fn check_folded_directory_highlight(split: bool) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("earlier")).unwrap();
+    fs::create_dir_all(root.join("review/inner")).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    for index in 0..32 {
+        fs::write(root.join(format!("earlier/{index:02}.txt")), "short\n").unwrap();
+    }
+    for path in [
+        "earlier/zz.txt",
+        "review/inner/a.txt",
+        "review/inner/b.txt",
+        "review/peer.txt",
+    ] {
+        fs::write(root.join(path), "changed line\n".repeat(64)).unwrap();
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let (workspace, visual) = app.add_window_view(|window, cx| {
+        Workspace::with_config(store, config, WorkspaceView::Git, window, cx)
+    });
+    visual.simulate_resize(size(px(1280.), px(470.)));
+    visual.update(|window, cx| {
+        cx.set_smooth_scrolling(false);
+        cx.set_reduce_motion(!split);
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(Location { root, file: None }, window, cx);
+        });
+    });
+    settle(visual);
+    let panel = visual.update(|window, cx| {
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.set_history_visible(false, cx);
+            panel.set_tree_visible(true, cx);
+            panel.split = split;
+            panel.select_worktree(window, cx);
+        });
+        panel
+    });
+    settle(visual);
+
+    let active = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            panel
+                .active_file(cx)
+                .map(|ix| panel.review.as_ref().unwrap().detail.files[ix].path.clone())
+        })
+    };
+    let tree = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| panel.read(cx).tree_scroll.0.borrow().base_handle.clone())
+    };
+    let scroll = |visual: &mut VisualTestContext, position, dy| {
+        visual.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        settle(visual);
+    };
+    let scroll_tree = |visual: &mut VisualTestContext, dy| {
+        let position = tree(visual).bounds().center();
+        scroll(visual, position, dy);
+    };
+    let scroll_diff_to = |visual: &mut VisualTestContext, path: &str| {
+        let viewport = visual.debug_bounds("git-diff-editor").unwrap();
+        let position = point(viewport.right() - px(90.), viewport.center().y);
+        for _ in 0..30 {
+            scroll(visual, position, -120.);
+            if active(visual).as_deref() == Some(path) {
+                return;
+            }
+        }
+        panic!("Diff scroll did not reach {path}, split = {split}");
+    };
+    let assert_highlight = |visual: &mut VisualTestContext, selector, expected| {
+        let row = visual.debug_bounds(selector).unwrap();
+        let highlighted = visual.update(|window, cx| {
+            let sample = row.center().map(|value| value.scale(window.scale_factor()));
+            let accent = Palette::for_mode(cx.theme().mode).accent.opacity(0.13);
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds.contains(&sample)
+                    && quad.content_mask.bounds.contains(&sample)
+                    && quad.background.as_solid() == Some(accent)
+            })
+        });
+        assert_eq!(
+            highlighted,
+            expected,
+            "{selector}, split = {split}, row {row:?}, tree {:?}",
+            tree(visual).bounds()
+        );
+    };
+    let outer = "git-tree-row:folder:review";
+    let inner = "git-tree-row:folder:review/inner";
+    let first = "git-tree-row:file:review/inner/a.txt";
+    let second = "git-tree-row:file:review/inner/b.txt";
+    let toggle_inner = |visual: &mut VisualTestContext| {
+        let position = visual.debug_bounds(inner).unwrap().center();
+        visual.simulate_click(position, Modifiers::default());
+        settle(visual);
+    };
+
+    visual.update(|_, cx| {
+        panel.read(cx).diff.clone().update(cx, |diff, cx| {
+            diff.scroll_to_file("earlier/zz.txt", cx);
+        });
+    });
+    crate::workspace::finish_scroll_navigation(visual);
+    assert_eq!(active(visual).as_deref(), Some("earlier/zz.txt"));
+    scroll_tree(visual, -1600.);
+    toggle_inner(visual);
+    assert!(visual.debug_bounds(first).is_none());
+    scroll_tree(visual, 1600.);
+    assert_eq!(tree(visual).offset().y, px(0.));
+
+    scroll_diff_to(visual, "review/inner/a.txt");
+    assert!(tree(visual).offset().y < px(0.));
+    assert_highlight(visual, inner, true);
+    assert_highlight(visual, outer, false);
+    assert!(visual.debug_bounds(first).is_none());
+
+    scroll_tree(visual, 1600.);
+    assert_eq!(tree(visual).offset().y, px(0.));
+    scroll_diff_to(visual, "review/inner/b.txt");
+    assert_eq!(tree(visual).offset().y, px(0.));
+    scroll_tree(visual, -1600.);
+    assert_highlight(visual, inner, true);
+    assert!(visual.debug_bounds(second).is_none());
+
+    toggle_inner(visual);
+    assert_eq!(active(visual).as_deref(), Some("review/inner/b.txt"));
+    assert_highlight(visual, second, true);
+    assert_highlight(visual, inner, false);
+}
+
+#[::core::prelude::v1::test]
 fn path_filter_keeps_the_tree_position_and_restores_it_when_cleared() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("repo");
@@ -2102,6 +2256,291 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     visual.simulate_click(details.center(), Modifiers::default());
     settle(visual);
     assert_eq!(visual.debug_bounds("git-commit-message"), Some(preview));
+}
+
+#[::core::prelude::v1::test]
+fn restored_commit_draft_keeps_the_first_file_aligned_after_wrapping() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    fs::write(root.join("first.txt"), "Uncommitted content\n").unwrap();
+    let body = "Keep the summary aligned with the first file header while the saved commit message wraps. ".repeat(2);
+    let draft = format!("Keep the draft in view\n\n{0}\n{0}", body.trim_end());
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    store
+        .save_session(
+            &Repository::open(&root).unwrap(),
+            &WorktreeSession {
+                commit_draft: Some(draft.clone()),
+                panels: crate::session::PanelPreferences {
+                    git_history: false,
+                    git_tree: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        window.request_decorations(WindowDecorations::Client);
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1280.), px(720.)));
+    visual.simulate_scale_factor_change(2.);
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(Location { root, file: None }, window, cx);
+        });
+    });
+    settle(visual);
+
+    let input = visual.update(|_, cx| {
+        let panel = workspace.read(cx).git.as_ref().unwrap().read(cx);
+        assert!(panel.current_worktree());
+        assert_eq!(panel.commit_message.read(cx).value().as_str(), draft);
+        panel.commit_message.clone()
+    });
+    let assert_alignment = |visual: &mut VisualTestContext| {
+        let summary = visual.debug_bounds("git-review-summary").unwrap();
+        let header = visual
+            .debug_bounds("git-editor-file-header:first.txt")
+            .unwrap();
+        assert!(
+            (summary.bottom() - header.top()).abs() < px(0.05),
+            "{summary:?} meets {header:?}"
+        );
+        summary
+    };
+    let wide = assert_alignment(visual);
+    let (wide_input, wide_rows) = visual.update(|_, cx| {
+        let input = input.read(cx);
+        (input.input_bounds(), input.display_map().wrap_row_count())
+    });
+
+    visual.simulate_resize(size(px(780.), px(720.)));
+    for _ in 0..8 {
+        visual.run_until_parked();
+        draw_frame(visual);
+        assert_alignment(visual);
+    }
+    let narrow = assert_alignment(visual);
+    let (narrow_input, narrow_rows) = visual.update(|_, cx| {
+        let input = input.read(cx);
+        assert_eq!(input.value().as_str(), draft);
+        (input.input_bounds(), input.display_map().wrap_row_count())
+    });
+    assert!(narrow_input.size.width < wide_input.size.width);
+    assert!(narrow_rows > wide_rows);
+    assert!(narrow_input.size.height > wide_input.size.height);
+    assert!(narrow.size.height > wide.size.height);
+}
+
+#[::core::prelude::v1::test]
+fn commit_summary_and_first_file_share_the_actual_diff_width() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&root, &["config", "user.name", "Reviewer"]);
+    git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "Initial"]);
+    fs::write(root.join("first.txt"), "added text\n".repeat(80)).unwrap();
+    git(&root, &["add", "."]);
+    let body = "Add a primary-instance IPC server that forwards CLI launches over a Unix socket \
+                or Windows named pipe, including new/reused windows, --standalone, and --wait \
+                handling. Add app menus, a language picker, untitled files, multi-file opening, \
+                and macOS/Linux document-open integration. Update packaging and macOS signing guidance."
+        .to_owned()
+        + "\n\n"
+        + &"Explain the change on another line.\n".repeat(6);
+    git(
+        &root,
+        &[
+            "commit",
+            "-qm",
+            "feat: add single-instance launch forwarding and standalone file workflows",
+            "-m",
+            &body,
+        ],
+    );
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        window.request_decorations(WindowDecorations::Client);
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1001.), px(850.)));
+    visual.simulate_scale_factor_change(1.);
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(Location { root, file: None }, window, cx);
+        });
+    });
+    settle(visual);
+    let panel = visual.update(|window, cx| {
+        cx.set_smooth_scrolling(false);
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.show_history = true;
+            panel.show_tree = true;
+            let oid = panel.commits[0].oid.clone();
+            panel.select_history_target(Some(&oid), window, cx);
+        });
+        panel
+    });
+    settle(visual);
+
+    let bounds = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+    };
+    let assert_close = |actual: Pixels, expected: Pixels| {
+        assert!(
+            (actual - expected).abs() < px(0.05),
+            "{actual:?} != {expected:?}"
+        );
+    };
+    let assert_summary = |visual: &mut VisualTestContext, expanded| {
+        let viewport = bounds(visual, "git-diff-editor");
+        let summary = bounds(visual, "git-review-summary");
+        let header = bounds(visual, "git-editor-file-header:first.txt");
+        assert_close(summary.left(), viewport.left());
+        assert_close(summary.top(), viewport.top());
+        assert_close(summary.right(), viewport.right());
+        assert!(
+            (summary.bottom() - header.top()).abs() < px(0.05),
+            "{summary:?} meets {header:?}"
+        );
+        assert_close(summary.left(), header.left());
+        assert_close(summary.right(), header.right());
+
+        let subject = bounds(visual, "git-review-subject");
+        let toggle = bounds(visual, "git-commit-details");
+        let metadata = bounds(visual, "git-review-metadata");
+        let body = bounds(
+            visual,
+            if expanded {
+                "git-full-commit-message"
+            } else {
+                "git-commit-message"
+            },
+        );
+        assert!(summary.contains(&subject.origin));
+        assert!(subject.right() <= toggle.left());
+        assert!(subject.bottom() <= metadata.top());
+        assert!(toggle.bottom() <= metadata.top());
+        assert!(metadata.bottom() <= body.top());
+        assert!(body.bottom() < summary.bottom());
+        assert_close(body.left(), metadata.left());
+        assert_close(body.right(), metadata.right());
+
+        let mut right = metadata.left();
+        for selector in [
+            "git-review-author-date",
+            "git-copy-sha",
+            "git-review-file-count",
+        ] {
+            let item = bounds(visual, selector);
+            assert!(
+                item.left() >= right && item.right() <= metadata.right(),
+                "{selector}: {item:?} in {metadata:?}"
+            );
+            assert!(item.top() >= metadata.top() && item.bottom() <= metadata.bottom());
+            assert!(item.size.width > px(0.) && item.size.height > px(0.));
+            right = item.right();
+        }
+        if expanded {
+            let details = bounds(visual, "git-commit-details-body");
+            assert!(body.bottom() < details.top() && details.bottom() < summary.bottom());
+        }
+        (subject, metadata, body)
+    };
+
+    let preview = assert_summary(visual, false);
+    let toggle = bounds(visual, "git-commit-details").center();
+    visual.simulate_click(toggle, Modifiers::default());
+    settle(visual);
+    let expanded = assert_summary(visual, true);
+    assert_eq!(
+        (preview.0, preview.1, preview.2.origin),
+        (expanded.0, expanded.1, expanded.2.origin)
+    );
+    assert!(preview.2.size.height < expanded.2.size.height);
+
+    let viewport = bounds(visual, "git-diff-editor");
+    let summary = bounds(visual, "git-review-summary");
+    let scroll = |visual: &mut VisualTestContext, dy| {
+        visual.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), dy)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        settle(visual);
+    };
+    scroll(visual, px(2.) - summary.size.height);
+    let header = bounds(visual, "git-editor-file-header:first.txt");
+    assert_eq!(header.top(), viewport.top() + px(2.));
+    assert_eq!(bounds(visual, "git-review-summary").bottom(), header.top());
+    scroll(visual, px(-2.));
+    assert!(visual.debug_bounds("git-review-summary").is_none());
+    assert_eq!(
+        bounds(visual, "git-editor-file-header:first.txt").top(),
+        viewport.top()
+    );
+
+    visual.simulate_resize(size(px(1280.), px(850.)));
+    visual.simulate_scale_factor_change(1.5);
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.split = true;
+            super::editor::ReviewEditor::scroll_to_top(panel, cx);
+        });
+    });
+    settle(visual);
+    let header = bounds(visual, "git-editor-file-header:first.txt");
+    visual.update(|_, cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.diff.read(cx).mode(), DiffMode::Split);
+        let original = panel.editor.original_state().read(cx);
+        assert_close(
+            original.projected_line_bounds(1).unwrap().top(),
+            header.top(),
+        );
+    });
+    assert_summary(visual, true);
+    let toggle = bounds(visual, "git-commit-details").center();
+    visual.simulate_click(toggle, Modifiers::default());
+    settle(visual);
+    assert_summary(visual, false);
 }
 
 #[::core::prelude::v1::test]

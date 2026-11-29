@@ -153,16 +153,14 @@ pub(super) struct TreeRows {
     filter: String,
     rows: Rc<Vec<Row>>,
     positions: Vec<Option<usize>>,
-    file_rows: Vec<Option<usize>>,
+    follow_rows: Vec<Option<usize>>,
     matching_count: usize,
 }
 
 impl TreeRows {
-    #[cfg(test)]
     pub(super) fn file_row(&self, file: usize) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|row| matches!(row, Row::File { ix, .. } if *ix == file))
+        let row = self.follow_rows[file]?;
+        matches!(self.rows[row], Row::File { .. }).then_some(row)
     }
 
     fn build(review: &Review, filter: &str) -> Self {
@@ -191,26 +189,43 @@ impl TreeRows {
             &matching,
             &mut rows,
         );
-        let mut file_rows = vec![None; review.detail.files.len()];
+        let mut follow_rows = vec![None; review.detail.files.len()];
         for (row, entry) in rows.iter().enumerate() {
-            if let Row::File { ix, .. } = entry {
-                file_rows[*ix] = Some(row);
+            match entry {
+                Row::File { ix, .. } => follow_rows[*ix] = Some(row),
+                Row::Folder {
+                    closed: true,
+                    files,
+                    ..
+                } => {
+                    // The tree stops at each visible folded ancestor.
+                    for &ix in files.iter().filter(|&&ix| positions[ix].is_some()) {
+                        follow_rows[ix] = Some(row);
+                    }
+                }
+                Row::Folder { .. } => {}
             }
         }
         Self {
             filter: filter.to_owned(),
             rows: Rc::new(rows),
             positions,
-            file_rows,
+            follow_rows,
             matching_count: matching.len(),
         }
     }
 
-    fn identity<'a>(row: &'a Row, review: &'a Review) -> (bool, &'a str) {
+    fn identity<'a>(row: &'a Row, files: &'a [git::ChangedFile]) -> (bool, &'a str) {
         match row {
             Row::Folder { path, .. } => (true, path),
-            Row::File { ix, .. } => (false, &review.detail.files[*ix].path),
+            Row::File { ix, .. } => (false, &files[*ix].path),
         }
+    }
+
+    fn follow_identity(&self, file: usize, review: &Review) -> Option<(bool, String)> {
+        let row = self.follow_rows[file]?;
+        let (directory, path) = Self::identity(&self.rows[row], &review.detail.files);
+        Some((directory, path.to_owned()))
     }
 
     fn top_index(&self, y: Pixels, row_height: Pixels) -> usize {
@@ -224,7 +239,7 @@ impl TreeRows {
         row_height: Pixels,
     ) -> Option<TreeScrollAnchor> {
         let top = self.top_index(y, row_height);
-        let (directory, path) = Self::identity(self.rows.get(top)?, review);
+        let (directory, path) = Self::identity(self.rows.get(top)?, &review.detail.files);
         Some(TreeScrollAnchor {
             directory,
             path: path.to_owned(),
@@ -244,13 +259,13 @@ impl TreeRows {
             .rows
             .iter()
             .enumerate()
-            .map(|(index, row)| (Self::identity(row, review), index))
+            .map(|(index, row)| (Self::identity(row, &review.detail.files), index))
             .collect::<HashMap<_, _>>();
         let top = self.top_index(y, row_height);
         let nearest = self.rows[top..]
             .iter()
             .chain(self.rows[..top].iter().rev())
-            .find_map(|row| positions.get(&Self::identity(row, previous)))?;
+            .find_map(|row| positions.get(&Self::identity(row, &previous.detail.files)))?;
         Some(y + row_height * (top as f32 - *nearest as f32))
     }
 
@@ -300,7 +315,8 @@ impl GitPanel {
             let restored = if filter.is_empty() {
                 self.tree_before_filter.take().and_then(|anchor| {
                     let index = rows.rows.iter().position(|row| {
-                        TreeRows::identity(row, review) == (anchor.directory, anchor.path.as_str())
+                        TreeRows::identity(row, &review.detail.files)
+                            == (anchor.directory, anchor.path.as_str())
                     })?;
                     Some(anchor.inset - row_height * index)
                 })
@@ -320,11 +336,10 @@ impl GitPanel {
         if self.only_matching {
             self.sync_documents(cx);
         }
-        self.tree_followed_file = self.active_file(cx).and_then(|ix| {
+        self.tree_followed_row = self.active_file(cx).and_then(|ix| {
             let review = self.review.as_ref()?;
             let cache = review.tree_rows.borrow();
-            cache.as_ref()?.file_rows.get(ix).copied().flatten()?;
-            Some(review.detail.files[ix].path.clone())
+            cache.as_ref()?.follow_identity(ix, review)
         });
         cx.notify();
     }
@@ -356,17 +371,15 @@ impl GitPanel {
                 self.directories_changed(cx);
             }
         }
-        self.tree_followed_file = None;
+        self.tree_followed_row = None;
         if let Some(selected) = selected.filter(|selected| Some(*selected) != active)
             && let Some(review) = &self.review
         {
             let rows = TreeRows::build(review, &self.filter);
-            if let Some(row) = rows.file_rows[selected] {
+            if let Some(row) = rows.file_row(selected) {
                 self.tree_scroll
                     .scroll_to_item(row, ScrollStrategy::Nearest);
-                self.tree_followed_file = active
-                    .filter(|&ix| rows.file_rows[ix].is_some())
-                    .map(|ix| review.detail.files[ix].path.clone());
+                self.tree_followed_row = active.and_then(|ix| rows.follow_identity(ix, review));
             }
         }
         self.set_tree_visible(true, cx);
@@ -478,19 +491,13 @@ impl GitPanel {
                     .and_then(|ix| cached.positions[ix])
                     .map_or_else(|| "–".into(), |ix| ix.to_string()),
                 cached.matching_count,
-                active.and_then(|ix| {
-                    cached.file_rows[ix].map(|row| (review.detail.files[ix].path.as_str(), row))
-                }),
+                active.and_then(|ix| cached.follow_rows[ix]),
             )
         };
-        let path = target.map(|(path, _)| path);
-        if self.tree_followed_file.as_deref() != path {
-            self.tree_followed_file = path.map(str::to_owned);
-            if let Some((_, row)) = target {
-                self.tree_scroll
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-        }
+        let selected_identity = target.map(|row| {
+            let (directory, path) = TreeRows::identity(&rows[row], &review.detail.files);
+            (directory, path.to_owned())
+        });
         let frame = review.tree_motion.borrow_mut().frame(
             &rows,
             |row| match row {
@@ -501,8 +508,16 @@ impl GitPanel {
             window,
             cx,
         );
+        // Reveal the target at its final height so expanding rows stay in view.
+        if frame.is_none() && self.tree_followed_row != selected_identity {
+            self.tree_followed_row.clone_from(&selected_identity);
+            if let Some(row) = target {
+                self.tree_scroll
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
         let row_height = tree_motion::row_height(window);
-        let selected_row = target.and_then(|(_, row)| {
+        let selected_row = target.and_then(|row| {
             let top = match &frame {
                 Some(frame) => frame.row_top(row)?,
                 None => row_height * row,
@@ -614,7 +629,12 @@ impl GitPanel {
                         })
                         .into_any_element()
                 };
-                Some(match &rows[index] {
+                let entry = &rows[index];
+                let selected = !visual.exiting
+                    && selected_identity.as_ref().is_some_and(|(directory, path)| {
+                        (*directory, path.as_str()) == TreeRows::identity(entry, &detail.files)
+                    });
+                Some(match entry {
                     Row::Folder {
                         path,
                         label,
@@ -629,7 +649,7 @@ impl GitPanel {
                         let files = files.clone();
                         let context_view = view.clone();
                         let system_workspace = workspace.clone();
-                        tree_row("folder", &path, *depth, colors, stage_slot)
+                        tree_row("folder", &path, *depth, colors, stage_slot, selected)
                             .child(icon(
                                 if *closed {
                                     IconName::Folder
@@ -751,11 +771,7 @@ impl GitPanel {
                         let system_workspace = workspace.clone();
                         let stage = stage_paths(&detail, &[ix], true, stage_allowed);
                         let unstage = stage_paths(&detail, &[ix], false, stage_allowed);
-                        tree_row("file", &path, *depth, colors, stage_slot)
-                            .when(active == Some(ix), |row| {
-                                row.bg(colors.accent.opacity(0.13))
-                                    .text_color(colors.accent)
-                            })
+                        tree_row("file", &path, *depth, colors, stage_slot, selected)
                             .child(status_badge(file, colors, file_name_size, cx))
                             .child(
                                 div()
@@ -1205,6 +1221,7 @@ fn tree_row(
     depth: usize,
     colors: Palette,
     stage_slot_width: Option<Pixels>,
+    selected: bool,
 ) -> Stateful<Div> {
     let id = format!("git-tree-row:{kind}:{path}");
     // The indicator and the historical diff counts share the same visual edge.
@@ -1244,6 +1261,10 @@ fn tree_row(
                         ),
                 )
             }
+        })
+        .when(selected, |row| {
+            row.bg(colors.accent.opacity(0.13))
+                .text_color(colors.accent)
         })
 }
 
