@@ -937,7 +937,8 @@ pub struct Workspace {
     docs_expanded: BTreeSet<PathBuf>,
     doc: Option<Entity<DocReader>>,
     doc_loading: Option<DocumentOpen>,
-    doc_error: Option<String>,
+    doc_open_failed: bool,
+    doc_reload_warning: Option<SharedString>,
     doc_task: Task<()>,
     doc_sync: Task<()>,
     doc_refresh_after_open: Option<PathBuf>,
@@ -1177,7 +1178,8 @@ impl Workspace {
             docs_expanded: BTreeSet::new(),
             doc: None,
             doc_loading: None,
-            doc_error: None,
+            doc_open_failed: false,
+            doc_reload_warning: None,
             doc_task: Task::ready(()),
             doc_sync: Task::ready(()),
             doc_refresh_after_open: None,
@@ -1665,11 +1667,12 @@ impl Workspace {
                         for path in paths {
                             this.connect_file_to_language_service(&path, cx);
                         }
-                        toast::error(
-                            window,
-                            cx,
-                            t!("workspace.ssh_disconnected_detail", error = error),
-                        );
+                        let message = t!("workspace.ssh_disconnected_detail", error = error);
+                        if this.view == WorkspaceView::Docs {
+                            toast::warning(window, cx, message);
+                        } else {
+                            toast::error(window, cx, message);
+                        }
                         cx.notify();
                     }
                     ssh.is_some() || !this.recent_ssh_repositories.is_empty()
@@ -1698,7 +1701,8 @@ impl Workspace {
         self.doc_task = Task::ready(());
         self.doc_loading = None;
         self.pause_document_images(false, cx);
-        self.doc_error = None;
+        self.doc_open_failed = false;
+        self.doc_reload_warning = None;
         self.open_documents_list = false;
         self.reset_workspace_tree(cx);
         if !self.session.worktree_lsp_trusted {
@@ -1909,7 +1913,8 @@ impl Workspace {
         self.doc = None;
         self.doc_task = Task::ready(());
         self.doc_loading = None;
-        self.doc_error = None;
+        self.doc_open_failed = false;
+        self.doc_reload_warning = None;
         self.open_documents_list = false;
         self.open_documents_scroll = UniformListScrollHandle::new();
         self.docs_expanded
@@ -2175,7 +2180,7 @@ impl Workspace {
                     cx.notify();
                 });
             }
-            if self.doc.is_none() && self.doc_error.is_some() {
+            if self.doc.is_none() && self.doc_open_failed {
                 return;
             }
         } else if let Some((_, FileOpen::Restore { from: pending })) = &mut self.loading_file {
@@ -2236,7 +2241,7 @@ impl Workspace {
             self.resume_document_tree_reveal(cx);
             if let Some((path, prepared)) = document {
                 self.open_doc_at(path, None, None, prepared, window, cx);
-            } else if self.doc.is_none() && self.doc_loading.is_none() && self.doc_error.is_none() {
+            } else if self.doc.is_none() && self.doc_loading.is_none() && !self.doc_open_failed {
                 let path = self
                     .session
                     .document
@@ -2482,33 +2487,32 @@ impl Workspace {
                     self.pause_document_images(false, cx);
                     cx.notify();
                 }
-                let previous_error = self.doc_error.take();
                 let animate = self.view == WorkspaceView::Docs;
-                if let Some(fragment) = &fragment {
-                    if !doc.update(cx, |doc, cx| {
+                let found = fragment.as_ref().is_none_or(|fragment| {
+                    let found = doc.update(cx, |doc, cx| {
                         doc.jump_to_fragment_with_motion(fragment, animate, cx)
-                    }) {
-                        self.doc_error =
-                            Some(t!("docs.fragment_missing", fragment = fragment).into_owned());
+                    });
+                    if !found {
+                        toast::warning(
+                            window,
+                            cx,
+                            t!("docs.fragment_missing", fragment = fragment),
+                        );
                     }
-                }
+                    found
+                });
                 if let Some((range, fingerprint)) = position {
                     doc.update(cx, |doc, cx| {
                         doc.locate_source(range, fingerprint, animate, cx)
                     });
                 }
-                if self.doc_error.is_none()
-                    && let Some(navigation) = navigation
-                {
+                if found && let Some(navigation) = navigation {
                     let entering_docs = self.view != WorkspaceView::Docs;
                     self.finish_document_navigation(navigation, window, cx);
                     if entering_docs && !path.is_absolute() {
                         self.docs_tree_reveal = Some(path);
                         self.resume_document_tree_reveal(cx);
                     }
-                }
-                if self.doc_error != previous_error {
-                    cx.notify();
                 }
                 return;
             }
@@ -2532,8 +2536,9 @@ impl Workspace {
             self.session.select_document(&path);
             self.session_revision += 1;
             self.doc = None;
+            self.doc_reload_warning = None;
         }
-        self.doc_error = None;
+        self.doc_open_failed = false;
         let root = repo.as_ref().map_or_else(
             || path.parent().unwrap_or(Path::new("")).to_owned(),
             |repo| repo.root.clone(),
@@ -2567,17 +2572,23 @@ impl Workspace {
                 let refresh = this.doc_refresh_after_open.take().as_ref() == Some(&path);
                 match result {
                     Ok(document) => {
-                        if navigation.is_some() {
-                            if let Some(fragment) = &fragment
-                                && !document.has_fragment(fragment)
-                            {
-                                this.doc_error = Some(
-                                    t!("docs.fragment_missing", fragment = fragment).into_owned(),
-                                );
+                        if let Some(fragment) = &fragment
+                            && !document.has_fragment(fragment)
+                        {
+                            toast::warning(
+                                window,
+                                cx,
+                                t!("docs.fragment_missing", fragment = fragment),
+                            );
+                            if navigation.is_some() {
+                                this.doc_open_failed =
+                                    this.view == WorkspaceView::Docs && this.doc.is_none();
                                 this.pause_document_images(false, cx);
                                 cx.notify();
                                 return;
                             }
+                        }
+                        if navigation.is_some() {
                             this.session.select_document(&path);
                             this.session_revision += 1;
                         }
@@ -2613,6 +2624,7 @@ impl Workspace {
                                     .is_some_and(|doc| doc.read(cx).content_focused(window, cx)));
                         cx.observe(&reader, |_, _, cx| cx.notify()).detach();
                         this.doc = Some(reader);
+                        this.doc_reload_warning = None;
                         if focus_reader {
                             this.focus_document_content(window, cx);
                         }
@@ -2631,10 +2643,10 @@ impl Workspace {
                             })
                         {
                             this.skip_missing_source(&path, index, window, cx);
-                        } else if this.view == WorkspaceView::Docs {
-                            this.doc_error = Some(format!("{error:#}"));
                         } else {
-                            this.show_error(error, window, cx);
+                            this.doc_open_failed =
+                                this.view == WorkspaceView::Docs && this.doc.is_none();
+                            toast::warning(window, cx, format!("{error:#}"));
                         }
                     }
                 }
@@ -2681,10 +2693,7 @@ impl Workspace {
                 let line = fragment.as_deref().and_then(docs::line_fragment);
                 self.open_document_source_line(path, line, window, cx);
             }
-            None => {
-                self.doc_error = Some(t!("workspace.link_failed").into());
-                cx.notify();
-            }
+            None => toast::warning(window, cx, t!("workspace.link_failed")),
         }
     }
 
@@ -2946,7 +2955,9 @@ impl Workspace {
                             | FileOpen::History { .. } => {}
                             FileOpen::DocumentLink { .. } => {
                                 this.switch_view(WorkspaceView::Docs, window, cx);
-                                this.doc_error = Some(format!("{error:#}"));
+                                toast::warning(window, cx, format!("{error:#}"));
+                                cx.notify();
+                                return;
                             }
                         }
                         this.show_error(error, window, cx);
@@ -6553,16 +6564,6 @@ impl Workspace {
             .when(!self.standalone, |pane| {
                 pane.child(self.document_toolbar(window, cx, colors))
             })
-            .when_some(self.doc_error.as_ref(), |el, error| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .bg(colors.soft)
-                        .text_color(colors.warning)
-                        .child(error.clone()),
-                )
-            })
             .when(self.doc_loading.is_some(), |el| {
                 el.child(
                     div()
@@ -6576,7 +6577,7 @@ impl Workspace {
                 el.child(reader.cached(div().w_full().flex_1().min_w_0().min_h_0().style().clone()))
             })
             .when(
-                self.doc.is_none() && self.doc_loading.is_none() && self.doc_error.is_none(),
+                !self.standalone && self.doc.is_none() && self.doc_loading.is_none(),
                 |el| {
                     el.child(
                         h_flex()
@@ -6763,10 +6764,12 @@ impl Render for Workspace {
                     .into_any_element()
             })
             .when(
-                self.repository
-                    .as_ref()
-                    .and_then(|repo| repo.ssh.as_ref())
-                    .is_some_and(|ssh| ssh.failure().is_some()),
+                self.view != WorkspaceView::Docs
+                    && self
+                        .repository
+                        .as_ref()
+                        .and_then(|repo| repo.ssh.as_ref())
+                        .is_some_and(|ssh| ssh.failure().is_some()),
                 |view| {
                     view.child(
                         h_flex()

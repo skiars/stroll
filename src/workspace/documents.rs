@@ -105,7 +105,8 @@ impl Workspace {
             self.doc = None;
             self.doc_task = Task::ready(());
             self.doc_loading = None;
-            self.doc_error = None;
+            self.doc_open_failed = false;
+            self.doc_reload_warning = None;
             if let Some(next) = self.session.document.clone() {
                 self.open_doc(next, None, window, cx);
             }
@@ -522,6 +523,122 @@ mod tests {
     use core::prelude::v1::test;
     use gpui_component::Root;
     use std::{fs, process::Command, sync::Arc};
+
+    #[test]
+    fn document_warnings_leave_the_reader_in_place() -> anyhow::Result<()> {
+        use gpui_component::WindowExt as _;
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let path = Path::new("README.md");
+        fs::write(root.join(path), "# Guide\n\nKeep this paragraph in view.\n")?;
+        fs::write(root.join("other.md"), "# Other\n")?;
+        let repo = Repository::open(&root)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Docs, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(620.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repo, Default::default(), None, None, window, cx)
+            });
+        });
+        let frame = crate::workspace::finish_scroll_navigation;
+        let wait = |visual: &mut VisualTestContext,
+                    ready: &dyn Fn(&Workspace, &App, usize) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                frame(visual);
+                if visual.update(|window, cx| {
+                    let count = window.notifications(cx).len();
+                    ready(workspace.read(cx), cx, count)
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "document view did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(visual, &|this, cx, _| {
+            this.doc
+                .as_ref()
+                .is_some_and(|doc| doc.read(cx).document_parsed(cx))
+        });
+        let reader = visual.update(|_, cx| workspace.read(cx).doc.clone().unwrap());
+        let body = visual.update(|_, cx| reader.read(cx).block_bounds(1, cx));
+        let clear = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| window.clear_notifications(cx));
+            frame(visual);
+        };
+        for target in [
+            "#missing",
+            "other.md#missing",
+            "../invalid",
+            "missing.md",
+            "missing.txt",
+        ] {
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.follow_document_link(path, target, window, cx)
+                })
+            });
+            wait(visual, &|this, _, count| {
+                this.view == WorkspaceView::Docs && this.doc_loading.is_none() && count == 1
+            });
+            assert!(
+                visual.debug_bounds("notification-message").is_some(),
+                "{target}"
+            );
+            visual.update(|_, cx| {
+                assert_eq!(workspace.read(cx).doc.as_ref(), Some(&reader), "{target}");
+                assert_eq!(reader.read(cx).block_bounds(1, cx), body, "{target}");
+            });
+            clear(visual);
+        }
+        fs::remove_file(root.join(path))?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.refresh_selected_document(window, cx));
+        });
+        wait(visual, &|_, _, count| count == 1);
+        assert!(visual.debug_bounds("notification-message").is_some());
+        visual.update(|_, cx| {
+            assert_eq!(workspace.read(cx).doc.as_ref(), Some(&reader));
+            assert_eq!(reader.read(cx).block_bounds(1, cx), body);
+        });
+        clear(visual);
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_doc("missing.md".into(), None, window, cx)
+            });
+        });
+        wait(visual, &|this, _, count| {
+            count == 1 && this.doc.is_none() && this.doc_open_failed
+        });
+        assert!(visual.debug_bounds("notification-message").is_some());
+        Ok(())
+    }
 
     #[test]
     fn markdown_link_context_menu_opens_links_and_images() -> anyhow::Result<()> {

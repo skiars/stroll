@@ -504,7 +504,7 @@ impl Workspace {
             self.resume_document_tree_reveal(cx);
             if self.doc.is_none()
                 && self.doc_loading.is_none()
-                && self.doc_error.is_none()
+                && !self.doc_open_failed
                 && let Some(path) = self.initial_document()
             {
                 self.open_doc(path, None, window, cx);
@@ -1280,7 +1280,6 @@ impl Workspace {
         );
         let current = path.clone();
         enum DocumentReload {
-            Missing,
             Unchanged,
             Updated(Box<docs::PreparedDocument>, Rope, Option<ReloadEdits>),
         }
@@ -1291,9 +1290,8 @@ impl Workspace {
                 docs::read_for_reload(repo.as_deref(), &current)
             };
             source.and_then(|source| {
-                let Some(source) = source else {
-                    return Ok(DocumentReload::Missing);
-                };
+                let source =
+                    source.ok_or_else(|| anyhow::anyhow!(t!("workspace.tree_file_missing")))?;
                 if previous.as_ref().is_some_and(|old| old.as_ref() == source) {
                     return Ok(DocumentReload::Unchanged);
                 }
@@ -1330,19 +1328,15 @@ impl Workspace {
                             (*document, after, edits)
                         }
                         Ok(DocumentReload::Unchanged) => {
-                            if this.doc_error.take().is_some() {
-                                cx.notify();
-                            }
-                            return None;
-                        }
-                        Ok(DocumentReload::Missing) => {
-                            this.doc_error = Some(t!("workspace.tree_file_missing").into_owned());
-                            cx.notify();
+                            this.doc_reload_warning = None;
                             return None;
                         }
                         Err(error) => {
-                            this.doc_error = Some(format!("{error:#}"));
-                            cx.notify();
+                            let message = SharedString::from(format!("{error:#}"));
+                            if this.doc_reload_warning.as_ref() != Some(&message) {
+                                toast::warning(window, cx, message.clone());
+                                this.doc_reload_warning = Some(message);
+                            }
                             return None;
                         }
                     };
@@ -1388,7 +1382,8 @@ impl Workspace {
                 this.update_document_title(&path, reader.read(cx).document_title());
                 cx.observe(&reader, |_, _, cx| cx.notify()).detach();
                 this.doc = Some(reader);
-                this.doc_error = None;
+                this.doc_open_failed = false;
+                this.doc_reload_warning = None;
                 cx.notify();
             });
         });

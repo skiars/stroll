@@ -20,6 +20,10 @@ pub(super) fn info(window: &mut Window, cx: &mut App, message: impl Into<SharedS
     push(Notification::info(message), window, cx);
 }
 
+pub(super) fn warning(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
+    push(Notification::warning(message), window, cx);
+}
+
 /// Report an operation that failed.
 pub(super) fn error(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
     push(Notification::error(message).autohide(false), window, cx);

@@ -367,7 +367,8 @@ impl Workspace {
                 self.doc_task = Task::ready(());
                 self.doc_loading = None;
                 self.doc = None;
-                self.doc_error = None;
+                self.doc_open_failed = false;
+                self.doc_reload_warning = None;
                 self.session.document = None;
                 self.session.open_documents.get_or_insert_default();
             }
