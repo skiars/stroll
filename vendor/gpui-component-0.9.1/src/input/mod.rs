@@ -12,7 +12,7 @@ mod number_input;
 mod otp_input;
 mod overlay;
 pub(crate) mod popovers;
-pub use popovers::CaretAnchoredPopup;
+pub use popovers::{CaretAnchoredPopup, set_hover_markdown_extensions};
 mod search;
 pub use search::DocumentFind;
 mod syntax_context;

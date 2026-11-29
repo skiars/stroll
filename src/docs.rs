@@ -243,30 +243,9 @@ impl PreparedDocument {
         } else {
             Vec::new()
         };
-        let mut graphics = Graphics::default();
-        let mut task_cells = HashMap::new();
-        visit(&ast, &mut |node| {
-            for kind in [
-                GraphicKind::Diagram,
-                GraphicKind::DisplayMath,
-                GraphicKind::InlineMath,
-            ] {
-                if let Some(source) = kind.source(node)
-                    && let Some(position) = node.position()
-                {
-                    graphics.prepare(kind, source, position.start.offset);
-                }
-            }
-            if let Node::Table(table) = node {
-                collect_task_cells(table, &source, &mut task_cells);
-            }
-        });
-        let graphics = Arc::new(graphics);
+        let (extensions, graphics) = prepared_markdown_extensions(&ast, &source);
         let html_anchors = html_anchors(&ast, &source);
         let prose_keys = Arc::new(document_prose_keys(ast, &source));
-        let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone()))
-            .blockquote_left_rule(markdown_alerts::RAIL_WIDTH)
-            .plugin(TaskTable(task_cells));
         Ok(Self {
             source: source.into(),
             headings,
@@ -278,6 +257,46 @@ impl PreparedDocument {
             remote: None,
         })
     }
+}
+
+fn prepared_markdown_extensions(ast: &Node, source: &str) -> (MarkdownExtensions, Arc<Graphics>) {
+    let mut graphics = Graphics::default();
+    let mut task_cells = HashMap::new();
+    visit(ast, &mut |node| {
+        for kind in [
+            GraphicKind::Diagram,
+            GraphicKind::DisplayMath,
+            GraphicKind::InlineMath,
+        ] {
+            if let Some(source) = kind.source(node)
+                && let Some(position) = node.position()
+            {
+                graphics.prepare(kind, source, position.start.offset);
+            }
+        }
+        if let Node::Table(table) = node {
+            collect_task_cells(table, source, &mut task_cells);
+        }
+    });
+    let graphics = Arc::new(graphics);
+    let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone()))
+        .blockquote_left_rule(markdown_alerts::RAIL_WIDTH)
+        .plugin(TaskTable(task_cells));
+    (extensions, graphics)
+}
+
+pub(crate) fn hover_markdown_extensions(
+    source: &str,
+    text: WeakEntity<TextViewState>,
+) -> MarkdownExtensions {
+    let Ok(ast) = parse_markdown(source) else {
+        return MarkdownExtensions::default();
+    };
+    let (extensions, graphics) = prepared_markdown_extensions(&ast, source);
+    graphics.observe(move |_, cx| {
+        _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
+    });
+    extensions
 }
 
 // Only follow text whose display order comes directly from its source.
@@ -405,6 +424,38 @@ pub(crate) fn inline_link_at(source: &str, offset: usize) -> Option<(Range<usize
     result
 }
 
+pub(crate) fn image_hover_link_at(source: &str, offset: usize) -> Option<(Range<usize>, String)> {
+    let ast = parse_markdown(source).ok()?;
+    let mut candidate = None;
+    let mut definitions = HashMap::new();
+    visit(&ast, &mut |node| {
+        let (position, target) = match node {
+            Node::Definition(definition) => {
+                definitions
+                    .entry(definition.identifier.as_str())
+                    .or_insert(definition.url.as_str());
+                return;
+            }
+            Node::Image(image) => (image.position.as_ref(), Ok(image.url.as_str())),
+            Node::Link(link) => (link.position.as_ref(), Ok(link.url.as_str())),
+            Node::ImageReference(image) => {
+                (image.position.as_ref(), Err(image.identifier.as_str()))
+            }
+            Node::LinkReference(link) => (link.position.as_ref(), Err(link.identifier.as_str())),
+            _ => return,
+        };
+        if let Some(position) = position {
+            let range = position.start.offset..position.end.offset;
+            if range.contains(&offset) {
+                candidate = Some((range, target));
+            }
+        }
+    });
+    let (range, target) = candidate?;
+    let target = target.or_else(|identifier| definitions.get(identifier).copied().ok_or(()));
+    Some((range, target.ok()?.to_owned()))
+}
+
 fn collect_task_cells(
     table: &markdown::mdast::Table,
     source: &str,
@@ -491,7 +542,7 @@ impl MarkdownPlugin for TaskTable {
     }
 }
 
-fn visit(node: &Node, f: &mut impl FnMut(&Node)) {
+fn visit<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     if let Some(children) = node.children() {
         for child in children {
@@ -1062,7 +1113,10 @@ impl DocReader {
         });
         let displayed_images = online_images::DisplayedImages::new(cx);
         let image_subscription = cx.observe(&displayed_images, Self::refresh_image_layout);
-        document.graphics.observe(cx.weak_entity());
+        let reader = cx.weak_entity();
+        document.graphics.observe(move |offsets, cx| {
+            _ = reader.update(cx, |reader, cx| reader.refresh_graphic_layout(offsets, cx));
+        });
         let mut reader = Self {
             typography: crate::config::Docs::default(),
             root,

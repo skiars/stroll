@@ -1007,6 +1007,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::language::resources::LanguageResources::initialize(cx);
+        gpui_component::input::set_hover_markdown_extensions(
+            cx,
+            crate::docs::hover_markdown_extensions,
+        );
         let repository_mode = standalone.is_none();
         Self::bind_git_history_keys(cx);
         Self::bind_source_navigation_keys(cx);

@@ -125,6 +125,7 @@ pub struct Notification {
     placement: Option<Anchor>,
     delivery: Option<NotificationDelivery>,
     autohide: bool,
+    occlude_background: bool,
     action_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
     content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
@@ -186,6 +187,7 @@ impl Notification {
             placement: None,
             delivery: None,
             autohide: true,
+            occlude_background: true,
             action_builder: None,
             content_builder: None,
             on_click: None,
@@ -274,6 +276,13 @@ impl Notification {
     /// Notifications are stacked separately for each placement.
     pub fn placement(mut self, placement: Anchor) -> Self {
         self.placement = Some(placement);
+        self
+    }
+
+    /// Keep pointer interactions with the content behind an informational toast.
+    #[doc(hidden)]
+    pub fn occlude_background(mut self, occlude: bool) -> Self {
+        self.occlude_background = occlude;
         self
     }
 
@@ -440,7 +449,7 @@ impl Render for Notification {
             .transition_status(transition_status)
             .h_flex()
             .group("")
-            .occlude()
+            .when(self.occlude_background, |toast| toast.occlude())
             .relative()
             .w_full()
             .border_1()

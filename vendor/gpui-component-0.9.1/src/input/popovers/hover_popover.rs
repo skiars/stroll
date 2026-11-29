@@ -1,13 +1,14 @@
 use gpui_base::{PopupFrame, PopupMotion, PopupMotionKind};
 use rust_i18n::t;
-use std::{cell::Cell, ops::Range, rc::Rc, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
     AnyElement, App, AppContext as _, AvailableSpace, Bounds, ClickEvent, Element, ElementId,
-    Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, WeakEntity, Window, deferred, div,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative, rems,
+    Entity, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage, WeakEntity, Window,
+    deferred, div, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
+    relative, rems,
 };
 
 use crate::{
@@ -19,13 +20,47 @@ use crate::{
         popovers::{
             CodeActionMenu, DOCUMENTATION_FONT_SIZE, QUICK_FIX_BUTTON_SIZE,
             caret_anchored::{CARET_POPUP_MARGIN, editor_popup_vertical_bounds},
-            quick_fix_button, render_markdown_with_code_style,
+            quick_fix_button, style_documentation,
         },
     },
     scroll::{ScrollbarMode, popup_scrollbar},
-    text::{MarkdownExtensions, MarkdownNode, TextView},
+    text::{MarkdownExtensions, MarkdownNode, TextView, TextViewState},
     window_border::window_content_insets,
 };
+
+type MarkdownExtensionFactory = fn(&str, WeakEntity<TextViewState>) -> MarkdownExtensions;
+
+struct HoverMarkdownExtensions(MarkdownExtensionFactory);
+
+impl Global for HoverMarkdownExtensions {}
+
+/// Registers application-specific renderers for editor hover Markdown.
+#[doc(hidden)]
+pub fn set_hover_markdown_extensions(cx: &mut App, factory: MarkdownExtensionFactory) {
+    cx.set_global(HoverMarkdownExtensions(factory));
+}
+
+#[derive(Clone)]
+struct HoverMarkdown {
+    state: Entity<TextViewState>,
+    extensions: MarkdownExtensions,
+}
+
+impl HoverMarkdown {
+    fn new(source: &str, literal: bool, cx: &mut App) -> Self {
+        let factory = cx
+            .try_global::<HoverMarkdownExtensions>()
+            .map(|config| config.0);
+        let mut extensions = MarkdownExtensions::default();
+        let state = cx.new(|cx| {
+            if let Some(factory) = factory.filter(|_| !literal) {
+                extensions = factory(source, cx.weak_entity());
+            }
+            TextViewState::markdown_with_extensions(source, extensions.clone(), cx)
+        });
+        Self { state, extensions }
+    }
+}
 
 pub struct HoverPopover {
     editor: Entity<EditorState>,
@@ -37,6 +72,7 @@ pub struct HoverPopover {
     closing: bool,
     actions: Option<Entity<CodeActionMenu>>,
     position: Rc<Cell<Option<Point<Pixels>>>>,
+    markdown: Option<HoverMarkdown>,
     documentation: Option<(SharedString, MarkdownExtensions)>,
 }
 
@@ -46,17 +82,26 @@ impl HoverPopover {
         content: HoverPopoverState,
         cx: &mut App,
     ) -> Entity<Self> {
-        cx.new(|_| Self {
-            documentation: None,
-            editor,
-            content,
-            motion: PopupMotion::new(PopupMotionKind::Hover, Instant::now()),
-            scroll: ScrollHandle::new(),
-            pointer_down: Rc::default(),
-            last_trigger_bounds: Rc::default(),
-            closing: false,
-            actions: None,
-            position: Rc::default(),
+        cx.new(|cx| {
+            cx.on_release(|popover: &mut Self, cx| {
+                if let Some(image) = popover.content.image.take() {
+                    cx.defer(move |cx| cx.drop_image(image.image, None));
+                }
+            })
+            .detach();
+            Self {
+                markdown: None,
+                documentation: None,
+                editor,
+                content,
+                motion: PopupMotion::new(PopupMotionKind::Hover, Instant::now()),
+                scroll: ScrollHandle::new(),
+                pointer_down: Rc::default(),
+                last_trigger_bounds: Rc::default(),
+                closing: false,
+                actions: None,
+                position: Rc::default(),
+            }
         })
     }
 
@@ -81,6 +126,7 @@ impl HoverPopover {
                 && !Rc::ptr_eq(&self.content.diagnostics, &content.diagnostics))
             || self.content.symbol_range != content.symbol_range
             || self.content.hover != content.hover
+            || self.content.image != content.image
             || self.content.documentation != content.documentation
     }
 
@@ -92,17 +138,29 @@ impl HoverPopover {
         let appended_documentation = !content.diagnostics.is_empty()
             && Rc::ptr_eq(&self.content.diagnostics, &content.diagnostics)
             && self.content.symbol_range == content.symbol_range
-            && self.content.hover.is_none();
+            && !self.content.has_content();
         let enriched = self.content.hover.is_some()
             && self.content.hover == content.hover
             && self.content.symbol_range == content.symbol_range
             && self.content.documentation != content.documentation;
-        if self.content.documentation != content.documentation {
+        if self.content.hover != content.hover {
+            self.markdown = None;
+            self.documentation = None;
+        } else if self.content.documentation != content.documentation {
             self.documentation = None;
         }
         if !appended_documentation && !enriched {
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.position.set(None);
+        }
+        if let Some(old) = self.content.image.as_ref()
+            && content
+                .image
+                .as_ref()
+                .is_none_or(|new| old.image != new.image)
+        {
+            let image = old.image.clone();
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
         self.content = content;
         self.closing = false;
@@ -175,19 +233,31 @@ impl Render for HoverPopover {
             self.documentation = None;
         }
         let editor = self.editor.downgrade();
-        let (_, extensions) = self.documentation.get_or_insert_with(|| {
-            (
-                code_font.clone(),
-                documentation_extensions(&self.content, code_font.clone(), editor.clone()),
-            )
+        let documentation = documentation.map(|source| {
+            let markdown = self
+                .markdown
+                .get_or_insert_with(|| HoverMarkdown::new(&source, literal, cx));
+            let (_, extensions) = self.documentation.get_or_insert_with(|| {
+                (
+                    code_font.clone(),
+                    documentation_extensions(
+                        &self.content,
+                        markdown.extensions.clone(),
+                        code_font.clone(),
+                        editor.clone(),
+                        cx,
+                    ),
+                )
+            });
+            (markdown.state.clone(), extensions.clone())
         });
-        let extensions = extensions.clone();
         let plaintext = self
             .content
             .documentation
             .as_ref()
             .and_then(|doc| doc.plaintext.clone());
         let diagnostics = self.content.diagnostics.clone();
+        let image = self.content.image.clone();
         let actions = self.actions.clone();
         let has_actions = actions.is_some();
         let code_languages = self
@@ -206,8 +276,10 @@ impl Render for HoverPopover {
             move |_, cx| {
                 let mut content = div().flex().flex_col();
                 for (index, diagnostic) in diagnostics.iter().enumerate() {
-                    let last =
-                        index + 1 == diagnostics.len() && documentation.is_none() && !has_actions;
+                    let last = index + 1 == diagnostics.len()
+                        && documentation.is_none()
+                        && image.is_none()
+                        && !has_actions;
                     content = content.child(render_diagnostic(
                         index,
                         last,
@@ -219,7 +291,19 @@ impl Render for HoverPopover {
                 if let Some(actions) = &actions {
                     content = content.child(actions.clone());
                 }
-                if let Some(documentation) = &documentation {
+                if let Some(image) = &image {
+                    content = content.child(
+                        div().p(px(8.)).child(
+                            img(image.image.clone())
+                                .debug_selector(|| "editor-hover-image".into())
+                                .w(image.size.width)
+                                .max_w_full()
+                                .h(image.size.height)
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                    );
+                }
+                if let Some((state, extensions)) = &documentation {
                     if has_actions {
                         content = content.child(div().mx(px(12.)).h(px(1.)).bg(cx.theme().border));
                     }
@@ -235,15 +319,9 @@ impl Render for HoverPopover {
                                 view.pr(copy_inset + copy_button_size + px(6.))
                             })
                             .child(
-                                render_hover_markdown(
-                                    "message",
-                                    documentation.clone(),
-                                    &code_font,
-                                    &editor,
-                                    cx,
-                                )
-                                .code_languages(code_languages.clone())
-                                .markdown_extensions(extensions.clone()),
+                                render_hover_markdown(state, &code_font, &editor, cx)
+                                    .code_languages(code_languages.clone())
+                                    .markdown_extensions(extensions.clone()),
                             )
                             .when_some(plaintext.clone(), |view, text| {
                                 view.child(
@@ -289,7 +367,13 @@ impl Render for HoverPopover {
         if has_actions || (can_fix && !self.content.diagnostics.is_empty()) {
             popover.width_limit = px(480.)..px(480.);
         }
-        if self.content.hover.is_some() || !self.content.diagnostics.is_empty() {
+        if let Some(image) = &self.content.image
+            && self.content.diagnostics.is_empty()
+            && !has_actions
+        {
+            popover.width_limit = px(0.)..image.size.width + px(16.);
+        }
+        if self.content.has_content() || !self.content.diagnostics.is_empty() {
             popover.position = Some(self.position.clone());
         }
         popover.style.opacity = Some(self.motion.opacity(window, cx));
@@ -298,16 +382,14 @@ impl Render for HoverPopover {
 }
 
 fn render_hover_markdown(
-    id: impl Into<ElementId>,
-    markdown: impl Into<SharedString>,
+    state: &Entity<TextViewState>,
     code_font: &SharedString,
     editor: &WeakEntity<EditorState>,
     cx: &mut App,
 ) -> TextView {
     let editor = editor.clone();
-    render_markdown_with_code_style(
-        id,
-        markdown,
+    style_documentation(
+        TextView::new(state),
         code_font.clone(),
         cx.theme().hover_inline_code_size,
         cx,
@@ -349,10 +431,11 @@ fn render_hover_markdown(
 
 fn documentation_extensions(
     content: &HoverPopoverState,
+    extensions: MarkdownExtensions,
     code_font: SharedString,
     editor: WeakEntity<EditorState>,
+    cx: &mut App,
 ) -> MarkdownExtensions {
-    use crate::input::HoverParagraph;
     use crate::text::markdown_ast::Node;
 
     let Some(documentation) = content
@@ -360,35 +443,47 @@ fn documentation_extensions(
         .as_ref()
         .filter(|doc| !doc.paragraphs.is_empty())
     else {
-        return MarkdownExtensions::default();
+        return extensions;
     };
     const PAIRED: &str = "hover-enriched-paragraph";
-    let paragraphs = documentation.paragraphs.clone();
-    MarkdownExtensions::default()
+    let prose = Arc::new(
+        documentation
+            .paragraphs
+            .iter()
+            .map(|(&offset, pair)| {
+                let original = HoverMarkdown::new(&pair.original, false, cx);
+                let translation = HoverMarkdown::new(&pair.translation, false, cx);
+                (offset, (original, translation))
+            })
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let parsed_prose = prose.clone();
+    extensions
         .block_parser(move |node, cx| {
             let Node::Paragraph(paragraph) = node else {
                 return None;
             };
             let offset = cx.offset() + paragraph.position.as_ref()?.start.offset;
-            let pair = paragraphs.get(&offset)?.clone();
+            parsed_prose.get(&offset)?;
             Some(
-                MarkdownNode::new(PAIRED, (offset, pair))
+                MarkdownNode::new(PAIRED, offset)
                     .text(node.to_string())
                     .markdown(cx.node_source(node)?),
             )
         })
         .block_renderer(PAIRED, move |node, window, cx| {
-            let (offset, pair) = node.data::<(usize, HoverParagraph)>().unwrap();
-            div()
-                .id(("hover-paragraph", *offset))
-                .flex()
+            let offset = *node.data::<usize>().unwrap();
+            let row = div().id(("hover-paragraph", offset));
+            let Some((original, translation)) = prose.get(&offset) else {
+                return row.child(node.as_text().to_owned());
+            };
+            row.flex()
                 .flex_wrap()
                 .gap_x(rems(0.8))
                 .gap_y(rems(0.35))
                 .child(hover_prose(
                     "hover-original-paragraph",
-                    *offset,
-                    pair.original.clone(),
+                    original,
                     None,
                     &code_font,
                     &editor,
@@ -397,8 +492,7 @@ fn documentation_extensions(
                 ))
                 .child(hover_prose(
                     "hover-translated-paragraph",
-                    *offset,
-                    pair.translation.clone(),
+                    translation,
                     Some(translation_foreground(cx)),
                     &code_font,
                     &editor,
@@ -417,37 +511,30 @@ fn translation_foreground(cx: &App) -> gpui::Hsla {
 /// containing block, which would otherwise give both items the entire row.
 fn hover_prose(
     id: &'static str,
-    offset: usize,
-    text: SharedString,
+    markdown: &HoverMarkdown,
     color: Option<gpui::Hsla>,
     code_font: &SharedString,
     editor: &WeakEntity<EditorState>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let width = render_hover_markdown(
-        format!("{id}-measure-{offset}"),
-        text.clone(),
-        code_font,
-        editor,
-        cx,
-    )
-    .into_any_element()
-    .layout_as_root(
-        gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-        window,
-        cx,
-    )
-    .width;
+    let view = render_hover_markdown(&markdown.state, code_font, editor, cx)
+        .markdown_extensions(markdown.extensions.clone());
+    let width = view
+        .clone()
+        .into_any_element()
+        .layout_as_root(
+            gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+            window,
+            cx,
+        )
+        .width;
     div()
         .debug_selector(move || id.into())
         .w(width)
         .max_w_full()
         .flex_none()
-        .child(
-            render_hover_markdown((id, offset), text, code_font, editor, cx)
-                .when_some(color, |view, color| view.text_color(color)),
-        )
+        .child(view.when_some(color, |view, color| view.text_color(color)))
 }
 
 fn render_diagnostic(
@@ -814,6 +901,15 @@ impl Element for Popover {
                 .hover_popover()
                 .is_some_and(|hover| hover.is_keyboard_triggered())
             {
+                return;
+            }
+            let state = editor.read(cx);
+            let over_image_link = state
+                .hover_popover()
+                .and_then(|hover| hover.image.as_ref())
+                .and_then(|image| state.visible_text_range_bounds(&image.range))
+                .is_some_and(|bounds| bounds.contains(&event.position));
+            if over_image_link {
                 return;
             }
             if !pointer_down.get() && !keep_open_region.contains(&event.position) {

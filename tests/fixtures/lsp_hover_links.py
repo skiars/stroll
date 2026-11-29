@@ -18,7 +18,9 @@ while header := sys.stdin.buffer.readline():
         send(message["id"], {"capabilities": {"hoverProvider": True, "textDocumentSync": 1}})
     elif method == "textDocument/hover":
         markdown = Path(__file__).with_suffix(".md").read_text(encoding="utf-8")
-        send(message["id"], {"contents": {"kind": "markdown", "value": markdown}})
+        kind_file = Path(__file__).with_suffix(".kind")
+        kind = kind_file.read_text(encoding="utf-8").strip() if kind_file.exists() else "markdown"
+        send(message["id"], {"contents": {"kind": kind, "value": markdown}})
     elif method == "exit":
         break
     elif "id" in message:

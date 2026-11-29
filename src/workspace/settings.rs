@@ -1352,6 +1352,9 @@ impl SettingsPage {
             (LanguageServer::Json, "JSON", |c| &mut c.lsp.json.command),
             (LanguageServer::Tombi, "TOML", |c| &mut c.lsp.tombi.command),
             (LanguageServer::Yaml, "YAML", |c| &mut c.lsp.yaml.command),
+            (LanguageServer::Marksman, "Markdown", |c| {
+                &mut c.lsp.marksman.command
+            }),
         ] {
             let (command, source) = server
                 .local_command(startup_lsp.map_or("", |lsp| &lsp.server(server).command))

@@ -766,7 +766,9 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
     );
     app.update(gpui_component::init);
     let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
-    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, "[lsp]\nenabled = false\n").unwrap();
+    let config = crate::config::ConfigFile::load(Some(config_path));
     let mut workspace = None;
     let (_, visual) = app.add_window_view(|window, cx| {
         let view =

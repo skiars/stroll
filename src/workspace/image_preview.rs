@@ -161,8 +161,9 @@ impl ImageHoverDismiss {
 
 const HOVER_PADDING: Pixels = px(4.);
 const INLINE_ICON_MAX: u32 = 48;
+pub(super) const THUMBNAIL_SIZE: Size<Pixels> = size(px(320.), px(240.));
 
-fn display_size(image: &RenderImage, scale: f32) -> Size<Pixels> {
+pub(super) fn display_size(image: &RenderImage, scale: f32) -> Size<Pixels> {
     let pixels = image.size(0);
     size(
         px(pixels.width.0 as f32 / scale),
@@ -225,7 +226,6 @@ fn hover_image_with_info(
     ImageHoverSource { read, path }: ImageHoverSource,
     info: Option<FileInfo>,
 ) -> Stateful<gpui::Div> {
-    const MAX_SIZE: Size<Pixels> = size(px(320.), px(240.));
     trigger.managed_tooltip_request(true, move |bounds, window, _| {
         // A moving row should dismiss the preview without starting another decode.
         if !window.is_pointer_motion() {
@@ -241,8 +241,8 @@ fn hover_image_with_info(
             arrow.height
         };
         let dimensions = size(
-            MAX_SIZE.width.min(arrow.width),
-            MAX_SIZE.height.min(image_height),
+            THUMBNAIL_SIZE.width.min(arrow.width),
+            THUMBNAIL_SIZE.height.min(image_height),
         );
         if dimensions.width < px(32.) || dimensions.height < px(32.) {
             return None;

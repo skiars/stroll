@@ -29,6 +29,7 @@ pub enum LanguageServer {
     Json,
     Tombi,
     Yaml,
+    Marksman,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -82,6 +83,7 @@ impl LanguageServer {
             Self::Json => "vscode-json-language-server",
             Self::Tombi => "tombi",
             Self::Yaml => "yaml-language-server",
+            Self::Marksman => "marksman",
         }
     }
 
@@ -93,7 +95,7 @@ impl LanguageServer {
         }
     }
 
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Rust,
         Self::Clangd,
         Self::TypeScript,
@@ -103,6 +105,7 @@ impl LanguageServer {
         Self::Json,
         Self::Tombi,
         Self::Yaml,
+        Self::Marksman,
     ];
 
     pub(crate) fn languages(self) -> &'static [(&'static str, &'static str)] {
@@ -137,6 +140,7 @@ impl LanguageServer {
             Self::Json => &[(".json", "json"), (".jsonc", "jsonc")],
             Self::Tombi => &[(".toml", "toml")],
             Self::Yaml => &[(".yaml", "yaml"), (".yml", "yaml")],
+            Self::Marksman => &[(".md", "markdown"), (".markdown", "markdown")],
         }
     }
 
@@ -144,7 +148,10 @@ impl LanguageServer {
         let extension = path.extension()?.to_str()?;
         Self::ALL.into_iter().find_map(|server| {
             server.languages().iter().find_map(|(suffix, id)| {
-                (suffix.strip_prefix('.') == Some(extension)).then_some((server, *id))
+                let suffix = suffix.strip_prefix('.')?;
+                (suffix == extension
+                    || (server == Self::Marksman && suffix.eq_ignore_ascii_case(extension)))
+                .then_some((server, *id))
             })
         })
     }
@@ -193,6 +200,7 @@ impl LanguageServer {
             Self::Json => "STROLL_JSON_LSP",
             Self::Tombi => "STROLL_TOMBI_LSP",
             Self::Yaml => "STROLL_YAML_LSP",
+            Self::Marksman => "STROLL_MARKSMAN",
         })
     }
 
@@ -226,6 +234,7 @@ impl LanguageServer {
             Self::TypeScript => &["--lsp", "--stdio"],
             Self::Html | Self::Json | Self::Yaml | Self::Vue => &["--stdio"],
             Self::Tombi => &["lsp"],
+            Self::Marksman => &["server"],
             _ => &[],
         }
     }
@@ -254,6 +263,7 @@ impl LanguageServer {
             Self::Clangd => &["compile_commands.json", "compile_flags.txt", ".clangd"],
             Self::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
             Self::Python => &["pyproject.toml", "setup.py"],
+            Self::Marksman => &[".marksman.toml"],
             Self::Vue => unreachable!(),
         };
         // Let rust-analyzer discover the whole Cargo workspace. For other servers,
@@ -351,6 +361,25 @@ mod tests {
         }
         assert!(resolve("packages/app/src/App.vue", &[LanguageServer::Vue]).is_none());
         assert!(resolve("packages/plain/main.ts", &[LanguageServer::TypeScript]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn marksman_uses_the_nearest_project_marker() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let docs = root.join("docs");
+        std::fs::create_dir_all(docs.join("guide"))?;
+        std::fs::write(docs.join(".marksman.toml"), "")?;
+        for (path, expected) in [("README.md", root), ("docs/guide/part.MARKDOWN", &docs)] {
+            let path = Path::new(path);
+            let project = BuiltinProject::resolve(root, path, &[]).unwrap();
+            assert_eq!(project.server, LanguageServer::Marksman);
+            assert_eq!(project.language_id, "markdown");
+            assert_eq!(project.root, expected);
+            assert!(BuiltinProject::resolve(root, path, &[LanguageServer::Marksman]).is_none());
+        }
+        assert_eq!(LanguageServer::Marksman.default_arguments(), ["server"]);
         Ok(())
     }
 

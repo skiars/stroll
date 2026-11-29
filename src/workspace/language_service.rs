@@ -677,15 +677,24 @@ impl Workspace {
                 features.set_completion_highlighter(Rc::new(
                     gpui_component::input::highlight_characters,
                 ));
-                features.hover_provider = Some(server.clone());
                 features.semantic_tokens_provider = Some(server.clone());
                 features.definition_provider = Some(server.clone());
-            } else {
-                features.hover_provider = Some(Rc::new(LocalSymbols(language)));
             }
-            if let Some(markdown) = markdown {
+            let documentation: Rc<dyn gpui_component::input::HoverProvider> = match &server {
+                Some(server) => server.clone(),
+                None => Rc::new(LocalSymbols(language)),
+            };
+            features.hover_provider = Some(if let Some(markdown) = markdown {
+                let hover = super::markdown_links::MarkdownHover {
+                    path: markdown.path.clone(),
+                    repository: markdown.repository.clone(),
+                    documentation,
+                };
                 features.definition_provider = Some(Rc::new(markdown));
-            }
+                Rc::new(hover)
+            } else {
+                documentation
+            });
             if features.definition_provider.is_some() {
                 features.show_document = Some(Rc::new(move |params, window, cx| {
                     let params = params.clone();

@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use anyhow::Result;
-use gpui::{Entity, VisualTestContext};
+use gpui::{Entity, Modifiers, VisualTestContext, px};
 use gpui_component::input::EditorState;
 
 use super::{
@@ -87,6 +87,87 @@ fn workspace_markdown_links_without_lsp() -> Result<()> {
                 "docs/example.txt",
                 "first\n".len(),
             )
+        },
+    )
+}
+
+#[test]
+fn workspace_markdown_image_hover_without_lsp() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repository");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("assets"))?;
+    image::RgbaImage::from_pixel(400, 200, image::Rgba([110, 45, 180, 255]))
+        .save(root.join("assets/diagram space.png"))?;
+    let source = concat!(
+        "# Overview\n\n",
+        "![diagram](../assets/diagram%20space.png)\n\n",
+        "[open image](../assets/diagram%20space.png)\n\n",
+        "![reference][pic]\n\n",
+        "[pic]: ../assets/diagram%20space.png\n\n",
+        "`![literal](../assets/diagram%20space.png)`\n\n",
+        "![missing](../assets/missing.png)\n",
+    );
+    with_workspace_editor(
+        fixture.path(),
+        "docs/working.md",
+        "[lsp]\nenabled = false\n",
+        source,
+        0,
+        |visual, workspace, editor| {
+            visual.update(|_, cx| {
+                assert!(
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .unwrap()
+                        .language_server
+                        .is_none()
+                )
+            });
+            let hover = |visual: &mut VisualTestContext, token: &str| {
+                let offset = source.find(token).unwrap() + 1;
+                let point = visual.update(|_, cx| {
+                    editor
+                        .read(cx)
+                        .visible_text_range_bounds(&(offset..offset + 1))
+                        .unwrap()
+                        .center()
+                });
+                visual.simulate_mouse_move(point, None, Modifiers::default());
+            };
+            for token in ["diagram]", "open image", "reference]"] {
+                hover(visual, token);
+                wait(visual, "rendered image thumbnail", |visual| {
+                    visual.debug_bounds("editor-hover-image").is_some()
+                })?;
+                visual.update(|_, cx| {
+                    let editor = editor.read(cx);
+                    let thumbnail = editor.hover_popover().unwrap().image.as_ref().unwrap();
+                    let offset = source.find(token).unwrap() + 1;
+                    assert!(thumbnail.range.contains(&offset));
+                    let dimensions = thumbnail.image.size(0);
+                    assert!(thumbnail.size.width <= px(321.));
+                    assert_eq!(dimensions.width.0, dimensions.height.0 * 2);
+                });
+                if token == "diagram]" {
+                    hover(visual, "../assets/");
+                    frame(visual);
+                    assert!(visual.debug_bounds("editor-hover-image").is_some());
+                }
+                visual.simulate_keystrokes("escape");
+                wait(visual, "dismissed image thumbnail", |visual| {
+                    visual.debug_bounds("editor-hover-image").is_none()
+                })?;
+            }
+            for token in ["literal]", "missing]"] {
+                hover(visual, token);
+                for _ in 0..16 {
+                    frame(visual);
+                }
+                assert!(visual.debug_bounds("editor-hover-image").is_none());
+            }
+            Ok(())
         },
     )
 }

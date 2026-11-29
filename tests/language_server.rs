@@ -92,7 +92,11 @@ fn selects_language_ids_and_nearest_typescript_project() -> Result<()> {
     assert_eq!(server, LanguageServer::TypeScript);
     assert_eq!(language, "typescriptreact");
     assert_eq!(server.project_root(&root, file), package);
-    assert!(LanguageServer::for_path(std::path::Path::new("README.md")).is_none());
+    assert_eq!(
+        LanguageServer::for_path(std::path::Path::new("README.md")),
+        Some((LanguageServer::Marksman, "markdown"))
+    );
+    assert!(LanguageServer::for_path(std::path::Path::new("notes.txt")).is_none());
     Ok(())
 }
 

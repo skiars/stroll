@@ -417,9 +417,12 @@ impl Workspace {
         cx.default_global::<SetupRegistry>()
             .shown
             .insert(prompt.clone(), handle);
+        // Keep the Markdown editor usable while its optional language server is offered.
+        let occlude_background = prompt.server != LanguageServer::Marksman;
         cx.defer(move |cx| {
             _ = handle.update(cx, |_, window, cx| {
                 let notification = Notification::info(message)
+                    .occlude_background(occlude_background)
                     .delivery(NotificationDelivery::InApp)
                     .id1::<SetupPrompt>(prompt.element_id())
                     .content(move |_, _, _| {
@@ -443,6 +446,7 @@ impl Workspace {
                                     .ghost()
                                     .label(t!("lsp.dismiss"))
                                     .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
                                         _ = store.dismiss_lsp_prompt(&host, server);
                                         window.remove_notification1::<SetupPrompt>(
                                             dismiss_id.clone(),
@@ -457,6 +461,7 @@ impl Workspace {
                                     .secondary()
                                     .label(t!("lsp.install"))
                                     .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
                                         _ = workspace.update(cx, |this, cx| {
                                             this.install_language_tools(&key, Some(&prompt), cx)
                                         });

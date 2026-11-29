@@ -121,6 +121,77 @@ fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
 }
 
 #[::core::prelude::v1::test]
+#[ignore = "downloads real Marksman into an empty STROLL_HOME"]
+fn workspace_managed_marksman_installs_from_the_markdown_prompt() -> Result<()> {
+    let home =
+        std::env::var_os("STROLL_HOME").context("Set STROLL_HOME to an empty test directory")?;
+    let tools = Tools::new(home.into())?;
+    assert!(tools.lookup(Bundle::Marksman, None)?.is_none());
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repository");
+    fs::create_dir(&root)?;
+    ensure!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    fs::write(root.join("README.md"), "# Markdown\n")?;
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let location = Location {
+        root,
+        file: Some("README.md".into()),
+    };
+    with_open_workspace(fixture.path(), config, location, |visual, workspace| {
+        visual.update(|window, _| window.activate_window());
+        wait(visual, "Marksman setup notification", |visual| {
+            visual
+                .debug_bounds("install-language-server-toast")
+                .is_some()
+        })?;
+        visual.update(|_, cx| {
+            let workspace = workspace.read(cx);
+            let project = workspace
+                .active_file()
+                .unwrap()
+                .server_project
+                .as_ref()
+                .unwrap();
+            assert!(matches!(
+                project.key.server,
+                ServiceServer::Builtin(LanguageServer::Marksman)
+            ));
+            assert!(
+                workspace.language_service_state(Some(project), cx) == ServiceStatus::NotInstalled
+            );
+        });
+        assert!(tools.lookup(Bundle::Marksman, None)?.is_none());
+        for _ in 0..12 {
+            frame(visual);
+        }
+        let install = visual
+            .debug_bounds("install-language-server-toast")
+            .unwrap()
+            .center();
+        visual.simulate_click(install, Modifiers::default());
+        wait(visual, "ready Marksman session", |visual| {
+            visual.update(|_, cx| {
+                let workspace = workspace.read(cx);
+                workspace.active_file().is_some_and(|file| {
+                    file.language_server.is_some()
+                        && workspace.language_service_state(file.server_project.as_ref(), cx)
+                            == ServiceStatus::Ready
+                })
+            })
+        })?;
+        assert!(tools.lookup(Bundle::Marksman, None)?.is_some());
+        Ok(())
+    })
+}
+
+#[::core::prelude::v1::test]
 #[ignore = "downloads real TypeScript into an empty STROLL_HOME"]
 fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal() -> Result<()> {
     let home =

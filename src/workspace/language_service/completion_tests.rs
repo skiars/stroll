@@ -615,6 +615,185 @@ fn workspace_completion_with_clangd() -> Result<()> {
 }
 
 #[test]
+fn workspace_lsp_hover_renders_markdown_graphics() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let script = fixture.path().join("server.py");
+    fs::write(
+        &script,
+        include_str!("../../../tests/fixtures/lsp_hover_links.py"),
+    )?;
+    let documentation = r#"An inline formula $x^2 + 1$.
+
+$$
+\frac{1}{2}
+$$
+
+~~~mermaid
+flowchart LR
+    A[Input] --> B[Output]
+~~~
+"#;
+    fs::write(script.with_extension("md"), documentation)?;
+    let configuration = format!(
+        "[lsp.clangd]\ncommand = 'python3 -u {}'\n",
+        script.display()
+    );
+    let source = "void documentation() {}\nvoid literal() {}\n";
+    with_source_editor(
+        fixture.path(),
+        "main.cpp",
+        &configuration,
+        source,
+        source.find("documentation").unwrap(),
+        |visual, editor| {
+            let show_hover = |visual: &mut VisualTestContext, name: &str| {
+                let caret = source.find(name).unwrap();
+                visual.update(|window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_selected_range(caret..caret, cx);
+                        editor.show_hover_at_caret(window, cx);
+                    });
+                });
+            };
+            let graphics = [
+                "document-inline-math-image",
+                "document-display-math-image",
+                "document-mermaid-image",
+            ];
+            show_hover(visual, "documentation");
+            wait(
+                visual,
+                "inline and display math and Mermaid in the LSP hover",
+                |visual| {
+                    graphics.iter().all(|selector| {
+                        visual
+                            .debug_bounds(selector)
+                            .is_some_and(|bounds| !bounds.is_empty())
+                    })
+                },
+            )?;
+            let popup = visual.debug_bounds("hover-documentation").unwrap();
+            let diagram = visual.debug_bounds("document-mermaid-image").unwrap();
+            assert!(diagram.left() >= popup.left() && diagram.right() <= popup.right());
+
+            fs::write(script.with_extension("kind"), "plaintext")?;
+            show_hover(visual, "literal");
+            wait(visual, "literal LSP hover", |visual| {
+                visual.debug_bounds("hover-markdown").is_some()
+                    && visual.update(|_, cx| {
+                        matches!(
+                            editor.read(cx).hover_popover().and_then(|hover| hover.hover.as_ref()).map(|hover| &hover.contents),
+                            Some(lsp_types::HoverContents::Markup(markup))
+                                if markup.kind == lsp_types::MarkupKind::PlainText && markup.value == documentation
+                        )
+                    })
+            })?;
+            for selector in graphics {
+                assert!(visual.debug_bounds(selector).is_none(), "{selector}");
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn workspace_lsp_hover_renders_math_in_enriched_paragraphs() -> Result<()> {
+    use gpui::{App, Task, Window};
+    use gpui_component::input::{HoverDocumentation, HoverParagraph, HoverProvider, Rope};
+    use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind};
+
+    struct EnrichedDocumentation {
+        original: &'static str,
+        translation: &'static str,
+    }
+
+    impl HoverProvider for EnrichedDocumentation {
+        fn hover(
+            &self,
+            _: &Rope,
+            _: usize,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Task<Result<Option<Hover>>> {
+            Task::ready(Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: self.original.into(),
+                }),
+                range: None,
+            })))
+        }
+
+        fn enrich_hover(
+            &self,
+            _: &Hover,
+            _: usize,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Task<Option<HoverDocumentation>> {
+            Task::ready(Some(HoverDocumentation {
+                paragraphs: Arc::new(
+                    [(
+                        0,
+                        HoverParagraph {
+                            original: self.original.into(),
+                            translation: self.translation.into(),
+                        },
+                    )]
+                    .into(),
+                ),
+                plaintext: None,
+            }))
+        }
+    }
+
+    let fixture = tempfile::tempdir()?;
+    let source = "void original() {}\nvoid translated() {}\n";
+    with_source_editor(
+        fixture.path(),
+        "main.cpp",
+        "[lsp]\nenabled = false\n",
+        source,
+        source.find("original").unwrap(),
+        |visual, editor| {
+            for (target, original, translation, paragraph) in [
+                (
+                    "original",
+                    "The result is $x^2$.",
+                    "结果。",
+                    "hover-original-paragraph",
+                ),
+                (
+                    "translated",
+                    "The result.",
+                    "结果 $y^2$。",
+                    "hover-translated-paragraph",
+                ),
+            ] {
+                visual.update(|window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        let caret = source.find(target).unwrap();
+                        editor.set_selected_range(caret..caret, cx);
+                        editor.lsp_mut().hover_provider = Some(Rc::new(EnrichedDocumentation {
+                            original,
+                            translation,
+                        }));
+                        editor.show_hover_at_caret(window, cx);
+                    });
+                });
+                wait(visual, paragraph, |visual| {
+                    visual
+                        .debug_bounds(paragraph)
+                        .zip(visual.debug_bounds("document-inline-math-image"))
+                        .is_some_and(|(paragraph, formula)| paragraph.contains(&formula.center()))
+                })?;
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn hover_source_links_use_workspace_navigation() -> Result<()> {
     use gpui::point;
 

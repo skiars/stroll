@@ -1,5 +1,17 @@
 # GPUI patches
 
+- Editor hover Markdown accepts application rendering extensions. Stroll reuses
+  its reading preview's math, Mermaid, alert, and task table extensions in the
+  hover, including rich Markdown in paired translations. Run
+  `cargo test --release --locked --lib workspace_lsp_hover_renders`.
+- Editor hover providers can return a decoded image thumbnail alongside the
+  existing documentation support. Markdown source uses the shared hover
+  delay, anchoring, dismissal, and viewport bounds for repository images.
+  Run `cargo test --release --locked --lib workspace_markdown_image_hover`.
+- The Marksman installation toast opts into pointer passthrough for its
+  background. Its buttons still handle their own clicks, so the notice can
+  coexist with the controls in the Markdown source editor.
+
 The patched crates are the crates.io releases selected in Cargo.lock.
 The published Apache-2.0 licenses are included. The local manifests omit
 example and benchmark targets. The application tests live in `tests/`.

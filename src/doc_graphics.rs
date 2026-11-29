@@ -11,8 +11,8 @@ use anyhow::{Context, Result, ensure};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Image, ImageContent, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, ParsedSvg, SharedString, Styled, StyledImage as _, WeakEntity, Window,
-    canvas, div, img, px,
+    ParentElement as _, ParsedSvg, SharedString, Styled, StyledImage as _, Window, canvas, div,
+    img, px,
 };
 use gpui_component::{
     ActiveTheme, ThemeMode, h_flex,
@@ -25,8 +25,6 @@ use gpui_component::{
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_svg::{SvgColorSyntax, SvgOptions, render_to_svg_with_color_syntax};
 use ratex_types::{color::Color, math_style::MathStyle};
-
-use crate::docs::DocReader;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphicKind {
@@ -101,13 +99,15 @@ struct DiagramPresentation {
     fonts: Option<mermaid::DiagramFonts>,
 }
 
+type GraphicObserver = dyn Fn(&[usize], &mut App) + Send + Sync;
+
 #[derive(Default)]
 struct GeneratedGraphics {
     images: HashMap<GraphicRequest, GraphicState>,
     diagram_widths: HashMap<usize, f32>,
     diagrams: HashMap<usize, DiagramPresentation>,
     pending: usize,
-    reader: Option<WeakEntity<DocReader>>,
+    observer: Option<Arc<GraphicObserver>>,
 }
 
 #[derive(Default)]
@@ -127,8 +127,8 @@ impl Graphics {
         }
     }
 
-    pub(crate) fn observe(&self, reader: WeakEntity<DocReader>) {
-        self.generated.lock().unwrap().reader = Some(reader);
+    pub(crate) fn observe(&self, refresh: impl Fn(&[usize], &mut App) + Send + Sync + 'static) {
+        self.generated.lock().unwrap().observer = Some(Arc::new(refresh));
     }
 
     pub(crate) fn reuse_ready(&self, previous: &Self, remap: impl Fn(usize) -> Option<usize>) {
@@ -240,19 +240,16 @@ impl Graphics {
                 .await;
             if let Some(graphics) = graphics.upgrade() {
                 let offsets = &graphics.sources[&request.kind][request.source.as_ref()];
-                let reader = {
+                let observer = {
                     let mut generated = graphics.generated.lock().unwrap();
                     generated
                         .images
                         .insert(request, GraphicState::Ready(picture));
                     generated.pending -= 1;
-                    generated.reader.clone()
+                    generated.observer.clone()
                 };
-                if let Some(reader) = reader {
-                    cx.update(|cx| {
-                        _ = reader
-                            .update(cx, |reader, cx| reader.refresh_graphic_layout(offsets, cx));
-                    });
+                if let Some(observer) = observer {
+                    cx.update(|cx| observer(offsets, cx));
                 }
             }
         })
@@ -270,7 +267,7 @@ impl Graphics {
     }
 
     fn observe_diagram_width(&self, offset: usize, width: f32, window: &Window, cx: &mut App) {
-        let reader = {
+        let observer = {
             let mut generated = self.generated.lock().unwrap();
             if generated
                 .diagram_widths
@@ -280,14 +277,10 @@ impl Graphics {
                 return;
             }
             generated.diagram_widths.insert(offset, width);
-            generated.reader.clone()
+            generated.observer.clone()
         };
-        if let Some(reader) = reader {
-            window.defer(cx, move |_, cx| {
-                _ = reader.update(cx, |reader, cx| {
-                    reader.refresh_graphic_layout(&[offset], cx)
-                });
-            });
+        if let Some(observer) = observer {
+            window.defer(cx, move |_, cx| observer(&[offset], cx));
         }
     }
 
@@ -424,7 +417,8 @@ impl GraphicPlugin {
                         diagram
                             .picture
                             .element(diagram.scale)
-                            .id(("document-mermaid-raster", offset)),
+                            .id(("document-mermaid-raster", offset))
+                            .debug_selector(|| "document-mermaid-image".into()),
                     )
                     .when(!overflows, |image| image.mx_auto());
                 div()
@@ -542,10 +536,11 @@ impl MarkdownPlugin for GraphicPlugin {
                         node.source_range().map_or(0, |range| range.start),
                     ))
                     .child(
-                        div()
-                            .mx_auto()
-                            .flex_shrink_0()
-                            .child(picture.element(scale)),
+                        div().mx_auto().flex_shrink_0().child(
+                            picture
+                                .element(scale)
+                                .debug_selector(|| "document-display-math-image".into()),
+                        ),
                     )
                     .into_any_element()
             }
@@ -577,8 +572,12 @@ impl MarkdownPlugin for GraphicPlugin {
             GraphicState::Ready(Ok(picture)) => {
                 let scale = font_size / MATH_FONT_SIZE;
                 Some(
-                    InlineElement::new(picture.element(scale))
-                        .with_baseline(px(picture.baseline * scale)),
+                    InlineElement::new(
+                        picture
+                            .element(scale)
+                            .debug_selector(|| "document-inline-math-image".into()),
+                    )
+                    .with_baseline(px(picture.baseline * scale)),
                 )
             }
             GraphicState::LimitReached | GraphicState::Ready(Err(_)) => None,

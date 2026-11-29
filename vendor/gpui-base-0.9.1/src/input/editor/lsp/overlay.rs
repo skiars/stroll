@@ -77,6 +77,8 @@ pub struct HoverPopoverState {
     pub symbol_range: Range<usize>,
     pub hover: Option<Hover>,
     pub documentation: Option<HoverDocumentation>,
+    #[doc(hidden)]
+    pub image: Option<super::HoverImage>,
     pub diagnostics: Rc<[DiagnosticEntry]>,
     pub(super) target_range: Range<usize>,
     pub(super) documentation_target: Option<Range<usize>>,
@@ -100,8 +102,13 @@ impl HoverPopoverState {
         self.keyboard_caret.is_some()
     }
 
+    #[doc(hidden)]
+    pub fn has_content(&self) -> bool {
+        self.hover.is_some() || self.image.is_some()
+    }
+
     pub(super) fn visible(&self) -> bool {
-        !self.waiting_for_delay && (self.hover.is_some() || !self.diagnostics.is_empty())
+        !self.waiting_for_delay && (self.has_content() || !self.diagnostics.is_empty())
     }
 }
 
@@ -175,6 +182,7 @@ impl InputBaseState<EditorMode> {
             pointer_handoff: Cell::default(),
             symbol_range,
             hover: Some(hover),
+            image: None,
             documentation: None,
             diagnostics: diagnostics.unwrap_or_default(),
         });
@@ -206,6 +214,7 @@ impl InputBaseState<EditorMode> {
                 pointer_handoff: Cell::default(),
                 symbol_range: range,
                 hover: None,
+                image: None,
                 documentation: None,
                 diagnostics: Rc::default(),
             });
@@ -221,7 +230,7 @@ impl InputBaseState<EditorMode> {
         if let Some(popover) = self.extras.hover_popover.as_mut()
             && !popover.diagnostics.is_empty()
         {
-            if popover.hover.is_none() {
+            if !popover.has_content() {
                 self.clear_hover_state(cx);
             } else {
                 popover.diagnostics = Rc::default();
@@ -322,6 +331,7 @@ impl InputBaseState<EditorMode> {
                 presented: Cell::default(),
                 pointer_handoff: Cell::default(),
                 hover: None,
+                image: None,
                 documentation: None,
                 diagnostics: Rc::default(),
             })

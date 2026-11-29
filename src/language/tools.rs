@@ -31,6 +31,7 @@ pub(crate) enum Bundle {
     Yaml,
     Vue,
     Node,
+    Marksman,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +49,7 @@ struct Recipe {
 struct Archive {
     url: String,
     hash: String,
+    executable: Option<PathBuf>,
     #[serde(default)]
     directory: PathBuf,
     #[serde(default)]
@@ -102,6 +104,7 @@ impl Bundle {
             Self::Yaml => "YAML Language Server",
             Self::Vue => "Vue Language Server",
             Self::Node => "Node.js",
+            Self::Marksman => "Marksman",
         }
     }
 
@@ -113,6 +116,7 @@ impl Bundle {
             Self::Yaml => "yaml",
             Self::Vue => "vue",
             Self::Node => "node",
+            Self::Marksman => "marksman",
         }
     }
 
@@ -156,6 +160,7 @@ impl Bundle {
             Self::TypeScript => Some(executable("lib/tsc", "lib/tsc.exe")),
             Self::Tombi => Some(executable("tombi", "tombi.exe")),
             Self::Node => Some(node_executable()),
+            Self::Marksman => Some(executable("marksman", "marksman.exe")),
             _ => None,
         }
     }
@@ -186,7 +191,8 @@ impl Bundle {
         let paths: &[&str] = match self {
             Self::TypeScript => &[executable("lib/tsc", "lib/tsc.exe"), "lib/lib.d.ts"],
             Self::Tombi => &[executable("tombi", "tombi.exe")],
-            Self::Node => &[executable("node", "node.exe")],
+            Self::Node => &[node_executable()],
+            Self::Marksman => &[executable("marksman", "marksman.exe")],
             Self::Vscode => &[JSON_SERVER, HTML_SERVER],
             Self::Yaml => &[YAML_SERVER],
             Self::Vue => &[
@@ -234,6 +240,7 @@ impl LanguageServer {
             Self::Tombi => Bundle::Tombi,
             Self::Yaml => Bundle::Yaml,
             Self::Vue => Bundle::Vue,
+            Self::Marksman => Bundle::Marksman,
             _ => return None,
         })
     }
@@ -400,7 +407,9 @@ impl Tools {
                     .with_context(|| format!("Could not download {}", archive.url))?;
                 report(index, InstallStage::Verifying(name.to_owned()));
                 archive.verify(&mut file)?;
-                report(index, InstallStage::Extracting(name.to_owned()));
+                if archive.executable.is_none() {
+                    report(index, InstallStage::Extracting(name.to_owned()));
+                }
                 archive.unpack(file, &contents)?;
             }
             report(archives.len(), InstallStage::Publishing);
@@ -569,7 +578,10 @@ impl Archive {
         Ok(())
     }
 
-    fn unpack(&self, file: File, root: &Path) -> Result<()> {
+    fn unpack(&self, mut file: File, root: &Path) -> Result<()> {
+        if let Some(path) = &self.executable {
+            return write_entry(root, path, &mut file, 0o755);
+        }
         if self.url.ends_with(".zip") {
             #[cfg(windows)]
             {
@@ -701,6 +713,32 @@ fn copy_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_executable_is_written_with_executable_permissions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bytes = b"test executable";
+        let recipe = Archive {
+            url: "https://example.invalid/marksman".into(),
+            hash: format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
+            executable: Some(PathBuf::from("marksman")),
+            directory: PathBuf::new(),
+            files: HashMap::new(),
+        };
+        let mut download = tempfile::tempfile()?;
+        download.write_all(bytes)?;
+        recipe.verify(&mut download)?;
+        recipe.unpack(download, root.path())?;
+
+        let installed = root.path().join("marksman");
+        assert_eq!(fs::read(&installed)?, bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(installed.metadata()?.permissions().mode() & 0o777, 0o755);
+        }
+        Ok(())
+    }
 
     #[test]
     fn download_reports_the_transfer_with_or_without_a_content_length() -> Result<()> {

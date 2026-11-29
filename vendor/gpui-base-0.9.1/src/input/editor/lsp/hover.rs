@@ -1,5 +1,7 @@
 use anyhow::Result;
-use gpui::{App, Context, MouseMoveEvent, Pixels, Point, SharedString, Task, Window};
+use gpui::{
+    App, Context, MouseMoveEvent, Pixels, Point, RenderImage, SharedString, Size, Task, Window,
+};
 use instant::Duration;
 use ropey::Rope;
 use std::{collections::BTreeMap, ops::Range, rc::Rc, sync::Arc, task::Poll};
@@ -25,6 +27,20 @@ pub struct HoverParagraph {
     pub translation: SharedString,
 }
 
+#[doc(hidden)]
+pub enum EditorHover {
+    Documentation(lsp_types::Hover),
+    Image(HoverImage),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverImage {
+    pub image: Arc<RenderImage>,
+    pub size: Size<Pixels>,
+    pub range: Range<usize>,
+}
+
 /// Hover provider
 ///
 /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_hover
@@ -44,6 +60,19 @@ pub trait HoverProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>>;
+
+    /// Return editor-owned content or the language server's documentation.
+    #[doc(hidden)]
+    fn hover_content(
+        &self,
+        text: &Rope,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<EditorHover>>> {
+        let request = self.hover(text, offset, window, cx);
+        cx.spawn(async move |_| Ok(request.await?.map(EditorHover::Documentation)))
+    }
 
     /// Optionally supply a second, asynchronous update to the same hover.
     fn enrich_hover(
@@ -126,7 +155,7 @@ impl InputBaseState<EditorMode> {
         self.extras.dismissed_hover_target = None;
         if let Some(popover) = self.extras.hover_popover.as_mut()
             && popover.documentation_target.as_ref() == Some(&target)
-            && (popover.hover.is_some() || popover.keyboard_caret == Some(offset))
+            && (popover.has_content() || popover.keyboard_caret == Some(offset))
         {
             popover.keyboard_caret = Some(offset);
             popover.pointer = None;
@@ -148,6 +177,7 @@ impl InputBaseState<EditorMode> {
                 keyboard_caret: Some(offset),
                 diagnostics,
                 hover: None,
+                image: None,
                 documentation: None,
                 waiting_for_delay: true,
                 waiting_for_documentation: false,
@@ -181,6 +211,17 @@ impl InputBaseState<EditorMode> {
         }
         self.extras.dismissed_hover_target = None;
 
+        if let Some(popover) = self.extras.hover_popover.as_mut()
+            && popover
+                .image
+                .as_ref()
+                .is_some_and(|image| image.range.contains(&offset))
+        {
+            popover.pointer = Some(position);
+            self.validate_language_hover(cx);
+            return;
+        }
+
         let diagnostics = self.hover_diagnostics_at(offset);
 
         if self.extras.hover_popover.as_ref().is_some_and(|popover| {
@@ -213,6 +254,7 @@ impl InputBaseState<EditorMode> {
             self.diagnostic_hover_symbol(&target_range, offset, word)
         };
         if let Some(popover) = self.extras.hover_popover.as_ref()
+            && popover.image.is_none()
             && popover.documentation_target == documentation_target
             && (documentation_target.is_some() || popover.target_range == target_range)
         {
@@ -241,6 +283,7 @@ impl InputBaseState<EditorMode> {
                 keyboard_caret: None,
                 diagnostics,
                 hover: None,
+                image: None,
                 documentation: None,
                 waiting_for_delay: true,
                 waiting_for_documentation: false,
@@ -285,7 +328,7 @@ impl InputBaseState<EditorMode> {
                         && editor.extras.hover_popover.as_ref().is_some_and(|popover| {
                             popover.documentation_target == documentation_target
                         }))
-                    .then(|| provider.hover(&text, offset, window, cx))
+                    .then(|| provider.hover_content(&text, offset, window, cx))
                 })?
             } else {
                 None
@@ -345,25 +388,34 @@ impl InputBaseState<EditorMode> {
                 if popover.documentation_target != documentation_target {
                     return None;
                 }
-                if popover.diagnostics.is_empty()
-                    && let Some(range) = hover.range
-                {
-                    let start = editor.text.position_to_offset(&range.start);
-                    let end = editor.text.position_to_offset(&range.end);
-                    if start <= offset && offset < end {
-                        popover.target_range = start..end;
-                        popover.symbol_range = start..end;
+                let enrichment = match hover {
+                    EditorHover::Documentation(hover) => {
+                        if popover.diagnostics.is_empty()
+                            && let Some(range) = hover.range
+                        {
+                            let start = editor.text.position_to_offset(&range.start);
+                            let end = editor.text.position_to_offset(&range.end);
+                            if start <= offset && offset < end {
+                                popover.target_range = start..end;
+                                popover.symbol_range = start..end;
+                            }
+                        }
+                        popover.hover = Some(hover.clone());
+                        let enrichment = provider.enrich_hover(&hover, offset, window, cx);
+                        Some((hover, enrichment))
                     }
-                }
-                let enrichment = provider.enrich_hover(&hover, offset, window, cx);
+                    EditorHover::Image(image) => {
+                        popover.image = Some(image);
+                        None
+                    }
+                };
                 popover.waiting_for_delay = false;
                 popover.waiting_for_documentation = false;
-                popover.hover = Some(hover.clone());
                 editor.update_action_hover_documentation();
                 cx.notify();
-                Some(enrichment)
+                enrichment
             })?;
-            if let Some(enrichment) = enrichment
+            if let Some((hover, enrichment)) = enrichment
                 && let Some(documentation) = enrichment.await
             {
                 this.update_in(cx, |editor, _, cx| {
@@ -471,6 +523,7 @@ impl InputBaseState<EditorMode> {
         });
         if popover.documentation_target.is_none() {
             popover.hover = None;
+            popover.image = None;
             popover.documentation = None;
         }
     }
@@ -536,10 +589,14 @@ impl InputBaseState<EditorMode> {
             self.clear_language_hover(cx);
             return;
         };
-        let same_documentation_target = popover
-            .documentation_target
-            .as_ref()
-            .is_some_and(|target| self.documentation_target_at(offset).as_ref() == Some(target));
+        let same_documentation_target = if let Some(image) = &popover.image {
+            image.range.contains(&offset)
+        } else {
+            popover
+                .documentation_target
+                .as_ref()
+                .is_some_and(|target| self.documentation_target_at(offset).as_ref() == Some(target))
+        };
         let same_diagnostic_target = !popover.diagnostics.is_empty()
             && (popover.target_range.contains(&offset) || popover.target_range.start == offset);
         if !same_documentation_target && !same_diagnostic_target {
@@ -577,6 +634,7 @@ impl InputBaseState<EditorMode> {
             popover.documentation_target = None;
             popover.waiting_for_documentation = false;
             popover.hover = None;
+            popover.image = None;
             popover.documentation = None;
         }
         if popover.diagnostics.is_empty() && popover.documentation_target.is_none() {
@@ -593,10 +651,14 @@ impl InputBaseState<EditorMode> {
         let Some(popover) = self.active_language_hover() else {
             return false;
         };
-        let target = popover
-            .documentation_target
-            .as_ref()
-            .unwrap_or(&popover.target_range);
+        let target = if let Some(image) = &popover.image {
+            &image.range
+        } else {
+            popover
+                .documentation_target
+                .as_ref()
+                .unwrap_or(&popover.target_range)
+        };
         let pointer = window.mouse_position();
         if self.visible_text_bounds.contains(&pointer)
             && self

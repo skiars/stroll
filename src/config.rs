@@ -335,6 +335,7 @@ pub(crate) struct Lsp {
     pub json: Server,
     pub tombi: Server,
     pub yaml: Server,
+    pub marksman: Server,
 }
 
 impl Default for Lsp {
@@ -350,6 +351,7 @@ impl Default for Lsp {
             json: Server::default(),
             tombi: Server::default(),
             yaml: Server::default(),
+            marksman: Server::default(),
         }
     }
 }
@@ -366,6 +368,7 @@ impl Lsp {
             LanguageServer::Json => &self.json,
             LanguageServer::Tombi => &self.tombi,
             LanguageServer::Yaml => &self.yaml,
+            LanguageServer::Marksman => &self.marksman,
         }
     }
 }
@@ -466,6 +469,7 @@ impl Config {
             ("lsp.json.command", &self.lsp.json.command),
             ("lsp.tombi.command", &self.lsp.tombi.command),
             ("lsp.yaml.command", &self.lsp.yaml.command),
+            ("lsp.marksman.command", &self.lsp.marksman.command),
         ] {
             ensure!(
                 command.is_empty() || parse_command_line(command).is_some(),
