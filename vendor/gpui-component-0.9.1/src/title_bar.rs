@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Background, ClickEvent, Context, Decorations, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Render, RenderOnce, Rgba,
+    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Rgba,
     StatefulInteractiveElement as _, StyleRefinement, Styled, TitlebarOptions, Window,
     WindowControlArea, WindowOptions, div, linear_color_stop, linear_gradient,
     prelude::FluentBuilder as _, px,
@@ -383,12 +383,15 @@ impl RenderOnce for TitleBar {
                         state.should_move = false;
                     }),
                 )
-                .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
-                    if state.should_move {
-                        state.should_move = false;
-                        window.start_window_move();
-                    }
-                }))
+                .on_mouse_move(window.listener_for(
+                    &state,
+                    |state, event: &MouseMoveEvent, window, _| {
+                        // A compositor resize can consume the release before pointer focus returns.
+                        if std::mem::take(&mut state.should_move) && event.dragging() {
+                            window.start_window_move();
+                        }
+                    },
+                ))
                 .child(
                     h_flex()
                         .id("bar")

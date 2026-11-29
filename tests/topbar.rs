@@ -3,9 +3,9 @@
 use std::{fs, path::PathBuf, process::Command, sync::Arc};
 
 use gpui::{
-    App, AppContext as _, Background, Bounds, HeadlessAppContext, Hsla, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScaledPixels,
-    Window, WindowBounds, WindowDecorations, point, px, rgb, size,
+    App, AppContext as _, Background, Bounds, Context, HeadlessAppContext, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    Render, ScaledPixels, Window, WindowBounds, WindowDecorations, point, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, Root, ThemeMode, TitleBar};
 use stroll::{
@@ -23,6 +23,49 @@ fn move_pointer(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
         cx,
     );
     window.draw(cx).clear(cx);
+}
+
+#[test]
+fn titlebar_ignores_pointer_reentry_after_a_missing_mouse_up() -> anyhow::Result<()> {
+    struct EmptyTitleBar;
+
+    impl Render for EmptyTitleBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            TitleBar::new()
+        }
+    }
+
+    let mut cx = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    cx.update(gpui_component::init);
+    let handle = cx.open_window(size(px(400.), px(300.)), |_, cx| cx.new(|_| EmptyTitleBar))?;
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        let position = point(px(120.), px(2.));
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+
+        // A compositor that takes the resize grab can return pointer focus without a mouse-up.
+        // The test platform rejects native window moves.
+        move_pointer(window, cx, position);
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(125.), px(2.)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    Ok(())
 }
 
 fn assert_repository_trigger_backgrounds(

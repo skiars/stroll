@@ -24,6 +24,9 @@ example and benchmark targets. The application tests live in `tests/`.
   scaled viewport. Client window shadows, resize zones, and the space
   reserved for native title-bar buttons retain their native sizes. Run the
   `ui_scale` tests along with the popup and scrolling integration tests.
+- Title-bar movement requires the left button to still be held when the
+  pointer moves. The `topbar` integration test covers pointer reentry without
+  a mouse-up after a compositor has taken over resizing.
 
 | Crate | Release | Local changes |
 | --- | --- | --- |
