@@ -444,7 +444,8 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
                     })?;
                     let before = visual.debug_bounds("hover-copy-documentation").unwrap();
                     let body = visual.debug_bounds("hover-documentation").unwrap();
-                    let header = visual.debug_bounds("document-link-hover-header").unwrap();
+                    let path = visual.debug_bounds("document-link-hover-path").unwrap();
+                    assert!(body.contains(&path.center()));
                     let reader_before =
                         visual.update(|_, cx| reader.read(cx).block_bounds(row, cx));
                     if row == 1 {
@@ -465,6 +466,7 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
                     visual.simulate_mouse_move(body.center(), None, Modifiers::default());
                     frame(visual);
                     let content = visual.debug_bounds("hover-markdown").unwrap();
+                    assert!(path.bottom() <= content.top());
                     visual.simulate_event(ScrollEvent {
                         position: body.center(),
                         delta: ScrollDelta::Pixels(point(px(-95.), px(0.))),
@@ -483,9 +485,11 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
                         visual.debug_bounds("hover-copy-documentation"),
                         Some(before)
                     );
+                    let scrolled_path = visual.debug_bounds("document-link-hover-path").unwrap();
+                    assert!(scrolled_path.top() < path.top());
                     assert_eq!(
-                        visual.debug_bounds("document-link-hover-header"),
-                        Some(header)
+                        path.top() - scrolled_path.top(),
+                        content.top() - visual.debug_bounds("hover-markdown").unwrap().top()
                     );
                     assert_eq!(
                         visual.update(|_, cx| reader.read(cx).block_bounds(row, cx)),
@@ -567,7 +571,8 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
         "[Guide](guide.md#setup)\n\n",
         "[Code](example.rs#L2)\n\n",
         "[Image](picture.png)\n\n",
-        "[Missing file](missing.md)\n\n",
+        "[Missing file](a-very-long-directory-name-for-the-markdown-hover/",
+        "averylongunbrokenfilenameforcheckinglinewrappinginthepreviewwithouttruncation.md)\n\n",
         "[Missing section](guide.md#missing)\n\n",
         "[Missing line](example.rs#L99)\n\n",
         "[Website](https://example.invalid/guide)\n",
@@ -630,7 +635,7 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
                 let first = reader_link_point(visual, &reader, 1);
                 visual.simulate_mouse_move(first, None, Modifiers::default());
                 frame(visual);
-                assert!(visual.debug_bounds("document-link-hover-header").is_none());
+                assert!(visual.debug_bounds("document-link-hover-path").is_none());
 
                 for (row, expected) in [
                     (0, "hover-copy-documentation"),
@@ -647,15 +652,19 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
                         visual.debug_bounds(expected).is_some()
                     })?;
                     if row == 6 {
-                        assert!(visual.debug_bounds("document-link-hover-header").is_none());
+                        assert!(visual.debug_bounds("document-link-hover-path").is_none());
                         visual.simulate_mouse_move(
                             point(px(2.), px(2.)),
                             None,
                             Modifiers::default(),
                         );
                     } else {
-                        assert!(visual.debug_bounds("document-link-hover-open").is_some());
                         let body = visual.debug_bounds("hover-documentation").unwrap();
+                        let path = visual.debug_bounds("document-link-hover-path").unwrap();
+                        assert!(body.contains(&path.center()));
+                        if row == 3 {
+                            assert!(path.size.height > px(36.), "{name} long path should wrap");
+                        }
                         let excerpt = match row {
                             0 => Some(GUIDE[GUIDE.find("## Setup").unwrap()..].trim_end()),
                             1 => Some(CODE),
@@ -697,12 +706,7 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
                 wait(visual, "guide preview", |visual| {
                     visual.debug_bounds("hover-copy-documentation").is_some()
                 })?;
-                let open = visual
-                    .debug_bounds("document-link-hover-open")
-                    .unwrap()
-                    .center();
-                visual.simulate_mouse_move(open, None, Modifiers::default());
-                visual.simulate_click(open, Modifiers::default());
+                visual.simulate_click(position, Modifiers::default());
                 wait(visual, "opened guide section", |visual| {
                     visual.update(|_, cx| {
                         let workspace = workspace.read(cx);

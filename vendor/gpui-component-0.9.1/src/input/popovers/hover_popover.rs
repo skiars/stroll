@@ -350,7 +350,7 @@ impl Render for HoverPopover {
 #[doc(hidden)]
 pub fn render_link_hover(
     content: Result<&HoverPreview, AnyElement>,
-    header: AnyElement,
+    path: AnyElement,
     scroll: &ScrollHandle,
     window: &Window,
     cx: &App,
@@ -369,16 +369,13 @@ pub fn render_link_hover(
         Ok(preview) => preview.body.clone().into_any_element(),
         Err(status) => status,
     };
-    let header_height = px(36.);
     hover_surface(
-        body,
+        div().w_full().min_w_0().child(path).child(body),
         scroll,
-        ((viewport.height * 0.5).min(px(360.)) - header_height).max(px(1.)),
+        (viewport.height * 0.5).min(px(360.)).max(px(1.)),
         copy.as_ref(),
         cx,
     )
-    .child(div().absolute().top_0().left_0().right_0().h(header_height).child(header))
-    .pt(header_height)
     .w(width)
     .debug_selector(|| "link-hover-preview".into())
 }

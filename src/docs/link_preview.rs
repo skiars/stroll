@@ -11,9 +11,7 @@ use gpui::{
 };
 use gpui_base::input::{HoverPreview, Rope};
 use gpui_component::{
-    ActiveTheme as _, Sizable as _,
-    button::ButtonVariants as _,
-    h_flex,
+    ActiveTheme as _,
     input::{render_link_hover, style_hover_preview},
     text::{MarkdownExtensions, TextViewState, markdown_ast::Node},
     tooltip::Tooltip,
@@ -27,7 +25,7 @@ use crate::{
     },
     resource_cache::ResourceCache,
     workspace::{
-        Workspace, action_button,
+        Workspace,
         image_preview::{THUMBNAIL_SIZE, decode_preview, display_size},
         language_for_source,
     },
@@ -45,8 +43,6 @@ const MARKDOWN_PREVIEW_BLOCKS: usize = 36;
 const CODE_PREVIEW_LINES: usize = 40;
 const CODE_CONTEXT_LINES: usize = 3;
 const CODE_PREVIEW_BYTES: usize = 16 * 1024;
-
-type OpenLink = dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct LinkPreviewSource {
@@ -343,7 +339,6 @@ impl LinkPreviewSource {
         &self,
         target: &SharedString,
         current: SharedString,
-        open: Arc<OpenLink>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyView {
@@ -356,15 +351,10 @@ impl LinkPreviewSource {
             })
             .build(window, cx);
         };
-        let name = if path.is_absolute() {
-            path.file_name().map(Path::new).unwrap_or(&path)
-        } else {
-            &path
-        };
-        let mut title = name.to_string_lossy().into_owned();
+        let mut label = path.to_string_lossy().into_owned();
         if let Some(fragment) = &fragment {
-            title.push('#');
-            title.push_str(fragment);
+            label.push('#');
+            label.push_str(fragment);
         }
         let source = self.clone();
         let svg = cx.svg_renderer();
@@ -382,9 +372,7 @@ impl LinkPreviewSource {
                 });
             });
             LinkTooltip {
-                target: target.clone(),
-                title: title.into(),
-                open,
+                path_label: label.into(),
                 state: None,
                 scroll: ScrollHandle::new(),
                 _task: task,
@@ -491,9 +479,7 @@ fn markdown_excerpt(
 }
 
 struct LinkTooltip {
-    target: SharedString,
-    title: SharedString,
-    open: Arc<OpenLink>,
+    path_label: SharedString,
     state: Option<Result<HoverPreview, PreviewError>>,
     scroll: ScrollHandle,
     _task: Task<()>,
@@ -501,37 +487,22 @@ struct LinkTooltip {
 
 impl Render for LinkTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let open = self.open.clone();
-        let target = self.target.clone();
-        let header = h_flex()
+        let path = div()
             .w_full()
-            .h_full()
             .min_w_0()
-            .gap(px(8.))
-            .px(px(12.))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .text_size(px(12.5))
-            .debug_selector(|| "document-link-hover-header".into())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.title.clone()),
+            .pl(px(12.))
+            .pr(
+                if matches!(&self.state, Some(Ok(preview)) if preview.copy.is_some()) {
+                    px(36.)
+                } else {
+                    px(12.)
+                },
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .debug_selector(|| "document-link-hover-open".into())
-                    .child(
-                        action_button("open-link-preview")
-                            .ghost()
-                            .small()
-                            .label(t!("docs.link_preview_open"))
-                            .on_click(move |event, window, cx| open(&target, event, window, cx)),
-                    ),
-            );
+            .pt(px(8.))
+            .text_color(cx.theme().muted_foreground)
+            .whitespace_normal()
+            .debug_selector(|| "document-link-hover-path".into())
+            .child(self.path_label.clone());
         let content = match &self.state {
             Some(Ok(preview)) => Ok(preview),
             state => {
@@ -563,7 +534,7 @@ impl Render for LinkTooltip {
                     .into_any_element())
             }
         };
-        render_link_hover(content, header.into_any_element(), &self.scroll, window, cx)
+        render_link_hover(content, path.into_any_element(), &self.scroll, window, cx)
     }
 }
 

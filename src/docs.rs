@@ -46,6 +46,7 @@ use crate::{
 };
 
 mod context_menu;
+mod heading_numbers;
 pub(crate) mod link_preview;
 mod markdown_alerts;
 mod online_images;
@@ -171,9 +172,19 @@ impl DocumentTree {
 
 struct Heading {
     title: SharedString,
+    number: Option<SharedString>,
     slug: String,
     depth: u8,
     source: Range<usize>,
+}
+
+impl Heading {
+    fn outline_label(&self, heading_numbers: bool) -> SharedString {
+        if heading_numbers && let Some(number) = &self.number {
+            return format!("{number} {}", self.title).into();
+        }
+        self.title.clone()
+    }
 }
 
 pub struct PreparedDocument {
@@ -183,6 +194,7 @@ pub struct PreparedDocument {
     prose_keys: Arc<HashMap<usize, String>>,
     html_anchors: HashMap<SharedString, usize>,
     extensions: MarkdownExtensions,
+    numbered_extensions: Option<MarkdownExtensions>,
     graphics: Arc<Graphics>,
     remote: Option<RemoteResources>,
 }
@@ -226,7 +238,8 @@ impl PreparedDocument {
 
     fn prepare(source: String, editor_preview: bool) -> Result<Self> {
         let ast = parse_markdown(&source)?;
-        let headings = headings(&ast);
+        let mut headings = headings(&ast);
+        heading_numbers::assign(&ast, &mut headings);
         let editor_scroll_spans = if editor_preview {
             ast.children()
                 .into_iter()
@@ -244,6 +257,19 @@ impl PreparedDocument {
             Vec::new()
         };
         let (extensions, graphics) = prepared_markdown_extensions(&ast, &source, false);
+        let numbers: HashMap<_, _> = headings
+            .iter()
+            .filter_map(|heading| Some((heading.source.start, heading.number.clone()?)))
+            .collect();
+        let numbered_extensions = (!numbers.is_empty()).then(|| {
+            extensions.clone().heading_prefix(move |offset, _, _| {
+                Some(
+                    div()
+                        .debug_selector(move || format!("document-heading-number-{offset}"))
+                        .child(numbers.get(&offset)?.clone()),
+                )
+            })
+        });
         let html_anchors = html_anchors(&ast, &source);
         let prose_keys = Arc::new(document_prose_keys(ast, &source));
         Ok(Self {
@@ -253,6 +279,7 @@ impl PreparedDocument {
             editor_scroll_spans,
             html_anchors,
             extensions,
+            numbered_extensions,
             graphics,
             remote: None,
         })
@@ -350,6 +377,7 @@ fn headings(ast: &Node) -> Vec<Heading> {
         }
         headings.push(Heading {
             title: title.into(),
+            number: None,
             slug,
             depth: heading.depth,
             source: position.start.offset..position.end.offset,
@@ -1817,7 +1845,7 @@ impl DocReader {
                             this.jump_to_heading(index, true, cx);
                         }
                     }))
-                    .child(heading.title.clone())
+                    .child(heading.outline_label(self.typography.heading_numbers))
             });
         v_flex()
             .id("document-outline")
@@ -1966,7 +1994,13 @@ impl Render for DocReader {
                 });
             }
         };
-        let mut extensions = self.document.extensions.clone();
+        let mut extensions = if self.typography.heading_numbers {
+            self.document.numbered_extensions.as_ref()
+        } else {
+            None
+        }
+        .unwrap_or(&self.document.extensions)
+        .clone();
         if let Some(translations) = &self.translation {
             let translations = translations.clone();
             let prose = self.document.prose_keys.clone();
@@ -2056,11 +2090,8 @@ impl Render for DocReader {
                 }
             })
             .interactive_link_tooltip(
-                {
-                    let open = Arc::new(follow_link.clone());
-                    move |target, window, cx| {
-                        link_source.tooltip(target, link_text.clone(), open.clone(), window, cx)
-                    }
+                move |target, window, cx| {
+                    link_source.tooltip(target, link_text.clone(), window, cx)
                 },
                 move |target| {
                     matches!(
@@ -2583,6 +2614,164 @@ mod tests {
             &doc.source[doc.headings[1].source.clone()],
             "## 中文 & Code"
         );
+    }
+
+    #[test]
+    fn markdown_section_numbers_follow_heading_hierarchy() {
+        for (source, expected) in [
+            (
+                "# Guide\n\n## Install\n\n#### Linux\n\n### macOS\n\n###### CLI\n\n## Usage",
+                &[
+                    None,
+                    Some("1"),
+                    Some("1.1"),
+                    Some("1.2"),
+                    Some("1.2.1"),
+                    Some("2"),
+                ][..],
+            ),
+            (
+                "# First\n\n## Child\n\n# Second",
+                &[Some("1"), Some("1.1"), Some("2")],
+            ),
+            (
+                "#### Start\n\n## Outdent\n\n### Child",
+                &[Some("1"), Some("2"), Some("2.1")],
+            ),
+            ("Guide\n=====\n\nInstall\n-------", &[None, Some("1")]),
+            ("# Guide", &[None]),
+            ("No headings.", &[]),
+        ] {
+            let document = PreparedDocument::new(source.into()).unwrap();
+            let numbers: Vec<_> = document
+                .headings
+                .iter()
+                .map(|h| h.number.as_deref())
+                .collect();
+            assert_eq!(numbers, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn markdown_section_numbers_skip_documents_with_manual_heading_labels() {
+        for title in [
+            "1. Introduction",
+            "1.Introduction",
+            "1. 🚀 Launch",
+            "1 Introduction",
+            "1.2.3",
+            "1.2介绍",
+            "1、介绍",
+            "(1) Introduction",
+            "（一）介绍",
+            "一、介绍",
+            "第一章 介绍",
+            "第 2 节 介绍",
+            "IV. Introduction",
+            "Ⅳ. Introduction",
+            "A) Introduction",
+            "Chapter 1: Introduction",
+            "Section 1.2 Introduction",
+            "Appendix A: Details",
+            "１．介绍",
+            "①介绍",
+            "**2.** Introduction",
+            "`2.1` Introduction",
+            "<strong>2.</strong> Introduction",
+        ] {
+            let document =
+                PreparedDocument::new(format!("# Guide\n\n## Before\n\n> ### {title}\n\n## After"))
+                    .unwrap();
+            assert_eq!(document.headings.len(), 4, "{title}");
+            assert!(
+                document.headings.iter().all(|h| h.number.is_none()),
+                "{title}"
+            );
+            assert!(document.numbered_extensions.is_none(), "{title}");
+        }
+
+        let document = PreparedDocument::new(
+            "# Guide\n\n## HTTP2 and 3D\n\n1. A list item\n\n第一章 in prose.\n\n```md\n## 1. Example\n```\n\n## 2026 Roadmap\n\n## 1.5GHz CPU\n\n## v1.2 Release"
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            document
+                .headings
+                .iter()
+                .map(|h| h.number.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("1"), Some("2"), Some("3"), Some("4")]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_section_numbers_update_reader_without_changing_source_mapping(
+        cx: &mut TestAppContext,
+    ) {
+        const SOURCE: &str = "# Guide\n\n## **Install** `CLI`\n\n#### Linux\n\n## **Install** `CLI`\n\n[Jump](#install-cli)";
+        cx.update(gpui_component::init);
+        let (reader, visual) = cx.add_window_view(|window, cx| {
+            let mut reader = DocReader::new(
+                PathBuf::new(),
+                "guide.md".into(),
+                PreparedDocument::new(SOURCE.into()).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            );
+            reader.set_outline_layout(px(200.), Some(true), false);
+            reader
+        });
+        visual.simulate_resize(size(px(620.), px(420.)));
+        draw_scroll_test_frame(visual);
+        assert!(visual.debug_bounds("document-heading-number-9").is_none());
+
+        for enabled in [true, false] {
+            visual.update(|_, cx| {
+                reader.update(cx, |reader, cx| {
+                    reader.set_typography(
+                        crate::config::Docs {
+                            heading_numbers: enabled,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+            });
+            draw_scroll_test_frame(visual);
+            assert_eq!(
+                visual.debug_bounds("document-heading-number-9").is_some(),
+                enabled
+            );
+            assert!(visual.debug_bounds("document-heading-number-0").is_none());
+            visual.update(|_, cx| {
+                let reader = reader.read(cx);
+                let heading = &reader.document.headings[1];
+                assert_eq!(
+                    heading
+                        .outline_label(reader.typography.heading_numbers)
+                        .as_ref(),
+                    if enabled {
+                        "1 Install CLI"
+                    } else {
+                        "Install CLI"
+                    },
+                );
+                assert_eq!(heading.slug, "install-cli");
+                assert_eq!(reader.document.headings[3].slug, "install-cli-1");
+                let rendered = reader.text.read(cx).rendered_text();
+                assert_eq!(rendered.source(), SOURCE);
+                assert!(!rendered.as_str().contains('1'));
+                let start = SOURCE.find("Install").unwrap();
+                let range = rendered
+                    .range_for_source(start..start + "Install".len())
+                    .unwrap();
+                assert_eq!(&rendered.as_str()[range], "Install");
+            });
+        }
     }
 
     #[test]

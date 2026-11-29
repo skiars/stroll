@@ -1380,7 +1380,15 @@ impl TextViewState {
         }
         let builder = preview.builder.clone();
         let url = target.url.clone();
-        let anchor = Bounds::new(target.position, Default::default());
+        let anchor = if interactive {
+            // Center on the pointer without covering the clickable link row.
+            Bounds::new(
+                gpui::point(target.position.x, target.bounds.top()),
+                gpui::size(px(0.), target.bounds.size.height),
+            )
+        } else {
+            Bounds::new(target.position, Default::default())
+        };
         // Keep the preview entity across tooltip animations and redraws.
         let view = std::cell::OnceCell::new();
         let request = TooltipRequest::new(anchor, move |window, cx| {

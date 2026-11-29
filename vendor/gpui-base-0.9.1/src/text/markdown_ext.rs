@@ -32,7 +32,7 @@ pub type MarkdownBlockParserFn =
 pub type MarkdownBlockRenderFn =
     dyn Fn(&MarkdownNode, &mut Window, &mut App) -> AnyElement + Send + Sync;
 
-type ProseSuffixFn =
+type ProseDecorationFn =
     dyn Fn(usize, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
 
 /// Builds the container of a [block surface](MarkdownExtensions::block_surface).
@@ -273,7 +273,8 @@ pub struct MarkdownExtensions {
     inline_renderers: HashMap<SharedString, Arc<MarkdownInlineRenderFn>>,
     block_surfaces: HashMap<SharedString, BlockSurfaceRenderer>,
     blockquote_left_rule: Option<gpui::Pixels>,
-    prose_suffix: Option<Arc<ProseSuffixFn>>,
+    heading_prefix: Option<Arc<ProseDecorationFn>>,
+    prose_suffix: Option<Arc<ProseDecorationFn>>,
     revision: u64,
     parser_revision: u64,
 }
@@ -379,6 +380,21 @@ impl MarkdownExtensions {
         E: IntoElement,
     {
         self.prose_suffix = Some(Arc::new(move |offset, window, cx| {
+            render(offset, window, cx).map(IntoElement::into_any_element)
+        }));
+        self.bump_revision();
+        self
+    }
+
+    /// Decorate a native heading at its original Markdown byte offset.
+    /// The prefix stays outside selection, search and source mapping.
+    #[doc(hidden)]
+    pub fn heading_prefix<F, E>(mut self, render: F) -> Self
+    where
+        F: Fn(usize, &mut Window, &mut App) -> Option<E> + Send + Sync + 'static,
+        E: IntoElement,
+    {
+        self.heading_prefix = Some(Arc::new(move |offset, window, cx| {
             render(offset, window, cx).map(IntoElement::into_any_element)
         }));
         self.bump_revision();
@@ -654,6 +670,15 @@ impl MarkdownExtensions {
         cx: &mut App,
     ) -> Option<AnyElement> {
         self.prose_suffix.as_ref()?(span?.start, window, cx)
+    }
+
+    pub(crate) fn render_heading_prefix(
+        &self,
+        span: Option<Span>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.heading_prefix.as_ref()?(span?.start, window, cx)
     }
 
     fn bump_revision(&mut self) {

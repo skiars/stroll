@@ -243,6 +243,7 @@ impl CodeContrast {
 pub(crate) struct Docs {
     pub body_font_size: f64,
     pub code_block_font_size: f64,
+    pub heading_numbers: bool,
 }
 
 impl Default for Docs {
@@ -250,6 +251,7 @@ impl Default for Docs {
         Self {
             body_font_size: 16.,
             code_block_font_size: 13.5,
+            heading_numbers: false,
         }
     }
 }
@@ -868,6 +870,7 @@ mod tests {
         let mut config = file.current().clone();
         assert_eq!(config.docs.body_font_size, 15.5);
         assert_eq!(config.docs.code_block_font_size, 12.);
+        assert!(!config.docs.heading_numbers);
         assert_eq!(config.editor.font_size, 15.);
         assert_eq!(config.editor.line_height, 1.5);
         assert_eq!(config.appearance.language, Language::System);
@@ -896,6 +899,7 @@ mod tests {
         config.appearance.text_rendering = TextRenderingPreference::HighPrecision;
         config.docs.body_font_size = 17.;
         config.docs.code_block_font_size = 14.;
+        config.docs.heading_numbers = true;
         config.editor.font_size = 18.;
         config.editor.line_height = 2.2;
         assert!(!config.editor.inlay_hints);
@@ -926,6 +930,7 @@ mod tests {
             "text_rendering = \"high_precision\"",
             "body_font_size = 17.0 # prose",
             "code_block_font_size = 14.0 # code blocks",
+            "heading_numbers = true",
             "18.0 # pixels",
             "line_height = 2.2",
             "inlay_hints = true",

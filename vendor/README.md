@@ -7,8 +7,9 @@
 - Markdown source and the reading view share previews for local Markdown
   sections, numbered source excerpts, and images. Source excerpts use the
   configured code font and highlight the linked line with up to three preceding
-  lines of context. Reading previews add a fixed destination header and open
-  control to the shared hover surface. Escape dismisses an interactive text
+  lines of context. Reading previews show the destination path as the first
+  line of the scrollable content, with the card placed clear of the link row.
+  Escape dismisses an interactive text
   tooltip even when another pane has keyboard focus. LSP documentation opens
   local link destinations on click across source formats. The copy control
   floats over the top-right corner of the scrollable content.
@@ -76,6 +77,11 @@ example and benchmark targets. The application tests live in `tests/`.
   table cells at their source offsets. The companion stays outside the
   source selection, search, and anchor model. Run the `document_translation`
   tests for bilingual layout and editor preview behavior.
+
+- Markdown headings accept display prefixes at their source offsets. Wrapped
+  heading text stays aligned beside the prefix, and the prefix stays outside
+  the source selection, search, and anchor model. Run the
+  `markdown_section_numbers` reader tests.
 
 - Parsed SVGs supply intrinsic image sizes during layout and rasterize on a
   background worker at the snapped device-pixel paint size. The shared cache

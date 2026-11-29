@@ -4801,6 +4801,12 @@ impl BlockNode {
                     text_size * HEADING_BOTTOM_GAP
                 };
 
+                let content = children.render(
+                    span.map(|span| TextLeafKey::block(span.start)),
+                    node_cx,
+                    window,
+                    cx,
+                );
                 let heading = div()
                     .whitespace_normal()
                     .text_size(text_size)
@@ -4809,13 +4815,25 @@ impl BlockNode {
                     .when(*level >= 6, |this| {
                         this.text_color(node_cx.style.muted_foreground())
                     })
-                    .refine_style(&refinement)
-                    .child(children.render(
-                        span.map(|span| TextLeafKey::block(span.start)),
-                        node_cx,
-                        window,
-                        cx,
-                    ));
+                    .refine_style(&refinement);
+                let heading = if let Some(prefix) = node_cx
+                    .markdown_extensions
+                    .render_heading_prefix(*span, window, cx)
+                {
+                    heading
+                        .flex()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .mr(text_size * 0.35)
+                                .whitespace_nowrap()
+                                .child(prefix),
+                        )
+                        .child(div().flex_1().min_w_0().child(content))
+                } else {
+                    heading.child(content)
+                };
                 let suffix = node_cx.markdown_extensions.render_prose_suffix(*span, window, cx);
                 if let Some(suffix) = suffix {
                     div().pt(top).pb(bottom).child(heading).child(suffix).into_any_element()

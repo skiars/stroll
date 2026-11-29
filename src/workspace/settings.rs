@@ -1324,6 +1324,13 @@ impl SettingsPage {
                     &mut c.docs.code_block_font_size
                 }),
             ),
+            setting_item(
+                t!("settings.heading_numbers"),
+                self.switch(default.docs.heading_numbers, |c| {
+                    &mut c.docs.heading_numbers
+                }),
+            )
+            .description(t!("settings.heading_numbers_description").into_owned()),
         ]);
         let font_description = if workspace.is_some_and(|workspace| {
             !workspace.config.current().editor.font_family.is_empty()

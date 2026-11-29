@@ -7511,6 +7511,7 @@ dependencies = [
  "tree-sitter-less",
  "tree-sitter-vue-next",
  "tree-sitter-xml",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "ureq",
