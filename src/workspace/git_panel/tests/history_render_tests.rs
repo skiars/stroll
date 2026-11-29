@@ -244,6 +244,73 @@ fn open_history_at_size(
 }
 
 #[::core::prelude::v1::test]
+fn history_context_menu_paints_drop_and_reset_in_theme_colors() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root)?;
+    create_history(&root, None);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let state = fixture
+            .path()
+            .join(if mode.is_dark() { "dark" } else { "light" });
+        let (mut cx, handle, _, panel) = open_history(&root, &state, None, None)?;
+        let position = cx.update_window(handle.into(), |_, window, cx| {
+            crate::workspace::apply_theme(mode, cx);
+            window.set_scale_factor(1.);
+            window.draw(cx).clear(cx);
+            let panel = panel.read(cx);
+            let index = panel
+                .commits
+                .iter()
+                .skip(1)
+                .position(|commit| !commit.merge)
+                .unwrap()
+                + 1;
+            let row = panel.history_scroll.bounds_for_item(index + 1).unwrap();
+            let position = row.center();
+            window.simulate_mouse_move(position, cx);
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            position
+        })?;
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        let image = cx.capture_screenshot(handle.into())?;
+        let palette = Palette::for_mode(mode);
+        let icon_y = |color| {
+            let expected = color_bytes(color);
+            let (left, top) = (position.x.as_f32() as u32, position.y.as_f32() as u32);
+            (top..(top + 325).min(image.height())).find(|&y| {
+                (left..left + 42).any(|x| {
+                    let pixel = image.get_pixel(x, y).0;
+                    (0..3).all(|channel| pixel[channel].abs_diff(expected[channel]) <= 8)
+                })
+            })
+        };
+        let drop = icon_y(palette.danger).expect("Drop paints the theme's danger color");
+        let reset = icon_y(palette.warning).expect("Reset paints the theme's warning color");
+        assert!(drop < reset, "Reset follows Drop at the bottom of the menu");
+    }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn diff_file_headers_render_theme_lighting_before_and_after_pinning() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -2638,7 +2705,7 @@ fn commit_markers_share_the_editor_gutter_and_keep_local_priority() -> Result<()
         Background::from(Hsla::from(color))
     };
     right_click(visual, newer);
-    visual.simulate_keystrokes("up enter");
+    visual.simulate_keystrokes("down down enter");
     draw(visual);
     assert!(visual.debug_bounds("notification-message").is_some());
     visual.update(|window, cx| {
@@ -2725,7 +2792,7 @@ fn commit_markers_share_the_editor_gutter_and_keep_local_priority() -> Result<()
     );
     draw(visual);
     right_click(visual, newer);
-    visual.simulate_keystrokes("up enter");
+    visual.simulate_keystrokes("down down enter");
     draw(visual);
     assert!(visual.update(|_, cx| workspace.read(cx).commit_markers.active()));
     switch(visual, WorkspaceView::Editor);
@@ -2988,8 +3055,7 @@ fn foreign_commit_menu_cherry_picks_single_or_multiple_commits_and_offers_undo()
     assert!(open_menu(visual, 2) > shared_menu);
     assert!(visual.debug_bounds("git-history-rewrite-undo").is_none());
 
-    // The cherry-pick item is immediately above Mark Commit.
-    visual.simulate_keystrokes("up up enter");
+    visual.simulate_keystrokes("up enter");
     draw(visual);
     let picked = git::commit(&root, &git::head(&root)?.unwrap())?;
     assert_eq!(picked.subject, "Pick this change");
@@ -3009,8 +3075,21 @@ fn foreign_commit_menu_cherry_picks_single_or_multiple_commits_and_offers_undo()
     visual.simulate_keystrokes("shift-down");
     draw(visual);
     assert!(visual.debug_bounds("git-history-selected-count").is_some());
+    open_menu(visual, 2);
+    visual.simulate_keystrokes("down down down enter");
+    draw(visual);
+    visual.simulate_keystrokes("down down enter");
+    draw(visual);
+    assert_eq!(
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Pick this change"),
+    );
+    assert!(visual.debug_bounds("git-history-selected-count").is_some());
     assert!(open_menu(visual, 1) > shared_menu);
-    visual.simulate_keystrokes("up up enter");
+    visual.simulate_keystrokes("up enter");
     draw(visual);
     let picked = git::commit(&root, &git::head(&root)?.unwrap())?;
     assert_eq!(picked.subject, "Pick this next");
@@ -3037,7 +3116,7 @@ fn foreign_commit_menu_cherry_picks_single_or_multiple_commits_and_offers_undo()
     visual.simulate_keystrokes("shift-down");
     draw(visual);
     assert!(open_menu(visual, 1) > shared_menu);
-    visual.simulate_keystrokes("up up enter");
+    visual.simulate_keystrokes("up enter");
     draw(visual);
     let partial = git::head(&root)?.unwrap();
     let first = git::commit(&root, &partial)?;
@@ -3200,7 +3279,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     visual.simulate_mouse_down(newest, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(newest, MouseButton::Right, Modifiers::default());
     draw(visual);
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("up up enter");
     draw(visual);
     assert!(visual.debug_bounds("git-history-message").is_some());
     visual.simulate_keystrokes("ctrl-enter");
@@ -3242,7 +3321,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     visual.simulate_mouse_down(oldest, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(oldest, MouseButton::Right, Modifiers::default());
     draw(visual);
-    visual.simulate_keystrokes("down down down enter");
+    visual.simulate_keystrokes("down down down down down enter");
     draw(visual);
     let selector = |oid: &str| -> &'static str {
         Box::leak(format!("git-history-plan-row:{oid}").into_boxed_str())
@@ -3290,7 +3369,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     visual.simulate_mouse_down(newest, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(newest, MouseButton::Right, Modifiers::default());
     draw(visual);
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("up up enter");
     draw(visual);
     assert!(visual.debug_bounds("git-history-message").is_some());
     assert!(visual.debug_bounds(base_row).is_none());
@@ -3311,7 +3390,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
         visual.simulate_mouse_down(oldest, MouseButton::Right, Modifiers::default());
         visual.simulate_mouse_up(oldest, MouseButton::Right, Modifiers::default());
         draw(visual);
-        visual.simulate_keystrokes("down down down down down down enter");
+        visual.simulate_keystrokes("up enter");
         draw(visual);
         assert!(visual.debug_bounds("git-reset-dialog").is_some());
     };

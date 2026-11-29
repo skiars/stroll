@@ -782,7 +782,8 @@ impl PopupMenu {
     }
 
     /// Replace all menu items by re-running a builder on this menu, keeping its
-    /// identity (focus, parent menu, layer priority).
+    /// identity (focus, parent menu, layer priority). An open submenu stays
+    /// selected when the builder retains the same submenu entity.
     ///
     /// For menus whose content arrives asynchronously after the menu is shown,
     /// e.g. swapping a "loading…" placeholder for the loaded items:
@@ -806,10 +807,16 @@ impl PopupMenu {
         cx: &mut Context<Self>,
         f: impl FnOnce(Self, &mut Window, &mut Context<Self>) -> Self,
     ) {
+        let active_submenu = self.active_submenu();
         let mut menu = std::mem::replace(self, Self::new(cx));
         menu.menu_items.clear();
         menu.selected_index = None;
         *self = f(menu, window, cx);
+        if let Some(active) = active_submenu {
+            self.selected_index = self.menu_items.iter().position(|item| {
+                matches!(item, PopupMenuItem::Submenu { menu, disabled: false, .. } if menu == &active)
+            });
+        }
         cx.notify();
     }
 

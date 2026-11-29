@@ -234,6 +234,9 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   Open in Editor before the built-in items. Popup menu separators have a debug selector
   used by the Git navigation tests to check the staging and restore group.
   Run `cargo test --release --locked --lib navigation_render_tests` for coverage.
+- Rebuilding a popup menu keeps an open submenu selected when the rebuilt menu
+  reuses its entity. This keeps Git's Copy Commit submenu open when Cherry-pick
+  becomes available. Run `cargo test --release --locked --test popups` for coverage.
 - The workspace editor opts into a navigable overview ruler that mirrors gutter decorations
   and diagnostics in 3 px lanes. The vertical track resolves clicks by height and uses the
   painted lanes to disambiguate overlapping markers, falling back to the track halves

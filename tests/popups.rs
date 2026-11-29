@@ -470,6 +470,73 @@ fn dismissed_menu_restores_focus_and_does_not_capture_clicks_while_fading(
 }
 
 #[gpui::test]
+fn rebuilding_a_popup_keeps_the_open_submenu_focused(cx: &mut gpui::TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        AppContext as _, Context, Focusable as _, InteractiveElement as _, IntoElement,
+        ParentElement as _, Render, Styled, Window, div, px,
+    };
+    use gpui_component::{
+        Root,
+        menu::{PopupMenu, PopupMenuItem},
+    };
+
+    struct Underlay;
+
+    impl Render for Underlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let underlay = cx.new(|_| Underlay);
+        Root::new(underlay, window, cx)
+    });
+    let activated = Rc::new(Cell::new(false));
+    let clicked = activated.clone();
+    let (menu, submenu) = visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        let submenu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.item(
+                PopupMenuItem::element(|_, _| {
+                    div()
+                        .debug_selector(|| "copy-submenu-item".into())
+                        .child("Copy")
+                })
+                .on_click(move |_, _, _| clicked.set(true)),
+            )
+        });
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.item(PopupMenuItem::submenu("Copy Commit", submenu.clone()))
+        });
+        PopupMenu::show_at(menu.clone(), point(px(28.), px(28.)), window, cx);
+        window.draw(cx).clear(cx);
+        (menu, submenu)
+    });
+    visual.simulate_keystrokes("down enter");
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(submenu.focus_handle(cx).is_focused(window));
+        menu.update(cx, |menu, cx| {
+            menu.rebuild(window, cx, |menu, _, _| {
+                menu.item(PopupMenuItem::new("Another command"))
+                    .item(PopupMenuItem::submenu("Copy Commit", submenu.clone()))
+                    .separator()
+                    .item(PopupMenuItem::new("Cherry-pick"))
+            });
+        });
+        window.draw(cx).clear(cx);
+        assert!(submenu.focus_handle(cx).is_focused(window));
+    });
+    assert!(visual.debug_bounds("copy-submenu-item").is_some());
+    visual.simulate_keystrokes("enter");
+    assert!(activated.get());
+}
+
+#[gpui::test]
 fn context_menu_reserves_two_extra_pixels_for_leading_icons(cx: &mut gpui::TestAppContext) {
     use gpui::{
         AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,

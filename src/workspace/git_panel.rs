@@ -139,6 +139,71 @@ impl From<Commit> for CommitRow {
     }
 }
 
+impl CommitRow {
+    fn copy_menu(
+        &self,
+        panel: WeakEntity<GitPanel>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<PopupMenu> {
+        PopupMenu::build(window, cx, |mut menu, _, _| {
+            for (label, icon, value) in [
+                (t!("git.commit_id"), IconName::Hash, self.oid.clone()),
+                (
+                    t!("git.short_commit_id"),
+                    IconName::Hash,
+                    self.short.clone(),
+                ),
+                (
+                    t!("git.commit_subject"),
+                    IconName::Type,
+                    self.subject.clone(),
+                ),
+            ] {
+                let panel = panel.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .on_click(move |_, _, cx| {
+                            _ = panel.update(cx, |panel, _| {
+                                panel.copy_message_task = Task::ready(());
+                            });
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                        }),
+                );
+            }
+            let oid = self.oid.clone();
+            menu.item(
+                PopupMenuItem::new(t!("git.full_commit_message"))
+                    .icon(IconName::FileText)
+                    .on_click(move |_, window, cx| {
+                        _ = panel.update(cx, |panel, cx| {
+                            let backend = panel.backend.clone();
+                            let oid = oid.clone();
+                            let task = cx.background_spawn(async move { backend.commit(&oid) });
+                            panel.copy_message_task = window.spawn(cx, async move |cx| {
+                                let result = task.await;
+                                _ = cx.update(|window, cx| match result {
+                                    Ok(commit) => {
+                                        let message = if commit.body.is_empty() {
+                                            commit.subject
+                                        } else {
+                                            format!("{}\n\n{}", commit.subject, commit.body)
+                                        };
+                                        cx.write_to_clipboard(ClipboardItem::new_string(message));
+                                    }
+                                    Err(error) => {
+                                        super::toast::error(window, cx, error.to_string())
+                                    }
+                                });
+                            });
+                        });
+                    }),
+            )
+        })
+    }
+}
+
 #[derive(Clone)]
 enum PatchState {
     Pending,
@@ -308,6 +373,7 @@ pub(super) struct GitPanel {
     commit_amend: Option<operations::CommitAmend>,
     commit_state: Option<Result<git::CommitState, String>>,
     commit_state_task: Task<()>,
+    copy_message_task: Task<()>,
     ai_commit_pending: bool,
     ai_commit_task: Task<()>,
     filter_input: Entity<InputState>,
@@ -583,6 +649,7 @@ impl GitPanel {
             ai_commit_task: Task::ready(()),
             commit_state: None,
             commit_state_task: Task::ready(()),
+            copy_message_task: Task::ready(()),
             filter_input,
             diff,
             history: None,
@@ -1731,9 +1798,6 @@ impl GitPanel {
             let oid = commit.oid.clone();
             let view = weak.clone();
             let menu_view = weak.clone();
-            let base = oid.clone();
-            let subject = commit.subject.clone();
-            let merge = commit.merge;
             let left = history_rows::LEFT_INSET + graph[ix].width() + history_rows::GRAPH_GAP;
             let content_width = (width - px(1.) - left - history_rows::right_inset()).max(px(0.));
             v_flex()
@@ -1780,24 +1844,26 @@ impl GitPanel {
                     title_y,
                 ))
                 .map(|row| {
-                    if scoped {
-                        return row.into_any_element();
-                    }
+                    let commit = commit.clone();
                     let comparison_target = comparison_target.clone();
                     row.context_menu(move |menu, window, cx| {
-                        let backend = menu_view
-                            .read_with(cx, |panel, _| {
-                                let selection = panel.cherry_pick_selection(&base)?;
-                                Some((panel.backend.clone(), selection))
-                            })
-                            .ok()
-                            .flatten();
+                        let copy_menu = commit.copy_menu(menu_view.clone(), window, cx);
+                        let copy_item = move || {
+                            PopupMenuItem::submenu(t!("git.copy_commit"), copy_menu.clone())
+                                .icon(IconName::Copy)
+                        };
+                        if scoped {
+                            return menu.item(copy_item());
+                        }
+                        let base = commit.oid.clone();
+                        let subject = commit.subject.clone();
+                        let merge = commit.merge;
                         let menu_view = menu_view.clone();
                         let comparison_target = comparison_target.clone();
-                        let base = base.clone();
-                        let subject = subject.clone();
+                        let cherry_pick_base = base.clone();
+                        let cherry_pick_view = menu_view.clone();
                         let build = move |mut menu: PopupMenu,
-                                          cherry_pick: Option<&(git::HistoryTip, Vec<String>)>,
+                                          cherry_pick: Option<PopupMenuItem>,
                                           cx: &App| {
                             if let Some(target) = comparison_target.clone() {
                                 let view = menu_view.clone();
@@ -1812,31 +1878,32 @@ impl GitPanel {
                                         }),
                                 );
                             }
-                            if let Ok(items) = menu_view.read_with(cx, |panel, cx| {
-                                let mut items =
-                                    panel.history_commands(&base, &subject, merge, &menu_view, cx);
-                                if let Some(selection) = cherry_pick {
-                                    items.extend(
-                                        panel.cherry_pick_item(&base, selection, &menu_view, cx),
-                                    );
+                            if let Ok((mark, items)) = menu_view.read_with(cx, |panel, cx| {
+                                (
+                                    panel.mark_commits_item(&base),
+                                    panel.history_commands(&base, &subject, merge, &menu_view, cx),
+                                )
+                            }) {
+                                menu = menu.item(mark).item(copy_item());
+                                if !items.is_empty() {
+                                    menu =
+                                        items.into_iter().fold(menu.separator(), PopupMenu::item);
                                 }
-                                items
-                            }) && !items.is_empty()
-                            {
-                                menu = menu.separator();
-                                for item in items {
-                                    menu = menu.item(item);
-                                }
+                            } else {
+                                menu = menu.item(copy_item());
                             }
-                            if let Ok(item) =
-                                menu_view.read_with(cx, |panel, _| panel.mark_commits_item(&base))
-                            {
+                            if let Some(item) = cherry_pick {
                                 menu = menu.separator().item(item);
                             }
                             menu
                         };
                         let menu = build(menu, None, cx);
-                        if let Some((backend, expected)) = backend {
+                        if let Ok(Some((backend, expected))) =
+                            cherry_pick_view.read_with(cx, |panel, _| {
+                                let selection = panel.cherry_pick_selection(&commit.oid)?;
+                                Some((panel.backend.clone(), selection))
+                            })
+                        {
                             let (tip, targets) = expected.clone();
                             let task = cx.background_spawn(async move {
                                 backend.can_cherry_pick(&tip, &targets).unwrap_or(false)
@@ -1844,9 +1911,20 @@ impl GitPanel {
                             cx.spawn_in(window, async move |menu, cx| {
                                 if task.await {
                                     _ = menu.update_in(cx, |menu, window, cx| {
-                                        menu.rebuild(window, cx, |menu, _, cx| {
-                                            build(menu, Some(&expected), cx)
-                                        });
+                                        if let Ok(Some(item)) =
+                                            cherry_pick_view.read_with(cx, |panel, cx| {
+                                                panel.cherry_pick_item(
+                                                    &cherry_pick_base,
+                                                    &expected,
+                                                    &cherry_pick_view,
+                                                    cx,
+                                                )
+                                            })
+                                        {
+                                            menu.rebuild(window, cx, |menu, _, cx| {
+                                                build(menu, Some(item), cx)
+                                            });
+                                        }
                                     });
                                 }
                             })

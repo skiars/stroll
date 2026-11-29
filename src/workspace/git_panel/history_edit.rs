@@ -1,5 +1,5 @@
 use gpui_component::{
-    WindowExt as _,
+    Icon, WindowExt as _,
     menu::{DropdownMenu as _, PopupMenu},
     radio::{Radio, RadioGroup},
 };
@@ -68,6 +68,21 @@ impl HistoryCommand {
             Self::Reset => t!("git.reset_to_here"),
         }
     }
+
+    fn icon(self, colors: Palette, enabled: bool) -> Icon {
+        let (name, color) = match self {
+            Self::Reword => (IconName::Pencil, None),
+            Self::Squash => (IconName::GitMerge, None),
+            Self::Rebase => (IconName::ListOrdered, None),
+            Self::Drop => (IconName::Trash, Some(colors.danger)),
+            Self::Undo => (IconName::Undo2, None),
+            Self::Revert => (IconName::RotateCcw, None),
+            Self::Reset => (IconName::ListRestart, Some(colors.warning)),
+        };
+        Icon::new(name).when_some(color.filter(|_| enabled), |icon, color| {
+            icon.text_color(color)
+        })
+    }
 }
 
 impl GitPanel {
@@ -79,7 +94,9 @@ impl GitPanel {
             .filter(|rows| rows.contains(oid));
         let count = rows.map_or(1, BTreeSet::len);
         let Some(range) = self.commit_marker_range(oid, rows) else {
-            return PopupMenuItem::new(t!("git.editor_mark_consecutive_commits")).disabled(true);
+            return PopupMenuItem::new(t!("git.editor_mark_consecutive_commits"))
+                .icon(IconName::GitCommitHorizontal)
+                .disabled(true);
         };
         let label = if count == 1 {
             t!("git.editor_mark_commit")
@@ -414,48 +431,45 @@ impl GitPanel {
             .rows
             .as_ref()
             .filter(|rows| rows.contains(oid));
-        let mut targets = vec![oid.to_string()];
-        let actions = if let Some(rows) = picked.filter(|rows| rows.len() > 1) {
-            targets = rows.iter().map(ToString::to_string).collect();
-            vec![HistoryCommand::Squash, HistoryCommand::Drop]
-        } else {
-            let mut actions = Vec::new();
-            if !merge {
-                actions.extend([HistoryCommand::Reword, HistoryCommand::Rebase]);
-                if tip.oid == oid.as_str() {
-                    actions.push(HistoryCommand::Undo);
-                }
-                actions.extend([HistoryCommand::Drop, HistoryCommand::Revert]);
-            }
-            if tip.oid != oid.as_str() {
-                actions.push(HistoryCommand::Reset);
-            }
-            actions
-        };
+        let multiple = picked.filter(|rows| rows.len() > 1);
+        let is_tip = tip.oid == oid.as_str();
+        let targets = multiple.map_or_else(
+            || vec![oid.to_string()],
+            |rows| rows.iter().map(ToString::to_string).collect(),
+        );
         let busy = self.writes_busy(cx) || self.history_preparing;
-        let mut items: Vec<_> = actions
-            .into_iter()
-            .map(|action| {
-                let owner = owner.clone();
-                let targets = targets.clone();
-                let subject = subject.clone();
-                PopupMenuItem::new(format!("{}…", action.label().trim_end_matches('…')))
-                    .disabled(busy)
-                    .on_click(move |_, window, cx| {
-                        _ = owner.update(cx, |panel, cx| {
-                            panel.open_history_command(
-                                action,
-                                targets.clone(),
-                                subject.clone(),
-                                window,
-                                cx,
-                            )
-                        });
-                    })
-            })
-            .collect();
-        if oid.as_str() == tip.oid
-            && picked.is_none_or(|rows| rows.len() <= 1)
+        let colors = Palette::for_mode(cx.theme().mode);
+        let command_item = |action: HistoryCommand| {
+            let owner = owner.clone();
+            let targets = targets.clone();
+            let subject = subject.clone();
+            PopupMenuItem::new(format!("{}…", action.label().trim_end_matches('…')))
+                .icon(action.icon(colors, !busy))
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    _ = owner.update(cx, |panel, cx| {
+                        panel.open_history_command(
+                            action,
+                            targets.clone(),
+                            subject.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                })
+        };
+        let mut items = Vec::new();
+        if multiple.is_some() {
+            items.push(command_item(HistoryCommand::Squash));
+        } else if !merge {
+            items.extend([HistoryCommand::Reword, HistoryCommand::Rebase].map(command_item));
+            if is_tip {
+                items.push(command_item(HistoryCommand::Undo));
+            }
+            items.push(command_item(HistoryCommand::Revert));
+        }
+        if is_tip
+            && multiple.is_none()
             && let Some(record) = &self.history_rewrite
             && record.kind != RewriteKind::CherryPick
         {
@@ -463,6 +477,7 @@ impl GitPanel {
             let record = record.clone();
             items.push(
                 PopupMenuItem::new(t!("git.history_rewrite_undo"))
+                    .icon(IconName::Undo)
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
                         _ = owner.update(cx, |panel, cx| {
@@ -474,6 +489,12 @@ impl GitPanel {
                         });
                     }),
             );
+        }
+        if multiple.is_some() || !merge {
+            items.push(command_item(HistoryCommand::Drop));
+        }
+        if multiple.is_none() && !is_tip {
+            items.push(command_item(HistoryCommand::Reset));
         }
         items
     }

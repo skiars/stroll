@@ -2824,7 +2824,18 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
     git(&root, &["mv", "old file.txt", "current file.txt"]);
     git(&root, &["commit", "-qm", "Rename file"]);
     fs::write(root.join(&path), "before\nchanged\nafter\n")?;
-    git(&root, &["commit", "-qam", "Change selected line"]);
+    let body = format!("{}\n\nReviewed-by: History Test", "正文\n".repeat(400));
+    git(
+        &root,
+        &[
+            "commit",
+            "-qam",
+            "Change selected line",
+            "-m",
+            &body,
+            "--cleanup=verbatim",
+        ],
+    );
 
     let mut app = TestAppContext::build_with_text_system(
         TestDispatcher::new(0),
@@ -2844,6 +2855,7 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
     let workspace = workspace.unwrap();
     visual.simulate_resize(size(px(1280.), px(760.)));
     visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
         workspace.update(cx, |workspace, cx| {
             workspace.open_repository(
                 Location {
@@ -2900,6 +2912,39 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
             ["Change selected line", "Add file"],
         );
     });
+    let copy_from_history = |visual: &mut VisualTestContext, keys: &str| {
+        let row = visual.update(|_, cx| {
+            panel
+                .read(cx)
+                .history_scroll
+                .bounds_for_item(0)
+                .unwrap()
+                .center()
+        });
+        visual.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        visual.simulate_keystrokes("down enter");
+        settle(visual);
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_none());
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap()
+    };
+    let (oid, short) = visual.update(|_, cx| {
+        let row = &panel.read(cx).commits[0];
+        assert!(row.body_preview.ends_with('…'));
+        (row.oid.clone(), row.short.clone())
+    });
+    assert_eq!(copy_from_history(visual, "enter"), oid.as_str());
+    assert_eq!(copy_from_history(visual, "down enter"), short.as_str());
+    assert_eq!(
+        copy_from_history(visual, "up enter"),
+        format!("Change selected line\n\n{body}"),
+    );
     visual.simulate_keystrokes("down down");
     settle(visual);
     visual.update(|_, cx| {
@@ -2938,5 +2983,9 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
         );
         assert_eq!(editor.read(cx).text(), text);
     });
+    assert_eq!(
+        copy_from_history(visual, "down down enter"),
+        "Change selected line",
+    );
     Ok(())
 }
