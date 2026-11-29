@@ -37,7 +37,7 @@ use crate::{
     text::text_view::{LinkClickHandlerFn, handle_link_click},
     text::{
         TextViewState,
-        state::{LineSpan, LinkTooltipTarget},
+        state::{LineSpan, LinkTooltipOwner, LinkTooltipTarget},
     },
     text_selection::text_rows_extent,
 };
@@ -381,6 +381,7 @@ pub(super) struct Inline {
     /// The start of a pending reveal, when it is in this text.
     reveal: Option<RevealAt>,
     reading_leaf: Option<(TextLeafKey, usize)>,
+    line_numbers: Option<(usize, Hsla)>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     /// What this frame's layout was shaped with, to hand the shaped text to
     /// the next frame (see [`RetainedLayout`]).
@@ -769,6 +770,7 @@ impl Inline {
             range_backgrounds: Vec::new(),
             reveal: None,
             reading_leaf: None,
+            line_numbers: None,
             link_click_handler,
             retained_key: None,
             handed_over: false,
@@ -827,6 +829,40 @@ impl Inline {
     pub(super) fn reading_leaf(mut self, leaf: Option<TextLeafKey>, offset: usize) -> Self {
         self.reading_leaf = leaf.map(|leaf| (leaf, offset));
         self
+    }
+
+    pub(super) fn line_numbers(mut self, start: Option<usize>, color: Hsla) -> Self {
+        self.line_numbers = start.map(|start| (start, color));
+        self
+    }
+
+    fn paint_line_numbers(&self, layout: &TextLayout, window: &mut Window, cx: &mut App) {
+        let Some((start, color)) = self.line_numbers else {
+            return;
+        };
+        let style = window.text_style();
+        let height = layout.line_height();
+        let mut y = layout.bounds().top();
+        let clip = window.content_mask().bounds;
+        for (index, line) in layout.line_layouts().iter().enumerate() {
+            if y + height > clip.top() && y < clip.bottom() {
+                let number: SharedString = (start + index).to_string().into();
+                let run = gpui::TextRun {
+                    len: number.len(),
+                    color,
+                    ..style.to_run(number.len())
+                };
+                let number = window.text_system().shape_line(
+                    number,
+                    style.font_size.to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                );
+                let origin = point(layout.bounds().left() - px(8.) - number.width(), y);
+                _ = number.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+            }
+            y += line.size(height).height;
+        }
     }
 
     fn report_viewport_line(
@@ -1250,6 +1286,7 @@ impl Element for Inline {
             return;
         }
         let text_layout = self.styled_text.layout().clone();
+        self.paint_line_numbers(&text_layout, window, cx);
         if !self.range_backgrounds.is_empty() {
             self.paint_range_highlights(&text_layout, window);
         }
@@ -1299,7 +1336,7 @@ impl Element for Inline {
             .then(|| GlobalState::global(cx).text_view_state())
             .flatten()
             .filter(|view| view.read(cx).link_preview.is_some());
-        let owner = state_key(&self.state);
+        let owner = LinkTooltipOwner::Text(state_key(&self.state));
         if let Some((_, link)) = hovered_link {
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
             if let Some(preview) = tooltip_view
@@ -1503,7 +1540,7 @@ impl Element for Inline {
                             .and_then(|preview| preview.target.as_ref())
                             .is_some_and(|target| target.owner == owner)
                     {
-                        view.update(cx, |state, cx| state.clear_link_tooltip(cx));
+                        view.update(cx, |state, cx| state.leave_link_tooltip(window, cx));
                     }
                 }
             });

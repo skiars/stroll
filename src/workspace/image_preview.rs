@@ -67,12 +67,12 @@ impl Workspace {
     }
 }
 
-pub(super) struct DecodedPreview {
-    pub(super) image: Arc<RenderImage>,
+pub(crate) struct DecodedPreview {
+    pub(crate) image: Arc<RenderImage>,
     original: Size<u32>,
 }
 
-pub(super) fn decode_preview(
+pub(crate) fn decode_preview(
     path: &Path,
     bytes: &[u8],
     renderer: SvgRenderer,
@@ -161,9 +161,9 @@ impl ImageHoverDismiss {
 
 const HOVER_PADDING: Pixels = px(4.);
 const INLINE_ICON_MAX: u32 = 48;
-pub(super) const THUMBNAIL_SIZE: Size<Pixels> = size(px(320.), px(240.));
+pub(crate) const THUMBNAIL_SIZE: Size<Pixels> = size(px(320.), px(240.));
 
-pub(super) fn display_size(image: &RenderImage, scale: f32) -> Size<Pixels> {
+pub(crate) fn display_size(image: &RenderImage, scale: f32) -> Size<Pixels> {
     let pixels = image.size(0);
     size(
         px(pixels.width.0 as f32 / scale),

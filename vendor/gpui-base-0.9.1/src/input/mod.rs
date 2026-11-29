@@ -127,7 +127,7 @@ pub use lsp::{
     ShowDocumentHandler, highlight_characters, highlight_contains, highlight_prefix,
 };
 #[doc(hidden)]
-pub use lsp::{EditorHover, HoverImage};
+pub use lsp::{EditorHover, HoverPreview};
 pub use lsp_types::Position;
 pub use mask_pattern::MaskPattern;
 #[cfg(target_os = "macos")]

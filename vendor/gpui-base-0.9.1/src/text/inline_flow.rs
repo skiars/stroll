@@ -8,11 +8,11 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
-    GlobalElementId, Hsla, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
-    LayoutId, LineFragment as WrapLineFragment, ObjectFit, ParentElement as _, Pixels,
-    Refineable as _, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, StyledImage as _, TextRun, TextStyle, WhiteSpace, Window, div, img,
-    point, px, size,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, ImageSource, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, LineFragment as WrapLineFragment,
+    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _, ShapedLine,
+    SharedString, Size, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _,
+    TextRun, TextStyle, WhiteSpace, Window, div, img, point, px, size,
 };
 
 use crate::text::text_view::{
@@ -24,6 +24,7 @@ use super::{
     inline_object::{InlineObject, MeasuredInlineObject},
     node::LinkMark,
     range_highlight::RevealAt,
+    state::{LinkTooltipOwner, LinkTooltipTarget},
     stream_fade::TextLeafKey,
 };
 
@@ -280,6 +281,7 @@ pub(super) struct FlowPaintItem {
     element: AnyElement,
     background: Option<CodeBox>,
     overlays: Vec<(Bounds<Pixels>, Hsla)>,
+    image_preview: Option<(Hitbox, LinkTooltipOwner, SharedString)>,
 }
 
 impl InlineFlow {
@@ -635,6 +637,7 @@ impl Element for InlineFlow {
                         element,
                         background: None,
                         overlays,
+                        image_preview: None,
                     });
                 }
                 PositionedFragment::Text {
@@ -742,6 +745,7 @@ impl Element for InlineFlow {
                         element,
                         background,
                         overlays: Vec::new(),
+                        image_preview: None,
                     });
                 }
                 PositionedFragment::Image {
@@ -760,8 +764,26 @@ impl Element for InlineFlow {
                         continue;
                     };
                     let (origin, fragment_size) = (*origin, *fragment_size);
-                    let overlays =
-                        report_box(*item_ix, Bounds::new(bounds.origin + origin, fragment_size));
+                    let image_bounds = Bounds::new(bounds.origin + origin, fragment_size);
+                    let overlays = report_box(*item_ix, image_bounds);
+                    let image_preview =
+                        crate::GlobalState::global(cx)
+                            .text_view_state()
+                            .and_then(|view| {
+                                let preview = view.read(cx).link_preview.as_ref()?;
+                                let target = [Some(url), link.as_ref().map(|link| &link.url)]
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|url| preview.is_interactive(url))?;
+                                Some((
+                                    window.insert_hitbox(image_bounds, HitboxBehavior::Normal),
+                                    LinkTooltipOwner::Image(
+                                        Rc::as_ptr(&frame_state) as usize,
+                                        *item_ix,
+                                    ),
+                                    target.clone(),
+                                ))
+                            });
                     let mut element = self.image_element(
                         elements.len(),
                         source,
@@ -783,6 +805,7 @@ impl Element for InlineFlow {
                         element,
                         background: None,
                         overlays,
+                        image_preview,
                     });
                 }
             }
@@ -822,6 +845,7 @@ impl Element for InlineFlow {
             element,
             background,
             overlays,
+            image_preview,
         } in prepaint
         {
             if let Some(code) = background {
@@ -836,11 +860,66 @@ impl Element for InlineFlow {
                 style.paint(code.bounds, window, cx, |_, _| {});
             }
             element.paint(window, cx);
+            if let Some((hitbox, owner, url)) = image_preview {
+                paint_image_preview(hitbox.clone(), *owner, url.clone(), window, cx);
+            }
             for (bounds, color) in overlays {
                 window.paint_text_highlight(gpui::fill(*bounds, *color));
             }
         }
     }
+}
+
+fn paint_image_preview(
+    hitbox: Hitbox,
+    owner: LinkTooltipOwner,
+    url: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(view) = crate::GlobalState::global(cx).text_view_state() else {
+        return;
+    };
+    if hitbox.is_hovered(window)
+        && let Some(preview) = view.read(cx).link_preview.as_ref()
+        && preview.target.as_ref().is_some_and(|target| {
+            target.owner == owner
+                && target.bounds == hitbox.bounds
+                && target.url == url
+                && target.position == window.mouse_position()
+                && hitbox.bounds.contains(&target.position)
+        })
+    {
+        preview.confirmed.set(true);
+    }
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        if !phase.bubble() {
+            return;
+        }
+        if hitbox.is_hovered(window) && window.is_pointer_motion() && !event.dragging() {
+            view.update(cx, |state, cx| {
+                state.show_link_tooltip(
+                    LinkTooltipTarget {
+                        owner,
+                        url: url.clone(),
+                        position: event.position,
+                        bounds: hitbox.bounds,
+                    },
+                    window,
+                    cx,
+                )
+            });
+        } else if (!hitbox.is_hovered(window) || event.dragging())
+            && view
+                .read(cx)
+                .link_preview
+                .as_ref()
+                .and_then(|preview| preview.target.as_ref())
+                .is_some_and(|target| target.owner == owner)
+        {
+            view.update(cx, |state, cx| state.leave_link_tooltip(window, cx));
+        }
+    });
 }
 
 impl From<&InlineFlowItem> for MeasureItem {

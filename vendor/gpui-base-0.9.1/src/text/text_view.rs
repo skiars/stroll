@@ -5,8 +5,8 @@ use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, ContentMask, Element, ElementId,
     Entity, Global, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseEvent,
-    MouseExitEvent, ParentElement, Pixels, Refineable as _, ScrollEvent, SharedString,
-    StyleRefinement, Styled, Window, div, point, px,
+    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Refineable as _, ScrollEvent,
+    SharedString, StyleRefinement, Styled, Window, div, point, px,
 };
 
 use crate::StyledExt;
@@ -119,6 +119,7 @@ pub(crate) type ImageContextMenuHandlerFn =
 
 pub(crate) type LinkTooltipFn =
     dyn Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync;
+pub(crate) type InteractiveLinkFn = dyn Fn(&SharedString) -> bool + Send + Sync;
 pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync;
 
 /// A click on the checkbox of a Markdown task list item, passed to the
@@ -222,6 +223,7 @@ pub struct TextView {
     image_click_handler: Option<Arc<ImageClickHandlerFn>>,
     image_context_menu_handler: Option<Arc<ImageContextMenuHandlerFn>>,
     link_tooltip: Option<Arc<LinkTooltipFn>>,
+    interactive_link: Option<Arc<InteractiveLinkFn>>,
     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
@@ -277,6 +279,7 @@ impl TextView {
             image_click_handler: None,
             image_context_menu_handler: None,
             link_tooltip: None,
+            interactive_link: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -309,6 +312,7 @@ impl TextView {
             image_click_handler: None,
             image_context_menu_handler: None,
             link_tooltip: None,
+            interactive_link: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -341,6 +345,7 @@ impl TextView {
             image_click_handler: None,
             image_context_menu_handler: None,
             link_tooltip: None,
+            interactive_link: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -568,6 +573,19 @@ impl TextView {
         F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
     {
         self.link_tooltip = Some(Arc::new(builder));
+        self.interactive_link = None;
+        self
+    }
+
+    /// Shows a link tooltip that can accept pointer handoff for selected URLs.
+    #[doc(hidden)]
+    pub fn interactive_link_tooltip<F, P>(mut self, builder: F, interactive: P) -> Self
+    where
+        F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
+        P: Fn(&SharedString) -> bool + Send + Sync + 'static,
+    {
+        self.link_tooltip = Some(Arc::new(builder));
+        self.interactive_link = Some(Arc::new(interactive));
         self
     }
 
@@ -896,10 +914,14 @@ impl Element for TextView {
             state.image_click_handler = self.image_click_handler.clone();
             state.image_context_menu_handler = self.image_context_menu_handler.clone();
             match (&self.link_tooltip, &mut state.link_preview) {
-                (Some(builder), Some(preview)) => preview.builder = builder.clone(),
+                (Some(builder), Some(preview)) => {
+                    preview.builder = builder.clone();
+                    preview.interactive = self.interactive_link.clone();
+                }
                 (Some(builder), slot @ None) => {
                     *slot = Some(LinkPreview {
                         builder: builder.clone(),
+                        interactive: self.interactive_link.clone(),
                         overlay: cx.new(|_| TooltipOverlay::new()),
                         target: None,
                         confirmed: Default::default(),
@@ -1083,6 +1105,9 @@ impl Element for TextView {
             clear_link_tooltip_on::<MouseDownEvent>(state, window);
             clear_link_tooltip_on::<MouseExitEvent>(state, window);
             clear_link_tooltip_on::<ScrollEvent>(state, window);
+            if preview.interactive.is_some() {
+                track_link_tooltip_pointer(state, window);
+            }
         }
         if self.selectable {
             state.read(cx).selection_adapter.begin_frame();
@@ -1107,12 +1132,17 @@ impl Element for TextView {
         GlobalState::global(cx).pop_text_view_state();
 
         // A new frame may move, clip, cover, or omit the trigger without a mouse event.
-        if state
-            .read(cx)
-            .link_preview
-            .as_ref()
-            .is_some_and(|preview| preview.target.is_some() && !preview.confirmed.get())
-        {
+        if state.read(cx).link_preview.as_ref().is_some_and(|preview| {
+            preview.target.as_ref().is_some_and(|target| {
+                !preview.confirmed.get()
+                    && (!preview.is_interactive(&target.url)
+                        || target.position == window.mouse_position())
+                    && !preview
+                        .overlay
+                        .read(cx)
+                        .contains_interactive_popup(window.mouse_position())
+            })
+        }) {
             state.update(cx, |state, cx| state.clear_link_tooltip(cx));
         }
 
@@ -1161,11 +1191,52 @@ impl Element for TextView {
     }
 }
 
+fn track_link_tooltip_pointer(state: &Entity<TextViewState>, window: &mut Window) {
+    let state = state.downgrade();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        if !phase.capture() {
+            return;
+        }
+        _ = state.update(cx, |state, cx| {
+            let Some(preview) = &state.link_preview else {
+                return;
+            };
+            let Some(target) = preview
+                .target
+                .as_ref()
+                .filter(|target| preview.is_interactive(&target.url))
+            else {
+                return;
+            };
+            if preview
+                .overlay
+                .read(cx)
+                .contains_interactive_popup(event.position)
+            {
+                preview
+                    .overlay
+                    .update(cx, |overlay, _| overlay.resume_interactive());
+            } else if !target.bounds.contains(&event.position) {
+                state.leave_link_tooltip(window, cx);
+            }
+        });
+    });
+}
+
 fn clear_link_tooltip_on<E: MouseEvent>(state: &Entity<TextViewState>, window: &mut Window) {
     let state = state.downgrade();
-    window.on_mouse_event(move |_: &E, phase, _, cx| {
+    window.on_mouse_event(move |_: &E, phase, window, cx| {
         if phase.capture() {
-            _ = state.update(cx, |state, cx| state.clear_link_tooltip(cx));
+            _ = state.update(cx, |state, cx| {
+                if !state.link_preview.as_ref().is_some_and(|preview| {
+                    preview
+                        .overlay
+                        .read(cx)
+                        .contains_interactive_popup(window.mouse_position())
+                }) {
+                    state.clear_link_tooltip(cx);
+                }
+            });
         }
     });
 }

@@ -2841,6 +2841,11 @@ impl CodeBlock {
                     .child(lang)
             });
 
+        let start = style.code_line_start();
+        let gutter = start.map(|start| {
+            let last = start + self.code().lines().count().saturating_sub(1);
+            rems(last.to_string().len() as f32 * 0.62 + 0.5)
+        });
         let mut block = div()
             .w_full()
             .min_w_0()
@@ -2859,6 +2864,7 @@ impl CodeBlock {
             .line_height(relative(1.6))
             .relative()
             .refine_style(&style.code_block())
+            .when_some(gutter, |block, gutter| block.pl(gutter))
             .child(
                 Inline::new(
                     self.state.clone(),
@@ -2876,6 +2882,7 @@ impl CodeBlock {
                     ),
                     node_cx.link_click_handler.clone(),
                 )
+                .line_numbers(start, style.muted_foreground())
                 .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
                 .reading_leaf(leaf_key, 0)
                 .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len())),
@@ -4326,6 +4333,60 @@ impl BlockNode {
             .max()
             .unwrap_or(0);
         let (col_w, fixed) = measure_table_columns(table, col_count, node_cx, window, cx);
+        if style.compact_tables() {
+            let mut cell_index = 0;
+            let rows = table
+                .children
+                .iter()
+                .enumerate()
+                .map(|(row_index, row)| {
+                    let header = table.is_header_row(row_index);
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .w_full()
+                        .border_b_1()
+                        .border_color(style.border())
+                        .when(header, |row| {
+                            row.bg(style.code_background())
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .children(
+                            row.children
+                                .iter()
+                                .enumerate()
+                                .map(|(column, cell)| {
+                                    let leaf = table.span.map(|span| {
+                                        TextLeafKey::table_cell(span.start, cell_index)
+                                    });
+                                    cell_index += 1;
+                                    let width = px(col_w[column].clamp(48., 112.) * 0.8);
+                                    div()
+                                        .flex_basis(width)
+                                        .flex_grow(1.)
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .px(px(5.))
+                                        .py(px(3.))
+                                        .child(cell.children.render(leaf, node_cx, window, cx))
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                })
+                .collect::<Vec<_>>();
+            return div()
+                .w_full()
+                .pb(block_gap(options, style))
+                .text_size(text_size)
+                .child(
+                    div()
+                        .w_full()
+                        .border_1()
+                        .border_color(style.border())
+                        .children(rows),
+                )
+                .into_any_element();
+        }
         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
         let rem_size = window.rem_size();

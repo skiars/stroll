@@ -1,14 +1,13 @@
-use gpui_base::{PopupFrame, PopupMotion, PopupMotionKind};
+use gpui_base::{PopupFrame, PopupMotion, PopupMotionKind, input::HoverPreview};
 use rust_i18n::t;
 use std::{cell::Cell, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    AnyElement, App, AppContext as _, AvailableSpace, Bounds, ClickEvent, Element, ElementId,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, ClickEvent, Div, Element, ElementId,
     Entity, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage, WeakEntity, Window,
-    deferred, div, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
-    relative, rems,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, WeakEntity, Window, deferred, div,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative, rems,
 };
 
 use crate::{
@@ -29,6 +28,8 @@ use crate::{
 };
 
 type MarkdownExtensionFactory = fn(&str, WeakEntity<TextViewState>) -> MarkdownExtensions;
+
+const COPY_BUTTON_SIZE: Pixels = px(20.);
 
 struct HoverMarkdownExtensions(MarkdownExtensionFactory);
 
@@ -82,26 +83,18 @@ impl HoverPopover {
         content: HoverPopoverState,
         cx: &mut App,
     ) -> Entity<Self> {
-        cx.new(|cx| {
-            cx.on_release(|popover: &mut Self, cx| {
-                if let Some(image) = popover.content.image.take() {
-                    cx.defer(move |cx| cx.drop_image(image.image, None));
-                }
-            })
-            .detach();
-            Self {
-                markdown: None,
-                documentation: None,
-                editor,
-                content,
-                motion: PopupMotion::new(PopupMotionKind::Hover, Instant::now()),
-                scroll: ScrollHandle::new(),
-                pointer_down: Rc::default(),
-                last_trigger_bounds: Rc::default(),
-                closing: false,
-                actions: None,
-                position: Rc::default(),
-            }
+        cx.new(|_| Self {
+            markdown: None,
+            documentation: None,
+            editor,
+            content,
+            motion: PopupMotion::new(PopupMotionKind::Hover, Instant::now()),
+            scroll: ScrollHandle::new(),
+            pointer_down: Rc::default(),
+            last_trigger_bounds: Rc::default(),
+            closing: false,
+            actions: None,
+            position: Rc::default(),
         })
     }
 
@@ -126,7 +119,7 @@ impl HoverPopover {
                 && !Rc::ptr_eq(&self.content.diagnostics, &content.diagnostics))
             || self.content.symbol_range != content.symbol_range
             || self.content.hover != content.hover
-            || self.content.image != content.image
+            || self.content.preview != content.preview
             || self.content.documentation != content.documentation
     }
 
@@ -152,15 +145,6 @@ impl HoverPopover {
         if !appended_documentation && !enriched {
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.position.set(None);
-        }
-        if let Some(old) = self.content.image.as_ref()
-            && content
-                .image
-                .as_ref()
-                .is_none_or(|new| old.image != new.image)
-        {
-            let image = old.image.clone();
-            cx.defer(move |cx| cx.drop_image(image, None));
         }
         self.content = content;
         self.closing = false;
@@ -220,7 +204,14 @@ impl Render for HoverPopover {
                 text.clone()
             }
         });
-        let copy_text = document_text.filter(|text| !text.trim().is_empty());
+        let preview = self
+            .content
+            .preview
+            .as_ref()
+            .map(|(_, preview)| preview.clone());
+        let copy_text = document_text
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| preview.as_ref()?.copy.clone());
         let copy_button_id = ("copy-hover-documentation", self.content.symbol_range.start);
         // Nested Markdown renderers run under the prose style, so capture the
         // editor font here and pass it through for all hover code.
@@ -257,7 +248,7 @@ impl Render for HoverPopover {
             .as_ref()
             .and_then(|doc| doc.plaintext.clone());
         let diagnostics = self.content.diagnostics.clone();
-        let image = self.content.image.clone();
+        let preview_width = preview.as_ref().map(|preview| preview.preferred_width);
         let actions = self.actions.clone();
         let has_actions = actions.is_some();
         let code_languages = self
@@ -267,6 +258,7 @@ impl Render for HoverPopover {
             .hover_provider
             .as_ref()
             .and_then(|provider| provider.code_languages());
+        let floating_copy = documentation.is_some() && copy_text.is_some();
         let can_fix = self.editor.read(cx).can_open_code_actions();
 
         let mut popover = Popover::new(
@@ -278,48 +270,38 @@ impl Render for HoverPopover {
                 for (index, diagnostic) in diagnostics.iter().enumerate() {
                     let last = index + 1 == diagnostics.len()
                         && documentation.is_none()
-                        && image.is_none()
+                        && preview.is_none()
                         && !has_actions;
                     content = content.child(render_diagnostic(
                         index,
                         last,
                         diagnostic,
                         (can_fix && index == 0).then(|| editor.clone()),
+                        floating_copy && index == 0,
                         cx,
                     ));
                 }
                 if let Some(actions) = &actions {
                     content = content.child(actions.clone());
                 }
-                if let Some(image) = &image {
-                    content = content.child(
-                        div().p(px(8.)).child(
-                            img(image.image.clone())
-                                .debug_selector(|| "editor-hover-image".into())
-                                .w(image.size.width)
-                                .max_w_full()
-                                .h(image.size.height)
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                    );
+                if let Some(preview) = &preview {
+                    content = content.child(preview.body.clone());
                 }
                 if let Some((state, extensions)) = &documentation {
                     if has_actions {
                         content = content.child(div().mx(px(12.)).h(px(1.)).bg(cx.theme().border));
                     }
-                    let copy_inset = px(10.);
-                    let copy_button_size = DOCUMENTATION_FONT_SIZE * 1.6;
                     content = content.child(
                         div()
                             .debug_selector(|| "hover-markdown".into())
-                            .relative()
                             .px(px(12.))
                             .py(px(8.))
-                            .when(copy_text.is_some(), |view| {
-                                view.pr(copy_inset + copy_button_size + px(6.))
-                            })
                             .child(
                                 render_hover_markdown(state, &code_font, &editor, cx)
+                                    .when(
+                                        floating_copy && diagnostics.is_empty() && !has_actions,
+                                        |view| view.first_block_right_inset(px(24.)),
+                                    )
                                     .code_languages(code_languages.clone())
                                     .markdown_extensions(extensions.clone()),
                             )
@@ -329,24 +311,6 @@ impl Render for HoverPopover {
                                         .text_color(translation_foreground(cx))
                                         .whitespace_normal()
                                         .child(text),
-                                )
-                            })
-                            .when_some(copy_text.clone(), |view, text| {
-                                let label = t!("Input.Copy Documentation");
-                                view.child(
-                                    div()
-                                        .absolute()
-                                        .top(copy_inset)
-                                        .right(copy_inset)
-                                        .debug_selector(|| "hover-copy-documentation".into())
-                                        .child(
-                                            Clipboard::new(copy_button_id)
-                                                .with_size(copy_button_size)
-                                                .button_style(DOCUMENTATION_FONT_SIZE, px(3.))
-                                                .value(text)
-                                                .tooltip(label.clone())
-                                                .accessibility_label(label),
-                                        ),
                                 )
                             }),
                     );
@@ -359,6 +323,7 @@ impl Render for HoverPopover {
         popover.last_trigger_bounds = self.last_trigger_bounds.clone();
         popover.closing = self.closing;
         popover.actions = has_actions;
+        popover.copy_documentation = copy_text.map(|text| (copy_button_id.into(), text));
         popover.prefers_natural_width = self
             .content
             .documentation
@@ -367,11 +332,11 @@ impl Render for HoverPopover {
         if has_actions || (can_fix && !self.content.diagnostics.is_empty()) {
             popover.width_limit = px(480.)..px(480.);
         }
-        if let Some(image) = &self.content.image
-            && self.content.diagnostics.is_empty()
+        if let Some(width) = preview_width
             && !has_actions
+            && self.content.diagnostics.is_empty()
         {
-            popover.width_limit = px(0.)..image.size.width + px(16.);
+            popover.width_limit = width..width;
         }
         if self.content.has_content() || !self.content.diagnostics.is_empty() {
             popover.position = Some(self.position.clone());
@@ -381,6 +346,110 @@ impl Render for HoverPopover {
     }
 }
 
+/// Renders a link preview in a tooltip positioned by the reading view.
+#[doc(hidden)]
+pub fn render_link_hover(
+    preview: &HoverPreview,
+    scroll: &ScrollHandle,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let viewport = window.viewport_size();
+    let insets = window_content_insets(window);
+    let width = (viewport.width - insets.left - insets.right - CARET_POPUP_MARGIN * 2.)
+        .max(px(1.))
+        .min(preview.preferred_width);
+    let copy = preview
+        .copy
+        .clone()
+        .map(|text| ("copy-link-preview".into(), text));
+    hover_surface(
+        preview.body.clone(),
+        scroll,
+        (viewport.height * 0.5).min(px(360.)).max(px(1.)),
+        copy.as_ref(),
+        cx,
+    )
+    .w(width)
+    .debug_selector(|| "link-hover-preview".into())
+}
+
+fn hover_surface(
+    body: impl IntoElement,
+    scroll: &ScrollHandle,
+    max_height: Pixels,
+    copy: Option<&(ElementId, SharedString)>,
+    cx: &App,
+) -> Stateful<Div> {
+    let control = copy.map(|(id, text)| {
+        let label = t!("Input.Copy Documentation");
+        div()
+            .absolute()
+            .top(px(10.))
+            .right(px(10.))
+            .rounded(px(3.))
+            .bg(cx.theme().popover)
+            .debug_selector(|| "hover-copy-documentation".into())
+            .child(
+                Clipboard::new(id.clone())
+                    .with_size(COPY_BUTTON_SIZE)
+                    .button_style(DOCUMENTATION_FONT_SIZE, px(3.))
+                    .value(text.clone())
+                    .tooltip(label.clone())
+                    .accessibility_label(label),
+            )
+    });
+    div()
+        .id("hover-popover-content")
+        .debug_selector(|| "hover-popover-content".into())
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .occlude()
+        .popover_style(cx)
+        .when(copy.is_some(), |surface| {
+            surface.min_h(px(32.).min(max_height))
+        })
+        .child(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id("hover-documentation")
+                        .debug_selector(|| "hover-documentation".into())
+                        .max_h(max_height)
+                        .overflow_x_hidden()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(scroll)
+                        .text_size(px(12.5))
+                        .line_height(relative(1.6))
+                        .child(body),
+                )
+                .child(popup_scrollbar(scroll).mode(ScrollbarMode::Always)),
+        )
+        .children(control)
+}
+
+#[doc(hidden)]
+pub fn style_hover_preview(
+    state: &Entity<TextViewState>,
+    code_font: SharedString,
+    code_line_start: Option<usize>,
+    copy_inset: bool,
+    cx: &App,
+) -> TextView {
+    style_documentation(
+        TextView::new(state),
+        code_font,
+        cx.theme().hover_inline_code_size,
+        cx,
+    )
+    .compact_preview(code_line_start)
+    .when(copy_inset, |view| view.first_block_right_inset(px(24.)))
+}
+
 fn render_hover_markdown(
     state: &Entity<TextViewState>,
     code_font: &SharedString,
@@ -388,45 +457,53 @@ fn render_hover_markdown(
     cx: &mut App,
 ) -> TextView {
     let editor = editor.clone();
-    style_documentation(
-        TextView::new(state),
-        code_font.clone(),
-        cx.theme().hover_inline_code_size,
-        cx,
-    )
-    .on_link_click(move |url, event, window, cx| {
-        let activate = match event {
-            ClickEvent::Mouse(click) => {
-                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+    style_hover_preview(state, code_font.clone(), None, false, cx).on_link_click(
+        move |url, event, window, cx| {
+            let activate = match event {
+                ClickEvent::Mouse(click) => {
+                    matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                }
+                ClickEvent::Keyboard(_) => true,
+                ClickEvent::Touch(click) => !click.long_press,
+            };
+            if !activate {
+                return;
             }
-            ClickEvent::Keyboard(_) => true,
-            ClickEvent::Touch(click) => !click.long_press,
-        };
-        if !activate {
-            return;
-        }
-        if let Ok(uri) = url.parse::<lsp_types::Uri>()
-            && uri
-                .scheme()
-                .is_some_and(|scheme| scheme.as_str().eq_ignore_ascii_case("file"))
-            && let Some(handler) = editor
-                .upgrade()
-                .and_then(|editor| editor.read(cx).lsp().show_document.clone())
-            && handler(
-                &lsp_types::ShowDocumentParams {
-                    uri,
-                    external: Some(false),
-                    take_focus: Some(true),
-                    selection: None,
-                },
-                window,
-                cx,
-            )
-        {
-            return;
-        }
-        cx.open_url(url);
-    })
+            if let Some(editor) = editor.upgrade()
+                && let editor = editor.read(cx)
+                && let Some(handler) = editor.lsp().show_document.clone()
+                && let Some(uri) = editor
+                    .lsp()
+                    .resolve_document_link
+                    .as_ref()
+                    .and_then(|resolve| {
+                        let offset = editor
+                            .hover_popover()
+                            .map_or_else(|| editor.cursor(), |hover| hover.symbol_range.start);
+                        resolve(offset, url, cx)
+                    })
+                    .or_else(|| {
+                        let uri = url.parse::<lsp_types::Uri>().ok()?;
+                        uri.scheme()
+                            .is_some_and(|scheme| scheme.as_str().eq_ignore_ascii_case("file"))
+                            .then_some(uri)
+                    })
+                && handler(
+                    &lsp_types::ShowDocumentParams {
+                        uri,
+                        external: Some(false),
+                        take_focus: Some(true),
+                        selection: None,
+                    },
+                    window,
+                    cx,
+                )
+            {
+                return;
+            }
+            cx.open_url(url);
+        },
+    )
 }
 
 fn documentation_extensions(
@@ -542,6 +619,7 @@ fn render_diagnostic(
     last: bool,
     diagnostic: &DiagnosticEntry,
     editor: Option<gpui::WeakEntity<EditorState>>,
+    copy_inset: bool,
     cx: &App,
 ) -> impl IntoElement {
     let tone = diagnostic_foreground(diagnostic.severity, cx);
@@ -562,6 +640,7 @@ fn render_diagnostic(
         .flex_col()
         .flex_none()
         .px(px(12.))
+        .when(copy_inset, |row| row.pr(px(36.)))
         .py(px(10.))
         .bg(linear_gradient(
             90.,
@@ -635,6 +714,7 @@ pub(crate) struct Popover {
     last_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     closing: bool,
     actions: bool,
+    copy_documentation: Option<(ElementId, SharedString)>,
     prefers_natural_width: bool,
     position: Option<Rc<Cell<Option<Point<Pixels>>>>>,
     width_limit: Range<Pixels>,
@@ -667,6 +747,7 @@ impl Popover {
             last_trigger_bounds: Rc::default(),
             closing: false,
             actions: false,
+            copy_documentation: None,
             prefers_natural_width: false,
             position: None,
             style: StyleRefinement::default(),
@@ -755,7 +836,6 @@ impl Element for Popover {
 
         let above = trigger_bounds.top().clamp(vertical.start, vertical.end) - vertical.start;
         let below = vertical.end - trigger_bounds.bottom().clamp(vertical.start, vertical.end);
-        // Leave room for the two borders around the scroll viewport.
         let pinned = self
             .position
             .as_ref()
@@ -768,29 +848,18 @@ impl Element for Popover {
             return None;
         }
 
-        let mut popover = div()
-            .id("hover-popover-content")
-            .debug_selector(|| "hover-popover-content".into())
-            .flex_none()
-            .occlude()
-            .popover_style(cx)
-            .max_w(max_width)
-            .min_w(self.width_limit.start.min(max_width))
-            .refine_style(&self.style)
-            .child(
-                div()
-                    .id("hover-documentation")
-                    .debug_selector(|| "hover-documentation".into())
-                    .max_h(max_height)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .text_size(px(12.5))
-                    .line_height(relative(1.6))
-                    .child((self.content_builder)(window, cx)),
-            )
-            .relative()
-            .child(popup_scrollbar(&self.scroll).mode(ScrollbarMode::Always))
-            .into_any_element();
+        let body = (self.content_builder)(window, cx);
+        let mut popover = hover_surface(
+            body,
+            &self.scroll,
+            max_height,
+            self.copy_documentation.as_ref(),
+            cx,
+        )
+        .max_w(max_width)
+        .min_w(self.width_limit.start.min(max_width))
+        .refine_style(&self.style)
+        .into_any_element();
 
         let available = if self.prefers_natural_width {
             gpui::size(AvailableSpace::MaxContent, AvailableSpace::MinContent)
@@ -904,12 +973,12 @@ impl Element for Popover {
                 return;
             }
             let state = editor.read(cx);
-            let over_image_link = state
+            let over_preview_link = state
                 .hover_popover()
-                .and_then(|hover| hover.image.as_ref())
-                .and_then(|image| state.visible_text_range_bounds(&image.range))
+                .and_then(|hover| hover.preview.as_ref())
+                .and_then(|(range, _)| state.visible_text_range_bounds(range))
                 .is_some_and(|bounds| bounds.contains(&event.position));
-            if over_image_link {
+            if over_preview_link {
                 return;
             }
             if !pointer_down.get() && !keep_open_region.contains(&event.position) {

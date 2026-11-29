@@ -1,5 +1,5 @@
 use std::time::Instant;
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, ElementId, Global, InteractiveElement,
@@ -8,7 +8,7 @@ use gpui::{
     px,
 };
 
-use crate::{Placement, Positioner};
+use crate::{ElementExt as _, Placement, Positioner};
 
 const TOOLTIP_PRIORITY: usize = 200;
 const WINDOW_MARGIN: Pixels = px(4.);
@@ -235,6 +235,7 @@ pub struct TooltipOverlay {
     pending: Option<TooltipRequest>,
     hide_task: Option<Task<()>>,
     popup_hovered: bool,
+    popup_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     renderer: TooltipRenderer,
 }
 
@@ -255,6 +256,7 @@ impl TooltipOverlay {
             pending: None,
             hide_task: None,
             popup_hovered: false,
+            popup_bounds: Rc::default(),
             renderer: Rc::new(|view, _, _, _| div().child(view).into_any_element()),
         }
     }
@@ -285,6 +287,7 @@ impl TooltipOverlay {
         }
         self.hide_task = None;
         self.popup_hovered = false;
+        self.popup_bounds.set(None);
         let restart_delay = content.restart_delay;
         let show_delay = content
             .show_delay
@@ -348,9 +351,26 @@ impl TooltipOverlay {
         }
     }
 
+    pub(crate) fn contains_interactive_popup(&self, position: Point<Pixels>) -> bool {
+        !self.leaving
+            && self
+                .content
+                .as_ref()
+                .is_some_and(|content| content.interactive)
+            && self
+                .popup_bounds
+                .get()
+                .is_some_and(|bounds| bounds.contains(&position))
+    }
+
     /// Keep the current interactive popup open on return to its trigger.
     pub fn resume_interactive(&mut self) -> bool {
-        if !self.leaving && self.content.as_ref().is_some_and(|content| content.interactive) {
+        if !self.leaving
+            && self
+                .content
+                .as_ref()
+                .is_some_and(|content| content.interactive)
+        {
             self.hide_task = None;
             true
         } else {
@@ -361,7 +381,10 @@ impl TooltipOverlay {
     pub fn request_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_task = None;
         self.pending = None;
-        if self.content.is_none() || self.popup_hovered {
+        if self.content.is_none()
+            || self.popup_hovered
+            || self.contains_interactive_popup(window.mouse_position())
+        {
             return;
         }
         let epoch = self.next_epoch();
@@ -484,8 +507,10 @@ impl Render for TooltipOverlay {
         let popup = if interactive {
             let overlay = cx.weak_entity();
             let epoch = self.animation_epoch;
+            let popup_bounds = self.popup_bounds.clone();
             popup
                 .id(("interactive-tooltip", epoch))
+                .on_prepaint(move |bounds, _, _| popup_bounds.set(Some(bounds)))
                 .on_hover(move |hovered, window, cx| {
                     _ = overlay.update(cx, |overlay, cx| {
                         if overlay.animation_epoch != epoch || overlay.leaving {

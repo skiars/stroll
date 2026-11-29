@@ -47,6 +47,7 @@ use crate::{
 };
 
 mod context_menu;
+pub(crate) mod link_preview;
 mod markdown_alerts;
 mod online_images;
 
@@ -243,7 +244,7 @@ impl PreparedDocument {
         } else {
             Vec::new()
         };
-        let (extensions, graphics) = prepared_markdown_extensions(&ast, &source);
+        let (extensions, graphics) = prepared_markdown_extensions(&ast, &source, false);
         let html_anchors = html_anchors(&ast, &source);
         let prose_keys = Arc::new(document_prose_keys(ast, &source));
         Ok(Self {
@@ -259,7 +260,11 @@ impl PreparedDocument {
     }
 }
 
-fn prepared_markdown_extensions(ast: &Node, source: &str) -> (MarkdownExtensions, Arc<Graphics>) {
+fn prepared_markdown_extensions(
+    ast: &Node,
+    source: &str,
+    compact: bool,
+) -> (MarkdownExtensions, Arc<Graphics>) {
     let mut graphics = Graphics::default();
     let mut task_cells = HashMap::new();
     visit(ast, &mut |node| {
@@ -279,7 +284,7 @@ fn prepared_markdown_extensions(ast: &Node, source: &str) -> (MarkdownExtensions
         }
     });
     let graphics = Arc::new(graphics);
-    let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone()))
+    let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone(), compact))
         .blockquote_left_rule(markdown_alerts::RAIL_WIDTH)
         .plugin(TaskTable(task_cells));
     (extensions, graphics)
@@ -292,7 +297,7 @@ pub(crate) fn hover_markdown_extensions(
     let Ok(ast) = parse_markdown(source) else {
         return MarkdownExtensions::default();
     };
-    let (extensions, graphics) = prepared_markdown_extensions(&ast, source);
+    let (extensions, graphics) = prepared_markdown_extensions(&ast, source, true);
     graphics.observe(move |_, cx| {
         _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
     });
@@ -424,7 +429,7 @@ pub(crate) fn inline_link_at(source: &str, offset: usize) -> Option<(Range<usize
     result
 }
 
-pub(crate) fn image_hover_link_at(source: &str, offset: usize) -> Option<(Range<usize>, String)> {
+pub(crate) fn preview_link_at(source: &str, offset: usize) -> Option<(Range<usize>, String)> {
     let ast = parse_markdown(source).ok()?;
     let mut candidate = None;
     let mut definitions = HashMap::new();
@@ -619,9 +624,44 @@ pub fn destination(current: &Path, target: &str) -> Option<Destination> {
     Some(Destination::Local { path, fragment })
 }
 
+pub(crate) fn local_document_uri(
+    from: &Path,
+    repository: Option<&Repository>,
+    target: &str,
+) -> Option<lsp_types::Uri> {
+    let Destination::Local { path, fragment } = destination(from, target)? else {
+        return None;
+    };
+    let mut uri = if path.is_absolute() {
+        Url::from_file_path(path).ok()?
+    } else {
+        let repository = repository?;
+        match &repository.ssh {
+            Some(_) => {
+                let relative = crate::remote::RepoPath::from_local(&path).ok()?;
+                let target = crate::remote::SshTarget::parse(&repository.root)
+                    .ok()
+                    .flatten()?;
+                let root = target.path.to_str()?.trim_end_matches('/');
+                Url::parse(&crate::remote::file_uri(&format!("{root}/{}", relative.as_str())).ok()?)
+                    .ok()?
+            }
+            None => Url::from_file_path(repository.root.join(path)).ok()?,
+        }
+    };
+    if let Some(fragment) = fragment {
+        uri.set_fragment(Some(
+            &percent_encoding::utf8_percent_encode(&fragment, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        ));
+    }
+    uri.as_str().parse().ok()
+}
+
 pub(crate) fn line_fragment(fragment: &str) -> Option<u32> {
     fragment
-        .strip_prefix(['L', 'l'])?
+        .strip_prefix(['L', 'l'])
+        .unwrap_or(fragment)
         .parse::<u32>()
         .ok()
         .map(|line| line.saturating_sub(1))
@@ -1069,7 +1109,7 @@ impl DocReader {
         let target = target.to_owned();
         window.defer(cx, move |window, cx| {
             _ = workspace.update(cx, |workspace, cx| {
-                workspace.follow_editor_preview_link(&path, &target, window, cx);
+                workspace.follow_editor_preview_link(&path, &path, &target, window, cx);
             });
         });
     }
@@ -1955,6 +1995,17 @@ impl Render for DocReader {
                 )
             });
         }
+        let link_source = link_preview::LinkPreviewSource {
+            path: self.path.clone(),
+            repository: self
+                .workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).document_repository()),
+            workspace: self.workspace.clone(),
+            editor_preview: self.editor_preview,
+        };
+        let link_path = self.path.clone();
+        let link_text = self.document.source.clone();
         let body = TextView::new(&self.text)
             .code_languages(code_languages)
             .scrollable(true)
@@ -2005,7 +2056,24 @@ impl Render for DocReader {
                     );
                 }
             })
-            .link_tooltip(|target, window, cx| Tooltip::new(target.clone()).build(window, cx))
+            .interactive_link_tooltip(
+                move |target, window, cx| {
+                    if matches!(
+                        destination(&link_source.path, target),
+                        Some(Destination::Local { .. })
+                    ) {
+                        link_source.tooltip(target.clone(), link_text.clone(), window, cx)
+                    } else {
+                        Tooltip::new(target.clone()).build(window, cx)
+                    }
+                },
+                move |target| {
+                    matches!(
+                        destination(&link_path, target),
+                        Some(Destination::Local { .. })
+                    )
+                },
+            )
             .on_link_click(follow_link)
             .code_block_actions(|code, _, _| {
                 let code = code.code();

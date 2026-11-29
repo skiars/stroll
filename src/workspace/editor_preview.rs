@@ -942,12 +942,13 @@ impl Workspace {
 
     pub(crate) fn follow_editor_preview_link(
         &mut self,
+        source_tab: &Path,
         from: &Path,
         target: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view != WorkspaceView::Editor || self.tabs.active() != Some(from) {
+        if self.view != WorkspaceView::Editor || self.tabs.active() != Some(source_tab) {
             return;
         }
         match docs::destination(from, target) {

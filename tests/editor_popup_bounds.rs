@@ -2,8 +2,8 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Task, TestAppContext, VisualTestContext, Window,
-    deferred, div, point, px, size,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _, Task, TestAppContext,
+    VisualTestContext, Window, deferred, div, point, px, size,
 };
 use gpui_component::{
     Root,
@@ -170,16 +170,17 @@ fn lsp_hover_fits_inside_the_visible_frame_at_the_right_edge(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn long_hover_uses_the_available_space_in_the_editor_pane(cx: &mut TestAppContext) {
+fn long_hover_fits_the_editor_pane_and_keeps_copy_available_while_scrolling(
+    cx: &mut TestAppContext,
+) {
     let (editor, _, visual) = setup(cx, false, Duration::ZERO);
+    let source = "Example documentation.\n\n".repeat(30);
     visual.update(|_, cx| {
         editor.update(cx, |editor, cx| {
             editor.present_hover(
                 0..12,
                 Hover {
-                    contents: HoverContents::Scalar(MarkedString::String(
-                        "Example documentation.\n\n".repeat(30),
-                    )),
+                    contents: HoverContents::Scalar(MarkedString::String(source.clone())),
                     range: None,
                 },
                 cx,
@@ -189,9 +190,32 @@ fn long_hover_uses_the_available_space_in_the_editor_pane(cx: &mut TestAppContex
     draw(visual);
 
     let pane = visual.debug_bounds("editor-pane").unwrap();
+    let popup = visual.debug_bounds("hover-popover-content").unwrap();
     let docs = visual.debug_bounds("hover-documentation").unwrap();
+    let copy = visual.debug_bounds("hover-copy-documentation").unwrap();
+    let markdown = visual.debug_bounds("hover-markdown").unwrap();
     assert!(docs.size.height > pane.size.height * 0.5);
-    assert!(docs.top() >= pane.top() && docs.bottom() <= pane.bottom());
+    assert!(popup.top() >= pane.top() && popup.bottom() <= pane.bottom());
+    assert_eq!(docs.top(), popup.top() + px(1.));
+    assert!((copy.top() - popup.top() - px(10.)).abs() <= px(1.));
+
+    let target = docs.center();
+    visual.simulate_mouse_move(target, None, Default::default());
+    visual.simulate_event(ScrollEvent {
+        position: target,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+        ..Default::default()
+    });
+    draw(visual);
+
+    assert!(visual.debug_bounds("hover-markdown").unwrap().top() < markdown.top());
+    assert_eq!(visual.debug_bounds("hover-copy-documentation"), Some(copy));
+    visual.simulate_mouse_move(copy.center(), None, Default::default());
+    visual.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(source)
+    );
 }
 
 #[gpui::test]

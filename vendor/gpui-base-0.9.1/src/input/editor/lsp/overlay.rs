@@ -78,7 +78,7 @@ pub struct HoverPopoverState {
     pub hover: Option<Hover>,
     pub documentation: Option<HoverDocumentation>,
     #[doc(hidden)]
-    pub image: Option<super::HoverImage>,
+    pub preview: Option<(Range<usize>, super::HoverPreview)>,
     pub diagnostics: Rc<[DiagnosticEntry]>,
     pub(super) target_range: Range<usize>,
     pub(super) documentation_target: Option<Range<usize>>,
@@ -104,7 +104,7 @@ impl HoverPopoverState {
 
     #[doc(hidden)]
     pub fn has_content(&self) -> bool {
-        self.hover.is_some() || self.image.is_some()
+        self.hover.is_some() || self.preview.is_some()
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -182,7 +182,7 @@ impl InputBaseState<EditorMode> {
             pointer_handoff: Cell::default(),
             symbol_range,
             hover: Some(hover),
-            image: None,
+            preview: None,
             documentation: None,
             diagnostics: diagnostics.unwrap_or_default(),
         });
@@ -214,7 +214,7 @@ impl InputBaseState<EditorMode> {
                 pointer_handoff: Cell::default(),
                 symbol_range: range,
                 hover: None,
-                image: None,
+                preview: None,
                 documentation: None,
                 diagnostics: Rc::default(),
             });
@@ -331,7 +331,7 @@ impl InputBaseState<EditorMode> {
                 presented: Cell::default(),
                 pointer_handoff: Cell::default(),
                 hover: None,
-                image: None,
+                preview: None,
                 documentation: None,
                 diagnostics: Rc::default(),
             })

@@ -1242,8 +1242,10 @@ fn lsp_hover_stays_open_during_pointer_handoff_and_copies_documentation(
         }
 
         let copy = cx.debug_bounds("hover-copy-documentation").unwrap();
-        assert_eq!(copy.top() - docs.top(), px(10.));
-        assert_eq!(docs.right() - copy.right(), px(10.));
+        let popup = cx.debug_bounds("hover-popover-content").unwrap();
+        assert!((copy.top() - popup.top() - px(10.)).abs() <= px(1.));
+        assert_eq!(popup.right() - copy.right(), px(11.));
+        assert!(copy.top() < docs.bottom() && copy.bottom() > docs.top());
         assert_eq!(copy.size, size(px(20.), px(20.)));
         cx.simulate_mouse_move(copy.center(), None, Default::default());
         cx.update(|window, cx| {
@@ -1541,7 +1543,8 @@ fn long_lsp_hover_can_scroll_without_resizing_or_moving_the_editor(cx: &mut gpui
                 .unwrap_or_default()
         })
     };
-    let start = point(px(short.left().0 + 20.), px(short.top().0 + 16.));
+    let markdown = cx.debug_bounds("hover-markdown").unwrap();
+    let start = markdown.origin + point(px(19.), px(15.));
     let drag_to = |x| point(px(short.left().0 + x), start.y);
     cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
     cx.simulate_mouse_move(drag_to(70.), MouseButton::Left, Default::default());
@@ -3071,6 +3074,7 @@ fn editor_hover_appends_documentation_to_web_diagnostics() -> anyhow::Result<()>
     move_into_diagnostic(&mut cx, initial_shell, initial_row)?;
     advance(&cx, 150);
     assert_rows(&mut cx, true);
+    assert_eq!(popup(&mut cx)?, (combined_shell, combined_row));
     for (mode, label) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
         cx.update(|cx| stroll::workspace::apply_theme(mode, cx));
         popup(&mut cx)?;

@@ -4,10 +4,13 @@
   its reading preview's math, Mermaid, alert, and task table extensions in the
   hover, including rich Markdown in paired translations. Run
   `cargo test --release --locked --lib workspace_lsp_hover_renders`.
-- Editor hover providers can return a decoded image thumbnail alongside the
-  existing documentation support. Markdown source uses the shared hover
-  delay, anchoring, dismissal, and viewport bounds for repository images.
-  Run `cargo test --release --locked --lib workspace_markdown_image_hover`.
+- Markdown source and the reading view share previews for local Markdown
+  sections, numbered source excerpts, and images. Source excerpts use the
+  configured code font and include up to three lines of context for line
+  fragments. LSP documentation opens local link destinations on click across
+  source formats. The copy control floats over the top-right corner.
+  Run `cargo test --release --locked --lib lsp_hover_links_navigate` and
+  `cargo test --release --locked --lib workspace_markdown` for the link tests.
 - The Marksman installation toast opts into pointer passthrough for its
   background. Its buttons still handle their own clicks, so the notice can
   coexist with the controls in the Markdown source editor.
@@ -393,11 +396,11 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - The editor that owns a documentation popup defers hover retargeting during
   pointer handoff from the symbol. The documentation uses the shared clipboard
   button to copy the original LSP text, preserving Markdown and literal
-  plaintext. The square button has equal top and right insets and an icon sized
-  to the documentation text. Run
+  plaintext. The button floats in the top-right corner while the body scrolls. Documentation has 12 px padding on each side. Run
   `cargo test --release --locked --test popups lsp_hover_stays_open`
-  to verify pointer handoff across editors, selection, button layout, clipboard
-  content, and dismissal.
+  to verify pointer handoff across editors, selection, clipboard content, and
+  dismissal. The `editor_popup_bounds` integration tests also verify that the
+  button remains clickable after scrolling.
 - The LSP hover fits its horizontal position and width to the content area of
   client-decorated windows. Run `cargo test --release --locked --test editor_popup_bounds
   lsp_hover_fits_inside_the_visible_frame_at_the_right_edge` to check placement

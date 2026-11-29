@@ -44,6 +44,7 @@ impl DocReader {
             document: self.path.clone(),
             remote: self.document.remote.clone(),
             allow_embedded: self.standalone,
+            confined: false,
             display: self.displayed_images.clone(),
         }
     }

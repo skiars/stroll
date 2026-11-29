@@ -1730,3 +1730,133 @@ fn workspace_routes_vue_and_typescript_to_the_same_session() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lsp_hover_links_navigate_without_opening_another_hover() -> Result<()> {
+    use gpui::point;
+
+    for (file, server, source) in [
+        ("main.cpp", "clangd", "void inspect() {}\n"),
+        ("main.md", "marksman", "Inspect the destination.\n"),
+    ] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir(&root)?;
+        let script = fixture.path().join("server.py");
+        fs::write(
+            &script,
+            include_str!("../../../tests/fixtures/lsp_hover_links.py"),
+        )?;
+        let code = (1..=20)
+            .map(|number| format!("const line_{number} = {number};\n"))
+            .collect::<Vec<_>>();
+        fs::write(root.join("source.ts"), code.concat())?;
+        let guide = "# Guide\n\n## Setup\n\nInstall the tool.\n\n## Next\n";
+        fs::write(root.join("guide.md"), guide)?;
+        image::RgbaImage::from_pixel(240, 120, image::Rgba([50, 110, 180, 255]))
+            .save(root.join("diagram.png"))?;
+        let guide_url = url::Url::from_file_path(root.join("guide.md")).unwrap();
+        fs::write(
+            script.with_extension("md"),
+            format!(
+                "Documentation links\n\n[TypeScript](source.ts#17)\n\n[Setup](<{guide_url}#setup>)\n\n[Diagram](diagram.png)"
+            ),
+        )?;
+        let caret = if file == "main.cpp" {
+            source.find("inspect").unwrap()
+        } else {
+            0
+        };
+        let configuration = format!(
+            "[lsp.{server}]\ncommand = 'python3 -u {}'\n",
+            script.display()
+        );
+        with_workspace_editor(
+            fixture.path(),
+            file,
+            &configuration,
+            source,
+            caret,
+            |visual, workspace, editor| {
+                visual.update(|_, cx| cx.set_reduce_motion(true));
+                let targets = [
+                    ("source.ts", Some(code[..16].iter().map(String::len).sum())),
+                    ("guide.md", guide.find("## Setup")),
+                    ("diagram.png", None),
+                ];
+                for (row, (path, expected_offset)) in targets.into_iter().enumerate() {
+                    let symbol = visual.update(|_, cx| {
+                        editor
+                            .read(cx)
+                            .range_to_bounds(&(caret..caret + 7))
+                            .unwrap()
+                            .center()
+                    });
+                    visual.simulate_mouse_move(symbol, None, Default::default());
+                    wait(visual, "LSP documentation", |visual| {
+                        visual.debug_bounds("hover-markdown").is_some()
+                    })?;
+                    let hover = visual.debug_bounds("hover-markdown").unwrap();
+                    let link = visual.update(|window, _| {
+                        let mut links = window
+                            .painted_underlines()
+                            .into_iter()
+                            .map(|line| {
+                                line.bounds.map(|value| px(value.0 / window.scale_factor()))
+                            })
+                            .filter(|bounds| hover.contains(&bounds.center()))
+                            .collect::<Vec<_>>();
+                        links.sort_by(|left, right| {
+                            f32::from(left.top()).total_cmp(&f32::from(right.top()))
+                        });
+                        point(links[row].center().x, links[row].top() - px(4.))
+                    });
+                    visual.simulate_mouse_move(link, None, Default::default());
+                    for _ in 0..16 {
+                        frame(visual);
+                    }
+                    assert_eq!(visual.debug_bounds("hover-markdown"), Some(hover));
+                    assert!(visual.debug_bounds("link-hover-preview").is_none());
+                    visual.simulate_click(link, Default::default());
+                    wait(visual, path, |visual| {
+                        visual.update(|_, cx| {
+                            let workspace = workspace.read(cx);
+                            workspace
+                                .tabs
+                                .active()
+                                .is_some_and(|active| active == Path::new(path))
+                                && expected_offset.is_none_or(|offset| {
+                                    workspace
+                                        .active_file()
+                                        .is_some_and(|file| file.editor.read(cx).cursor() == offset)
+                                })
+                        })
+                    })?;
+                    assert!(visual.opened_url().is_none());
+                    visual.update(|window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.source_back(
+                                &super::super::source_history::SourceBack,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                    wait(visual, "return to LSP source", |visual| {
+                        visual.update(|_, cx| {
+                            workspace
+                                .read(cx)
+                                .tabs
+                                .active()
+                                .is_some_and(|path| path == Path::new(file))
+                        })
+                    })?;
+                    visual.simulate_mouse_move(point(px(3.), px(4.)), None, Default::default());
+                    frame(visual);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}

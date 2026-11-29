@@ -251,7 +251,7 @@ impl ParsedDocument {
             return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
                 let (is_first, prev) = flow_position(&self.blocks, ix);
-                node.render_block(
+                let block = node.render_block(
                     NodeRenderOptions {
                         ix,
                         is_last,
@@ -262,7 +262,13 @@ impl ParsedDocument {
                     node_cx,
                     window,
                     cx,
-                )
+                );
+                let inset = node_cx.style.first_block_right_inset();
+                if ix == 0 && inset > Pixels::ZERO {
+                    div().pr(inset).child(block).into_any_element()
+                } else {
+                    block
+                }
             }));
         };
 

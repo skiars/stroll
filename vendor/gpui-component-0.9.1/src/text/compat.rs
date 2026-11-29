@@ -43,6 +43,9 @@ pub struct TextView {
     text_style: Option<TextViewStyle>,
     motion: Option<TextViewMotion>,
     code_languages: Option<super::CodeLanguages>,
+    compact_preview: bool,
+    first_block_right_inset: gpui::Pixels,
+    code_line_start: Option<usize>,
     /// `None` leaves the state's own policy alone; `Some(false)` turns a
     /// fade off that an earlier frame turned on.
     stream_fade: Option<bool>,
@@ -61,6 +64,17 @@ impl TextView {
         self
     }
 
+    pub(crate) fn compact_preview(mut self, code_line_start: Option<usize>) -> Self {
+        self.compact_preview = true;
+        self.code_line_start = code_line_start;
+        self
+    }
+
+    pub(crate) fn first_block_right_inset(mut self, inset: gpui::Pixels) -> Self {
+        self.first_block_right_inset = inset;
+        self
+    }
+
     /// Creates a text view rendering an existing [`TextViewState`].
     pub fn new(state: &Entity<TextViewState>) -> Self {
         Self {
@@ -70,6 +84,9 @@ impl TextView {
             motion: None,
             stream_fade: None,
             code_languages: None,
+            compact_preview: false,
+            first_block_right_inset: gpui::Pixels::ZERO,
+            code_line_start: None,
         }
     }
     /// Creates a text view that parses `text` as Markdown.
@@ -82,6 +99,9 @@ impl TextView {
             motion: None,
             stream_fade: None,
             code_languages: None,
+            compact_preview: false,
+            first_block_right_inset: gpui::Pixels::ZERO,
+            code_line_start: None,
         }
     }
     /// Creates a text view that parses `text` as HTML.
@@ -94,6 +114,9 @@ impl TextView {
             motion: None,
             stream_fade: None,
             code_languages: None,
+            compact_preview: false,
+            first_block_right_inset: gpui::Pixels::ZERO,
+            code_line_start: None,
         }
     }
     /// Overrides the source of every document image, including embedded data URLs.
@@ -235,6 +258,16 @@ impl TextView {
         self.inner = self.inner.link_tooltip(builder);
         self
     }
+    #[doc(hidden)]
+    pub fn interactive_link_tooltip<F, P>(mut self, builder: F, interactive: P) -> Self
+    where
+        F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
+        P: Fn(&SharedString) -> bool + Send + Sync + 'static,
+    {
+        self.inner = self.inner.interactive_link_tooltip(builder, interactive);
+        self
+    }
+
     /// Makes Markdown task list checkboxes clickable, reporting the clicked
     /// item's new checked state and where it and its marker are in the source.
     pub fn on_task_toggle<F>(mut self, f: F) -> Self
@@ -347,10 +380,15 @@ impl Element for TextView {
                     &style.highlight_theme,
                 ));
             }
-            inner = inner.style(resolve_component_style(
-                crate::ActiveTheme::theme(cx),
-                style,
-            ));
+            let style = resolve_component_style(crate::ActiveTheme::theme(cx), style);
+            let style = if self.compact_preview {
+                style
+                    .with_compact_tables()
+                    .with_code_line_start(self.code_line_start)
+            } else {
+                style
+            };
+            inner = inner.style(style.with_first_block_right_inset(self.first_block_right_inset));
         }
         #[cfg(feature = "tree-sitter")]
         if let Some(languages) = &self.code_languages {

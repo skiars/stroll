@@ -304,7 +304,7 @@ impl Graphics {
     }
 }
 
-pub fn extensions(graphics: Arc<Graphics>) -> MarkdownExtensions {
+pub fn extensions(graphics: Arc<Graphics>, compact: bool) -> MarkdownExtensions {
     [
         GraphicKind::Diagram,
         GraphicKind::DisplayMath,
@@ -317,6 +317,7 @@ pub fn extensions(graphics: Arc<Graphics>) -> MarkdownExtensions {
             extensions.plugin(GraphicPlugin {
                 kind,
                 graphics: graphics.clone(),
+                compact,
             })
         },
     )
@@ -325,6 +326,7 @@ pub fn extensions(graphics: Arc<Graphics>) -> MarkdownExtensions {
 struct GraphicPlugin {
     kind: GraphicKind,
     graphics: Arc<Graphics>,
+    compact: bool,
 }
 
 impl GraphicPlugin {
@@ -408,28 +410,40 @@ impl GraphicPlugin {
             None => div().h(px(24.)).into_any_element(),
             Some(Err(state)) => graphic_error(node.as_text(), state, cx).into_any_element(),
             Some(Ok(diagram)) => {
-                let width = diagram.picture.width * diagram.scale;
-                let height = diagram.picture.height * diagram.scale;
-                let overflows = width > diagram.width + 0.5;
+                let scale = if self.compact {
+                    diagram
+                        .scale
+                        .min(available.max(1.) / diagram.picture.width)
+                        .min(220. / diagram.picture.height)
+                } else {
+                    diagram.scale
+                };
+                let width = diagram.picture.width * scale;
+                let height = diagram.picture.height * scale;
+                let overflows = !self.compact && width > diagram.width + 0.5;
                 let image = div()
                     .flex_shrink_0()
                     .child(
                         diagram
                             .picture
-                            .element(diagram.scale)
+                            .element(scale)
                             .id(("document-mermaid-raster", offset))
                             .debug_selector(|| "document-mermaid-image".into()),
                     )
                     .when(!overflows, |image| image.mx_auto());
-                div()
+                let body = div()
                     .flex()
                     .w_full()
                     .min_w_0()
-                    .h(px(height + if overflows { 8. } else { 0. }))
-                    .overflow_x_content_scrollbar()
-                    .id(("document-mermaid-scroll", offset))
-                    .child(image)
-                    .into_any_element()
+                    .h(px(height + if overflows { 8. } else { 0. }));
+                if self.compact {
+                    body.child(image).into_any_element()
+                } else {
+                    body.overflow_x_content_scrollbar()
+                        .id(("document-mermaid-scroll", offset))
+                        .child(image)
+                        .into_any_element()
+                }
             }
         };
         let graphics = self.graphics.clone();
@@ -525,6 +539,43 @@ impl MarkdownPlugin for GraphicPlugin {
             GraphicState::Ready(Ok(picture)) => {
                 let font_size = window.text_style().font_size.to_pixels(window.rem_size());
                 let scale = f32::from(font_size) / MATH_FONT_SIZE;
+                if self.compact {
+                    let offset = node.source_range().map_or(0, |range| range.start);
+                    let available = self.graphics.diagram_width(offset);
+                    let scale = scale
+                        .min(available.max(1.) / picture.width)
+                        .min(220. / picture.height);
+                    let graphics = self.graphics.clone();
+                    return div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div().flex().justify_center().child(
+                                picture
+                                    .element(scale)
+                                    .debug_selector(|| "document-display-math-image".into()),
+                            ),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, cx| {
+                                    if !bounds.intersect(&window.content_mask().bounds).is_empty() {
+                                        graphics.observe_diagram_width(
+                                            offset,
+                                            f32::from(bounds.size.width),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element();
+                }
                 div()
                     .flex()
                     .w_full()
@@ -570,7 +621,12 @@ impl MarkdownPlugin for GraphicPlugin {
                     .with_baseline(px(font_size * 0.8)),
             ),
             GraphicState::Ready(Ok(picture)) => {
-                let scale = font_size / MATH_FONT_SIZE;
+                let mut scale = font_size / MATH_FONT_SIZE;
+                if self.compact {
+                    let available =
+                        f32::from(window.viewport_size().width - px(60.)).clamp(1., 220.);
+                    scale = scale.min(available / picture.width);
+                }
                 Some(
                     InlineElement::new(
                         picture

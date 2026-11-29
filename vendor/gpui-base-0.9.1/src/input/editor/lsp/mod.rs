@@ -33,6 +33,8 @@ pub use semantic_tokens::*;
 pub type ShowDocumentHandler =
     Rc<dyn Fn(&lsp_types::ShowDocumentParams, &mut Window, &mut App) -> bool>;
 
+type DocumentLinkResolver = Rc<dyn Fn(usize, &str, &App) -> Option<lsp_types::Uri>>;
+
 /// LSP ServerCapabilities
 ///
 /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#serverCapabilities
@@ -54,6 +56,8 @@ pub struct Lsp {
     ///
     /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#window_showDocument
     pub show_document: Option<ShowDocumentHandler>,
+    #[doc(hidden)]
+    pub resolve_document_link: Option<DocumentLinkResolver>,
 
     /// Display options for the completion popover.
     pub completion_menu: CompletionMenuOptions,
@@ -88,6 +92,7 @@ impl Default for Lsp {
             completion_highlighter: Rc::new(highlight_prefix),
             semantic_tokens_provider: None,
             show_document: None,
+            resolve_document_link: None,
             document_colors: vec![],
             semantic_revision: None,
             semantic_tokens: vec![],

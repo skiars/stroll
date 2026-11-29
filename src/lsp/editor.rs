@@ -518,11 +518,11 @@ pub(crate) fn editor_diagnostics(
 fn marked_markdown(marked: MarkedString) -> String {
     match marked {
         MarkedString::String(value) => value,
-        MarkedString::LanguageString(code) => fenced(&code.language, &code.value),
+        MarkedString::LanguageString(code) => fenced_markdown(&code.language, &code.value),
     }
 }
 
-fn fenced(language: &str, value: &str) -> String {
+pub(crate) fn fenced_markdown(language: &str, value: &str) -> String {
     let language = language.trim();
     let language = if language
         .chars()

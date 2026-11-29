@@ -61,7 +61,7 @@ type LoadedImage = std::result::Result<ImageContent, ImageCacheError>;
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ImageRequest {
     Online { url: Url, original: bool },
-    Local(PathBuf),
+    Local(PathBuf, Option<PathBuf>),
     Remote { connection: usize, path: PathBuf },
     Embedded(SharedString),
 }
@@ -72,6 +72,7 @@ pub(super) struct DocumentImages {
     pub document: PathBuf,
     pub remote: Option<RemoteResources>,
     pub allow_embedded: bool,
+    pub confined: bool,
     pub display: Entity<DisplayedImages>,
 }
 
@@ -140,7 +141,10 @@ impl DocumentImages {
                     path,
                 }
             } else {
-                ImageRequest::Local(self.root.join(path))
+                ImageRequest::Local(
+                    self.root.join(path),
+                    self.confined.then(|| self.root.clone()),
+                )
             }
         })
     }
@@ -426,8 +430,12 @@ fn use_image(
                     ImageRequest::Online { url, original } => {
                         load_image(&url, cache.as_ref(), &client, &svg, original)?
                     }
-                    ImageRequest::Local(path) => {
+                    ImageRequest::Local(path, root) => {
                         let path = canonical_local_file(&path)?;
+                        if let Some(root) = root {
+                            path.strip_prefix(root.canonicalize()?)
+                                .map_err(anyhow::Error::from)?;
+                        }
                         let bytes = read_local_resource(&path, true, cache.as_ref())?;
                         if image::guess_format(&bytes).is_ok() {
                             ImageContent::Raster(ImageAssetLoader::decode(&bytes, &svg)?)
@@ -527,8 +535,8 @@ fn has_capacity<'a>(
             active.filter(|key| matches!(key, ImageRequest::Remote { connection: other, .. } if other == connection)).count()
                 < MAX_CONCURRENT_SSH_LOADS
         }
-        ImageRequest::Local(_) | ImageRequest::Embedded(_) => {
-            active.filter(|key| matches!(key, ImageRequest::Local(_) | ImageRequest::Embedded(_))).count()
+        ImageRequest::Local(..) | ImageRequest::Embedded(_) => {
+            active.filter(|key| matches!(key, ImageRequest::Local(..) | ImageRequest::Embedded(_))).count()
                 < MAX_CONCURRENT_FILE_LOADS
         }
     }

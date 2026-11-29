@@ -70,8 +70,14 @@ pub(super) enum TextViewFormat {
     Html,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkTooltipOwner {
+    Text(usize),
+    Image(usize, usize),
+}
+
 pub(super) struct LinkTooltipTarget {
-    pub owner: usize,
+    pub owner: LinkTooltipOwner,
     pub url: SharedString,
     pub position: Point<Pixels>,
     pub bounds: Bounds<Pixels>,
@@ -79,9 +85,16 @@ pub(super) struct LinkTooltipTarget {
 
 pub(super) struct LinkPreview {
     pub builder: Arc<super::text_view::LinkTooltipFn>,
+    pub interactive: Option<Arc<super::text_view::InteractiveLinkFn>>,
     pub overlay: Entity<TooltipOverlay>,
     pub target: Option<LinkTooltipTarget>,
     pub confirmed: Cell<bool>,
+}
+
+impl LinkPreview {
+    pub(super) fn is_interactive(&self, url: &SharedString) -> bool {
+        self.interactive.as_ref().is_some_and(|test| test(url))
+    }
 }
 
 /// The format of the text returned by
@@ -1340,18 +1353,65 @@ impl TextViewState {
         let Some(preview) = &mut self.link_preview else {
             return;
         };
+        if preview
+            .overlay
+            .read(cx)
+            .contains_interactive_popup(target.position)
+        {
+            preview
+                .overlay
+                .update(cx, |overlay, _| overlay.resume_interactive());
+            return;
+        }
+        let interactive = preview.is_interactive(&target.url);
+        if interactive
+            && preview.target.as_ref().is_some_and(|current| {
+                current.owner == target.owner
+                    && current.bounds == target.bounds
+                    && current.url == target.url
+            })
+            && preview
+                .overlay
+                .update(cx, |overlay, _| overlay.resume_interactive())
+        {
+            preview.target = Some(target);
+            return;
+        }
         let builder = preview.builder.clone();
         let url = target.url.clone();
         let anchor = Bounds::new(target.position, Default::default());
-        let request = TooltipRequest::new(anchor, move |window, cx| builder(&url, window, cx))
-            .with_placement(Placement::Bottom)
-            .with_show_delay(Duration::from_millis(300))
-            .with_restart_delay(true)
-            .paint_only();
+        // Keep the preview entity across tooltip animations and redraws.
+        let view = std::cell::OnceCell::new();
+        let request = TooltipRequest::new(anchor, move |window, cx| {
+            view.get_or_init(|| builder(&url, window, cx)).clone()
+        })
+        .with_placement(Placement::Bottom)
+        .with_show_delay(Duration::from_millis(300))
+        .with_restart_delay(true);
+        let request = if interactive {
+            request.interactive()
+        } else {
+            request.paint_only()
+        };
         preview.target = Some(target);
         preview
             .overlay
             .update(cx, |overlay, cx| overlay.request_show(request, window, cx));
+    }
+
+    pub(super) fn leave_link_tooltip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = &self.link_preview
+            && preview
+                .target
+                .as_ref()
+                .is_some_and(|target| preview.is_interactive(&target.url))
+        {
+            preview
+                .overlay
+                .update(cx, |overlay, cx| overlay.request_hide(window, cx));
+        } else {
+            self.clear_link_tooltip(cx);
+        }
     }
 
     pub(super) fn clear_link_tooltip(&mut self, cx: &mut Context<Self>) {
@@ -1365,7 +1425,11 @@ impl TextViewState {
 
 impl Render for TextViewState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let typography = (window.text_style(), window.rem_size(), window.scale_factor());
+        let typography = (
+            window.text_style(),
+            window.rem_size(),
+            window.scale_factor(),
+        );
         let body_font_size = typography.0.font_size.to_pixels(typography.1);
         if self
             .layout_text_style

@@ -1,7 +1,5 @@
 use anyhow::Result;
-use gpui::{
-    App, Context, MouseMoveEvent, Pixels, Point, RenderImage, SharedString, Size, Task, Window,
-};
+use gpui::{AnyView, App, Context, MouseMoveEvent, Pixels, Point, SharedString, Task, Window};
 use instant::Duration;
 use ropey::Rope;
 use std::{collections::BTreeMap, ops::Range, rc::Rc, sync::Arc, task::Poll};
@@ -30,15 +28,15 @@ pub struct HoverParagraph {
 #[doc(hidden)]
 pub enum EditorHover {
     Documentation(lsp_types::Hover),
-    Image(HoverImage),
+    Preview(Range<usize>, HoverPreview),
 }
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HoverImage {
-    pub image: Arc<RenderImage>,
-    pub size: Size<Pixels>,
-    pub range: Range<usize>,
+pub struct HoverPreview {
+    pub body: AnyView,
+    pub copy: Option<SharedString>,
+    pub preferred_width: Pixels,
 }
 
 /// Hover provider
@@ -177,7 +175,7 @@ impl InputBaseState<EditorMode> {
                 keyboard_caret: Some(offset),
                 diagnostics,
                 hover: None,
-                image: None,
+                preview: None,
                 documentation: None,
                 waiting_for_delay: true,
                 waiting_for_documentation: false,
@@ -213,9 +211,9 @@ impl InputBaseState<EditorMode> {
 
         if let Some(popover) = self.extras.hover_popover.as_mut()
             && popover
-                .image
+                .preview
                 .as_ref()
-                .is_some_and(|image| image.range.contains(&offset))
+                .is_some_and(|(range, _)| range.contains(&offset))
         {
             popover.pointer = Some(position);
             self.validate_language_hover(cx);
@@ -254,7 +252,7 @@ impl InputBaseState<EditorMode> {
             self.diagnostic_hover_symbol(&target_range, offset, word)
         };
         if let Some(popover) = self.extras.hover_popover.as_ref()
-            && popover.image.is_none()
+            && popover.preview.is_none()
             && popover.documentation_target == documentation_target
             && (documentation_target.is_some() || popover.target_range == target_range)
         {
@@ -283,7 +281,7 @@ impl InputBaseState<EditorMode> {
                 keyboard_caret: None,
                 diagnostics,
                 hover: None,
-                image: None,
+                preview: None,
                 documentation: None,
                 waiting_for_delay: true,
                 waiting_for_documentation: false,
@@ -404,8 +402,8 @@ impl InputBaseState<EditorMode> {
                         let enrichment = provider.enrich_hover(&hover, offset, window, cx);
                         Some((hover, enrichment))
                     }
-                    EditorHover::Image(image) => {
-                        popover.image = Some(image);
+                    EditorHover::Preview(range, preview) => {
+                        popover.preview = Some((range, preview));
                         None
                     }
                 };
@@ -523,7 +521,7 @@ impl InputBaseState<EditorMode> {
         });
         if popover.documentation_target.is_none() {
             popover.hover = None;
-            popover.image = None;
+            popover.preview = None;
             popover.documentation = None;
         }
     }
@@ -589,8 +587,8 @@ impl InputBaseState<EditorMode> {
             self.clear_language_hover(cx);
             return;
         };
-        let same_documentation_target = if let Some(image) = &popover.image {
-            image.range.contains(&offset)
+        let same_documentation_target = if let Some((range, _)) = &popover.preview {
+            range.contains(&offset)
         } else {
             popover
                 .documentation_target
@@ -625,7 +623,11 @@ impl InputBaseState<EditorMode> {
             popover.target_range = target;
             popover.symbol_range = symbol;
         } else if same_documentation_target
-            && let Some(target) = popover.documentation_target.clone()
+            && let Some(target) = popover
+                .preview
+                .as_ref()
+                .map(|(range, _)| range.clone())
+                .or_else(|| popover.documentation_target.clone())
         {
             popover.target_range = target.clone();
             popover.symbol_range = target;
@@ -634,7 +636,7 @@ impl InputBaseState<EditorMode> {
             popover.documentation_target = None;
             popover.waiting_for_documentation = false;
             popover.hover = None;
-            popover.image = None;
+            popover.preview = None;
             popover.documentation = None;
         }
         if popover.diagnostics.is_empty() && popover.documentation_target.is_none() {
@@ -651,8 +653,8 @@ impl InputBaseState<EditorMode> {
         let Some(popover) = self.active_language_hover() else {
             return false;
         };
-        let target = if let Some(image) = &popover.image {
-            &image.range
+        let target = if let Some((range, _)) = &popover.preview {
+            range
         } else {
             popover
                 .documentation_target

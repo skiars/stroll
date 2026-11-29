@@ -1,7 +1,7 @@
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
-use gpui::{App, AppContext as _, SvgRenderer, Task, WeakEntity, Window};
-use gpui_base::input::{EditorHover, HoverImage};
+use gpui::{App, AppContext as _, Task, WeakEntity, Window};
+use gpui_base::input::EditorHover;
 use gpui_component::{
     input::{
         DefinitionProvider, EditorState, HoverDocumentation, HoverProvider, Rope, RopeExt as _,
@@ -9,17 +9,12 @@ use gpui_component::{
     text::CodeLanguages,
 };
 use lsp_types::{Hover, LocationLink, Range};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use url::Url;
 
 use crate::{
-    docs::{self, Destination},
+    docs::{self, link_preview::LinkPreviewSource},
     lsp::Document,
-    repository::{Repository, canonical_local_file, resources::read_local_resource},
-    resource_cache::ResourceCache,
+    repository::Repository,
 };
-
-use super::image_preview::{THUMBNAIL_SIZE, decode_preview, display_size};
 
 #[derive(Clone)]
 pub(super) struct MarkdownLinks {
@@ -32,39 +27,13 @@ pub(super) struct MarkdownLinks {
 impl MarkdownLinks {
     fn file_link(&self, text: &Rope, offset: usize) -> Option<LocationLink> {
         let (range, target) = docs::inline_link_at(&text.to_string(), offset)?;
-        let Destination::Local { path, fragment } = docs::destination(&self.path, &target)? else {
-            return None;
-        };
-        let mut uri = if path.is_absolute() {
-            Url::from_file_path(path).ok()?
-        } else {
-            let repository = self.repository.as_ref()?;
-            match &repository.ssh {
-                Some(_) => {
-                    let relative = crate::remote::RepoPath::from_local(&path).ok()?;
-                    let target = crate::remote::SshTarget::parse(&repository.root)
-                        .ok()
-                        .flatten()?;
-                    let root = target.path.to_str()?.trim_end_matches('/');
-                    Url::parse(
-                        &crate::remote::file_uri(&format!("{root}/{}", relative.as_str())).ok()?,
-                    )
-                    .ok()?
-                }
-                None => Url::from_file_path(repository.root.join(path)).ok()?,
-            }
-        };
-        if let Some(fragment) = fragment {
-            uri.set_fragment(Some(
-                &utf8_percent_encode(&fragment, NON_ALPHANUMERIC).to_string(),
-            ));
-        }
+        let uri = docs::local_document_uri(&self.path, self.repository.as_deref(), &target)?;
         Some(LocationLink {
             origin_selection_range: Some(Range::new(
                 text.offset_to_position(range.start),
                 text.offset_to_position(range.end),
             )),
-            target_uri: uri.as_str().parse().ok()?,
+            target_uri: uri,
             target_range: Range::default(),
             target_selection_range: Range::default(),
         })
@@ -110,14 +79,19 @@ impl DefinitionProvider for MarkdownLinks {
 }
 
 pub(super) struct MarkdownHover {
-    pub path: PathBuf,
-    pub repository: Option<Arc<Repository>>,
+    pub links: LinkPreviewSource,
     pub documentation: Rc<dyn HoverProvider>,
 }
 
 impl HoverProvider for MarkdownHover {
     fn code_languages(&self) -> Option<CodeLanguages> {
-        self.documentation.code_languages()
+        self.documentation.code_languages().or_else(|| {
+            crate::language::resources::LanguageResources::for_file(
+                self.links.repository.as_deref(),
+                &self.links.path,
+            )
+            .code_languages()
+        })
     }
 
     fn hover(
@@ -137,26 +111,27 @@ impl HoverProvider for MarkdownHover {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Option<EditorHover>>> {
-        let path = self.path.clone();
-        let repository = self.repository.clone();
+        let links = self.links.clone();
         let text = text.clone();
         let source = text.clone();
         let renderer = cx.svg_renderer();
         let scale = window.scale_factor();
-        let thumbnail = cx.background_spawn(async move {
-            image_thumbnail(
-                &path,
-                repository.as_deref(),
-                source,
-                offset,
-                renderer,
-                scale,
-            )
+        let load = cx.background_spawn({
+            let links = links.clone();
+            async move {
+                let source = source.to_string();
+                if !source.contains('[') {
+                    return None;
+                }
+                let (range, target) = docs::preview_link_at(&source, offset)?;
+                Some((range, links.load(&target, &source, renderer, scale)?))
+            }
         });
         let documentation = self.documentation.clone();
         window.spawn(cx, async move |cx| {
-            if let Some(image) = thumbnail.await {
-                return Ok(Some(EditorHover::Image(image)));
+            if let Some((range, content)) = load.await {
+                let preview = cx.update(|window, cx| links.preview(content, window, cx))?;
+                return Ok(Some(EditorHover::Preview(range, preview)));
             }
             let hover = cx.update(|window, cx| documentation.hover(&text, offset, window, cx))?;
             Ok(hover.await?.map(EditorHover::Documentation))
@@ -172,48 +147,4 @@ impl HoverProvider for MarkdownHover {
     ) -> Task<Option<HoverDocumentation>> {
         self.documentation.enrich_hover(hover, offset, window, cx)
     }
-}
-
-fn image_thumbnail(
-    source_path: &std::path::Path,
-    repository: Option<&Repository>,
-    text: Rope,
-    offset: usize,
-    renderer: SvgRenderer,
-    scale: f32,
-) -> Option<HoverImage> {
-    let source = text.to_string();
-    if !source.contains('[') {
-        return None;
-    }
-    let (range, target) = docs::image_hover_link_at(&source, offset)?;
-    let Destination::Local { path, .. } = docs::destination(source_path, &target)? else {
-        return None;
-    };
-    crate::image_viewer::format(&path)?;
-    let cache = ResourceCache::for_desktop();
-    let bytes = if path.is_absolute() {
-        let directory = source_path.parent()?.canonicalize().ok()?;
-        let target = canonical_local_file(&path).ok()?;
-        target.strip_prefix(directory).ok()?;
-        read_local_resource(&target, true, cache.as_ref()).ok()?
-    } else {
-        repository?
-            .read_workspace_image(&path, false, cache.as_ref())
-            .ok()?
-    };
-    let image = decode_preview(
-        &path,
-        &bytes,
-        renderer,
-        (THUMBNAIL_SIZE.width.as_f32() * scale).ceil() as u32,
-        (THUMBNAIL_SIZE.height.as_f32() * scale).ceil() as u32,
-    )
-    .ok()?
-    .image;
-    Some(HoverImage {
-        size: display_size(&image, scale),
-        image,
-        range,
-    })
 }

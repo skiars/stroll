@@ -1064,7 +1064,12 @@ impl ReviewEditor {
                 });
                 let features = editor.lsp_mut();
                 features.hover_provider = Some(provider.clone());
-                features.definition_provider = Some(provider);
+                features.definition_provider = Some(provider.clone());
+                features.resolve_document_link = Some(Rc::new(move |offset, target, cx| {
+                    let source = provider.source(offset, cx)?;
+                    let resolve = source.editor.read(cx).lsp().resolve_document_link.clone()?;
+                    resolve(source.offset, target, cx)
+                }));
                 features.show_document = Some(Rc::new(move |params, window, cx| {
                     let workspace = workspace.clone();
                     let params = params.clone();

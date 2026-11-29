@@ -26,6 +26,9 @@ pub struct TextViewStyle {
     heading_bottom_gap: Option<Pixels>,
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
+    code_line_start: Option<usize>,
+    compact_tables: bool,
+    first_block_right_inset: Pixels,
     table: StyleRefinement,
     table_head: StyleRefinement,
     table_cell: StyleRefinement,
@@ -61,6 +64,9 @@ impl PartialEq for TextViewStyle {
             && (Arc::ptr_eq(&self.heading, &other.heading)
                 || (1..=6).all(|level| (self.heading)(level) == (other.heading)(level)))
             && self.code_block == other.code_block
+            && self.code_line_start == other.code_line_start
+            && self.compact_tables == other.compact_tables
+            && self.first_block_right_inset == other.first_block_right_inset
             && self.table == other.table
             && self.table_head == other.table_head
             && self.table_cell == other.table_cell
@@ -108,6 +114,9 @@ impl TextViewStyle {
             heading_bottom_gap: None,
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
+            code_line_start: None,
+            compact_tables: false,
+            first_block_right_inset: Pixels::ZERO,
             table: StyleRefinement::default(),
             table_head: StyleRefinement::default(),
             table_cell: StyleRefinement::default(),
@@ -214,6 +223,38 @@ impl TextViewStyle {
     pub fn with_code_block(mut self, style: StyleRefinement) -> Self {
         self.code_block = style;
         self
+    }
+
+    /// Adds a source line gutter to the rendered code block.
+    #[doc(hidden)]
+    pub fn with_code_line_start(mut self, start: Option<usize>) -> Self {
+        self.code_line_start = start;
+        self
+    }
+
+    pub(super) fn code_line_start(&self) -> Option<usize> {
+        self.code_line_start
+    }
+
+    /// Allows table cells to wrap onto another row in a narrow preview.
+    #[doc(hidden)]
+    pub fn with_compact_tables(mut self) -> Self {
+        self.compact_tables = true;
+        self
+    }
+
+    pub(super) fn compact_tables(&self) -> bool {
+        self.compact_tables
+    }
+
+    #[doc(hidden)]
+    pub fn with_first_block_right_inset(mut self, inset: Pixels) -> Self {
+        self.first_block_right_inset = inset;
+        self
+    }
+
+    pub(super) fn first_block_right_inset(&self) -> Pixels {
+        self.first_block_right_inset
     }
 
     /// Sets the highlight style for inline code spans.

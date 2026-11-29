@@ -661,6 +661,14 @@ impl Workspace {
         });
         file.inlay_hints.set_provider(inlay_provider, cx);
         file.caret_hints.clear(cx);
+        let link_source = crate::docs::link_preview::LinkPreviewSource {
+            path: path.to_owned(),
+            repository: self.repository.clone(),
+            workspace: workspace.clone(),
+            editor_preview: true,
+        };
+        let link_path = path.to_owned();
+        let link_repository = self.repository.clone();
         file.editor.update(cx, |editor, cx| {
             editor.dismiss_lsp_overlays(cx);
             if let Some(diagnostics) = editor.diagnostics_mut() {
@@ -669,6 +677,9 @@ impl Workspace {
             // Drop the outgoing providers, their pending requests and cached semantic tokens.
             *editor.lsp_mut() = Default::default();
             let features = editor.lsp_mut();
+            features.resolve_document_link = Some(Rc::new(move |_, target, _| {
+                crate::docs::local_document_uri(&link_path, link_repository.as_deref(), target)
+            }));
             if let Some(server) = &server {
                 if let Some(provider) = provider {
                     features.code_action_providers.push(provider);
@@ -686,8 +697,7 @@ impl Workspace {
             };
             features.hover_provider = Some(if let Some(markdown) = markdown {
                 let hover = super::markdown_links::MarkdownHover {
-                    path: markdown.path.clone(),
-                    repository: markdown.repository.clone(),
+                    links: link_source,
                     documentation,
                 };
                 features.definition_provider = Some(Rc::new(markdown));

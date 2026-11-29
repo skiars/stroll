@@ -40,7 +40,7 @@ use actions::ActionSnapshot;
 pub(crate) use completion::CompletionActivation;
 pub(crate) use editor::{
     DECLARATION, DEPRECATED, EditorLsp, READONLY, SEMANTIC_ROLES, SEMANTIC_VARIANTS,
-    editor_diagnostics, editor_inlay_hints, editor_position, semantic_style_key,
+    editor_diagnostics, editor_inlay_hints, editor_position, fenced_markdown, semantic_style_key,
 };
 pub(crate) use indentation::{Newline, NewlineServer};
 pub(crate) use process_memory::{LanguageProcess, LocalProcess, RemoteProcess};

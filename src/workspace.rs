@@ -20,7 +20,7 @@ mod folder_icons;
 mod git_history;
 mod git_panel;
 mod hover_info;
-mod image_preview;
+pub(crate) mod image_preview;
 mod image_tab;
 mod inlay_hints;
 mod language_actions;
@@ -3539,14 +3539,13 @@ impl Workspace {
             return;
         }
         let uri = params.uri.as_str();
-        let markdown_source = self.view == WorkspaceView::Editor
-            && self
-                .active_file()
-                .is_some_and(|file| docs::is_markdown(&file.path));
+        let has_position = params
+            .selection
+            .is_some_and(|range| range != lsp_types::Range::default());
         let fragment = params
             .uri
             .fragment()
-            .filter(|_| markdown_source || params.selection.is_none())
+            .filter(|_| !has_position)
             .map(|fragment| fragment.as_str())
             .and_then(|fragment| {
                 percent_encoding::percent_decode_str(fragment)
@@ -3560,15 +3559,14 @@ impl Workspace {
                 .is_some_and(|file| file.path.is_absolute());
         let repo = self.repository.as_deref();
         let path = Self::language_source_path(repo, uri, local_source).or_else(|| {
-            let repo =
-                repo.filter(|repo| !local_source && !markdown_source && repo.ssh.is_none())?;
+            let repo = repo.filter(|repo| !local_source && repo.ssh.is_none())?;
             Self::language_source_path(Some(repo), uri, true)
         });
         let Some(path) = path else {
             toast::info(window, cx, t!("workspace.external_definition"));
             return;
         };
-        if markdown_source
+        if !has_position
             && self
                 .standalone
                 .as_ref()
@@ -3583,7 +3581,7 @@ impl Workspace {
 
         let position = fragment
             .and_then(|fragment| {
-                if markdown_source && docs::is_markdown(&path) {
+                if docs::is_markdown(&path) {
                     Some(SourcePosition::MarkdownFragment(fragment.into_owned()))
                 } else {
                     let (line, column) = match fragment.split_once(',') {
@@ -6627,7 +6625,7 @@ fn source_highlighter_factory(
     }
 }
 
-fn language_for_source(path: &Path, source: &Rope) -> &'static str {
+pub(crate) fn language_for_source(path: &Path, source: &Rope) -> &'static str {
     if docs::is_markdown(path) {
         return "markdown";
     }

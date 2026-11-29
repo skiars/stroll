@@ -143,13 +143,13 @@ fn workspace_markdown_image_hover_without_lsp() -> Result<()> {
                 })?;
                 visual.update(|_, cx| {
                     let editor = editor.read(cx);
-                    let thumbnail = editor.hover_popover().unwrap().image.as_ref().unwrap();
+                    let (range, _) = editor.hover_popover().unwrap().preview.as_ref().unwrap();
                     let offset = source.find(token).unwrap() + 1;
-                    assert!(thumbnail.range.contains(&offset));
-                    let dimensions = thumbnail.image.size(0);
-                    assert!(thumbnail.size.width <= px(321.));
-                    assert_eq!(dimensions.width.0, dimensions.height.0 * 2);
+                    assert!(range.contains(&offset));
                 });
+                let image = visual.debug_bounds("editor-hover-image").unwrap();
+                assert!(image.size.width <= px(321.));
+                assert!((image.size.width - image.size.height * 2.).abs() <= px(1.));
                 if token == "diagram]" {
                     hover(visual, "../assets/");
                     frame(visual);
@@ -327,6 +327,201 @@ fn workspace_markdown_enter_continues_markup_and_undoes_it_as_one_edit() -> Resu
                     });
                 });
             }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result<()> {
+    use gpui::{ScrollDelta, ScrollEvent, point, size};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repository");
+    fs::create_dir_all(root.join("docs/assets"))?;
+    image::RgbaImage::from_pixel(480, 240, image::Rgba([110, 45, 180, 255]))
+        .save(root.join("docs/assets/diagram.png"))?;
+    let preview_code = format!(
+        "// first line\npub fn preview() {{\n    let value = \"{}\";\n}}\n",
+        "wide".repeat(360)
+    );
+    fs::write(root.join("sample.rs"), &preview_code)?;
+    let section = format!(
+        "## Selected\n\n{}\n\n![Relative diagram][picture]\n\n```mermaid\nflowchart LR\n  A[{}] --> B[{}]\n```",
+        "A paragraph that needs wrapping in the hover. ".repeat(24),
+        "Wide diagram node ".repeat(12),
+        "Another wide diagram node ".repeat(12),
+    );
+    let guide = format!(
+        "# Guide\n\n{section}\n\n## Next section\n\nUnrelated\n\n[picture]: assets/diagram.png\n"
+    );
+    fs::write(root.join("docs/guide.md"), guide)?;
+    let source = "[Guide](docs/guide.md#selected)\n\n[Source][code]\n\n[Image](docs/assets/diagram.png)\n\n![Inline image](docs/assets/diagram.png)\n\n[code]: sample.rs#L2\n";
+
+    with_workspace_editor(
+        fixture.path(),
+        "working.md",
+        "[lsp]\nenabled = false\n",
+        source,
+        0,
+        |visual, workspace, editor| {
+            visual.update(|_, cx| cx.set_reduce_motion(true));
+            visual.simulate_resize(size(px(560.), px(580.)));
+            frame(visual);
+            let source_point = |visual: &mut VisualTestContext, label: &str| {
+                let offset = source.find(label).unwrap() + 1;
+                visual.update(|_, cx| {
+                    editor
+                        .read(cx)
+                        .visible_text_range_bounds(&(offset..offset + 1))
+                        .unwrap()
+                        .center()
+                })
+            };
+            for (label, expected) in [
+                ("Guide", section.as_str()),
+                ("Source", preview_code.as_str()),
+            ] {
+                let position = source_point(visual, label);
+                visual.simulate_mouse_move(position, None, Modifiers::default());
+                wait(visual, label, |visual| {
+                    visual.update(|_, cx| {
+                        editor
+                            .read(cx)
+                            .hover_popover()
+                            .and_then(|hover| hover.preview.as_ref())
+                            .is_some_and(|(_, preview)| preview.copy.as_deref() == Some(expected))
+                    })
+                })?;
+                assert!(visual.debug_bounds("hover-copy-documentation").is_some());
+                visual.simulate_keystrokes("escape");
+                wait(visual, "closed source hover", |visual| {
+                    visual.debug_bounds("hover-copy-documentation").is_none()
+                })?;
+            }
+            visual.update(|_, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_editor_preview_mode(
+                        Path::new("working.md"),
+                        crate::session::EditorPreviewMode::Full,
+                    );
+                    cx.notify();
+                })
+            });
+            wait(visual, "rendered Markdown preview", |visual| {
+                visual.update(|_, cx| workspace.read(cx).active_markdown_preview().is_some())
+            })?;
+            frame(visual);
+            let reader_point = |visual: &mut VisualTestContext, row| {
+                visual.update(|window, cx| {
+                    let reader = workspace
+                        .read(cx)
+                        .active_markdown_preview()
+                        .unwrap()
+                        .read(cx);
+                    let block = reader.block_bounds(row, cx);
+                    let underline = window
+                        .painted_underlines()
+                        .into_iter()
+                        .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
+                        .find(|bounds| block.contains(&bounds.center()))
+                        .unwrap();
+                    point(underline.center().x, block.center().y)
+                })
+            };
+            let copy_from_reader =
+                |visual: &mut VisualTestContext, row, expected: &str| -> Result<()> {
+                    let position = reader_point(visual, row);
+                    visual.simulate_mouse_move(position, None, Modifiers::default());
+                    wait(visual, "interactive link hover", |visual| {
+                        visual.debug_bounds("hover-copy-documentation").is_some()
+                    })?;
+                    let before = visual.debug_bounds("hover-copy-documentation").unwrap();
+                    let body = visual.debug_bounds("hover-documentation").unwrap();
+                    visual.simulate_mouse_move(body.center(), None, Modifiers::default());
+                    frame(visual);
+                    let content = visual.debug_bounds("hover-markdown").unwrap();
+                    visual.simulate_event(ScrollEvent {
+                        position: body.center(),
+                        delta: ScrollDelta::Pixels(point(px(-95.), px(0.))),
+                        ..Default::default()
+                    });
+                    frame(visual);
+                    assert_eq!(visual.debug_bounds("hover-markdown"), Some(content));
+                    visual.simulate_event(ScrollEvent {
+                        position: body.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                        ..Default::default()
+                    });
+                    frame(visual);
+                    assert!(visual.debug_bounds("hover-markdown").unwrap().top() < content.top());
+                    assert_eq!(
+                        visual.debug_bounds("hover-copy-documentation"),
+                        Some(before)
+                    );
+                    if row == 0 {
+                        visual.simulate_event(ScrollEvent {
+                            position: body.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+                            ..Default::default()
+                        });
+                        wait(visual, "fitted Mermaid preview", |visual| {
+                            visual
+                                .debug_bounds("document-mermaid-image")
+                                .is_some_and(|diagram| {
+                                    diagram.size.width > px(10.)
+                                        && diagram.left() >= body.left() + px(12.)
+                                        && diagram.right() <= body.right() - px(11.)
+                                })
+                        })?;
+                        assert_eq!(
+                            visual.debug_bounds("hover-copy-documentation"),
+                            Some(before)
+                        );
+                    }
+                    visual.simulate_mouse_move(before.center(), None, Modifiers::default());
+                    visual.simulate_click(before.center(), Modifiers::default());
+                    assert_eq!(
+                        visual
+                            .read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .as_deref(),
+                        Some(expected)
+                    );
+                    visual.simulate_mouse_move(point(px(3.), px(5.)), None, Modifiers::default());
+                    wait(visual, "closed reading hover", |visual| {
+                        visual.debug_bounds("hover-copy-documentation").is_none()
+                    })
+                };
+            copy_from_reader(visual, 0, &section)?;
+            copy_from_reader(visual, 1, &preview_code)?;
+
+            let image = reader_point(visual, 2);
+            visual.simulate_mouse_move(image, None, Modifiers::default());
+            wait(visual, "image link preview", |visual| {
+                visual.debug_bounds("editor-hover-image").is_some()
+            })?;
+            let bounds = visual.debug_bounds("editor-hover-image").unwrap();
+            assert!((bounds.size.width - bounds.size.height * 2.).abs() <= px(1.));
+            assert!(visual.debug_bounds("image-hover-preview").is_none());
+
+            visual.simulate_mouse_move(point(px(3.), px(5.)), None, Modifiers::default());
+            wait(visual, "closed image link hover", |visual| {
+                visual.debug_bounds("editor-hover-image").is_none()
+            })?;
+            let inline_image = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_markdown_preview()
+                    .unwrap()
+                    .read(cx)
+                    .block_bounds(3, cx)
+                    .center()
+            });
+            visual.simulate_mouse_move(inline_image, None, Modifiers::default());
+            wait(visual, "rendered image hover", |visual| {
+                visual.debug_bounds("editor-hover-image").is_some()
+            })?;
             Ok(())
         },
     )
