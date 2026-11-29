@@ -143,7 +143,7 @@ impl Workspace {
     }
 
     pub(super) fn capture_session(&mut self, cx: &App) {
-        if self.repository.is_none() && self.standalone.is_none() {
+        if self.repository.is_none() && !self.standalone {
             return;
         }
         self.capture_terminal_session(cx);
@@ -175,10 +175,10 @@ impl Workspace {
             self.session_revision += 1;
         }
         if self.session.view != Some(self.view)
-            && self
-                .standalone
-                .as_deref()
-                .is_none_or(|anchor| self.standalone_active_path() == Some(anchor))
+            && (!self.standalone
+                || self
+                    .standalone_active_path()
+                    .is_some_and(|path| !super::untitled::is_untitled(path)))
         {
             self.session.view = Some(self.view);
             self.session_revision += 1;
@@ -242,9 +242,12 @@ impl Workspace {
     }
 
     fn saved_session(&self) -> Option<SavedSession> {
-        if let Some(path) = &self.standalone {
+        if self.standalone {
+            let path = self
+                .standalone_active_path()
+                .filter(|path| !super::untitled::is_untitled(path))?;
             return Some(SavedSession::Standalone {
-                path: path.clone(),
+                path: path.to_owned(),
                 session: StandaloneSession {
                     view: self.session.view,
                     panels: self.session.panels,

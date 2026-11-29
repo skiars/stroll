@@ -138,7 +138,7 @@ fn visible_area(bounds: &Bounds<Pixels>) -> f32 {
 impl Workspace {
     pub(super) fn window_slot(&self) -> WindowSlot {
         slot(
-            self.standalone.is_some() && self.repository.is_none(),
+            self.standalone && self.repository.is_none(),
             Some(self.view),
         )
     }

@@ -1,5 +1,7 @@
 use rust_i18n::t;
 
+pub mod app_coordinator;
+pub mod app_menu;
 mod audio_preview;
 mod caret_hints;
 mod code_theme;
@@ -24,6 +26,7 @@ pub(crate) mod image_preview;
 mod image_tab;
 mod inlay_hints;
 mod language_actions;
+mod language_picker;
 mod language_service;
 mod line_alignment;
 mod locator;
@@ -44,11 +47,17 @@ mod tree_motion;
 mod tree_sticky_scroll;
 mod tree_transfer;
 mod ui_scale;
+mod untitled;
 mod vim;
 mod window_bounds;
 #[cfg(test)]
 mod worktree_recovery_tests;
 
+pub use app_menu::{
+    ClearRecentItems, CloseWindow, CycleTheme, HideApp, MinimizeWindow, NewFile, NewWindow,
+    OpenContainingRepository, OpenLocalFile, OpenLocalFileStandalone, QuitApp, SaveFileAs,
+    SelectLanguage, ZoomWindow,
+};
 pub(crate) use document_translation::TranslationView;
 pub use window_bounds::{repository_window_bounds, standalone_window_bounds};
 
@@ -741,6 +750,7 @@ struct OpenFile {
     path: PathBuf,
     document: Document,
     editor: Entity<EditorState>,
+    language_override: Option<String>,
     committed: Rope,
     saved: Rope,
     draft_write: Arc<Mutex<DraftWrite>>,
@@ -776,7 +786,7 @@ impl OpenFile {
     }
 
     fn flush_draft(&mut self, repo: Option<&Repository>, store: &Store) -> Result<()> {
-        if !self.pending_draft {
+        if !self.pending_draft || untitled::is_untitled(&self.path) {
             return Ok(());
         }
         let mut write = self.draft_write.lock().unwrap();
@@ -871,7 +881,11 @@ pub struct Workspace {
     tree_keyboard_path: PathBuf,
     tree_clipboard: Option<tree_transfer::TreeClipboard>,
     system_files: system_files::SystemFiles,
-    standalone: Option<PathBuf>,
+    standalone: bool,
+    untitled_titles: HashMap<PathBuf, String>,
+    standalone_watched_dirs: BTreeSet<PathBuf>,
+    language_picker: language_picker::LanguagePicker,
+    app_menu: app_menu::InlineAppMenu,
     docs_tree_width: Pixels,
     editor_tree_width: Pixels,
     pub(crate) outline_width: Pixels,
@@ -995,14 +1009,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_window(store, config, view, None, window, cx)
+        Self::with_window(store, config, view, false, window, cx)
     }
 
     fn with_window(
         store: Arc<Store>,
         config: ConfigFile,
         view: Option<WorkspaceView>,
-        standalone: Option<PathBuf>,
+        standalone: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1011,7 +1025,7 @@ impl Workspace {
             cx,
             crate::docs::hover_markdown_extensions,
         );
-        let repository_mode = standalone.is_none();
+        let repository_mode = !standalone;
         Self::bind_git_history_keys(cx);
         Self::bind_source_navigation_keys(cx);
         let find_context = Some(
@@ -1108,6 +1122,10 @@ impl Workspace {
             tree_clipboard: None,
             system_files: Default::default(),
             standalone,
+            untitled_titles: HashMap::new(),
+            standalone_watched_dirs: BTreeSet::new(),
+            language_picker: language_picker::LanguagePicker::new(cx),
+            app_menu: app_menu::InlineAppMenu::new(cx),
             docs_tree_width: px(240.),
             editor_tree_width: px(240.),
             outline_width: px(195.),
@@ -1199,9 +1217,12 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             this.refresh_active_selection_highlight(window, cx);
             if !window.is_window_active() {
+                app_coordinator::AppCoordinator::mark_inactive(window.window_handle(), cx);
+                this.close_inline_menu_bar(false, window, cx);
                 this.cancel_vim_keys(cx);
             }
             if window.is_window_active() {
+                app_coordinator::AppCoordinator::mark_active(window.window_handle(), cx);
                 if this.repository_watch_active {
                     this.sync_document_paths(this.files.keys().cloned().collect(), window, cx);
                     this.refresh_selected_document(window, cx);
@@ -1211,7 +1232,7 @@ impl Workspace {
             }
         })
         .detach();
-        if workspace.standalone.is_some() {
+        if workspace.standalone {
             workspace.watch_repository(window, cx);
         }
         workspace
@@ -1501,6 +1522,14 @@ impl Workspace {
                         if let Some(repo) = &this.repository {
                             this.store.remember_repository(repo)?;
                             this.repository_ui.record_open(repo);
+                            app_coordinator::AppCoordinator::update_window_metadata(
+                                window.window_handle(),
+                                false,
+                                crate::repository::project_name(&repo.root, &repo.common_dir),
+                                Some(repo.root.clone()),
+                                cx,
+                            );
+                            app_coordinator::AppCoordinator::broadcast_recents_changed(cx);
                         }
                     } else {
                         if let Some(repo) = &this.repository
@@ -1508,6 +1537,7 @@ impl Workspace {
                         {
                             this.store.remember_repository(repo)?;
                             this.repository_ui.record_open(repo);
+                            app_coordinator::AppCoordinator::broadcast_recents_changed(cx);
                         }
                         this.dismiss_repository_picker(window, cx);
                         this.repository_ui.menu_open = false;
@@ -2416,7 +2446,8 @@ impl Workspace {
     ) {
         if self.repository_ui.opening.is_some()
             || (navigation.is_some() && (self.repository_overlay_open() || self.confirming_close))
-            || (self.repository.is_none() && !(self.standalone.is_some() && path.is_absolute()))
+            || (self.repository.is_none()
+                && !(self.standalone && (path.is_absolute() || untitled::is_untitled(&path))))
         {
             return;
         }
@@ -2472,7 +2503,7 @@ impl Workspace {
             }
         }
         let repo = self.repository.clone();
-        let standalone = self.standalone.is_some();
+        let standalone = self.standalone;
         let local_text = self.local_document_text(&path);
         let store = self.store.clone();
         self.capture_document_position(cx);
@@ -2628,16 +2659,12 @@ impl Workspace {
             });
         match destination {
             Some(Destination::External(url)) => cx.open_url(url.as_str()),
-            Some(Destination::Local { path, fragment })
-                if self
-                    .standalone
-                    .as_ref()
-                    .is_some_and(|current| *current != path) =>
-            {
-                self.open_local_window(path, fragment, window, cx);
-            }
             Some(Destination::Local { path, fragment }) if docs::is_markdown(&path) => {
                 self.navigate_document(path, fragment, window, cx);
+                if self.standalone {
+                    self.sync_standalone_title(window, cx);
+                    self.sync_standalone_watcher(window, cx);
+                }
             }
             Some(Destination::Local { path, fragment }) => {
                 let line = fragment.as_deref().and_then(docs::line_fragment);
@@ -2836,7 +2863,9 @@ impl Workspace {
             self.select_loaded_file(path, request, window, cx);
             return;
         }
-        if self.repository.is_none() && !(self.standalone.is_some() && path.is_absolute()) {
+        if self.repository.is_none()
+            && !(self.standalone && (path.is_absolute() || untitled::is_untitled(&path)))
+        {
             return;
         }
         let load = {
@@ -3331,10 +3360,20 @@ impl Workspace {
             file_icons::KnownFormat::Text
         };
         Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), format);
-        let language = self.source_language(path, &buffer.text);
-        let syntax = self.associated_highlight(path).map(|(_, syntax)| syntax);
-        self.source_resources(path).configure_editor(path, cx);
-        if self.standalone.is_some() {
+        let language = if untitled::is_untitled(path) {
+            SharedString::from("text")
+        } else {
+            self.source_language(path, &buffer.text)
+        };
+        let syntax = if untitled::is_untitled(path) {
+            None
+        } else {
+            self.associated_highlight(path).map(|(_, syntax)| syntax)
+        };
+        if !untitled::is_untitled(path) {
+            self.source_resources(path).configure_editor(path, cx);
+        }
+        if self.standalone && !untitled::is_untitled(path) {
             match self.store.standalone_session(path) {
                 Ok(session) => {
                     self.session.file_wraps.remove(path);
@@ -3447,6 +3486,7 @@ impl Workspace {
                 path: path.to_owned(),
                 document,
                 editor,
+                language_override: None,
                 committed,
                 saved,
                 draft_write: Arc::default(),
@@ -3486,6 +3526,9 @@ impl Workspace {
         }
         if stale_project {
             self.resolve_worktree_language_file(path, cx);
+        }
+        if self.standalone && !untitled::is_untitled(path) {
+            self.sync_standalone_watcher(window, cx);
         }
     }
 
@@ -3566,11 +3609,7 @@ impl Workspace {
             toast::info(window, cx, t!("workspace.external_definition"));
             return;
         };
-        if !has_position
-            && self
-                .standalone
-                .as_ref()
-                .is_some_and(|current| current != &path)
+        if !has_position && self.standalone && self.standalone_active_path() != Some(path.as_path())
         {
             self.open_local_window(path, fragment.map(|value| value.into_owned()), window, cx);
             return;
@@ -3633,7 +3672,7 @@ impl Workspace {
         if let Some(server) = &file.language_server {
             server.document.changed(file.committed.clone());
         }
-        if self.standalone.is_some() {
+        if self.standalone {
             file.dirty = file.committed != file.saved;
             file.revision += 1;
             file.pending_draft = true;
@@ -3747,8 +3786,450 @@ impl Workspace {
             && let Some(path) = self.tabs.active().map(Path::to_owned)
         {
             self.keep_tab(&path, cx);
-            self.start_save(path, false, window, cx);
+            if untitled::is_untitled(&path) {
+                self.start_save_as(path, false, window, cx);
+            } else {
+                self.start_save(path, false, window, cx);
+            }
         }
+    }
+
+    fn save_as(&mut self, _: &SaveFileAs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repository_ui.picker_open
+            || self.repository_ui.opening.is_some()
+            || self.confirming_close
+            || self.view != WorkspaceView::Editor
+            || self.active_file_information().is_some()
+        {
+            return;
+        }
+        if let Some(path) = self.tabs.active().map(Path::to_owned)
+            && self.files.contains_key(&path)
+        {
+            self.keep_tab(&path, cx);
+            self.start_save_as(path, false, window, cx);
+        }
+    }
+
+    fn start_save_as(
+        &mut self,
+        source_path: PathBuf,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_busy
+            || self.saving.contains(&source_path)
+            || self.git_edit.contains(&source_path)
+        {
+            return;
+        }
+        if !self.files.contains_key(&source_path) {
+            return;
+        }
+        let (directory, suggested) = if untitled::is_untitled(&source_path) {
+            let base = self.display_file_name(&source_path);
+            let name = if self.is_effective_markdown(&source_path) {
+                format!("{base}.md")
+            } else {
+                format!("{base}.txt")
+            };
+            let dir = self
+                .repository
+                .as_ref()
+                .map(|repo| repo.root.clone())
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (dir, name)
+        } else if source_path.is_absolute() {
+            let dir = source_path
+                .parent()
+                .map(Path::to_path_buf)
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (dir, file_name(&source_path).to_owned())
+        } else if let Some(repo) = &self.repository {
+            let full = repo.root.join(&source_path);
+            let dir = full
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| repo.root.clone());
+            (dir, file_name(&source_path).to_owned())
+        } else {
+            return;
+        };
+
+        let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = prompt.await else {
+                _ = this.update_in(cx, |this, window, cx| {
+                    if close_after && this.confirming_close {
+                        this.cancel_tab_close(window, cx);
+                    }
+                });
+                return;
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                this.finish_save_as(source_path, dest, close_after, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_save_as(
+        &mut self,
+        source_path: PathBuf,
+        dest: PathBuf,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(&source_path) else {
+            return;
+        };
+        let text = file.editor.read(cx).text().to_string();
+        let encoded = file.document.encode_text(&text);
+        let language_override = file.language_override.clone();
+        let write_dest = dest.clone();
+        let write_task = cx.background_spawn(async move {
+            if let Some(parent) = write_dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&write_dest, encoded)?;
+            Ok::<PathBuf, anyhow::Error>(
+                crate::repository::canonical_local_file(&write_dest).unwrap_or(write_dest),
+            )
+        });
+
+        self.saving.insert(source_path.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = write_task.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.saving.remove(&source_path);
+                let saved_path = match result {
+                    Ok(path) => path,
+                    Err(error) => {
+                        this.show_error(error, window, cx);
+                        if close_after && this.confirming_close {
+                            this.cancel_tab_close(window, cx);
+                        }
+                        return;
+                    }
+                };
+
+                if this.standalone {
+                    let _ = this.store.record_standalone_opened(&saved_path);
+                }
+
+                if untitled::is_untitled(&source_path) {
+                    if let Some(file) = this.files.get_mut(&source_path) {
+                        file.dirty = false;
+                        file.pending_draft = false;
+                        file.saved = file.committed.clone();
+                    }
+                    let previous = this.tabs.active().map(Path::to_path_buf);
+                    this.remove_tab(&source_path, window, cx);
+                    if !close_after {
+                        if this.standalone {
+                            this.open_files_in_standalone(
+                                vec![saved_path.clone()],
+                                None,
+                                None,
+                                window,
+                                cx,
+                            );
+                        } else if cx.has_global::<app_coordinator::AppCoordinator>() {
+                            let handle = window.window_handle();
+                            let target = saved_path.clone();
+                            cx.defer(move |cx| {
+                                let _ = app_coordinator::AppCoordinator::open_local_files(
+                                    vec![target],
+                                    Some(handle),
+                                    false,
+                                    None,
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        } else {
+                            this.open_chosen_local_file(saved_path.clone(), window, cx);
+                        }
+                        let _ = language_override;
+                    } else if this.confirming_close {
+                        this.drain_close_queue(previous.as_deref(), window, cx);
+                    }
+                } else if !close_after {
+                    if this.standalone {
+                        this.open_files_in_standalone(vec![saved_path], None, None, window, cx);
+                    } else if cx.has_global::<app_coordinator::AppCoordinator>() {
+                        let handle = window.window_handle();
+                        cx.defer(move |cx| {
+                            let _ = app_coordinator::AppCoordinator::open_local_files(
+                                vec![saved_path],
+                                Some(handle),
+                                false,
+                                None,
+                                None,
+                                false,
+                                cx,
+                            );
+                        });
+                    } else {
+                        this.open_chosen_local_file(saved_path, window, cx);
+                    }
+                } else {
+                    let previous = this.tabs.active().map(Path::to_path_buf);
+                    this.remove_tab(&source_path, window, cx);
+                    if this.confirming_close {
+                        this.drain_close_queue(previous.as_deref(), window, cx);
+                    }
+                }
+                app_menu::sync_app_menus(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn auto_detected_language_id(&self, path: &Path, source: &Rope) -> String {
+        if untitled::is_untitled(path) {
+            return "text".to_owned();
+        }
+        if let Some((id, _)) = self.associated_highlight(path) {
+            return id.to_owned();
+        }
+        if let Some(id) = self.source_resources(path).for_path(path) {
+            return id.to_string();
+        }
+        language_for_source(path, source).to_owned()
+    }
+
+    pub(super) fn auto_detected_language_display(
+        &self,
+        path: &Path,
+        source: &Rope,
+    ) -> SharedString {
+        if untitled::is_untitled(path) {
+            return "Plain Text".into();
+        }
+        if let Some((id, _)) = self.associated_highlight(path) {
+            return SharedString::from(id.to_owned());
+        }
+        if let Some(name) = self.source_resources(path).display_name_for_path(path) {
+            return name;
+        }
+        self.source_resources(path)
+            .display_name_for_id(language_for_source(path, source))
+    }
+
+    fn effective_language_display(&self, file: &OpenFile) -> SharedString {
+        let path = &file.path;
+        if let Some(override_id) = &file.language_override {
+            return self.source_resources(path).display_name_for_id(override_id);
+        }
+        if untitled::is_untitled(path) {
+            return "Plain Text".into();
+        }
+        self.associated_highlight(path)
+            .map(|(id, _)| SharedString::from(id.to_owned()))
+            .or_else(|| self.source_resources(path).display_name_for_path(path))
+            .unwrap_or_else(|| {
+                self.source_resources(path)
+                    .display_name_for_id(language_for(path))
+            })
+    }
+
+    pub(super) fn is_effective_markdown(&self, path: &Path) -> bool {
+        if let Some(override_id) = self
+            .files
+            .get(path)
+            .and_then(|file| file.language_override.as_deref())
+        {
+            return override_id == "markdown";
+        }
+        !untitled::is_untitled(path) && docs::is_markdown(path)
+    }
+
+    fn preview_kind_for(&self, path: &Path) -> Option<editor_preview::PreviewKind> {
+        if let Some(override_id) = self
+            .files
+            .get(path)
+            .and_then(|file| file.language_override.as_deref())
+        {
+            return match override_id {
+                "markdown" => Some(editor_preview::PreviewKind::Markdown),
+                "svg" => Some(editor_preview::PreviewKind::Svg),
+                _ => None,
+            };
+        }
+        if untitled::is_untitled(path) {
+            return None;
+        }
+        editor_preview::PreviewKind::for_path(path)
+    }
+
+    pub(super) fn set_file_language(
+        &mut self,
+        path: &Path,
+        language_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(path) else {
+            return;
+        };
+        let target_id = match &language_override {
+            Some(id) => id.clone(),
+            None => self.auto_detected_language_id(path, file.editor.read(cx).text()),
+        };
+        let resources = self.source_resources(path);
+        let syntax = if language_override.is_some() {
+            resources.configure_editor_for_id(&target_id, cx);
+            Some(resources.syntax_for_language(&target_id))
+        } else {
+            if !untitled::is_untitled(path) {
+                resources.configure_editor(path, cx);
+            }
+            if untitled::is_untitled(path) {
+                Some(SharedString::from("text"))
+            } else {
+                self.associated_highlight(path).map(|(_, syntax)| syntax)
+            }
+        };
+        let is_md = language_override.as_deref().map_or_else(
+            || !untitled::is_untitled(path) && docs::is_markdown(path),
+            |id| id == "markdown",
+        );
+        let editor = file.editor.clone();
+        editor.update(cx, |editor, cx| {
+            if is_md {
+                if let Some(handler) = markdown_editing::newline_edit_handler() {
+                    editor.set_newline_edit_handler(handler);
+                }
+            } else {
+                editor.set_newline_edit_handler(|_, _| None);
+            }
+            editor.set_highlighter_factory(source_highlighter_factory(syntax), cx);
+            editor.set_highlighter(target_id, cx);
+        });
+        if let Some(file) = self.files.get_mut(path) {
+            file.language_override = language_override;
+        }
+        self.refresh_active_editor_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn display_file_name(&self, path: &Path) -> String {
+        if let Some(title) = self.untitled_titles.get(path) {
+            return title.clone();
+        }
+        if untitled::is_untitled(path) {
+            return untitled::title(path, &self.untitled_titles)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Untitled".to_owned());
+        }
+        file_name(path).to_owned()
+    }
+
+    pub(super) fn display_file_path(&self, path: &Path) -> String {
+        if untitled::is_untitled(path) {
+            self.display_file_name(path)
+        } else {
+            paths::display(path)
+        }
+    }
+
+    pub(super) fn tab_labels(&self) -> Vec<String> {
+        let paths = self.tabs.paths();
+        if self.untitled_titles.is_empty() {
+            return crate::tabs::labels(paths);
+        }
+        let real: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| !untitled::is_untitled(path))
+            .cloned()
+            .collect();
+        let real_labels = crate::tabs::labels(&real);
+        let mut real_iter = real_labels.into_iter();
+        paths
+            .iter()
+            .map(|path| {
+                if untitled::is_untitled(path) {
+                    self.display_file_name(path)
+                } else {
+                    real_iter
+                        .next()
+                        .unwrap_or_else(|| self.display_file_name(path))
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn open_location_in_current_repository(
+        &mut self,
+        file: Option<PathBuf>,
+        view: Option<WorkspaceView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.repository_ui.menu_open = false;
+        self.repository_ui.picker_open = false;
+        let Some(file) = file else {
+            if let Some(view) = view {
+                self.switch_view(view, window, cx);
+            }
+            return;
+        };
+        let target_view = view.unwrap_or_else(|| {
+            if docs::is_markdown(&file) {
+                WorkspaceView::Docs
+            } else {
+                WorkspaceView::Editor
+            }
+        });
+        if target_view == WorkspaceView::Docs && docs::is_markdown(&file) {
+            self.open_markdown_in_docs(file, window, cx);
+        } else {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+            if self.tabs.index(&file).is_some() {
+                self.activate_tab(&file, window, cx);
+            } else {
+                self.open_file(file, false, window, cx);
+            }
+        }
+    }
+
+    fn cycle_theme_action(&mut self, _: &CycleTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_theme_step(window, cx);
+    }
+
+    fn open_containing_repository(
+        &mut self,
+        _: &OpenContainingRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self
+            .standalone
+            .then(|| self.standalone_active_path())
+            .flatten()
+            .filter(|path| !untitled::is_untitled(path) && path.is_absolute())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let ws = cx.weak_entity();
+        let handle = window.window_handle();
+        cx.defer(move |cx| {
+            if let Err(error) =
+                app_coordinator::AppCoordinator::open_containing_repository(path, cx)
+            {
+                _ = handle.update(cx, |_, window, cx| {
+                    _ = ws.update(cx, |this, cx| this.show_error(error, window, cx));
+                });
+            }
+        });
     }
 
     fn start_save(
@@ -3789,7 +4270,7 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
-        if repo.is_none() && self.standalone.is_none() {
+        if repo.is_none() && !self.standalone {
             return;
         }
         let origin = repo.clone();
@@ -4032,8 +4513,8 @@ impl Workspace {
                 } else {
                     match result {
                         Ok((wrote, recreate)) => {
-                            if recreate && this.standalone.as_ref() == Some(&path) {
-                                this.watch_repository(window, cx);
+                            if recreate && this.standalone && this.tabs.index(&path).is_some() {
+                                this.sync_standalone_watcher(window, cx);
                             }
                             if wrote && !path.is_absolute() {
                                 this.refresh_git_after_save(&path, window, cx);
@@ -4143,7 +4624,7 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
-        if repo.is_none() && self.standalone.is_none() {
+        if repo.is_none() && !self.standalone {
             return;
         }
         let Some(file) = self.files.get(path) else {
@@ -4191,7 +4672,7 @@ impl Workspace {
                 };
                 file.apply_synced_document(disk, reload, window, cx);
                 this.queue_drafts(window, cx);
-                if this.standalone.is_some()
+                if this.standalone
                     && this
                         .doc
                         .as_ref()
@@ -4258,8 +4739,12 @@ impl Workspace {
             }
         };
         update_override(&mut self.session.file_wraps, wrap);
-        let saved = if self.standalone.is_some() {
-            self.store.set_standalone_file_wrap(path, wrap)
+        let saved = if self.standalone {
+            if untitled::is_untitled(path) {
+                Ok(())
+            } else {
+                self.store.set_standalone_file_wrap(path, wrap)
+            }
         } else {
             self.session_revision += 1;
             self.flush_session(cx)
@@ -4487,12 +4972,26 @@ impl Workspace {
                 window.remove_window();
                 return;
             }
-        } else if previous != self.tabs.active()
-            || (self.active_file().is_none()
-                && self.active_image_tab().is_none()
-                && self.active_file_information().is_none())
-        {
-            self.restore_active_file(window, cx);
+        } else {
+            if self.standalone {
+                self.sync_standalone_title(window, cx);
+                self.sync_standalone_watcher(window, cx);
+                if self.tabs.paths().is_empty() {
+                    if self.session.document.is_some() {
+                        self.view = WorkspaceView::Docs;
+                    } else if self.request_window_close(window, cx) {
+                        window.remove_window();
+                        return;
+                    }
+                }
+            }
+            if previous != self.tabs.active()
+                || (self.active_file().is_none()
+                    && self.active_image_tab().is_none()
+                    && self.active_file_information().is_none())
+            {
+                self.restore_active_file(window, cx);
+            }
         }
         if self.tabs.paths().is_empty() {
             self.open_files_list = false;
@@ -4518,6 +5017,7 @@ impl Workspace {
             self.tabs.open(preferred, true);
         }
         self.files.remove(path);
+        self.untitled_titles.remove(path);
         self.file_information.remove(path);
         self.remove_image_tab(path, window);
         self.forget_editor_preview(path);
@@ -4623,7 +5123,11 @@ impl Workspace {
             return;
         }
         if save {
-            self.start_save(path.to_owned(), true, window, cx);
+            if untitled::is_untitled(path) {
+                self.start_save_as(path.to_owned(), true, window, cx);
+            } else {
+                self.start_save(path.to_owned(), true, window, cx);
+            }
             return;
         }
         let result = {
@@ -4631,10 +5135,14 @@ impl Workspace {
                 .files
                 .get(path)
                 .map(|file| (file.revision, file.draft_write.lock().unwrap()));
-            let result = self.repository.as_ref().map_or_else(
-                || self.store.discard_local_editor_draft(path),
-                |repo| self.store.discard_draft(repo, path),
-            );
+            let result = if untitled::is_untitled(path) {
+                Ok(())
+            } else {
+                self.repository.as_ref().map_or_else(
+                    || self.store.discard_local_editor_draft(path),
+                    |repo| self.store.discard_draft(repo, path),
+                )
+            };
             if result.is_ok()
                 && let Some((revision, write)) = draft.as_mut()
             {
@@ -4670,15 +5178,16 @@ impl Workspace {
         let row = if self.repository.is_some() {
             centered_topbar(cx.entity(), actions, colors).into_any_element()
         } else {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .pr_2()
-                .child(self.repository_trigger(window, cx, colors, None))
-                .child(div().flex_1())
-                .child(actions)
-                .into_any_element()
+            let mut row = h_flex().w_full().min_w_0().gap_2().pr_2();
+            row = row.child(self.repository_trigger(window, cx, colors, None));
+            #[cfg(not(target_os = "macos"))]
+            {
+                row = row.child(self.app_menu_trigger(cx));
+                if self.inline_menu_bar_open() {
+                    row = row.child(self.inline_app_menu_bar(window, cx, colors));
+                }
+            }
+            row.child(div().flex_1()).child(actions).into_any_element()
         };
         TitleBar::new()
             .on_close_window(cx.listener(|this, _, window, cx| {
@@ -5383,16 +5892,16 @@ impl Workspace {
         let maximized = self.terminal_maximized();
         let mut main = v_flex().relative().flex_1().min_w_0().min_h_0().h_full();
         if let Some((path, image)) = self.active_image_tab()
-            && PreviewKind::for_path(path) != Some(PreviewKind::Svg)
+            && self.preview_kind_for(path) != Some(editor_preview::PreviewKind::Svg)
         {
             main = main
-                .when(self.standalone.is_none(), |main| {
+                .when(!self.standalone, |main| {
                     main.child(self.tab_bar(cx, colors, corner))
                 })
                 .child(self.image_tab_content(path, image, cx, colors));
         } else if let Some((path, details)) = self.active_file_information() {
             main = main
-                .when(self.standalone.is_none(), |main| {
+                .when(!self.standalone, |main| {
                     main.child(self.tab_bar(cx, colors, corner))
                 })
                 .child(self.file_information_content(path, details, cx, colors))
@@ -5525,7 +6034,7 @@ impl Workspace {
                     })
                     .into_any_element();
             main = main
-                .when(self.standalone.is_none(), |main| {
+                .when(!self.standalone, |main| {
                     main.child(self.tab_bar(cx, colors, corner))
                 })
                 .when_some(file.document.disk_issue, |main, issue| {
@@ -5542,7 +6051,7 @@ impl Workspace {
                 .child(self.editor_tab_body(path, source, cx, colors))
                 .children(if maximized { None } else { terminal.take() });
         } else if let Some(path) = self.tabs.active()
-            && PreviewKind::for_path(path) == Some(PreviewKind::Svg)
+            && self.preview_kind_for(path) == Some(editor_preview::PreviewKind::Svg)
         {
             let source = self
                 .editor_previews
@@ -5558,33 +6067,29 @@ impl Workspace {
                     |error| Self::preview_status(error.clone(), colors.warning),
                 );
             main = main
-                .when(self.standalone.is_none(), |main| {
+                .when(!self.standalone, |main| {
                     main.child(self.tab_bar(cx, colors, corner))
                 })
                 .child(self.editor_tab_body(path, source, cx, colors));
         } else {
             main = main
-                .when(
-                    self.standalone.is_none() && !self.tabs.paths().is_empty(),
-                    |main| main.child(self.tab_bar(cx, colors, corner)),
-                )
-                .when(
-                    self.standalone.is_none() && self.tabs.paths().is_empty(),
-                    |main| {
-                        main.child(
-                            h_flex()
-                                .justify_end()
-                                .h(FILE_TOOLBAR_HEIGHT)
-                                .w_full()
-                                .bg(colors.bg)
-                                .rounded_tl(corner)
-                                .px_2()
-                                .children(self.show_file_tree_button(cx))
-                                .child(div().flex_1())
-                                .child(self.workspace_actions(cx)),
-                        )
-                    },
-                )
+                .when(!self.standalone && !self.tabs.paths().is_empty(), |main| {
+                    main.child(self.tab_bar(cx, colors, corner))
+                })
+                .when(!self.standalone && self.tabs.paths().is_empty(), |main| {
+                    main.child(
+                        h_flex()
+                            .justify_end()
+                            .h(FILE_TOOLBAR_HEIGHT)
+                            .w_full()
+                            .bg(colors.bg)
+                            .rounded_tl(corner)
+                            .px_2()
+                            .children(self.show_file_tree_button(cx))
+                            .child(div().flex_1())
+                            .child(self.workspace_actions(cx)),
+                    )
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -5655,11 +6160,6 @@ impl Workspace {
         let caret = file.editor.read(cx).cursor_position();
         let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
         let line_ending = file.document.line_ending_label();
-        let language = self
-            .associated_highlight(path)
-            .map(|(id, _)| SharedString::from(id.to_owned()))
-            .or_else(|| self.source_resources(path).display_name_for_path(path))
-            .unwrap_or_else(|| language_for(path).into());
         let progress = self.language_service_progress(file, status_size, colors, cx);
 
         let left = left
@@ -5668,14 +6168,14 @@ impl Workspace {
                     cx,
                     status_size,
                     status_size,
-                    div().truncate().child(paths::display(path)),
+                    div().truncate().child(self.display_file_path(path)),
                 )
                 .min_w_0()
                 .debug_selector(|| "status-file-path".into()),
             )
             .children(progress);
         let right = right
-            .when(docs::is_markdown(path), |bar| {
+            .when(self.is_effective_markdown(path), |bar| {
                 bar.child(
                     h_flex()
                         .id("status-file-actions")
@@ -5703,10 +6203,7 @@ impl Workspace {
                 )
                 .debug_selector(|| format!("status-file-position: {position}")),
             )
-            .child(
-                baseline_aligned(cx, status_size, status_size, language)
-                    .debug_selector(|| "status-file-language".into()),
-            )
+            .child(self.status_language_button(file, status_size, cx, colors))
             .child(
                 baseline_aligned(cx, status_size, status_size, "UTF-8")
                     .debug_selector(|| "status-file-encoding".into()),
@@ -5742,21 +6239,18 @@ impl Workspace {
                             )
                             .child(self.status_wrap_button(file, colors, cx)),
                     )
-                    .when(
-                        self.standalone.is_none() || file.server_project.is_some(),
-                        |bar| {
-                            bar.child(
-                                baseline_aligned(
-                                    cx,
-                                    status_size,
-                                    status_size,
-                                    self.language_service_status(file, px(status_size), colors, cx),
-                                )
-                                .debug_selector(|| "status-language-service".into())
-                                .flex_shrink_0(),
+                    .when(!self.standalone || file.server_project.is_some(), |bar| {
+                        bar.child(
+                            baseline_aligned(
+                                cx,
+                                status_size,
+                                status_size,
+                                self.language_service_status(file, px(status_size), colors, cx),
                             )
-                        },
-                    ),
+                            .debug_selector(|| "status-language-service".into())
+                            .flex_shrink_0(),
+                        )
+                    }),
             );
         h_flex()
             .h(px(vim::STATUS_HEIGHT))
@@ -5839,7 +6333,7 @@ impl Workspace {
         } else {
             self.session.panels.editor_tree
         };
-        (!visible && self.standalone.is_none()).then(|| {
+        (!visible && !self.standalone).then(|| {
             icon_button(
                 "show-file-tree",
                 IconName::PanelLeftOpen,
@@ -5881,7 +6375,7 @@ impl Workspace {
         } else {
             (self.session.panels.editor_tree, self.editor_tree_width)
         };
-        let visible = self.standalone.is_none() && visible;
+        let visible = !self.standalone && visible;
         let tree_width = tree_width.min(tree_limit);
         let tree_gradient = gradient
             .filter(|_| visible)
@@ -5953,7 +6447,7 @@ impl Workspace {
         let editor = self
             .active_file()
             .map(|file| file.editor.read(cx).focus_handle(cx));
-        let standalone = self.standalone.is_some();
+        let standalone = self.standalone;
         div()
             .debug_selector(|| "workspace-actions-trigger".into())
             .flex_shrink_0()
@@ -6041,7 +6535,7 @@ impl Workspace {
             .when(corner > px(0.), |pane| {
                 pane.bg(colors.bg).rounded_tl(corner)
             })
-            .when(self.standalone.is_none(), |pane| {
+            .when(!self.standalone, |pane| {
                 pane.child(self.document_toolbar(window, cx, colors))
             })
             .when_some(self.doc_error.as_ref(), |el, error| {
@@ -6135,9 +6629,7 @@ impl Render for Workspace {
         let gradient = self
             .repository
             .as_deref()
-            .filter(|_| {
-                self.standalone.is_none() && self.config.current().appearance.gradient_title_bar
-            })
+            .filter(|_| !self.standalone && self.config.current().appearance.gradient_title_bar)
             .map(|repo| ProjectGradient::for_repository(repo, cx.theme().mode, colors));
         let picker_opacity = self.repository_ui.picker_opacity(window, cx);
         let locator_overlay = self.locator_overlay(window, cx);
@@ -6168,7 +6660,7 @@ impl Render for Workspace {
             })
             .on_action(cx.listener(Self::toggle_settings))
             .on_action(cx.listener(|this, _: &OpenLocator, window, cx| {
-                if this.standalone.is_none() && !this.terminal_focused(window, cx) {
+                if !this.standalone && !this.terminal_focused(window, cx) {
                     this.open_locator(window, cx);
                 }
             }))
@@ -6176,6 +6668,37 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_repository_picker))
             .on_action(cx.listener(|this, _: &FindInDocument, window, cx| this.find(window, cx)))
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::toggle_language_picker))
+            .on_action(cx.listener(Self::open_containing_repository))
+            .on_action(cx.listener(Self::cycle_theme_action))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.request_window_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenLocalFile, window, cx| {
+                if cx.has_global::<app_coordinator::AppCoordinator>() {
+                    Self::prompt_and_open_local_files(Some(window.window_handle()), false, cx);
+                } else {
+                    this.choose_local_file(window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenLocalFileStandalone, window, cx| {
+                    if cx.has_global::<app_coordinator::AppCoordinator>() {
+                        Self::prompt_and_open_local_files(Some(window.window_handle()), true, cx);
+                    } else {
+                        this.choose_local_file_standalone(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::toggle_wrap))
             .on_action(cx.listener(Self::toggle_terminal_shortcut))
             .on_action(cx.listener(Self::switch_view_shortcut))
@@ -6212,7 +6735,7 @@ impl Render for Workspace {
                 }))
             })
             .children(gradient.map(|gradient| gradient.titlebar(TOPBAR_HEIGHT)))
-            .child(if self.standalone.is_some() {
+            .child(if self.standalone {
                 self.standalone_topbar(window, cx, colors)
                     .into_any_element()
             } else {
@@ -6249,7 +6772,7 @@ impl Render for Workspace {
                     )
                 },
             )
-            .child(if self.repository.is_none() && self.standalone.is_none() {
+            .child(if self.repository.is_none() && !self.standalone {
                 self.file_drop_area(self.repository_start(window, cx, colors), cx, colors)
                     .into_any_element()
             } else if self.view == WorkspaceView::Git {
@@ -6296,42 +6819,114 @@ fn centered_topbar(
             let padding = window_paddings(window);
             let center = (padding.left + window.viewport_size().width - padding.right) / 2.;
             let gap = window.rem_size() * 0.5;
+            let menu_gap = px(4.);
             let available = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             let mut actions = actions.into_any_element();
             let actions_size = actions.layout_as_root(available, window, cx);
             let actions_left = bounds.right() - gap - actions_size.width;
-            let navigation = |subtitles, window: &Window, cx: &mut App| {
-                workspace.update(cx, |this, cx| {
-                    this.topbar_navigation(window, cx, colors, subtitles)
-                        .into_any_element()
-                })
-            };
-            let mut nav = navigation(true, window, cx);
-            let mut nav_size = nav.layout_as_root(available, window, cx);
-
-            // Allow long repository labels to truncate before dropping navigation subtitles.
-            let repo_label_space = px(120.);
-            if center - nav_size.width / 2. < bounds.left() + repo_label_space + gap
-                || center + nav_size.width / 2. + gap > actions_left
-            {
-                nav = navigation(false, window, cx);
-                nav_size = nav.layout_as_root(available, window, cx);
-            }
-
-            let nav_left = (center - nav_size.width / 2.)
-                .min(actions_left - gap - nav_size.width)
-                .max(bounds.left() + gap);
-            let repo_width = nav_left - gap - bounds.left();
-            let mut repo = workspace.update(cx, |this, cx| {
-                this.repository_trigger(window, cx, colors, Some(repo_width))
-            });
-            let repo_size = repo.layout_as_root(available, window, cx);
-
             let origin = |x, height| point(x, bounds.center().y - height / 2.);
-            repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
-            nav.prepaint_at(origin(nav_left, nav_size.height), window, cx);
-            actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
-            [repo, nav, actions]
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut menu_el =
+                    workspace.update(cx, |this, cx| this.app_menu_trigger(cx).into_any_element());
+                let menu_size = menu_el.layout_as_root(available, window, cx);
+                let menu_span = menu_size.width + menu_gap;
+                let menu_bar_open = workspace.read(cx).inline_menu_bar_open();
+
+                if menu_bar_open {
+                    let mut bar = workspace.update(cx, |this, cx| {
+                        this.inline_app_menu_bar(window, cx, colors)
+                            .into_any_element()
+                    });
+                    let bar_size = bar.layout_as_root(available, window, cx);
+                    let repo_max_width =
+                        (actions_left - gap - bar_size.width - gap - menu_span - bounds.left())
+                            .max(px(0.));
+                    let mut repo = workspace.update(cx, |this, cx| {
+                        this.repository_trigger(window, cx, colors, Some(repo_max_width))
+                    });
+                    let repo_size = repo.layout_as_root(available, window, cx);
+                    let menu_x = bounds.left() + repo_size.width + menu_gap;
+                    let bar_x = (menu_x + menu_size.width + gap)
+                        .min(actions_left - gap - bar_size.width)
+                        .max(menu_x + menu_size.width + menu_gap);
+
+                    repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
+                    menu_el.prepaint_at(origin(menu_x, menu_size.height), window, cx);
+                    bar.prepaint_at(origin(bar_x, bar_size.height), window, cx);
+                    actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
+                    return vec![repo, menu_el, bar, actions];
+                }
+
+                let navigation = |subtitles, window: &Window, cx: &mut App| {
+                    workspace.update(cx, |this, cx| {
+                        this.topbar_navigation(window, cx, colors, subtitles)
+                            .into_any_element()
+                    })
+                };
+                let mut nav = navigation(true, window, cx);
+                let mut nav_size = nav.layout_as_root(available, window, cx);
+
+                // Allow long repository labels to truncate before dropping navigation subtitles.
+                let repo_label_space = px(120.) + menu_span;
+                if center - nav_size.width / 2. < bounds.left() + repo_label_space + gap
+                    || center + nav_size.width / 2. + gap > actions_left
+                {
+                    nav = navigation(false, window, cx);
+                    nav_size = nav.layout_as_root(available, window, cx);
+                }
+
+                let nav_left = (center - nav_size.width / 2.)
+                    .min(actions_left - gap - nav_size.width)
+                    .max(bounds.left() + menu_span + gap);
+                let repo_max_width = (nav_left - gap - menu_span - bounds.left()).max(px(0.));
+                let mut repo = workspace.update(cx, |this, cx| {
+                    this.repository_trigger(window, cx, colors, Some(repo_max_width))
+                });
+                let repo_size = repo.layout_as_root(available, window, cx);
+                let menu_x = bounds.left() + repo_size.width + menu_gap;
+
+                repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
+                menu_el.prepaint_at(origin(menu_x, menu_size.height), window, cx);
+                nav.prepaint_at(origin(nav_left, nav_size.height), window, cx);
+                actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
+                vec![repo, menu_el, nav, actions]
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let navigation = |subtitles, window: &Window, cx: &mut App| {
+                    workspace.update(cx, |this, cx| {
+                        this.topbar_navigation(window, cx, colors, subtitles)
+                            .into_any_element()
+                    })
+                };
+                let mut nav = navigation(true, window, cx);
+                let mut nav_size = nav.layout_as_root(available, window, cx);
+
+                // Allow long repository labels to truncate before dropping navigation subtitles.
+                let repo_label_space = px(120.);
+                if center - nav_size.width / 2. < bounds.left() + repo_label_space + gap
+                    || center + nav_size.width / 2. + gap > actions_left
+                {
+                    nav = navigation(false, window, cx);
+                    nav_size = nav.layout_as_root(available, window, cx);
+                }
+
+                let nav_left = (center - nav_size.width / 2.)
+                    .min(actions_left - gap - nav_size.width)
+                    .max(bounds.left() + gap);
+                let repo_width = (nav_left - gap - bounds.left()).max(px(0.));
+                let mut repo = workspace.update(cx, |this, cx| {
+                    this.repository_trigger(window, cx, colors, Some(repo_width))
+                });
+                let repo_size = repo.layout_as_root(available, window, cx);
+
+                repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
+                nav.prepaint_at(origin(nav_left, nav_size.height), window, cx);
+                actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
+                vec![repo, nav, actions]
+            }
         },
         |_, row, window, cx| {
             for mut element in row {
@@ -7825,6 +8420,107 @@ mod layout_tests {
             assert!(!file.document.conflict);
             assert!(!file.is_dirty());
         });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[::core::prelude::v1::test]
+    fn app_menu_trigger_renders_in_topbar_and_open_local_file_removed_from_repo_menu() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            app_coordinator::AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+        });
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(Location { root, file: None }, window, cx);
+            });
+        });
+        draw(visual);
+
+        let menu = visual
+            .debug_bounds("app-menu-trigger")
+            .expect("compact app menu trigger must appear in title bar");
+        let repo = visual
+            .debug_bounds("repository-menu-trigger")
+            .expect("repository trigger must appear in title bar");
+        let docs = visual
+            .debug_bounds("nav-docs")
+            .expect("navigation switcher must appear when menu bar is collapsed");
+        assert!(repo.right() < menu.left());
+        assert!(menu.right() < docs.left());
+
+        visual.simulate_click(menu.center(), Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("inline-app-menu-bar").is_some());
+        assert!(visual.debug_bounds("nav-docs").is_none());
+        assert!(visual.debug_bounds("nav-workspace").is_none());
+        assert!(visual.debug_bounds("nav-git").is_none());
+
+        let file_item = visual
+            .debug_bounds("app-menu-item:0")
+            .expect("first top-level menu item must be visible when expanded");
+        visual.simulate_mouse_move(file_item.center(), None, Modifiers::none());
+        draw(visual);
+        assert_eq!(
+            visual.read(|cx| workspace.read(cx).inline_menu_active_index()),
+            Some(0)
+        );
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+
+        let edit_item = visual
+            .debug_bounds("app-menu-item:1")
+            .expect("second top-level menu item must be visible when expanded");
+        visual.simulate_mouse_move(edit_item.center(), None, Modifiers::none());
+        draw(visual);
+        assert_eq!(
+            visual.read(|cx| workspace.read(cx).inline_menu_active_index()),
+            Some(1)
+        );
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+
+        let menu = visual.debug_bounds("app-menu-trigger").unwrap();
+        visual.simulate_click(menu.center(), Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
+        assert!(visual.debug_bounds("nav-docs").is_some());
+
+        visual.simulate_click(repo.center(), Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("repository-menu-lists").is_some());
+        assert!(visual.debug_bounds("open-local-file-menu").is_none());
         Ok(())
     }
 }

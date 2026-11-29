@@ -36,7 +36,7 @@ impl Workspace {
             .get(path)
             .filter(|_| path.is_absolute())
             .map(|file| {
-                if self.standalone.is_some() {
+                if self.standalone {
                     file.saved.clone()
                 } else {
                     file.committed.clone()
@@ -65,7 +65,7 @@ impl Workspace {
         }
         let paths = paths.paths().to_vec();
         let repo = self.repository.clone();
-        let welcome = repo.is_none() && self.standalone.is_none();
+        let welcome = repo.is_none() && !self.standalone;
         let read_markdown = !welcome && self.view != WorkspaceView::Editor;
         let store = self.store.clone();
         let loaded = self.files.keys().cloned().collect::<HashSet<_>>();
@@ -216,6 +216,10 @@ impl Workspace {
                     } else {
                         this.open_doc_at(path, None, None, prepared, window, cx);
                     }
+                }
+                if this.standalone {
+                    this.sync_standalone_watcher(window, cx);
+                    this.sync_standalone_title(window, cx);
                 }
                 if !errors.is_empty() {
                     window.push_notification(

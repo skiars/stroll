@@ -536,8 +536,16 @@ impl Workspace {
                 window,
                 cx,
             );
-        } else if self.standalone.is_some() {
-            self.sync_document_paths(self.files.keys().cloned().collect(), window, cx);
+        } else if self.standalone {
+            self.sync_document_paths(
+                self.files
+                    .keys()
+                    .filter(|path| !untitled::is_untitled(path))
+                    .cloned()
+                    .collect(),
+                window,
+                cx,
+            );
             self.refresh_selected_document(window, cx);
         }
     }
@@ -859,12 +867,63 @@ impl Workspace {
         }
     }
 
+    pub(super) fn standalone_watched_files(&self) -> Vec<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for path in self
+            .tabs
+            .paths()
+            .iter()
+            .chain(self.files.keys())
+            .chain(
+                self.session
+                    .open_documents
+                    .iter()
+                    .flatten()
+                    .map(|doc| &doc.path),
+            )
+            .chain(self.session.document.iter())
+        {
+            if path.is_absolute() && !untitled::is_untitled(path) {
+                paths.insert(path.clone());
+            }
+        }
+        paths.into_iter().collect()
+    }
+
+    pub(super) fn standalone_watch_dirs(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+        paths
+            .iter()
+            .filter_map(|path| path.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
+    pub(super) fn sync_standalone_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.standalone || self.repository.is_some() {
+            return;
+        }
+        let paths = self.standalone_watched_files();
+        let dirs = Self::standalone_watch_dirs(&paths);
+        if dirs.is_empty() || dirs == self.standalone_watched_dirs {
+            return;
+        }
+        self.watch_repository(window, cx);
+    }
+
     pub(super) fn watch_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.repository_watch = Task::ready(());
         self.repository_watch_active = false;
         let repo = self.repository.clone();
-        let standalone = self.standalone.clone();
-        if repo.is_none() && standalone.is_none() {
+        let standalone_files = if repo.is_none() && self.standalone {
+            let files = self.standalone_watched_files();
+            self.standalone_watched_dirs = Self::standalone_watch_dirs(&files);
+            files
+        } else {
+            self.standalone_watched_dirs.clear();
+            Vec::new()
+        };
+        if repo.is_none() && standalone_files.is_empty() {
             return;
         }
         let opening = repo.clone();
@@ -875,7 +934,7 @@ impl Workspace {
                 }
                 RepoWatcher::open(&repo.root, &repo.common_dir)?
             } else {
-                RepoWatcher::open_file(&standalone.unwrap())?
+                RepoWatcher::open_files(&standalone_files)?
             };
             let events = watch.events.clone();
             Ok((Some(watch), events))
@@ -957,9 +1016,8 @@ impl Workspace {
                                 } else if changes.rescan
                                     || !changes.local_renames.is_empty()
                                     || changes.local_paths.iter().any(|changed| {
-                                        this.standalone
+                                        this.standalone_watched_files()
                                             .iter()
-                                            .chain(this.files.keys())
                                             .any(|file| file.starts_with(changed))
                                     })
                                 {
@@ -1008,11 +1066,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(anchor) = self.standalone.clone() else {
+        if !self.standalone {
             return;
-        };
-        let mut paths = self.files.keys().cloned().collect::<BTreeSet<_>>();
-        paths.insert(anchor.clone());
+        }
+        let paths: BTreeSet<PathBuf> = self.standalone_watched_files().into_iter().collect();
         let candidates = paths
             .into_iter()
             .filter_map(|path| {
@@ -1037,7 +1094,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let moves = check.await;
             let retry = this.update_in(cx, |this, window, cx| {
-                if this.standalone.as_ref() != Some(&anchor) {
+                if !this.standalone {
                     return Vec::new();
                 }
                 let mut retry = Vec::new();
@@ -1216,9 +1273,7 @@ impl Workspace {
             .map(|reader| reader.read(cx).source_text());
         let origin = self.repository.clone();
         let repo = origin.clone();
-        let local_text = self
-            .local_document_text(&path)
-            .filter(|_| self.standalone.is_none());
+        let local_text = self.local_document_text(&path).filter(|_| !self.standalone);
         let root = repo.as_ref().map_or_else(
             || path.parent().unwrap_or(Path::new("")).to_owned(),
             |repo| repo.root.clone(),
@@ -1317,7 +1372,7 @@ impl Workspace {
                     reader.set_outline_layout(
                         this.outline_width,
                         this.outline_visibility,
-                        this.standalone.is_some(),
+                        this.standalone,
                     );
                     if let (Some(previous), Some(edits)) = (&this.doc, &edits) {
                         reader.inherit_document(
@@ -1348,6 +1403,9 @@ impl Workspace {
         let paths = paths
             .into_iter()
             .filter_map(|path| {
+                if untitled::is_untitled(&path) {
+                    return None;
+                }
                 let file = self.files.get_mut(&path)?;
                 let before = file.editor.read(cx).text().clone();
                 let clean = before == file.saved;

@@ -774,7 +774,7 @@ impl GitPanel {
                                 ))
                             })
                             .when(stat.binary, |row| {
-                                row.child(div().text_color(colors.muted).child(t!("git.binary")))
+                                row.child(div().text_color(colors.muted).child("bin"))
                             })
                             .when(stage_allowed, |row| {
                                 row.child(stage_checkbox(&path, &[ix], false))

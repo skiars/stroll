@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Repository, Store};
 use crate::{session::WorktreeSession, tabs::TabSession};
@@ -10,10 +10,39 @@ use crate::{session::WorktreeSession, tabs::TabSession};
 #[cfg(feature = "desktop")]
 use {
     super::{DraftRelocation, WindowGeometry, WindowSlot},
-    crate::session::{EditorPreviewMode, StandaloneSession, TerminalSession},
+    crate::session::{EditorPreviewMode, StandaloneSession, TerminalSession, WorkspaceView},
     rusqlite::{OptionalExtension as _, TransactionBehavior},
-    std::path::Path,
+    std::{
+        path::Path,
+        time::{SystemTime, UNIX_EPOCH},
+    },
 };
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AppSession {
+    pub windows: Vec<SavedWindow>,
+    pub active_index: Option<usize>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SavedWindow {
+    Repository {
+        root: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<WorkspaceView>,
+    },
+    Standalone {
+        #[serde(default)]
+        paths: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<WorkspaceView>,
+    },
+}
 
 macro_rules! session_fields {
     ($apply:ident) => {
@@ -201,6 +230,101 @@ impl Store {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn record_standalone_opened(&self, path: &Path) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        self.with_state(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = serde_json::to_vec(&StandaloneSession::default())?;
+            let max_opened: i64 = db_max_standalone_opened(&tx)?;
+            let opened = now.max(max_opened.saturating_add(1));
+            tx.execute(
+                "INSERT INTO standalone_sessions (path, value, opened) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET opened = excluded.opened",
+                params![path.as_os_str().as_encoded_bytes(), value, opened],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn recent_standalone_files(&self, limit: usize) -> Result<Vec<PathBuf>> {
+        self.with_state(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT path FROM standalone_sessions WHERE opened > 0 ORDER BY opened DESC LIMIT ?1",
+            )?;
+            let rows = statement.query_map([limit as i64], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut paths = Vec::new();
+            for row in rows {
+                let bytes = row?;
+                #[cfg(unix)]
+                let path = {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+                };
+                #[cfg(not(unix))]
+                let path = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+                paths.push(path);
+            }
+            Ok(paths)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn clear_recent_standalone_files(&self) -> Result<()> {
+        self.with_state(|db| {
+            db.execute(
+                "UPDATE standalone_sessions SET opened = 0 WHERE opened > 0",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn clear_recent_repositories(&self) -> Result<()> {
+        self.with_state(|db| {
+            db.execute("DELETE FROM recent_repositories", [])?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn app_session(&self) -> Result<Option<AppSession>> {
+        self.with_state(|db| {
+            let value: Option<Vec<u8>> = db
+                .query_row("SELECT value FROM app_session WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(value.as_deref().map(serde_json::from_slice).transpose()?)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_app_session(&self, session: &AppSession) -> Result<()> {
+        self.with_state(|db| {
+            db.execute(
+                "INSERT INTO app_session (id, value) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET value = excluded.value",
+                [serde_json::to_vec(session)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn clear_app_session(&self) -> Result<()> {
+        self.with_state(|db| {
+            db.execute("DELETE FROM app_session WHERE id = 1", [])?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn window_geometry(&self, slot: WindowSlot) -> Result<Option<WindowGeometry>> {
         self.with_state(|db| {
             let value: Option<Vec<u8>> = db
@@ -342,9 +466,18 @@ fn read_worktree_session(db: &Connection, key: &[u8]) -> Result<WorktreeSession>
 }
 
 #[cfg(feature = "desktop")]
+fn db_max_standalone_opened(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(opened), 0) FROM standalone_sessions",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+#[cfg(feature = "desktop")]
 fn write_standalone(db: &Connection, path: &Path, session: &StandaloneSession) -> Result<()> {
     db.execute(
-        "INSERT INTO standalone_sessions VALUES (?1, ?2)
+        "INSERT INTO standalone_sessions (path, value) VALUES (?1, ?2)
          ON CONFLICT(path) DO UPDATE SET value = excluded.value",
         params![
             path.as_os_str().as_encoded_bytes(),

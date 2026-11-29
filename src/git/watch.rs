@@ -198,11 +198,13 @@ impl RepoWatcher {
     }
 
     #[cfg(feature = "desktop")]
-    pub fn open_file(path: &Path) -> Result<Self> {
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
         use notify::{
             EventKind,
             event::{ModifyKind, RenameMode},
         };
+        use std::collections::BTreeSet;
+
         let (mut watcher, events) = Self::build(|event| {
             let mut changes = RepoChanges {
                 local_paths: event.paths.iter().cloned().collect(),
@@ -217,9 +219,26 @@ impl RepoWatcher {
             }
             changes
         })?;
-        // An editor may save by replacing the file with a new inode.
-        let parent = path.parent().context("Find watched file directory")?;
-        watcher.watch(parent, RecursiveMode::NonRecursive)?;
+        // An editor may save by replacing a file with a new inode.
+        let mut parents = BTreeSet::new();
+        for path in paths {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                parents.insert(parent.to_path_buf());
+            }
+        }
+        let mut watched = false;
+        for parent in parents {
+            if parent.is_dir() {
+                watcher.watch(&parent, RecursiveMode::NonRecursive)?;
+                watched = true;
+            }
+        }
+        if !watched && let Some(path) = paths.first() {
+            let parent = path.parent().context("Find watched file directory")?;
+            watcher.watch(parent, RecursiveMode::NonRecursive)?;
+        }
         Ok(Self {
             _watcher: watcher,
             events,

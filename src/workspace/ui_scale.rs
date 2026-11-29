@@ -18,7 +18,7 @@ const STEP: u16 = 10;
 
 #[derive(Action, Clone, Copy, PartialEq)]
 #[action(namespace = workspace, no_json, no_register)]
-enum AdjustUiScale {
+pub(super) enum AdjustUiScale {
     Decrease,
     Increase,
     Reset,
@@ -144,14 +144,32 @@ impl Workspace {
                             workspace.adjust_ui_scale(action, window, cx)
                         })
                     } else if let Ok(settings) = view.downcast::<SettingsPage>() {
-                        let (owner, workspace) = settings.read(cx).workspace();
-                        owner
-                            .update(cx, |_, window, cx| {
-                                workspace.update(cx, |workspace, cx| {
-                                    workspace.adjust_ui_scale(action, window, cx)
-                                })?
+                        if let Some((owner, workspace)) = settings.read(cx).workspace(cx) {
+                            owner
+                                .update(cx, |_, window, cx| {
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.adjust_ui_scale(action, window, cx)
+                                    })
+                                })
+                                .and_then(|result| result)
+                        } else {
+                            let current = settings
+                                .read(cx)
+                                .current_config(cx)
+                                .current()
+                                .appearance
+                                .ui_scale_percent;
+                            let next = match action {
+                                AdjustUiScale::Increase => (current + STEP).min(UI_SCALE_MAX),
+                                AdjustUiScale::Decrease => {
+                                    current.saturating_sub(STEP).max(UI_SCALE_MIN)
+                                }
+                                AdjustUiScale::Reset => UI_SCALE_DEFAULT,
+                            };
+                            settings.update(cx, |page, cx| {
+                                page.adjust_ui_scale_direct(next, window, cx)
                             })
-                            .and_then(|result| result)
+                        }
                     } else {
                         return;
                     };

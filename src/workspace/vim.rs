@@ -1187,8 +1187,7 @@ impl Workspace {
             && self.active_editor_preview_mode() == crate::session::EditorPreviewMode::Split;
         let svg_preview = preview
             && self.tabs.active().is_some_and(|path| {
-                super::editor_preview::PreviewKind::for_path(path)
-                    == Some(super::editor_preview::PreviewKind::Svg)
+                self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
             });
         let in_image = self.vim_image_focused(window);
         let in_content = in_source || reader.is_some() || in_image || self.focus.is_focused(window);
@@ -1196,11 +1195,7 @@ impl Workspace {
             "h" if preview && (reader.is_some() || svg_preview && in_image) => {
                 self.focus_workspace_content(None, window, cx);
             }
-            "h" if in_content
-                && !in_tree
-                && self.standalone.is_none()
-                && self.repository.is_some() =>
-            {
+            "h" if in_content && !in_tree && !self.standalone && self.repository.is_some() => {
                 self.focus_vim_tree(window, cx);
             }
             "l" if in_tree => {

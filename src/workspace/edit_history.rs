@@ -60,6 +60,9 @@ impl Workspace {
         document: &Document,
         editor: &mut EditorState,
     ) -> Result<()> {
+        if super::untitled::is_untitled(path) {
+            return Ok(());
+        }
         if let Some(saved) = self
             .store
             .read_editor_history(self.repository.as_deref(), path)?
@@ -80,7 +83,8 @@ impl Workspace {
             .files
             .values()
             .filter(|file| {
-                file.pending_draft
+                !super::untitled::is_untitled(&file.path)
+                    && file.pending_draft
                     && (include_queued || file.queued_revision != Some(file.revision))
             })
             .collect::<Vec<_>>();
@@ -809,7 +813,7 @@ mod tests {
                 });
                 visual.update(|window, cx| {
                     workspace.update(cx, |this, cx| {
-                        this.standalone = Some(disk.clone());
+                        this.standalone = true;
                         this.request_file(disk.clone(), FileOpen::Startup, window, cx);
                     });
                 });

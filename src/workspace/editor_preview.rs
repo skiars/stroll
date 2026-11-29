@@ -174,7 +174,7 @@ impl Workspace {
     }
 
     pub(super) fn remember_editor_preview(&mut self, path: &Path) {
-        let Some(kind) = PreviewKind::for_path(path) else {
+        let Some(kind) = self.preview_kind_for(path) else {
             return;
         };
         if !self.session.editor_previews.contains_key(path) {
@@ -255,11 +255,11 @@ impl Workspace {
 
     pub(super) fn editor_preview_button(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let path = self.tabs.active()?;
-        let kind = PreviewKind::for_path(path)?;
+        let kind = self.preview_kind_for(path)?;
         let mode = self.editor_preview_mode(path);
         let (glyph, selector) = mode.glyph(cx.theme().mode == ThemeMode::Dark);
         let path = path.to_owned();
-        let standalone = self.standalone.is_some();
+        let standalone = self.standalone;
         let button = if standalone {
             icon_button("editor-preview-mode", glyph, mode.label()).icon_size(px(16.))
         } else {
@@ -606,7 +606,7 @@ impl Workspace {
             .files
             .get(&path)
             .map(|file| file.editor.read(cx).text().clone());
-        match PreviewKind::for_path(&path) {
+        match self.preview_kind_for(&path) {
             Some(PreviewKind::Markdown) => {
                 if let Some(source) = source {
                     self.refresh_markdown_preview(path, source, window, cx);
@@ -655,7 +655,13 @@ impl Workspace {
             .filter(|_| !path.is_absolute())
             .and_then(|repo| repo.remote_resources());
         let root = repo.as_ref().map_or_else(
-            || path.parent().unwrap_or(Path::new("")).to_owned(),
+            || {
+                if untitled::is_untitled(&path) {
+                    PathBuf::new()
+                } else {
+                    path.parent().unwrap_or(Path::new("")).to_owned()
+                }
+            },
             |repo| repo.root.clone(),
         );
         let snapshot = source.clone();
@@ -690,7 +696,7 @@ impl Workspace {
                         return None;
                     }
                 };
-                let standalone = this.standalone.is_some();
+                let standalone = this.standalone;
                 let reader = cx.new(|cx| {
                     let mut reader = docs::DocReader::new(
                         root,
@@ -771,7 +777,7 @@ impl Workspace {
         if mode == EditorPreviewMode::Source {
             return source;
         }
-        let Some(kind) = PreviewKind::for_path(path) else {
+        let Some(kind) = self.preview_kind_for(path) else {
             return source;
         };
         let preview = match kind {
@@ -963,14 +969,15 @@ impl Workspace {
                 };
                 match path {
                     Ok(path) => {
-                        if PreviewKind::for_path(&path) == Some(PreviewKind::Svg)
+                        if self.preview_kind_for(&path) == Some(PreviewKind::Svg)
                             && fragment.is_none()
                         {
                             self.request_file(path, FileOpen::ImageBrowse, window, cx);
                             return;
                         }
                         let position = fragment.and_then(|fragment| {
-                            if docs::is_markdown(&path) && docs::line_fragment(&fragment).is_none()
+                            if (self.is_effective_markdown(&path) || docs::is_markdown(&path))
+                                && docs::line_fragment(&fragment).is_none()
                             {
                                 Some(SourcePosition::MarkdownFragment(fragment))
                             } else {
@@ -1153,14 +1160,7 @@ mod tests {
         let mut workspace = None;
         let (_, mut visual) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
-                Workspace::with_window(
-                    store,
-                    config,
-                    Some(WorkspaceView::Editor),
-                    Some(path.clone()),
-                    window,
-                    cx,
-                )
+                Workspace::with_window(store, config, Some(WorkspaceView::Editor), true, window, cx)
             });
             view.update(cx, |this, cx| {
                 this.request_file(path, FileOpen::Startup, window, cx)
@@ -2240,14 +2240,7 @@ mod tests {
         let mut workspace = None;
         let window = app.open_window(size(px(720.), px(480.)), |window, cx| {
             let entity = cx.new(|cx| {
-                Workspace::with_window(
-                    store,
-                    config,
-                    Some(WorkspaceView::Editor),
-                    Some(path.clone()),
-                    window,
-                    cx,
-                )
+                Workspace::with_window(store, config, Some(WorkspaceView::Editor), true, window, cx)
             });
             entity.update(cx, |this, cx| {
                 this.request_file(path, FileOpen::Startup, window, cx);

@@ -159,13 +159,15 @@ const CODE_PREVIEW: &[&[(&str, &str)]] = &[
 ];
 
 pub(super) struct SettingsWindow {
-    handle: AnyWindowHandle,
-    page: WeakEntity<SettingsPage>,
+    pub(super) handle: AnyWindowHandle,
+    pub(super) page: WeakEntity<SettingsPage>,
 }
 
 pub(super) struct SettingsPage {
+    store: std::sync::Arc<crate::repository::Store>,
+    config: ConfigFile,
     owner: WeakEntity<Workspace>,
-    owner_window: AnyWindowHandle,
+    owner_window: Option<AnyWindowHandle>,
     draft: Entity<Config>,
     base: Config,
     focus: FocusHandle,
@@ -180,7 +182,7 @@ pub(super) struct SettingsPage {
     code_preview_open: bool,
     error: Option<String>,
     save_task: Task<()>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone)]
@@ -274,6 +276,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cx.has_global::<super::app_coordinator::AppCoordinator>() {
+            let handle = window.window_handle();
+            let entity = cx.entity();
+            cx.defer(move |cx| {
+                super::app_coordinator::AppCoordinator::toggle_settings(Some((handle, entity)), cx);
+            });
+            return;
+        }
         if let Some(settings) = &self.settings
             && settings
                 .handle
@@ -340,7 +350,7 @@ impl Workspace {
     }
 
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.standalone.is_some() {
+        if self.standalone {
             if self.confirming_close || !self.saving.is_empty() {
                 return false;
             }
@@ -392,6 +402,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cycle_theme_step(window, cx);
+    }
+
+    pub(super) fn cycle_theme_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let base = self.config.current().clone();
         let mut config = base.clone();
         config.appearance.theme = config.appearance.theme.next();
@@ -695,8 +709,33 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (store, config) = {
+            let ws = owner.read(cx);
+            (ws.store.clone(), ws.config.clone())
+        };
+        Self::new_global(
+            store,
+            config,
+            owner.downgrade(),
+            Some(owner_window),
+            draft,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn new_global(
+        store: std::sync::Arc<crate::repository::Store>,
+        config: ConfigFile,
+        owner: WeakEntity<Workspace>,
+        owner_window: Option<AnyWindowHandle>,
+        draft: Entity<Config>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let config = config_watch::ensure_watched(config, cx);
         ui_scale::apply(draft.read(cx).appearance.ui_scale_percent, window, cx);
         let changes = cx.observe_in(&draft, window, |page, _, window, cx| {
             page.save_task = cx.spawn_in(window, async move |page, cx| {
@@ -707,18 +746,26 @@ impl SettingsPage {
             });
             cx.notify();
         });
-        let owner_changes = cx.observe_in(&owner, window, |page, owner, window, cx| {
-            let percent = owner.read(cx).config.current().appearance.ui_scale_percent;
-            ui_scale::apply_and_notify(percent, window, cx);
-            page.sync_ui_scale(&owner, cx);
-            let config = &owner.read(cx).config;
-            if page.conflicts_with(config, cx) {
-                page.save_task = Task::ready(());
-            } else if &page.base != config.current() {
-                page.use_current_config(config.current().clone(), false, window, cx);
-            }
-            cx.notify();
-        });
+        let mut subscriptions = vec![changes];
+        if let Some(owner_entity) = owner.upgrade() {
+            let owner_changes = cx.observe_in(&owner_entity, window, |page, owner, window, cx| {
+                let config = owner.read(cx).config.clone();
+                page.handle_external_config(&config, window, cx);
+            });
+            subscriptions.push(owner_changes);
+        }
+        let config_changes =
+            cx.observe_global_in::<config_watch::ConfigSources>(window, |page, window, cx| {
+                if let Some(latest) = cx
+                    .global::<config_watch::ConfigSources>()
+                    .latest(&page.config)
+                    .cloned()
+                {
+                    page.config = latest.clone();
+                    page.handle_external_config(&latest, window, cx);
+                }
+            });
+        subscriptions.push(config_changes);
         let base = draft.read(cx).clone();
         let ai = draft.read(cx).ai.clone();
         let key_placeholder = if ai.has_key_for(&ai.base_url) {
@@ -748,6 +795,8 @@ impl SettingsPage {
                 page.clear_ai_models(cx);
             }
         });
+        subscriptions.push(base_changes);
+        subscriptions.push(key_changes);
         Self {
             ai_base,
             ai_model,
@@ -756,7 +805,9 @@ impl SettingsPage {
             ai_fetching_models: false,
             ai_models: None,
             ai_models_error: None,
-            owner: owner.downgrade(),
+            store,
+            config,
+            owner,
             owner_window,
             draft,
             base,
@@ -765,16 +816,70 @@ impl SettingsPage {
             code_preview_open: false,
             error: None,
             save_task: Task::ready(()),
-            _subscriptions: [changes, owner_changes, base_changes, key_changes],
+            _subscriptions: subscriptions,
         }
     }
 
-    pub(super) fn workspace(&self) -> (AnyWindowHandle, WeakEntity<Workspace>) {
-        (self.owner_window, self.owner.clone())
+    fn handle_external_config(
+        &mut self,
+        config: &ConfigFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let percent = config.current().appearance.ui_scale_percent;
+        ui_scale::apply_and_notify(percent, window, cx);
+        self.sync_ui_scale(config, cx);
+        if self.conflicts_with(config, cx) {
+            self.save_task = Task::ready(());
+        } else if &self.base != config.current() {
+            self.use_current_config(config.current().clone(), false, window, cx);
+        }
+        cx.notify();
     }
 
-    fn sync_ui_scale(&mut self, owner: &Entity<Workspace>, cx: &mut Context<Self>) {
-        let config = &owner.read(cx).config;
+    pub(super) fn current_config(&self, cx: &App) -> ConfigFile {
+        if let Some(owner) = self.owner.upgrade() {
+            return owner.read(cx).config.clone();
+        }
+        if let Some(latest) = cx
+            .try_global::<config_watch::ConfigSources>()
+            .and_then(|sources| sources.latest(&self.config))
+        {
+            return latest.clone();
+        }
+        self.config.clone()
+    }
+
+    fn live_workspace(&self, cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+        if let (Some(handle), Some(ws)) = (self.owner_window, self.owner.upgrade())
+            && cx.windows().contains(&handle)
+        {
+            return Some((handle, ws));
+        }
+        super::app_coordinator::AppCoordinator::active_workspace_and_window(cx)
+    }
+
+    pub(super) fn workspace(&self, cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+        self.live_workspace(cx)
+    }
+
+    pub(super) fn adjust_ui_scale_direct(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let mut config = self.current_config(cx);
+        let mut next = config.current().clone();
+        next.appearance.ui_scale_percent = percent;
+        config.save(next.clone())?;
+        config_watch::publish(&config, cx);
+        self.config = config;
+        self.handle_external_config(&self.config.clone(), window, cx);
+        Ok(())
+    }
+
+    fn sync_ui_scale(&mut self, config: &ConfigFile, cx: &mut Context<Self>) {
         let current = config.current();
         let previous = self.base.appearance.ui_scale_percent;
         let next = current.appearance.ui_scale_percent;
@@ -844,12 +949,8 @@ impl SettingsPage {
     }
 
     fn use_disk_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(current) = self
-            .owner
-            .read_with(cx, |owner, _| owner.config.current().clone())
-        {
-            self.use_current_config(current, true, window, cx);
-        }
+        let current = self.current_config(cx).current().clone();
+        self.use_current_config(current, true, window, cx);
     }
 
     fn show_save_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -857,22 +958,35 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .owner
-            .read_with(cx, |owner, cx| self.conflicts_with(&owner.config, cx))
-            .unwrap_or(false)
-        {
+    fn commit_draft(&mut self, draft: Config, base: &Config, cx: &mut App) -> anyhow::Result<()> {
+        if let Some((handle, ws)) = self.live_workspace(cx) {
+            return handle.update(cx, |_, window, cx| {
+                ws.update(cx, |owner, cx| {
+                    owner.commit_settings_draft(draft, base, window, cx)
+                })
+            })?;
+        }
+        if &draft == base || &draft == self.config.current() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            base == self.config.current(),
+            t!("settings.config_conflict")
+        );
+        self.config.save(draft)?;
+        config_watch::publish(&self.config, cx);
+        Ok(())
+    }
+
+    pub(super) fn save_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_config = self.current_config(cx);
+        if self.conflicts_with(&active_config, cx) {
             self.show_save_error(anyhow::anyhow!(t!("settings.config_conflict")), cx);
             return false;
         }
         let draft = self.draft.read(cx).clone();
-        let result = self.owner_window.update(cx, |_, window, cx| {
-            self.owner.update(cx, |owner, cx| {
-                owner.commit_settings_draft(draft, &self.base, window, cx)
-            })
-        });
-        match result.and_then(|result| result).and_then(|result| result) {
+        let base = self.base.clone();
+        match self.commit_draft(draft, &base, cx) {
             Ok(()) => {
                 self.error = None;
                 cx.notify();
@@ -889,13 +1003,11 @@ impl SettingsPage {
         self.save_task = Task::ready(());
         let saved = self.save_now(cx);
         let result = (|| -> anyhow::Result<()> {
-            let (store, config, path) = self.owner.update(cx, |owner, cx| {
-                let path = owner.config.path_for_editing()?;
-                config_watch::publish(&owner.config, cx);
-                Ok::<_, anyhow::Error>((owner.store.clone(), owner.config.clone(), path))
-            })??;
+            let mut config = self.current_config(cx);
+            let path = config.path_for_editing()?;
+            config_watch::publish(&config, cx);
             Workspace::open_standalone_in_view(
-                store,
+                self.store.clone(),
                 config,
                 path,
                 None,
@@ -931,16 +1043,17 @@ impl Render for SettingsPage {
         }
         let owner = self.owner.upgrade();
         let workspace = owner.as_ref().map(|owner| owner.read(cx));
-        let conflict = workspace.is_some_and(|owner| self.conflicts_with(&owner.config, cx));
+        let active_config = self.current_config(cx);
+        let conflict = self.conflicts_with(&active_config, cx);
         let mut errors = Vec::new();
         if conflict {
             errors.push(t!("settings.config_conflict").into_owned());
         } else if let Some(error) = &self.error {
             errors.push(error.clone());
         }
-        if let Some(workspace) = workspace {
-            errors.extend(workspace.config.load_error.clone());
-            let associations = &workspace.config.file_associations;
+        {
+            errors.extend(active_config.load_error.clone());
+            let associations = &active_config.file_associations;
             errors.extend(associations.invalid_patterns().map(|pattern| {
                 t!(
                     "settings.invalid_file_pattern",
@@ -948,7 +1061,7 @@ impl Render for SettingsPage {
                 )
                 .into_owned()
             }));
-            let resources = if let Some(repo) = &workspace.repository {
+            let resources = if let Some(repo) = workspace.and_then(|w| w.repository.as_ref()) {
                 repo.language_resources()
             } else {
                 crate::language::resources::LanguageResources::installed()
@@ -1540,10 +1653,7 @@ impl SettingsPage {
             return;
         }
         self.clear_ai_models(cx);
-        let Ok(Ok(scope)) = self
-            .owner
-            .read_with(cx, |owner, _| owner.config.path().map(|p| p.to_owned()))
-        else {
+        let Ok(scope) = self.current_config(cx).path().map(|p| p.to_owned()) else {
             self.ai_models_error = Some(t!("config.no_directory").into_owned());
             return;
         };
@@ -1592,10 +1702,7 @@ impl SettingsPage {
         if self.ai_saving || self.ai_fetching_models {
             return;
         }
-        let Ok(Ok(scope)) = self
-            .owner
-            .read_with(cx, |owner, _| owner.config.path().map(|p| p.to_owned()))
-        else {
+        let Ok(scope) = self.current_config(cx).path().map(|p| p.to_owned()) else {
             self.error = Some(t!("config.no_directory").into_owned());
             cx.notify();
             return;
@@ -1622,11 +1729,7 @@ impl SettingsPage {
                         let mut draft = page.draft.read(cx).clone();
                         ai.auto_translate = draft.ai.auto_translate;
                         draft.ai = ai;
-                        page.owner_window.update(cx, |_, window, cx| {
-                            page.owner.update(cx, |owner, cx| {
-                                owner.commit_settings_draft(draft.clone(), &config_base, window, cx)
-                            })
-                        })???;
+                        page.commit_draft(draft.clone(), &config_base, cx)?;
                         page.draft.update(cx, |draft_config, cx| {
                             *draft_config = draft;
                             cx.notify();
@@ -2253,7 +2356,9 @@ mod tests {
                                 })
                                 .is_some_and(|workspace| {
                                     let workspace = workspace.read(cx);
-                                    workspace.standalone.as_ref() == Some(&path)
+                                    workspace.standalone
+                                        && workspace.standalone_active_path()
+                                            == Some(path.as_path())
                                         && workspace.view == WorkspaceView::Editor
                                 })
                         })

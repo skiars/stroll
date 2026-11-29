@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::{docs, paths, tabs::labels};
+use crate::{docs, paths};
 
 use super::{
     FILE_TOOLBAR_HEIGHT, Palette, TAB_BAR_BUTTON_SIZE, Workspace, file_type_icon,
@@ -30,7 +30,7 @@ impl Workspace {
         colors: Palette,
         corner: Pixels,
     ) -> impl IntoElement {
-        let labels = labels(self.tabs.paths());
+        let labels = self.tab_labels();
         let more = self.tabs_overflow || self.open_files_list;
         h_flex()
             .id("editor-tab-bar")
@@ -62,7 +62,7 @@ impl Workspace {
             .h_full()
             // Measure the strip in the space left by the title bar controls.
             .child(h_flex().absolute().inset_0().child(self.tab_strip(
-                &labels(self.tabs.paths()),
+                &self.tab_labels(),
                 false,
                 cx,
                 colors,
@@ -150,7 +150,9 @@ impl Workspace {
         let active = self.tabs.active() == Some(path);
         let select = path.to_owned();
         let debug_select = format!("select-tab:{}", paths::display(path));
-        let tooltip = if path.is_absolute() {
+        let tooltip = if super::untitled::is_untitled(path) {
+            label.to_owned()
+        } else if path.is_absolute() {
             format!("{} · {}", t!("tabs.local_file"), paths::display(path))
         } else {
             paths::display(path)
@@ -171,7 +173,7 @@ impl Workspace {
             .border_1()
             .border_color(transparent_black())
             .text_color(colors.muted)
-            .when(self.standalone.is_some(), |tab| {
+            .when(self.standalone, |tab| {
                 tab.when(cfg!(target_os = "windows"), |tab| tab.occlude())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -325,8 +327,9 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let active = self.tabs.active() == Some(path);
         let preview = self.tabs.is_preview(path);
+        let untitled = super::untitled::is_untitled(path);
         let select = path.to_owned();
-        let path_text = paths::display(path);
+        let path_text = self.display_file_path(path);
         let row_group = SharedString::from(format!("open-file-row:{path_text}"));
         let row = h_flex()
             .id(SharedString::from(path_text.clone()))
@@ -379,7 +382,7 @@ impl Workspace {
                                 self.tab_is_dirty(path) || self.tab_needs_attention(path),
                                 |row| row.child(dirty_mark(colors, self.tab_needs_attention(path))),
                             )
-                            .when(path.is_absolute(), |row| {
+                            .when(!untitled && path.is_absolute(), |row| {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
@@ -470,8 +473,29 @@ impl Workspace {
                             }),
                     );
                 }
-                menu = menu.separator();
-                if docs::is_markdown(&path) {
+                let (standalone, is_untitled, can_open_standalone, effective_markdown) = workspace
+                    .read_with(cx, |this, _| {
+                        let is_untitled = super::untitled::is_untitled(&path);
+                        let can_open_standalone = !this.standalone
+                            && !is_untitled
+                            && (path.is_absolute()
+                                || this
+                                    .repository
+                                    .as_ref()
+                                    .is_some_and(|repo| repo.ssh.is_none()));
+                        (
+                            this.standalone,
+                            is_untitled,
+                            can_open_standalone,
+                            this.is_effective_markdown(&path),
+                        )
+                    })
+                    .unwrap_or((false, false, false, docs::is_markdown(&path)));
+                let _ = standalone;
+                if effective_markdown || can_open_standalone || !is_untitled {
+                    menu = menu.separator();
+                }
+                if effective_markdown {
                     let target = path.clone();
                     let workspace = workspace.clone();
                     menu = menu.item(
@@ -484,34 +508,72 @@ impl Workspace {
                             }),
                     );
                 }
-                for (label, absolute) in [
-                    (t!("tabs.copy_relative_path"), false),
-                    (t!("tabs.copy_absolute_path"), true),
-                ] {
-                    if path.is_absolute() && !absolute {
-                        continue;
-                    }
-                    let path = path.clone();
+                if can_open_standalone {
+                    let target = path.clone();
                     let workspace = workspace.clone();
-                    menu = menu.item(PopupMenuItem::new(label).icon(IconName::Link2).on_click(
-                        move |_, _, cx| {
-                            let path = if absolute && !path.is_absolute() {
-                                workspace
-                                    .read_with(cx, |this, _| {
-                                        this.repository.as_ref().map(|repo| repo.root.join(&path))
-                                    })
-                                    .ok()
-                                    .flatten()
-                            } else {
-                                Some(path.clone())
-                            };
-                            if let Some(path) = path {
-                                cx.write_to_clipboard(ClipboardItem::new_string(paths::display(
-                                    &path,
-                                )));
-                            }
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("workspace.open_in_standalone_window"))
+                            .icon(IconName::FileInput)
+                            .on_click(move |_, _, cx| {
+                                let abs = if target.is_absolute() {
+                                    Some(target.clone())
+                                } else {
+                                    workspace
+                                        .read_with(cx, |this, _| {
+                                            this.repository
+                                                .as_ref()
+                                                .map(|repo| repo.root.join(&target))
+                                        })
+                                        .ok()
+                                        .flatten()
+                                };
+                                if let Some(abs) = abs {
+                                    let _ =
+                                        super::app_coordinator::AppCoordinator::open_local_files(
+                                            vec![abs],
+                                            None,
+                                            true,
+                                            None,
+                                            None,
+                                            false,
+                                            cx,
+                                        );
+                                }
+                            }),
+                    );
+                }
+                if !is_untitled {
+                    for (label, absolute) in [
+                        (t!("tabs.copy_relative_path"), false),
+                        (t!("tabs.copy_absolute_path"), true),
+                    ] {
+                        if path.is_absolute() && !absolute {
+                            continue;
+                        }
+                        let path = path.clone();
+                        let workspace = workspace.clone();
+                        menu = menu.item(PopupMenuItem::new(label).icon(IconName::Link2).on_click(
+                            move |_, _, cx| {
+                                let path = if absolute && !path.is_absolute() {
+                                    workspace
+                                        .read_with(cx, |this, _| {
+                                            this.repository
+                                                .as_ref()
+                                                .map(|repo| repo.root.join(&path))
+                                        })
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    Some(path.clone())
+                                };
+                                if let Some(path) = path {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        paths::display(&path),
+                                    ));
+                                }
+                            },
+                        ));
+                    }
                 }
                 menu
             })

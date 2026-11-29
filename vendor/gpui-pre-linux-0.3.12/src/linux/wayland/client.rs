@@ -1164,11 +1164,12 @@ impl WaylandConnection {
                 move |event, _, _| match event {
                     XDPEvent::WindowAppearance(appearance) => {
                         if let Some(client) = client.0.upgrade() {
-                            let mut client = client.borrow_mut();
-
-                            client.common.borrow_mut().appearance = appearance;
-
-                            for window in client.windows.values_mut() {
+                            let windows = {
+                                let client = client.borrow_mut();
+                                client.common.borrow_mut().appearance = appearance;
+                                client.windows.values().cloned().collect::<Vec<_>>()
+                            };
+                            for mut window in windows {
                                 window.set_appearance(appearance);
                             }
                         }
@@ -1178,10 +1179,12 @@ impl WaylandConnection {
                             let layout = WindowButtonLayout::parse(&layout_str)
                                 .log_err()
                                 .unwrap_or_else(WindowButtonLayout::linux_default);
-                            let mut client = client.borrow_mut();
-                            client.common.borrow_mut().button_layout = layout;
-
-                            for window in client.windows.values_mut() {
+                            let windows = {
+                                let client = client.borrow_mut();
+                                client.common.borrow_mut().button_layout = layout;
+                                client.windows.values().cloned().collect::<Vec<_>>()
+                            };
+                            for window in windows {
                                 window.set_button_layout();
                             }
                         }
@@ -1503,7 +1506,7 @@ impl WaylandConnection {
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
-            .borrow_mut()
+            .borrow()
             .keyboard_focused_window
             .as_ref()
             .map(|window| window.handle())

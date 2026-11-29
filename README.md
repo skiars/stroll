@@ -82,8 +82,12 @@ scripts/package-macos.sh
 The script builds for the active macOS Rust toolchain's architecture
 (Apple Silicon or Intel) and writes `Stroll-<version>-<arch>.zip` to
 `target/macos` by default. Unzip it and move `Stroll.app` to Applications.
-The bundle uses ad hoc signing for local installation. Public distribution
-requires Developer ID signing and Apple notarization.
+The script creates a self-signed identity for local installation and reuses it
+for future builds. Keep `~/Library/Application Support/Stroll/signing/identity.pem`
+private and preserve it across rebuilds so macOS can recognize updates to the app.
+After replacing an ad hoc signed build with a locally signed build, re-enter
+and save the AI API key in Stroll. Public distribution requires Developer ID
+signing and Apple notarization.
 
 ## SSH helper (optional)
 

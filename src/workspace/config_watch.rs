@@ -16,21 +16,18 @@ use crate::config::ConfigFile;
 use super::Workspace;
 
 #[derive(Default)]
-struct ConfigSources(HashMap<PathBuf, ConfigSource>);
+pub(super) struct ConfigSources(HashMap<PathBuf, ConfigSource>);
 
 impl Global for ConfigSources {}
 
-struct ConfigSource {
-    file: ConfigFile,
-    revision: u64,
-    _watch: Task<()>,
+impl ConfigSources {
+    pub(super) fn latest(&self, file: &ConfigFile) -> Option<&ConfigFile> {
+        let path = file.path().ok()?;
+        self.0.get(path).map(|source| &source.file)
+    }
 }
 
-pub(super) fn subscribe(
-    file: ConfigFile,
-    window: &Window,
-    cx: &mut Context<Workspace>,
-) -> ConfigFile {
+pub(super) fn ensure_watched(file: ConfigFile, cx: &mut App) -> ConfigFile {
     let Ok(path) = file.path().map(|path| path.to_owned()) else {
         return file;
     };
@@ -50,7 +47,24 @@ pub(super) fn subscribe(
             );
         });
     }
-    let file = cx.global::<ConfigSources>().0[&path].file.clone();
+    cx.global::<ConfigSources>().0[&path].file.clone()
+}
+
+struct ConfigSource {
+    file: ConfigFile,
+    revision: u64,
+    _watch: Task<()>,
+}
+
+pub(super) fn subscribe(
+    file: ConfigFile,
+    window: &Window,
+    cx: &mut Context<Workspace>,
+) -> ConfigFile {
+    let Ok(path) = file.path().map(|path| path.to_owned()) else {
+        return file;
+    };
+    let file = ensure_watched(file, cx);
     cx.observe_global_in::<ConfigSources>(window, move |workspace, window, cx| {
         let next = &cx.global::<ConfigSources>().0[&path].file;
         if !workspace.config.same_disk_state(next) {

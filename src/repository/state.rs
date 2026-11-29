@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -89,6 +89,16 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch("ALTER TABLE documents ADD COLUMN format INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if version < 6 {
+            tx.execute_batch(
+                "ALTER TABLE standalone_sessions ADD COLUMN opened INTEGER NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS standalone_sessions_by_opened ON standalone_sessions (opened DESC);
+                CREATE TABLE IF NOT EXISTS app_session (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    value BLOB NOT NULL
+                );",
+            )?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

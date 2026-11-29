@@ -481,7 +481,7 @@ impl Workspace {
     }
 
     pub(super) fn source_history_mut(&mut self) -> Option<&mut SourceHistory> {
-        if self.repository.is_none() && self.standalone.is_none() {
+        if self.repository.is_none() && !self.standalone {
             return None;
         }
         self.session_revision += 1;
@@ -578,7 +578,7 @@ impl Workspace {
     }
 
     pub(super) fn source_location(&self, cx: &App) -> Option<SourceLocation> {
-        if self.repository.is_none() && self.standalone.is_none() {
+        if self.repository.is_none() && !self.standalone {
             return None;
         }
         let path = self.tabs.active()?.to_owned();

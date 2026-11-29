@@ -116,6 +116,11 @@ impl Workspace {
             self.select_document_row(index.min(self.open_documents().len() - 1), cx);
             self.document_list_focus.focus(window, cx);
         }
+        if self.standalone && self.session.document.is_none() && self.tabs.paths().is_empty() {
+            if self.request_window_close(window, cx) {
+                window.remove_window();
+            }
+        }
     }
 
     fn dismiss_document_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,7 +218,7 @@ impl Workspace {
     }
 
     pub(super) fn shows_document_list(&self) -> bool {
-        self.standalone.is_none() || self.open_documents().len() > 1
+        !self.standalone || self.open_documents().len() > 1
     }
 
     pub(super) fn titlebar_document_list(

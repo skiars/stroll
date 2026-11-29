@@ -1,18 +1,22 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{env, process::ExitCode, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use gpui::*;
-use gpui_component::Root;
 use stroll::config::ConfigFile;
+use stroll::instance::{CliCommand, PrimaryOrForwarded, connect_or_listen, parse_cli_args};
 use stroll::locale::text;
-use stroll::repository::{Location, Store};
+use stroll::repository::Store;
+#[cfg(target_os = "macos")]
+use stroll::workspace::HideApp;
 use stroll::workspace::{
-    CloseRepositoryPicker, CloseSettings, CloseTab, CompleteRepositoryPath, FindInDocument,
-    FindReferences, FormatDocument, NextRepositoryPath, NextTab, OpenLocator, OpenRepository,
-    PreviousRepositoryPath, PreviousTab, SaveFile, SwitchWorkspaceView, ToggleSettings, ToggleWrap,
-    Workspace, WorkspaceView, repository_window_bounds,
+    CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
+    FindInDocument, FindReferences, FormatDocument, MinimizeWindow, NewFile, NewWindow,
+    NextRepositoryPath, NextTab, OpenLocalFile, OpenLocalFileStandalone, OpenLocator,
+    OpenRepository, PreviousRepositoryPath, PreviousTab, QuitApp, SaveFile, SaveFileAs,
+    SelectLanguage, SwitchWorkspaceView, ToggleSettings, ToggleWrap, Workspace, WorkspaceView,
+    ZoomWindow, app_coordinator::AppCoordinator, app_menu,
 };
 
 fn primary<'a>(mac: &'a str, other: &'a str) -> &'a str {
@@ -132,123 +136,125 @@ fn bind_workspace_keys(cx: &mut App) {
             PreviousTab,
             Some("WorkspaceEditor && !Terminal && !Locator"),
         ),
+        KeyBinding::new(primary("cmd-n", "ctrl-n"), NewFile, None),
+        KeyBinding::new(primary("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
+        KeyBinding::new(
+            primary("cmd-shift-o", "ctrl-shift-o"),
+            OpenLocalFile,
+            Some("!Terminal && !Locator"),
+        ),
+        KeyBinding::new(
+            primary("cmd-alt-o", "ctrl-alt-o"),
+            OpenLocalFileStandalone,
+            Some("!Terminal && !Locator"),
+        ),
+        KeyBinding::new(
+            primary("cmd-shift-s", "ctrl-shift-s"),
+            SaveFileAs,
+            Some("!Terminal && !Locator"),
+        ),
+        KeyBinding::new(primary("cmd-shift-w", "ctrl-shift-w"), CloseWindow, None),
+        KeyBinding::new(primary("cmd-q", "ctrl-q"), QuitApp, None),
+        KeyBinding::new(
+            primary("cmd-alt-l", "ctrl-alt-l"),
+            SelectLanguage,
+            Some("WorkspaceEditor && !Terminal && !Locator"),
+        ),
+        KeyBinding::new(primary("cmd-m", "ctrl-m"), MinimizeWindow, None),
+        KeyBinding::new("f11", ZoomWindow, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-h", HideApp, None),
     ]);
 }
 
 fn launch() -> Result<()> {
     let config = ConfigFile::load_for_desktop();
-    let mut arguments = env::args_os().skip(1).peekable();
-    let view = match arguments.peek().and_then(|value| value.to_str()) {
-        Some("--docs") => Some(WorkspaceView::Docs),
-        Some("--git") => Some(WorkspaceView::Git),
-        _ => None,
+    let cwd = env::current_dir()?;
+    let request = match parse_cli_args(env::args_os().skip(1), &cwd)? {
+        CliCommand::Help => {
+            println!("{}", text("cli.usage"));
+            return Ok(());
+        }
+        CliCommand::Launch(request) => request,
     };
-    if view.is_some() {
-        arguments.next();
-    }
-    let first = arguments.next();
-    if first.as_deref().is_some_and(|value| value == "--help") {
-        println!("{}", text("cli.usage"));
-        return Ok(());
-    }
-    let first = if first.as_deref().is_some_and(|value| value == "--ssh") {
-        let host = arguments
-            .next()
-            .ok_or_else(|| anyhow::anyhow!(text("cli.ssh_host_required")))?;
-        let path = arguments
-            .next()
-            .ok_or_else(|| anyhow::anyhow!(text("cli.ssh_path_required")))?;
-        let path = path
-            .to_str()
-            .filter(|path| path.starts_with('/'))
-            .ok_or_else(|| anyhow::anyhow!(text("cli.ssh_path_required")))?;
-        Some(format!("ssh://{}{path}", host.to_string_lossy()).into())
-    } else {
-        first
-    };
-    let requested = first.map(|root| Location {
-        root: PathBuf::from(root),
-        file: arguments.next().map(PathBuf::from),
-    });
-    ensure!(arguments.next().is_none(), text("cli.usage"));
+
     let store = Arc::new(Store::from_environment()?);
-    let standalone = requested
-        .as_ref()
-        .filter(|location| {
-            location.file.is_none()
-                && view != Some(WorkspaceView::Git)
-                && !location.root.is_dir()
-                && !location
-                    .root
-                    .as_os_str()
-                    .to_string_lossy()
-                    .starts_with("ssh://")
-        })
-        .map(|location| location.root.clone());
-    gpui_platform::application()
-        .with_assets(gpui_kit_assets::AllAssets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            Workspace::bind_terminal_keys(cx);
-            Workspace::bind_ui_scale_keys(cx);
-            bind_workspace_keys(cx);
-            let opened_standalone = if let Some(path) = standalone {
-                let existing = path.is_file();
-                match Workspace::open_standalone(store.clone(), config.clone(), path, None, cx) {
-                    Ok(()) => true,
-                    Err(error) if existing => {
-                        eprintln!("{error:#}");
-                        cx.quit();
-                        return;
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
-            if !opened_standalone {
-                let mut options = Workspace::window_options(&config);
-                if let Some(titlebar) = options.titlebar.as_mut() {
-                    titlebar.title = Some("Stroll".into());
-                }
-                options.app_id = Some("io.stroll.Stroll".to_owned());
-                options.window_decorations = Some(WindowDecorations::Client);
-                options.window_background = WindowBackgroundAppearance::Transparent;
-                options.window_min_size = Some(size(px(740.), px(480.)));
-                options.window_bounds = Some(repository_window_bounds(
-                    &store,
-                    size(px(740.), px(480.)),
-                    cx,
-                ));
-                cx.open_window(options, move |window, cx| {
-                    let view =
-                        cx.new(|cx| Workspace::with_startup_view(store, config, view, window, cx));
-                    let weak = view.downgrade();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        weak.update(cx, |workspace, cx| {
-                            workspace.request_window_close(window, cx)
-                        })
-                        .unwrap_or(true)
-                    });
-                    view.update(cx, |workspace, cx| {
-                        if let Some(location) = requested {
-                            workspace.open_repository(location, window, cx);
-                        } else {
-                            workspace.restore_repository(window, cx);
-                        }
-                    });
-                    cx.new(|cx| Root::new(view, window, cx))
-                })
-                .expect(&text("cli.open_failed"));
+    let mut server = match connect_or_listen(store.root(), &request)? {
+        PrimaryOrForwarded::Forwarded => return Ok(()),
+        PrimaryOrForwarded::Primary(server) => server,
+    };
+
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
+    let (url_tx, url_rx) = async_channel::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.try_send(urls);
+    });
+    app.on_reopen(|cx| {
+        AppCoordinator::handle_reopen(cx);
+    });
+
+    let ipc_rx = server.receiver().clone();
+    let initial_request = request;
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        Workspace::bind_terminal_keys(cx);
+        Workspace::bind_ui_scale_keys(cx);
+        bind_workspace_keys(cx);
+        AppCoordinator::init(store.clone(), config.clone(), cx);
+        app_menu::init(cx);
+
+        cx.on_window_closed(|cx, id| {
+            AppCoordinator::unregister_window_by_id(id, cx);
+            if AppCoordinator::should_quit_on_windows_closed(cx) {
+                cx.quit();
             }
-            cx.activate(true);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            while let Ok(incoming) = ipc_rx.recv().await {
+                let req = incoming.request.clone();
+                let wait = incoming.respond(Ok(()));
+                let _ = cx.update(|cx| {
+                    if let Err(error) = AppCoordinator::handle_launch_request(req, wait, cx) {
+                        eprintln!("{error:#}");
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = url_rx.recv().await {
+                let _ = cx.update(|cx| AppCoordinator::handle_open_urls(urls, cx));
+            }
+        })
+        .detach();
+
+        let opened = if initial_request.paths.is_empty()
+            && initial_request.ssh.is_none()
+            && !initial_request.new_window
+        {
+            match AppCoordinator::restore_app_session(store, config, initial_request.view, cx) {
+                Ok(handles) if !handles.is_empty() => Ok(()),
+                Ok(_) => AppCoordinator::handle_launch_request(initial_request, None, cx),
+                Err(error) => {
+                    eprintln!("Could not restore session: {error:#}");
+                    AppCoordinator::handle_launch_request(initial_request, None, cx)
                 }
-            })
-            .detach();
-        });
+            }
+        } else {
+            AppCoordinator::handle_launch_request(initial_request, None, cx)
+        };
+
+        if let Err(error) = opened {
+            eprintln!("{error:#}");
+            cx.quit();
+            return;
+        }
+        cx.activate(true);
+    });
+    server.shutdown();
     Ok(())
 }
 

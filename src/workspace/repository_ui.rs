@@ -435,7 +435,7 @@ impl Workspace {
     }
 
     fn repository_picker_visible(&self) -> bool {
-        self.standalone.is_none() && (self.repository.is_none() || self.repository_ui.picker_open)
+        !self.standalone && (self.repository.is_none() || self.repository_ui.picker_open)
     }
 
     pub fn show_repository_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -451,10 +451,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.standalone.is_some()
-            || self.confirming_close
-            || self.repository_ui.opening.is_some()
-        {
+        if self.standalone || self.confirming_close || self.repository_ui.opening.is_some() {
             return;
         }
         if self.repository.is_none() {
@@ -1234,7 +1231,10 @@ impl Workspace {
             })
     }
 
-    fn refresh_recents(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_recents(&mut self, cx: &mut Context<Self>) {
+        if let Ok(recents) = self.store.recent_repositories() {
+            self.repository_ui.recents = recents;
+        }
         let paths: Vec<_> = self
             .repository_ui
             .recents
@@ -1820,15 +1820,6 @@ impl Workspace {
                     })),
                 ),
             )
-            .child(
-                quiet_button("open-local-file-menu")
-                    .icon(IconName::FileText)
-                    .label(t!("workspace.open_local_file"))
-                    .disabled(opening)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.choose_local_file(window, cx)),
-                    ),
-            )
             .when_some(ui.menu_error.as_deref(), |panel, error| {
                 panel.child(feedback(error, true, colors))
             })
@@ -1858,12 +1849,57 @@ impl Workspace {
             .rounded_br(radii.bottom_right)
             .child(self.repository_picker(window, cx, colors, false))
             .child(
-                quiet_button("open-local-file-start")
-                    .icon(IconName::FileText)
-                    .label(t!("workspace.open_local_file"))
-                    .disabled(self.repository_ui.opening.is_some())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.choose_local_file(window, cx)),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        quiet_button("open-local-file-start")
+                            .icon(IconName::FileText)
+                            .label(t!("workspace.open_local_file"))
+                            .disabled(self.repository_ui.opening.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_local_file(window, cx)
+                            })),
+                    )
+                    .child(
+                        quiet_button("new-file-start")
+                            .icon(IconName::FilePlus)
+                            .label(t!("workspace.new_file"))
+                            .disabled(self.repository_ui.opening.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if cx.has_global::<super::app_coordinator::AppCoordinator>() {
+                                    let ws = cx.weak_entity();
+                                    let handle = window.window_handle();
+                                    cx.defer(move |cx| {
+                                        if let Err(error) =
+                                            super::app_coordinator::AppCoordinator::open_new_file(
+                                                false, cx,
+                                            )
+                                        {
+                                            _ = handle.update(cx, |_, window, cx| {
+                                                _ = ws.update(cx, |this, cx| {
+                                                    this.show_error(error, window, cx)
+                                                });
+                                            });
+                                        }
+                                    });
+                                } else {
+                                    let store = this.store.clone();
+                                    let config = this.config.clone();
+                                    let ws = cx.weak_entity();
+                                    let handle = window.window_handle();
+                                    cx.defer(move |cx| {
+                                        if let Err(error) =
+                                            Self::open_new_untitled(store, config, false, cx)
+                                        {
+                                            _ = handle.update(cx, |_, window, cx| {
+                                                _ = ws.update(cx, |this, cx| {
+                                                    this.show_error(error, window, cx)
+                                                });
+                                            });
+                                        }
+                                    });
+                                }
+                            })),
                     ),
             )
     }
@@ -2361,6 +2397,12 @@ impl Workspace {
             .as_ref()
             .is_some_and(|repo| repo.root == item.root);
         let root = item.root.clone();
+        let open_in_other = !active
+            && super::app_coordinator::AppCoordinator::is_repository_open_elsewhere(
+                &root,
+                cx.entity_id(),
+                cx,
+            );
         let missing = show_missing && ui.unavailable.contains(&root);
         let ssh = self.online_repository_ssh(&root);
         let online = ssh.is_some();
@@ -2398,7 +2440,54 @@ impl Workspace {
                     .child(t!("repository.missing_directory")),
             )
         })
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .when(!missing && open_in_other, |button| {
+            button.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child(t!("repository.open_in_other_window")),
+            )
+        })
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            let new_window = if cfg!(target_os = "macos") {
+                event.modifiers().platform
+            } else {
+                event.modifiers().control
+            };
+            if cx.has_global::<super::app_coordinator::AppCoordinator>()
+                && (new_window
+                    || super::app_coordinator::AppCoordinator::is_repository_open_elsewhere(
+                        &root,
+                        cx.entity_id(),
+                        cx,
+                    ))
+            {
+                this.repository_ui.menu_open = false;
+                this.repository_ui.picker_open = false;
+                let ws = cx.weak_entity();
+                let handle = window.window_handle();
+                let target = root.clone();
+                cx.defer(move |cx| {
+                    if let Err(error) =
+                        super::app_coordinator::AppCoordinator::open_repository_window(
+                            Some(crate::repository::Location {
+                                root: target,
+                                file: None,
+                            }),
+                            None,
+                            new_window,
+                            false,
+                            cx,
+                        )
+                    {
+                        _ = handle.update(cx, |_, window, cx| {
+                            _ = ws.update(cx, |this, cx| this.show_error(error, window, cx));
+                        });
+                    }
+                });
+                cx.notify();
+                return;
+            }
             this.open_recent_repository(root.clone(), window, cx)
         }))
     }

@@ -17,6 +17,8 @@ pub(crate) use selection::{DirectoryEntry, DirectoryListing, directory_name, rep
 #[cfg(feature = "desktop")]
 pub(crate) use selection::{RecentRepository, project_name, ssh_project_name};
 #[cfg(feature = "desktop")]
+pub(crate) use session_state::{AppSession, SavedWindow};
+#[cfg(feature = "desktop")]
 pub(crate) use worktree_state::WorktreeState;
 
 use std::{
@@ -732,6 +734,24 @@ pub struct Document {
 pub(crate) type LocalFileIdentity = (u64, u64, Option<std::time::SystemTime>);
 
 impl Document {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn untitled() -> Self {
+        Self {
+            text: String::new(),
+            saved_text: String::new(),
+            restored: false,
+            conflict: false,
+            mixed_newlines: false,
+            missing: false,
+            disk_issue: None,
+            identity: None,
+            bom: false,
+            crlf: false,
+            baseline: digest(b""),
+            recovered_baseline: None,
+        }
+    }
+
     pub fn open(repo: &Repository, path: &Path, store: &Store) -> Result<Self> {
         Self::open_with_draft(
             Self::read_for_sync(Some(repo), path)?,
@@ -1330,6 +1350,10 @@ pub struct Location {
 }
 
 impl Store {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     #[cfg(feature = "desktop")]
     pub(crate) fn ai(&self, config: &crate::config::ConfigFile) -> crate::ai::Service {
         self.ai

@@ -70,6 +70,13 @@ struct TextMateGrammar {
     inject_to: Option<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LanguageOption {
+    pub id: String,
+    pub label: SharedString,
+    pub syntax: SharedString,
+}
+
 #[derive(Default)]
 pub(crate) struct LanguageResources {
     languages: Vec<Language>,
@@ -366,6 +373,139 @@ impl LanguageResources {
         if let (Some(key), Some(editing)) = (self.names.get(&language.id), &language.editing) {
             gpui_component::input::set_language_config(key, editing.clone(), cx);
         }
+    }
+
+    pub(crate) fn configure_editor_for_id(&self, id: &str, cx: &mut gpui::App) {
+        let Some(language) = self.languages.iter().find(|language| language.id == id) else {
+            return;
+        };
+        if let (Some(key), Some(editing)) = (self.names.get(&language.id), &language.editing) {
+            gpui_component::input::set_language_config(key, editing.clone(), cx);
+        }
+    }
+
+    pub(crate) fn display_name_for_id(&self, id: &str) -> SharedString {
+        if id == "text" {
+            return "Plain Text".into();
+        }
+        if id == "svg" {
+            return "SVG".into();
+        }
+        if let Some(language) = self.languages.iter().find(|language| language.id == id) {
+            let display = language
+                .aliases
+                .iter()
+                .map(|alias| alias.trim())
+                .find(|alias| !alias.is_empty())
+                .unwrap_or(&language.id);
+            return display.to_owned().into();
+        }
+        id.to_owned().into()
+    }
+
+    pub(crate) fn available_languages(&self) -> Vec<LanguageOption> {
+        let mut by_id = std::collections::BTreeMap::<String, LanguageOption>::new();
+        by_id.insert(
+            "text".into(),
+            LanguageOption {
+                id: "text".into(),
+                label: "Plain Text".into(),
+                syntax: "text".into(),
+            },
+        );
+        for name in LanguageRegistry::singleton().languages() {
+            let id = name.as_ref();
+            if id.starts_with("stroll-language-") {
+                continue;
+            }
+            by_id
+                .entry(id.to_owned())
+                .or_insert_with(|| LanguageOption {
+                    id: id.to_owned(),
+                    label: SharedString::from(id.to_owned()),
+                    syntax: name.clone(),
+                });
+        }
+        for id in [
+            "rust",
+            "typescript",
+            "tsx",
+            "javascript",
+            "json",
+            "jsonc",
+            "toml",
+            "yaml",
+            "python",
+            "c",
+            "cpp",
+            "css",
+            "html",
+            "bash",
+            "cmake",
+            "markdown",
+            "svg",
+            "xml",
+            "dtd",
+            "less",
+            "scss",
+            "vue",
+        ] {
+            by_id
+                .entry(id.to_owned())
+                .or_insert_with(|| LanguageOption {
+                    id: id.to_owned(),
+                    label: if id == "svg" {
+                        "SVG".into()
+                    } else {
+                        SharedString::from(id)
+                    },
+                    syntax: if id == "svg" {
+                        "xml".into()
+                    } else {
+                        SharedString::from(id)
+                    },
+                });
+        }
+        for language in &self.languages {
+            let Some(syntax) = self.names.get(&language.id) else {
+                continue;
+            };
+            let label = language
+                .aliases
+                .iter()
+                .map(|alias| alias.trim())
+                .find(|alias| !alias.is_empty())
+                .unwrap_or(&language.id);
+            by_id.insert(
+                language.id.clone(),
+                LanguageOption {
+                    id: language.id.clone(),
+                    label: SharedString::from(label.to_owned()),
+                    syntax: syntax.clone(),
+                },
+            );
+        }
+        let mut options: Vec<_> = by_id.into_values().collect();
+        options.sort_by(|left, right| {
+            (left.id != "text")
+                .cmp(&(right.id != "text"))
+                .then_with(|| {
+                    left.label
+                        .to_ascii_lowercase()
+                        .cmp(&right.label.to_ascii_lowercase())
+                })
+        });
+        options
+    }
+
+    pub(crate) fn syntax_for_language(&self, id: &str) -> SharedString {
+        if id == "svg" {
+            return "xml".into();
+        }
+        self.names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| SharedString::from(id.to_owned()))
     }
 }
 

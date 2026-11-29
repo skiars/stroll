@@ -10,6 +10,8 @@ pub mod docs;
 mod git;
 #[cfg(feature = "desktop")]
 mod image_viewer;
+#[cfg(feature = "desktop")]
+pub mod instance;
 mod language;
 #[cfg(feature = "desktop")]
 pub mod locale;

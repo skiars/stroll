@@ -301,6 +301,7 @@ impl TreeEdit {
 pub(super) enum TreeAction {
     Open(bool),
     OpenInDocs,
+    OpenStandalone,
     OpenSource,
     PreviewAudio,
     SaveCopy,
@@ -349,6 +350,7 @@ impl TreeAction {
             Self::Open(true) => IconName::FileInput,
             Self::Open(false) => IconName::Pin,
             Self::OpenInDocs => IconName::BookOpen,
+            Self::OpenStandalone => IconName::FileInput,
             Self::OpenSource => IconName::FileCode,
             Self::PreviewAudio => IconName::Play,
             Self::SaveCopy => IconName::Download,
@@ -456,13 +458,19 @@ pub(super) fn tree_menu(
                         ));
                     }
                 }
-                menu = menu
-                    .item(item(
-                        TreeAction::SaveCopy,
-                        t!("workspace.tree_save_copy").into(),
+                menu = menu.item(item(
+                    TreeAction::SaveCopy,
+                    t!("workspace.tree_save_copy").into(),
+                    true,
+                ));
+                if repo.ssh.is_none() {
+                    menu = menu.item(item(
+                        TreeAction::OpenStandalone,
+                        t!("workspace.open_in_standalone_window").into(),
                         true,
-                    ))
-                    .separator();
+                    ));
+                }
+                menu = menu.separator();
             }
             if repo.ssh.is_none() {
                 menu = system_menu_for_entry(menu, entry.as_ref(), &workspace, cx).separator();
@@ -648,7 +656,7 @@ impl Workspace {
         let handle = &self.tree_horizontal.handle;
         if !self.config.current().appearance.file_tree_horizontal_scroll
             || !visible
-            || self.standalone.is_some()
+            || self.standalone
             || self.tree_edit.is_some()
             || self.confirming_close
             || self.repository_overlay_open()
@@ -845,6 +853,20 @@ impl Workspace {
         match action {
             TreeAction::Open(preview) => self.open_file(path, preview, window, cx),
             TreeAction::OpenInDocs => self.open_markdown_in_docs(path, window, cx),
+            TreeAction::OpenStandalone => {
+                let target = repo.root.join(path);
+                cx.defer(move |cx| {
+                    let _ = super::app_coordinator::AppCoordinator::open_local_files(
+                        vec![target],
+                        None,
+                        true,
+                        None,
+                        None,
+                        false,
+                        cx,
+                    );
+                });
+            }
             TreeAction::OpenSource => self.open_document_source(path, window, cx),
             TreeAction::PreviewAudio => self.preview_audio(path, window, cx),
             TreeAction::SaveCopy => self.save_tree_copy(repo, path, window, cx),
@@ -1326,12 +1348,9 @@ impl Workspace {
             .is_some_and(|path| path.starts_with(from));
         self.capture_active_file_position(cx);
         self.capture_document_position(cx);
-        if let Some(anchor) = &mut self.standalone {
-            let target = map(anchor);
-            if target != *anchor {
-                window.set_window_title(file_name(&target));
-                *anchor = target;
-            }
+        if self.standalone {
+            self.sync_standalone_title(window, cx);
+            self.sync_standalone_watcher(window, cx);
         }
         let mut relocations = Vec::new();
         for path in paths {
