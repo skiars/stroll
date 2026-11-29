@@ -327,7 +327,7 @@ impl Session {
             .map_or_else(|| root.to_owned(), |target| target.path)
     }
 
-    fn reported_directory(&self) -> Option<PathBuf> {
+    pub(super) fn reported_directory(&self) -> Option<PathBuf> {
         #[cfg(windows)]
         if self.ssh.is_none() {
             return self.directory_report.path().cloned();
@@ -1628,7 +1628,12 @@ mod tests {
         fs::create_dir(root.join("examples")).unwrap();
         let store = Arc::new(Store::new(temp.path().join("state")).unwrap());
         let config_path = temp.path().join("config.toml");
-        fs::write(&config_path, "[terminal]\nrestore_scrollback = true\n").unwrap();
+        // Keep the Markdown editor from launching an LSP thread in this deterministic test.
+        fs::write(
+            &config_path,
+            "[terminal]\nrestore_scrollback = true\n[lsp]\nenabled = false\n",
+        )
+        .unwrap();
         let open_workspace = |cx: &mut TestAppContext, saved: crate::session::WorktreeSession| {
             let repo = Repository::open(&root).unwrap();
             let mut workspace = None;
@@ -2447,9 +2452,11 @@ mod tests {
                 .success()
         );
         let path = Path::new("src/sample.txt");
-        fs::create_dir(root.join("src"))?;
+        let directory = root.join("src");
+        fs::create_dir(&directory)?;
         let source = "first\n😀中target\nlast\n";
         fs::write(root.join(path), source)?;
+        fs::write(root.join("sample.txt"), "file in the repository root\n")?;
         let repo = Repository::open(&root)?;
         let store = Arc::new(Store::new(temp.path().join("state"))?);
         let config = ConfigFile::load(Some(temp.path().join("config.toml")));
@@ -2497,7 +2504,7 @@ mod tests {
             terminal.update(cx, |session, cx| {
                 session.output(
                     vec![Event::Output(
-                        b"src/sample.txt:2:3\r\n./src/sample.txt:3".to_vec(),
+                        b"sample.txt:2:3\r\n../src/sample.txt:3".to_vec(),
                     )],
                     cx,
                 );
@@ -2510,6 +2517,44 @@ mod tests {
         });
         visual.simulate_click(first, Modifiers::none());
         assert!(visual.update(|_, cx| workspace.read(cx).terminal_maximized()));
+
+        // Change directories after the links are painted. The click should use the live cwd.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _commands = {
+            let (commands, input) = mpsc::channel();
+            let (output, _events) = async_channel::unbounded();
+            let process = super::Process::start_local(
+                "/bin/sh".into(),
+                &root,
+                None,
+                visual.update(|_, cx| terminal.read(cx).geometry.size()),
+                input,
+                output,
+            )?;
+            commands.send(Command::Input(b"cd src\n".to_vec()))?;
+            let directory = directory.canonicalize()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process.working_directory().as_deref() != Some(&directory) {
+                anyhow::ensure!(Instant::now() < deadline, "Terminal did not enter src");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            visual
+                .update(|_, cx| terminal.update(cx, |session, _| session.process = Some(process)));
+            (commands, _events)
+        };
+        #[cfg(windows)]
+        visual.update(|_, cx| {
+            let directory = url::Url::from_directory_path(&directory).unwrap();
+            terminal.update(cx, |session, cx| {
+                session.output(
+                    vec![Event::Output(
+                        format!("\x1b]7;{directory}\x07").into_bytes(),
+                    )],
+                    cx,
+                );
+            });
+        });
+
         visual.simulate_click(first, primary);
         visual.run_until_parked();
         let second = visual.update(|window, cx| {

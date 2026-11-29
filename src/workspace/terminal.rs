@@ -3,6 +3,7 @@ use rust_i18n::t;
 mod surface;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
@@ -482,47 +483,46 @@ impl Workspace {
         let ssh = repo.ssh.clone();
         let session = cx.new(|cx| Session::new(tab, &repo.root, shell, ssh, window, cx));
         let key = repo.storage_key().to_vec();
-        let subscription =
-            cx.subscribe_in(
-                &session,
-                window,
-                move |this, _, event, window, cx| match event {
-                    SessionEvent::Exited => {
-                        let current = this
-                            .repository
-                            .as_ref()
-                            .is_some_and(|repo| repo.storage_key() == key);
-                        let take_focus = current && this.terminal_focused(window, cx);
-                        this.close_terminal(&key, number, take_focus, window, cx);
+        let subscription = cx.subscribe_in(
+            &session,
+            window,
+            move |this, session, event, window, cx| match event {
+                SessionEvent::Exited => {
+                    let current = this
+                        .repository
+                        .as_ref()
+                        .is_some_and(|repo| repo.storage_key() == key);
+                    let take_focus = current && this.terminal_focused(window, cx);
+                    this.close_terminal(&key, number, take_focus, window, cx);
+                }
+                SessionEvent::StatusChanged => cx.notify(),
+                SessionEvent::OpenFile { path, position } => {
+                    let Some(repo) = this.repository.as_ref().filter(|repo| {
+                        repo.storage_key() == key && this.view == WorkspaceView::Editor
+                    }) else {
+                        return;
+                    };
+                    if this.confirming_close
+                        || this.repository_ui.opening.is_some()
+                        || this.repository_overlay_open()
+                    {
+                        return;
                     }
-                    SessionEvent::StatusChanged => cx.notify(),
-                    SessionEvent::OpenFile { path, position } => {
-                        let Some(repo) = this.repository.as_ref().filter(|repo| {
-                            repo.storage_key() == key && this.view == WorkspaceView::Editor
-                        }) else {
-                            return;
-                        };
-                        if this.confirming_close
-                            || this.repository_ui.opening.is_some()
-                            || this.repository_overlay_open()
-                        {
-                            return;
-                        }
-                        match terminal_file_key(repo, path) {
-                            Ok(path) => this.request_file(
-                                path,
-                                FileOpen::Select {
-                                    preview: false,
-                                    position: Some(SourcePosition::Terminal(*position)),
-                                },
-                                window,
-                                cx,
-                            ),
-                            Err(error) => this.show_error(error, window, cx),
-                        }
+                    match terminal_file_key(repo, path, session.read(cx)) {
+                        Ok(path) => this.request_file(
+                            path,
+                            FileOpen::Select {
+                                preview: false,
+                                position: Some(SourcePosition::Terminal(*position)),
+                            },
+                            window,
+                            cx,
+                        ),
+                        Err(error) => this.show_error(error, window, cx),
                     }
-                },
-            );
+                }
+            },
+        );
         Tab {
             number,
             session,
@@ -1111,9 +1111,13 @@ impl Workspace {
     }
 }
 
-fn terminal_file_key(repo: &Repository, path: &Path) -> anyhow::Result<PathBuf> {
+fn terminal_file_key(repo: &Repository, path: &Path, session: &Session) -> anyhow::Result<PathBuf> {
     if repo.ssh.is_none() {
-        return repo.local_file_key(&repo.root.join(path));
+        if path.is_absolute() {
+            return repo.local_file_key(path);
+        }
+        let directory = session.reported_directory();
+        return repo.local_file_key(&directory.as_deref().unwrap_or(&repo.root).join(path));
     }
     let root = SshTarget::parse(&repo.root)?
         .ok_or_else(|| anyhow::anyhow!(t!("ssh.absolute_repo_path")))?;
@@ -1127,12 +1131,48 @@ fn terminal_file_key(repo: &Repository, path: &Path) -> anyhow::Result<PathBuf> 
     let path = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!(t!("ssh.path_encoding")))?;
+    let directory = if path.starts_with('/') {
+        None
+    } else {
+        session.reported_directory()
+    };
+    remote_terminal_file_key(root, path, directory.as_deref().and_then(Path::to_str))
+}
+
+fn remote_terminal_file_key(
+    root: &str,
+    path: &str,
+    directory: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let path = if !path.starts_with('/')
+        && let Some(directory) = directory.filter(|directory| directory.starts_with('/'))
+    {
+        let mut parts = Vec::new();
+        for part in directory.split('/').chain(path.split('/')) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => {
+                    anyhow::ensure!(
+                        part != ".git" && !part.contains(['\\', '\0']),
+                        t!("ssh.invalid_repo_path")
+                    );
+                    parts.push(part);
+                }
+            }
+        }
+        Cow::Owned(format!("/{}", parts.join("/")))
+    } else {
+        Cow::Borrowed(path)
+    };
     let relative = if path.starts_with('/') {
         path.strip_prefix(root)
             .and_then(|path| path.strip_prefix('/'))
             .ok_or_else(|| anyhow::anyhow!(t!("common.path_outside_repo")))?
     } else {
-        path
+        path.as_ref()
     };
     Ok(RepoPath::from_local(Path::new(relative))?
         .as_path()
@@ -1153,6 +1193,25 @@ fn focus_session(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn remote_terminal_file_links_follow_the_reported_directory() -> anyhow::Result<()> {
+        let root = "/work/repo";
+        let directory = Some("/work/repo/src");
+        for (path, cwd, expected) in [
+            ("sample.txt", directory, "src/sample.txt"),
+            ("../README.md", directory, "README.md"),
+            ("/work/repo/README.md", directory, "README.md"),
+            ("src/sample.txt", None, "src/sample.txt"),
+        ] {
+            assert_eq!(
+                remote_terminal_file_key(root, path, cwd)?,
+                Path::new(expected)
+            );
+        }
+        assert!(remote_terminal_file_key(root, "../../outside.txt", directory).is_err());
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn mac_terminal_aliases_match_only_their_layout_and_allow_overrides() {
