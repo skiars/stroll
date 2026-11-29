@@ -6,9 +6,12 @@
   `cargo test --release --locked --lib workspace_lsp_hover_renders`.
 - Markdown source and the reading view share previews for local Markdown
   sections, numbered source excerpts, and images. Source excerpts use the
-  configured code font and include up to three lines of context for line
-  fragments. LSP documentation opens local link destinations on click across
-  source formats. The copy control floats over the top-right corner.
+  configured code font and highlight the linked line with up to three preceding
+  lines of context. Reading previews add a fixed destination header and open
+  control to the shared hover surface. Escape dismisses an interactive text
+  tooltip even when another pane has keyboard focus. LSP documentation opens
+  local link destinations on click across source formats. The copy control
+  floats over the top-right corner of the scrollable content.
   Run `cargo test --release --locked --lib lsp_hover_links_navigate` and
   `cargo test --release --locked --lib workspace_markdown` for the link tests.
 - The Marksman installation toast opts into pointer passthrough for its

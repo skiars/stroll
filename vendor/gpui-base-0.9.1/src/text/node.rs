@@ -2883,6 +2883,7 @@ impl CodeBlock {
                     node_cx.link_click_handler.clone(),
                 )
                 .line_numbers(start, style.muted_foreground())
+                .highlighted_line(style.code_highlight_line(), style.selection())
                 .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
                 .reading_leaf(leaf_key, 0)
                 .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len())),

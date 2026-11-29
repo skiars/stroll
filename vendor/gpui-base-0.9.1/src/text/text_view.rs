@@ -919,12 +919,37 @@ impl Element for TextView {
                     preview.interactive = self.interactive_link.clone();
                 }
                 (Some(builder), slot @ None) => {
+                    let text = cx.weak_entity();
+                    let window_id = window.window_handle().window_id();
+                    let escape = cx.intercept_keystrokes(move |event, window, cx| {
+                        if event.keystroke.key != "escape"
+                            || event.keystroke.modifiers.modified()
+                            || window.window_handle().window_id() != window_id
+                        {
+                            return;
+                        }
+                        let position = window.mouse_position();
+                        _ = text.update(cx, |text, cx| {
+                            if text.link_preview.as_ref().is_some_and(|preview| {
+                                let overlay = preview.overlay.read(cx);
+                                overlay.interactive_popup_is_visible(window)
+                                    && (overlay.contains_interactive_popup(position)
+                                        || preview.target.as_ref().is_some_and(|target| {
+                                            target.bounds.contains(&position)
+                                        }))
+                            }) {
+                                text.clear_link_tooltip(cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    });
                     *slot = Some(LinkPreview {
                         builder: builder.clone(),
                         interactive: self.interactive_link.clone(),
                         overlay: cx.new(|_| TooltipOverlay::new()),
                         target: None,
                         confirmed: Default::default(),
+                        _escape: escape,
                     });
                 }
                 (None, slot) => *slot = None,

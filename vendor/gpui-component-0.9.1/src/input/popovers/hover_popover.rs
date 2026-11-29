@@ -349,7 +349,8 @@ impl Render for HoverPopover {
 /// Renders a link preview in a tooltip positioned by the reading view.
 #[doc(hidden)]
 pub fn render_link_hover(
-    preview: &HoverPreview,
+    content: Result<&HoverPreview, AnyElement>,
+    header: AnyElement,
     scroll: &ScrollHandle,
     window: &Window,
     cx: &App,
@@ -358,18 +359,26 @@ pub fn render_link_hover(
     let insets = window_content_insets(window);
     let width = (viewport.width - insets.left - insets.right - CARET_POPUP_MARGIN * 2.)
         .max(px(1.))
-        .min(preview.preferred_width);
-    let copy = preview
-        .copy
-        .clone()
+        .min(px(480.));
+    let copy = content
+        .as_ref()
+        .ok()
+        .and_then(|preview| preview.copy.clone())
         .map(|text| ("copy-link-preview".into(), text));
+    let body = match content {
+        Ok(preview) => preview.body.clone().into_any_element(),
+        Err(status) => status,
+    };
+    let header_height = px(36.);
     hover_surface(
-        preview.body.clone(),
+        body,
         scroll,
-        (viewport.height * 0.5).min(px(360.)).max(px(1.)),
+        ((viewport.height * 0.5).min(px(360.)) - header_height).max(px(1.)),
         copy.as_ref(),
         cx,
     )
+    .child(div().absolute().top_0().left_0().right_0().h(header_height).child(header))
+    .pt(header_height)
     .w(width)
     .debug_selector(|| "link-hover-preview".into())
 }
@@ -427,16 +436,16 @@ fn hover_surface(
                         .line_height(relative(1.6))
                         .child(body),
                 )
-                .child(popup_scrollbar(scroll).mode(ScrollbarMode::Always)),
+                .child(popup_scrollbar(scroll).mode(ScrollbarMode::Always))
+                .children(control),
         )
-        .children(control)
 }
 
 #[doc(hidden)]
 pub fn style_hover_preview(
     state: &Entity<TextViewState>,
     code_font: SharedString,
-    code_line_start: Option<usize>,
+    code_lines: Option<(usize, Option<usize>)>,
     copy_inset: bool,
     cx: &App,
 ) -> TextView {
@@ -446,7 +455,7 @@ pub fn style_hover_preview(
         cx.theme().hover_inline_code_size,
         cx,
     )
-    .compact_preview(code_line_start)
+    .compact_preview(code_lines)
     .when(copy_inset, |view| view.first_block_right_inset(px(24.)))
 }
 

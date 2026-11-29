@@ -1,13 +1,31 @@
 use std::{fs, path::Path};
 
 use anyhow::Result;
-use gpui::{Entity, Modifiers, VisualTestContext, px};
-use gpui_component::input::EditorState;
+use gpui::{Entity, Modifiers, Pixels, Point, VisualTestContext, point, px};
+use gpui_component::{ActiveTheme as _, input::EditorState};
 
 use super::{
     Workspace,
     completion_tests::{frame, labels, wait, with_workspace_editor},
 };
+use crate::{docs::DocReader, session::EditorPreviewMode, workspace::WorkspaceView};
+
+fn reader_link_point(
+    visual: &mut VisualTestContext,
+    reader: &Entity<DocReader>,
+    row: usize,
+) -> Point<Pixels> {
+    visual.update(|window, cx| {
+        let block = reader.read(cx).block_bounds(row, cx);
+        let underline = window
+            .painted_underlines()
+            .into_iter()
+            .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
+            .find(|bounds| block.contains(&bounds.center()))
+            .expect("rendered link underline");
+        point(underline.center().x, block.center().y)
+    })
+}
 
 fn jump(
     visual: &mut VisualTestContext,
@@ -334,7 +352,7 @@ fn workspace_markdown_enter_continues_markup_and_undoes_it_as_one_edit() -> Resu
 
 #[test]
 fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result<()> {
-    use gpui::{ScrollDelta, ScrollEvent, point, size};
+    use gpui::{ScrollDelta, ScrollEvent, size};
 
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("repository");
@@ -401,10 +419,8 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
             }
             visual.update(|_, cx| {
                 workspace.update(cx, |workspace, cx| {
-                    workspace.set_editor_preview_mode(
-                        Path::new("working.md"),
-                        crate::session::EditorPreviewMode::Full,
-                    );
+                    workspace
+                        .set_editor_preview_mode(Path::new("working.md"), EditorPreviewMode::Full);
                     cx.notify();
                 })
             });
@@ -412,32 +428,40 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
                 visual.update(|_, cx| workspace.read(cx).active_markdown_preview().is_some())
             })?;
             frame(visual);
-            let reader_point = |visual: &mut VisualTestContext, row| {
-                visual.update(|window, cx| {
-                    let reader = workspace
-                        .read(cx)
-                        .active_markdown_preview()
-                        .unwrap()
-                        .read(cx);
-                    let block = reader.block_bounds(row, cx);
-                    let underline = window
-                        .painted_underlines()
-                        .into_iter()
-                        .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
-                        .find(|bounds| block.contains(&bounds.center()))
-                        .unwrap();
-                    point(underline.center().x, block.center().y)
-                })
-            };
+            let reader = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_markdown_preview()
+                    .unwrap()
+                    .clone()
+            });
             let copy_from_reader =
                 |visual: &mut VisualTestContext, row, expected: &str| -> Result<()> {
-                    let position = reader_point(visual, row);
+                    let position = reader_link_point(visual, &reader, row);
                     visual.simulate_mouse_move(position, None, Modifiers::default());
                     wait(visual, "interactive link hover", |visual| {
                         visual.debug_bounds("hover-copy-documentation").is_some()
                     })?;
                     let before = visual.debug_bounds("hover-copy-documentation").unwrap();
                     let body = visual.debug_bounds("hover-documentation").unwrap();
+                    let header = visual.debug_bounds("document-link-hover-header").unwrap();
+                    let reader_before =
+                        visual.update(|_, cx| reader.read(cx).block_bounds(row, cx));
+                    if row == 1 {
+                        wait(visual, "target line highlight", |visual| {
+                            visual.update(|window, cx| {
+                                window.painted_quads().iter().any(|quad| {
+                                    quad.background.as_solid() == Some(cx.theme().selection)
+                                        && body.contains(
+                                            &quad
+                                                .bounds
+                                                .map(|value| px(value.0 / window.scale_factor()))
+                                                .origin,
+                                        )
+                                })
+                            })
+                        })?;
+                    }
                     visual.simulate_mouse_move(body.center(), None, Modifiers::default());
                     frame(visual);
                     let content = visual.debug_bounds("hover-markdown").unwrap();
@@ -458,6 +482,14 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
                     assert_eq!(
                         visual.debug_bounds("hover-copy-documentation"),
                         Some(before)
+                    );
+                    assert_eq!(
+                        visual.debug_bounds("document-link-hover-header"),
+                        Some(header)
+                    );
+                    assert_eq!(
+                        visual.update(|_, cx| reader.read(cx).block_bounds(row, cx)),
+                        reader_before
                     );
                     if row == 0 {
                         visual.simulate_event(ScrollEvent {
@@ -496,7 +528,7 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
             copy_from_reader(visual, 0, &section)?;
             copy_from_reader(visual, 1, &preview_code)?;
 
-            let image = reader_point(visual, 2);
+            let image = reader_link_point(visual, &reader, 2);
             visual.simulate_mouse_move(image, None, Modifiers::default());
             wait(visual, "image link preview", |visual| {
                 visual.debug_bounds("editor-hover-image").is_some()
@@ -525,4 +557,188 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
             Ok(())
         },
     )
+}
+
+#[test]
+fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
+    const GUIDE: &str = "# Guide\n\nStart here.\n\n## Setup\n\nRead before installing.\n";
+    const CODE: &str = "fn main() {\n    return;\n}\n";
+    const SOURCE: &str = concat!(
+        "[Guide](guide.md#setup)\n\n",
+        "[Code](example.rs#L2)\n\n",
+        "[Image](picture.png)\n\n",
+        "[Missing file](missing.md)\n\n",
+        "[Missing section](guide.md#missing)\n\n",
+        "[Missing line](example.rs#L99)\n\n",
+        "[Website](https://example.invalid/guide)\n",
+    );
+    for (name, mode) in [
+        ("Docs", None),
+        ("full", Some(EditorPreviewMode::Full)),
+        ("split", Some(EditorPreviewMode::Split)),
+    ] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("guide.md"), GUIDE)?;
+        fs::write(root.join("example.rs"), CODE)?;
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([110, 45, 180, 255]))
+            .save(root.join("picture.png"))?;
+        with_workspace_editor(
+            fixture.path(),
+            "working.md",
+            "[lsp]\nenabled = false\n",
+            SOURCE,
+            0,
+            |visual, workspace, editor| {
+                visual.simulate_resize(gpui::size(px(1020.), px(720.)));
+                visual.update(|window, cx| {
+                    cx.set_reduce_motion(true);
+                    cx.set_smooth_scrolling(false);
+                    workspace.update(cx, |workspace, cx| {
+                        let path = Path::new("working.md");
+                        if let Some(mode) = mode {
+                            workspace.set_editor_preview_mode(path, mode);
+                            cx.notify();
+                        } else {
+                            workspace.switch_view(WorkspaceView::Docs, window, cx);
+                            workspace.navigate_document(path.into(), None, window, cx);
+                        }
+                    })
+                });
+                let read = |workspace: &Workspace| {
+                    if mode.is_some() {
+                        workspace.active_markdown_preview().cloned()
+                    } else {
+                        workspace.doc.clone()
+                    }
+                };
+                wait(visual, name, |visual| {
+                    visual.update(|_, cx| {
+                        read(workspace.read(cx))
+                            .is_some_and(|reader| reader.read(cx).path == Path::new("working.md"))
+                    })
+                })?;
+                let reader = visual.update(|window, cx| {
+                    if mode == Some(EditorPreviewMode::Split) {
+                        editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    }
+                    read(workspace.read(cx)).unwrap()
+                });
+                frame(visual);
+
+                let first = reader_link_point(visual, &reader, 1);
+                visual.simulate_mouse_move(first, None, Modifiers::default());
+                frame(visual);
+                assert!(visual.debug_bounds("document-link-hover-header").is_none());
+
+                for (row, expected) in [
+                    (0, "hover-copy-documentation"),
+                    (1, "hover-copy-documentation"),
+                    (2, "editor-hover-image"),
+                    (3, "document-link-hover-file-missing"),
+                    (4, "document-link-hover-fragment-missing"),
+                    (5, "document-link-hover-fragment-missing"),
+                    (6, "document-link-hover-address"),
+                ] {
+                    let position = reader_link_point(visual, &reader, row);
+                    visual.simulate_mouse_move(position, None, Modifiers::default());
+                    wait(visual, expected, |visual| {
+                        visual.debug_bounds(expected).is_some()
+                    })?;
+                    if row == 6 {
+                        assert!(visual.debug_bounds("document-link-hover-header").is_none());
+                        visual.simulate_mouse_move(
+                            point(px(2.), px(2.)),
+                            None,
+                            Modifiers::default(),
+                        );
+                    } else {
+                        assert!(visual.debug_bounds("document-link-hover-open").is_some());
+                        let body = visual.debug_bounds("hover-documentation").unwrap();
+                        let excerpt = match row {
+                            0 => Some(GUIDE[GUIDE.find("## Setup").unwrap()..].trim_end()),
+                            1 => Some(CODE),
+                            _ => None,
+                        };
+                        if let Some(excerpt) = excerpt {
+                            let copy = visual.debug_bounds(expected).unwrap().center();
+                            visual.simulate_mouse_move(copy, None, Modifiers::default());
+                            visual.simulate_click(copy, Modifiers::default());
+                            assert_eq!(
+                                visual
+                                    .read_from_clipboard()
+                                    .and_then(|item| item.text())
+                                    .as_deref(),
+                                Some(excerpt),
+                                "{name} row {row}"
+                            );
+                        }
+                        if row == 2 {
+                            let image = visual.debug_bounds(expected).unwrap();
+                            assert!((image.size.width - image.size.height * 2.).abs() <= px(1.));
+                        }
+                        visual.simulate_mouse_move(body.center(), None, Modifiers::default());
+                        frame(visual);
+                        assert!(visual.debug_bounds(expected).is_some(), "{name} row {row}");
+                        visual.simulate_keystrokes("escape");
+                    }
+                    wait(visual, "dismissed link hover", |visual| {
+                        visual.debug_bounds(expected).is_none()
+                    })?;
+                    assert_eq!(
+                        visual.update(|_, cx| read(workspace.read(cx))),
+                        Some(reader.clone())
+                    );
+                }
+
+                let position = reader_link_point(visual, &reader, 0);
+                visual.simulate_mouse_move(position, None, Modifiers::default());
+                wait(visual, "guide preview", |visual| {
+                    visual.debug_bounds("hover-copy-documentation").is_some()
+                })?;
+                let open = visual
+                    .debug_bounds("document-link-hover-open")
+                    .unwrap()
+                    .center();
+                visual.simulate_mouse_move(open, None, Modifiers::default());
+                visual.simulate_click(open, Modifiers::default());
+                wait(visual, "opened guide section", |visual| {
+                    visual.update(|_, cx| {
+                        let workspace = workspace.read(cx);
+                        if mode.is_some() {
+                            workspace.active_file().is_some_and(|file| {
+                                file.path == Path::new("guide.md")
+                                    && file.editor.read(cx).cursor()
+                                        == GUIDE.find("## Setup").unwrap()
+                            })
+                        } else {
+                            workspace.doc.as_ref().is_some_and(|doc| {
+                                let doc = doc.read(cx);
+                                doc.path == Path::new("guide.md")
+                                    && doc.history_location(cx).fragment.as_deref() == Some("setup")
+                            })
+                        }
+                    })
+                })?;
+                let escape = std::rc::Rc::new(std::cell::Cell::new(false));
+                let observer = escape.clone();
+                let _subscription = visual.update(|_, cx| {
+                    cx.observe_keystrokes(move |event, _, _| {
+                        if event.keystroke.key == "escape" {
+                            observer.set(true);
+                        }
+                    })
+                });
+                visual.simulate_keystrokes("escape");
+                assert!(
+                    escape.get(),
+                    "the previous reader intercepted Escape in {name}"
+                );
+                Ok(())
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))?;
+    }
+    Ok(())
 }

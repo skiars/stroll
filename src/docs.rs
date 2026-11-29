@@ -23,7 +23,6 @@ use gpui_component::{
         InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
         MarkdownPlugin, RangeHighlight, TextView, TextViewState, TextViewStyle, markdown_ast::Node,
     },
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -2057,14 +2056,10 @@ impl Render for DocReader {
                 }
             })
             .interactive_link_tooltip(
-                move |target, window, cx| {
-                    if matches!(
-                        destination(&link_source.path, target),
-                        Some(Destination::Local { .. })
-                    ) {
-                        link_source.tooltip(target.clone(), link_text.clone(), window, cx)
-                    } else {
-                        Tooltip::new(target.clone()).build(window, cx)
+                {
+                    let open = Arc::new(follow_link.clone());
+                    move |target, window, cx| {
+                        link_source.tooltip(target, link_text.clone(), open.clone(), window, cx)
                     }
                 },
                 move |target| {

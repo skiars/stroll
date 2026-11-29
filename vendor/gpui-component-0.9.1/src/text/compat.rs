@@ -45,7 +45,7 @@ pub struct TextView {
     code_languages: Option<super::CodeLanguages>,
     compact_preview: bool,
     first_block_right_inset: gpui::Pixels,
-    code_line_start: Option<usize>,
+    code_lines: Option<(usize, Option<usize>)>,
     /// `None` leaves the state's own policy alone; `Some(false)` turns a
     /// fade off that an earlier frame turned on.
     stream_fade: Option<bool>,
@@ -64,9 +64,9 @@ impl TextView {
         self
     }
 
-    pub(crate) fn compact_preview(mut self, code_line_start: Option<usize>) -> Self {
+    pub(crate) fn compact_preview(mut self, code_lines: Option<(usize, Option<usize>)>) -> Self {
         self.compact_preview = true;
-        self.code_line_start = code_line_start;
+        self.code_lines = code_lines;
         self
     }
 
@@ -86,7 +86,7 @@ impl TextView {
             code_languages: None,
             compact_preview: false,
             first_block_right_inset: gpui::Pixels::ZERO,
-            code_line_start: None,
+            code_lines: None,
         }
     }
     /// Creates a text view that parses `text` as Markdown.
@@ -101,7 +101,7 @@ impl TextView {
             code_languages: None,
             compact_preview: false,
             first_block_right_inset: gpui::Pixels::ZERO,
-            code_line_start: None,
+            code_lines: None,
         }
     }
     /// Creates a text view that parses `text` as HTML.
@@ -116,7 +116,7 @@ impl TextView {
             code_languages: None,
             compact_preview: false,
             first_block_right_inset: gpui::Pixels::ZERO,
-            code_line_start: None,
+            code_lines: None,
         }
     }
     /// Overrides the source of every document image, including embedded data URLs.
@@ -384,7 +384,8 @@ impl Element for TextView {
             let style = if self.compact_preview {
                 style
                     .with_compact_tables()
-                    .with_code_line_start(self.code_line_start)
+                    .with_code_line_start(self.code_lines.map(|(start, _)| start))
+                    .with_code_highlight_line(self.code_lines.and_then(|(_, line)| line))
             } else {
                 style
             };

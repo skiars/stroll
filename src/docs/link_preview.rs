@@ -7,14 +7,18 @@ use gpui::{
     AnyView, App, AppContext as _, ClickEvent, Context, Entity, ImageSource,
     InteractiveElement as _, IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Render,
     RenderImage, ScrollHandle, SharedString, Size, Styled as _, StyledImage as _, SvgRenderer,
-    Task, WeakEntity, Window, div, img, px,
+    Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_base::input::{HoverPreview, Rope};
 use gpui_component::{
+    ActiveTheme as _, Sizable as _,
+    button::ButtonVariants as _,
+    h_flex,
     input::{render_link_hover, style_hover_preview},
     text::{MarkdownExtensions, TextViewState, markdown_ast::Node},
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 
 use crate::{
     language::resources::LanguageResources,
@@ -23,7 +27,7 @@ use crate::{
     },
     resource_cache::ResourceCache,
     workspace::{
-        Workspace,
+        Workspace, action_button,
         image_preview::{THUMBNAIL_SIZE, decode_preview, display_size},
         language_for_source,
     },
@@ -41,6 +45,8 @@ const MARKDOWN_PREVIEW_BLOCKS: usize = 36;
 const CODE_PREVIEW_LINES: usize = 40;
 const CODE_CONTEXT_LINES: usize = 3;
 const CODE_PREVIEW_BYTES: usize = 16 * 1024;
+
+type OpenLink = dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct LinkPreviewSource {
@@ -60,8 +66,29 @@ pub(crate) enum LinkContent {
         text: String,
         language: SharedString,
         first_line: usize,
+        target_line: Option<usize>,
     },
     Image(Arc<RenderImage>),
+}
+
+enum PreviewError {
+    FileMissing,
+    FragmentMissing,
+    Unavailable,
+}
+
+impl From<anyhow::Error> for PreviewError {
+    fn from(error: anyhow::Error) -> Self {
+        if error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            Self::FileMissing
+        } else {
+            Self::Unavailable
+        }
+    }
 }
 
 impl LinkPreviewSource {
@@ -75,15 +102,27 @@ impl LinkPreviewSource {
         let Destination::Local { path, fragment } = self.destination(target)? else {
             return None;
         };
+        self.load_local(path, fragment.as_deref(), current, renderer, scale)
+            .ok()
+    }
+
+    fn load_local(
+        &self,
+        path: PathBuf,
+        fragment: Option<&str>,
+        current: &str,
+        renderer: SvgRenderer,
+        scale: f32,
+    ) -> Result<LinkContent, PreviewError> {
         let cache = ResourceCache::for_desktop();
         if crate::image_viewer::format(&path).is_some() {
             let bytes = if path.is_absolute() {
-                read_local_resource(&self.local_target(&path)?, true, cache.as_ref()).ok()?
+                read_local_resource(&self.local_target(&path)?, true, cache.as_ref())?
             } else {
                 self.repository
-                    .as_ref()?
-                    .read_workspace_image(&path, false, cache.as_ref())
-                    .ok()?
+                    .as_ref()
+                    .ok_or(PreviewError::Unavailable)?
+                    .read_workspace_image(&path, false, cache.as_ref())?
             };
             let image = decode_preview(
                 &path,
@@ -91,32 +130,31 @@ impl LinkPreviewSource {
                 renderer,
                 (THUMBNAIL_SIZE.width.as_f32() * scale).ceil() as u32,
                 (THUMBNAIL_SIZE.height.as_f32() * scale).ceil() as u32,
-            )
-            .ok()?
+            )?
             .image;
-            return Some(LinkContent::Image(image));
+            return Ok(LinkContent::Image(image));
         }
-        let bytes = || {
-            if path.is_absolute() {
-                read_local_resource(&self.local_target(&path)?, false, cache.as_ref()).ok()
+        let bytes = || -> Result<Vec<u8>, PreviewError> {
+            Ok(if path.is_absolute() {
+                read_local_resource(&self.local_target(&path)?, false, cache.as_ref())
             } else {
-                let repository = self.repository.as_ref()?;
+                let repository = self.repository.as_ref().ok_or(PreviewError::Unavailable)?;
                 if let Some(remote) = repository.remote_resources() {
-                    remote.read(&path, false, cache.as_ref()).ok()
+                    remote.read(&path, false, cache.as_ref())
                 } else {
-                    let target = repository.resolve(&path).ok()?;
-                    read_local_resource(&target, false, cache.as_ref()).ok()
+                    let target = repository.resolve(&path)?;
+                    read_local_resource(&target, false, cache.as_ref())
                 }
-            }
+            }?)
         };
         if is_markdown(&path) {
             let text = if path == self.path {
                 current.to_owned()
             } else {
-                decode_markdown(bytes()?).ok()?
+                decode_markdown(bytes()?)?
             };
-            let (text, definitions) = markdown_excerpt(&text, fragment.as_deref())?;
-            return Some(LinkContent::Markdown {
+            let (text, definitions) = markdown_excerpt(&text, fragment)?;
+            return Ok(LinkContent::Markdown {
                 path,
                 text,
                 definitions,
@@ -125,23 +163,31 @@ impl LinkPreviewSource {
         let text = if path == self.path {
             current.to_owned()
         } else {
-            Document::decode(bytes()?).ok()?.text
+            Document::decode(bytes()?)?.text
         };
         let resources = LanguageResources::for_file(self.repository.as_deref(), &path);
         let language = resources
             .for_path(&path)
             .unwrap_or_else(|| language_for_source(&path, &Rope::from_str(&text)).into());
-        let target_line = fragment
-            .as_deref()
-            .map(|fragment| {
+        let target_line = if let Some(fragment) = fragment {
+            Some(
                 line_fragment(fragment.split_once(',').map_or(fragment, |(line, _)| line))
-            })
-            .unwrap_or(Some(0))? as usize;
-        let (text, first_line) = code_excerpt(&text, target_line)?;
-        Some(LinkContent::Code {
+                    .ok_or(PreviewError::FragmentMissing)? as usize,
+            )
+        } else {
+            None
+        };
+        let (text, first_line) =
+            code_excerpt(&text, target_line.unwrap_or(0)).ok_or(if target_line.is_some() {
+                PreviewError::FragmentMissing
+            } else {
+                PreviewError::Unavailable
+            })?;
+        Ok(LinkContent::Code {
             text,
             language,
             first_line: first_line + 1,
+            target_line: target_line.map(|line| line + 1),
         })
     }
 
@@ -170,11 +216,18 @@ impl LinkPreviewSource {
         Some(Destination::Local { path, fragment })
     }
 
-    fn local_target(&self, path: &Path) -> Option<PathBuf> {
-        let root = self.path.parent()?.canonicalize().ok()?;
-        let target = canonical_local_file(path).ok()?;
-        target.strip_prefix(root).ok()?;
-        Some(target)
+    fn local_target(&self, path: &Path) -> Result<PathBuf, PreviewError> {
+        let root = self
+            .path
+            .parent()
+            .ok_or(PreviewError::Unavailable)?
+            .canonicalize()
+            .map_err(anyhow::Error::from)?;
+        let target = canonical_local_file(path)?;
+        target
+            .strip_prefix(root)
+            .map_err(|_| PreviewError::Unavailable)?;
+        Ok(target)
     }
 
     pub(crate) fn preview(
@@ -185,7 +238,7 @@ impl LinkPreviewSource {
     ) -> HoverPreview {
         let mut images = None;
         let mut path = None;
-        let mut first_line = None;
+        let mut code_lines = None;
         let (markup, copy) = match content {
             LinkContent::Image(image) => {
                 let size = display_size(&image, window.scale_factor());
@@ -206,9 +259,10 @@ impl LinkPreviewSource {
             LinkContent::Code {
                 text,
                 language,
-                first_line: start,
+                first_line,
+                target_line,
             } => {
-                first_line = Some(start);
+                code_lines = Some((first_line, target_line));
                 let markup = crate::lsp::fenced_markdown(
                     &language,
                     text.strip_suffix('\n').unwrap_or(&text),
@@ -246,7 +300,7 @@ impl LinkPreviewSource {
         };
         let mut extensions = MarkdownExtensions::default();
         let text = cx.new(|cx| {
-            extensions = if first_line.is_some() {
+            extensions = if code_lines.is_some() {
                 Default::default()
             } else {
                 hover_markdown_extensions(&markup, cx.weak_entity())
@@ -270,7 +324,7 @@ impl LinkPreviewSource {
             TextBody {
                 text,
                 extensions,
-                first_line,
+                code_lines,
                 code_languages,
                 code_font,
                 images,
@@ -287,29 +341,51 @@ impl LinkPreviewSource {
 
     pub(super) fn tooltip(
         &self,
-        target: SharedString,
+        target: &SharedString,
         current: SharedString,
-        window: &Window,
+        open: Arc<OpenLink>,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyView {
+        let Some(Destination::Local { path, fragment }) = destination(&self.path, target) else {
+            let target = target.clone();
+            return Tooltip::element(move |_, _| {
+                div()
+                    .debug_selector(|| "document-link-hover-address".into())
+                    .child(target.clone())
+            })
+            .build(window, cx);
+        };
+        let name = if path.is_absolute() {
+            path.file_name().map(Path::new).unwrap_or(&path)
+        } else {
+            &path
+        };
+        let mut title = name.to_string_lossy().into_owned();
+        if let Some(fragment) = &fragment {
+            title.push('#');
+            title.push_str(fragment);
+        }
         let source = self.clone();
-        let url = target.clone();
         let svg = cx.svg_renderer();
         let scale = window.scale_factor();
-        let load = cx.background_spawn(async move { source.load(&url, &current, svg, scale) });
+        let load = cx.background_spawn(async move {
+            source.load_local(path, fragment.as_deref(), &current, svg, scale)
+        });
         cx.new(|cx| {
             let source = self.clone();
             let task = cx.spawn_in(window, async move |this, cx| {
-                if let Some(content) = load.await {
-                    _ = this.update_in(cx, |this: &mut LinkTooltip, window, cx| {
-                        this.preview = Some(source.preview(content, window, cx));
-                        cx.notify();
-                    });
-                }
+                let result = load.await;
+                _ = this.update_in(cx, |this: &mut LinkTooltip, window, cx| {
+                    this.state = Some(result.map(|content| source.preview(content, window, cx)));
+                    cx.notify();
+                });
             });
             LinkTooltip {
-                target,
-                preview: None,
+                target: target.clone(),
+                title: title.into(),
+                open,
+                state: None,
                 scroll: ScrollHandle::new(),
                 _task: task,
             }
@@ -343,8 +419,11 @@ fn code_excerpt(source: &str, target: usize) -> Option<(String, usize)> {
     Some((body[..len].to_owned(), first))
 }
 
-fn markdown_excerpt(source: &str, fragment: Option<&str>) -> Option<(String, String)> {
-    let ast = parse_markdown(source).ok()?;
+fn markdown_excerpt(
+    source: &str,
+    fragment: Option<&str>,
+) -> Result<(String, String), PreviewError> {
+    let ast = parse_markdown(source)?;
     let headings = headings(&ast);
     let (start, end) = if let Some(fragment) = fragment {
         if let Some(&start) = html_anchors(&ast, source).get(fragment) {
@@ -354,7 +433,7 @@ fn markdown_excerpt(source: &str, fragment: Option<&str>) -> Option<(String, Str
                 .map_or(source.len(), |heading| heading.source.start);
             (start, end)
         } else {
-            let index = heading_index(&headings, fragment)?;
+            let index = heading_index(&headings, fragment).ok_or(PreviewError::FragmentMissing)?;
             let heading = &headings[index];
             let end = headings[index + 1..]
                 .iter()
@@ -367,7 +446,8 @@ fn markdown_excerpt(source: &str, fragment: Option<&str>) -> Option<(String, Str
     };
     let limit = end.min(start + MARKDOWN_PREVIEW_BYTES);
     let excerpt_end = ast
-        .children()?
+        .children()
+        .ok_or(PreviewError::Unavailable)?
         .iter()
         .filter_map(|node| node.position())
         .filter(|span| span.end.offset > start && span.end.offset <= limit)
@@ -376,7 +456,7 @@ fn markdown_excerpt(source: &str, fragment: Option<&str>) -> Option<(String, Str
         .map_or(limit, |span| span.end.offset);
     let excerpt = &source[start..source.floor_char_boundary(excerpt_end)];
     if excerpt.trim().is_empty() {
-        return None;
+        return Err(PreviewError::Unavailable);
     }
     let mut wanted = std::collections::HashSet::new();
     visit(&ast, &mut |node| {
@@ -407,25 +487,83 @@ fn markdown_excerpt(source: &str, fragment: Option<&str>) -> Option<(String, Str
             definitions.push_str("\n\n");
         }
     });
-    Some((excerpt.to_owned(), definitions))
+    Ok((excerpt.to_owned(), definitions))
 }
 
 struct LinkTooltip {
     target: SharedString,
-    preview: Option<HoverPreview>,
+    title: SharedString,
+    open: Arc<OpenLink>,
+    state: Option<Result<HoverPreview, PreviewError>>,
     scroll: ScrollHandle,
     _task: Task<()>,
 }
 
 impl Render for LinkTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        if let Some(preview) = &self.preview {
-            render_link_hover(preview, &self.scroll, window, cx).into_any_element()
-        } else {
-            Tooltip::new(self.target.clone())
-                .build(window, cx)
-                .into_any_element()
-        }
+        let open = self.open.clone();
+        let target = self.target.clone();
+        let header = h_flex()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .gap(px(8.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(px(12.5))
+            .debug_selector(|| "document-link-hover-header".into())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .debug_selector(|| "document-link-hover-open".into())
+                    .child(
+                        action_button("open-link-preview")
+                            .ghost()
+                            .small()
+                            .label(t!("docs.link_preview_open"))
+                            .on_click(move |event, window, cx| open(&target, event, window, cx)),
+                    ),
+            );
+        let content = match &self.state {
+            Some(Ok(preview)) => Ok(preview),
+            state => {
+                let (message, selector) =
+                    match state.as_ref().and_then(|result| result.as_ref().err()) {
+                        None => (
+                            t!("docs.link_preview_loading"),
+                            "document-link-hover-loading",
+                        ),
+                        Some(PreviewError::FileMissing) => (
+                            t!("docs.link_preview_file_missing"),
+                            "document-link-hover-file-missing",
+                        ),
+                        Some(PreviewError::FragmentMissing) => (
+                            t!("docs.link_preview_fragment_missing"),
+                            "document-link-hover-fragment-missing",
+                        ),
+                        Some(PreviewError::Unavailable) => (
+                            t!("docs.link_preview_unavailable"),
+                            "document-link-hover-unavailable",
+                        ),
+                    };
+                Err(div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_color(cx.theme().muted_foreground)
+                    .debug_selector(move || selector.into())
+                    .child(message)
+                    .into_any_element())
+            }
+        };
+        render_link_hover(content, header.into_any_element(), &self.scroll, window, cx)
     }
 }
 
@@ -455,7 +593,7 @@ impl Render for ImageBody {
 struct TextBody {
     text: Entity<TextViewState>,
     extensions: MarkdownExtensions,
-    first_line: Option<usize>,
+    code_lines: Option<(usize, Option<usize>)>,
     code_languages: Option<gpui_component::text::CodeLanguages>,
     code_font: SharedString,
     images: Option<DocumentImages>,
@@ -465,7 +603,6 @@ struct TextBody {
 
 impl Render for TextBody {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        use gpui::prelude::FluentBuilder as _;
         div()
             .w_full()
             .min_w_0()
@@ -476,7 +613,7 @@ impl Render for TextBody {
                 style_hover_preview(
                     &self.text,
                     self.code_font.clone(),
-                    self.first_line,
+                    self.code_lines,
                     true,
                     cx,
                 )

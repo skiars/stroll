@@ -382,6 +382,7 @@ pub(super) struct Inline {
     reveal: Option<RevealAt>,
     reading_leaf: Option<(TextLeafKey, usize)>,
     line_numbers: Option<(usize, Hsla)>,
+    highlighted_line: Option<(usize, Hsla)>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     /// What this frame's layout was shaped with, to hand the shaped text to
     /// the next frame (see [`RetainedLayout`]).
@@ -771,6 +772,7 @@ impl Inline {
             reveal: None,
             reading_leaf: None,
             line_numbers: None,
+            highlighted_line: None,
             link_click_handler,
             retained_key: None,
             handed_over: false,
@@ -836,6 +838,11 @@ impl Inline {
         self
     }
 
+    pub(super) fn highlighted_line(mut self, line: Option<usize>, color: Hsla) -> Self {
+        self.highlighted_line = line.map(|line| (line, color));
+        self
+    }
+
     fn paint_line_numbers(&self, layout: &TextLayout, window: &mut Window, cx: &mut App) {
         let Some((start, color)) = self.line_numbers else {
             return;
@@ -845,6 +852,18 @@ impl Inline {
         let mut y = layout.bounds().top();
         let clip = window.content_mask().bounds;
         for (index, line) in layout.line_layouts().iter().enumerate() {
+            let line_height = line.size(height).height;
+            if let Some((number, background)) = self.highlighted_line
+                && number == start + index
+                && y + line_height > clip.top()
+                && y < clip.bottom()
+            {
+                let bounds = Bounds::from_corners(
+                    point(layout.bounds().left() - px(4.), y),
+                    point(layout.bounds().right(), y + line_height),
+                );
+                window.paint_quad(gpui::fill(bounds, background));
+            }
             if y + height > clip.top() && y < clip.bottom() {
                 let number: SharedString = (start + index).to_string().into();
                 let run = gpui::TextRun {
@@ -861,7 +880,7 @@ impl Inline {
                 let origin = point(layout.bounds().left() - px(8.) - number.width(), y);
                 _ = number.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
             }
-            y += line.size(height).height;
+            y += line_height;
         }
     }
 

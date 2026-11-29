@@ -27,6 +27,7 @@ pub struct TextViewStyle {
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
     code_line_start: Option<usize>,
+    code_highlight_line: Option<usize>,
     compact_tables: bool,
     first_block_right_inset: Pixels,
     table: StyleRefinement,
@@ -65,6 +66,7 @@ impl PartialEq for TextViewStyle {
                 || (1..=6).all(|level| (self.heading)(level) == (other.heading)(level)))
             && self.code_block == other.code_block
             && self.code_line_start == other.code_line_start
+            && self.code_highlight_line == other.code_highlight_line
             && self.compact_tables == other.compact_tables
             && self.first_block_right_inset == other.first_block_right_inset
             && self.table == other.table
@@ -115,6 +117,7 @@ impl TextViewStyle {
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
             code_line_start: None,
+            code_highlight_line: None,
             compact_tables: false,
             first_block_right_inset: Pixels::ZERO,
             table: StyleRefinement::default(),
@@ -234,6 +237,17 @@ impl TextViewStyle {
 
     pub(super) fn code_line_start(&self) -> Option<usize> {
         self.code_line_start
+    }
+
+    /// Highlights a source line in a numbered code block.
+    #[doc(hidden)]
+    pub fn with_code_highlight_line(mut self, line: Option<usize>) -> Self {
+        self.code_highlight_line = line;
+        self
+    }
+
+    pub(super) fn code_highlight_line(&self) -> Option<usize> {
+        self.code_highlight_line
     }
 
     /// Allows table cells to wrap onto another row in a narrow preview.

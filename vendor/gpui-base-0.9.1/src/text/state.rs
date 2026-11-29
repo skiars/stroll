@@ -15,7 +15,7 @@ use web_time::Instant;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityId, FocusHandle, IntoElement, KeyBinding,
     ListOffset, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
-    Task, Window, prelude::FluentBuilder as _, px,
+    Subscription, Task, Window, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -89,6 +89,7 @@ pub(super) struct LinkPreview {
     pub overlay: Entity<TooltipOverlay>,
     pub target: Option<LinkTooltipTarget>,
     pub confirmed: Cell<bool>,
+    pub _escape: Subscription,
 }
 
 impl LinkPreview {
