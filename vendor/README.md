@@ -83,6 +83,12 @@ example and benchmark targets. The application tests live in `tests/`.
   the source selection, search, and anchor model. Run the
   `markdown_section_numbers` reader tests.
 
+- The Markdown reader converts the source AST it already uses for document
+  metadata into the native text tree on its background preparation task. The
+  text view initializes from that tree and uses it as the baseline for subsequent
+  appends. Run the `documents` integration tests and the Markdown preview and
+  document reload tests.
+
 - Parsed SVGs supply intrinsic image sizes during layout and rasterize on a
   background worker at the snapped device-pixel paint size. The shared cache
   coalesces identical jobs, retains the previous raster during continuous

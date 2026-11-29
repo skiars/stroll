@@ -651,6 +651,57 @@ fn first_markdown_parse_uses_initial_extensions(cx: &mut gpui::TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn prepared_markdown_seeds_the_reader_and_its_append_worker(cx: &mut gpui::TestAppContext) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui::AppContext as _;
+    use gpui_base::text::PreparedMarkdown;
+    use gpui_component::text::{MarkdownExtensions, TextViewState};
+
+    let source = "---\n- example\n---\n\n# Body";
+    let visited_blocks = Arc::new(AtomicUsize::new(0));
+    let extensions = MarkdownExtensions::default().frontmatter().block_parser({
+        let visited_blocks = visited_blocks.clone();
+        move |_, _| {
+            visited_blocks.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    });
+    let ast = extensions.parse_mdast(source).unwrap();
+    let prepared = PreparedMarkdown::from_mdast(source.into(), ast, extensions);
+    let initial_pass = visited_blocks.load(Ordering::Relaxed);
+    assert!(initial_pass > 0);
+    let state = cx.update(|cx| cx.new(|cx| TextViewState::from_prepared_markdown(prepared, cx)));
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.rendered_text().source(), source);
+        assert_eq!(state.source_offset_for_block(1), source.find("# Body"));
+    });
+    cx.run_until_parked();
+    assert_eq!(visited_blocks.load(Ordering::Relaxed), initial_pass);
+
+    state.update(cx, |state, cx| state.push_str("\n\nTail", cx));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        let rendered = state.rendered_text();
+        assert_eq!(rendered.source(), format!("{source}\n\nTail"));
+        assert!(rendered.as_str().contains("Body"));
+        assert!(rendered.as_str().contains("Tail"));
+        assert_eq!(state.source_offset_for_block(1), source.find("# Body"));
+        assert_eq!(state.source_offset_for_block(2), Some(source.len() + 2));
+    });
+
+    state.update(cx, |state, cx| state.set_text("Replacement", cx));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.rendered_text().source(), "Replacement");
+        assert_eq!(state.source_offset_for_block(1), None);
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn document_images_use_intrinsic_size_unless_html_sets_dimensions() -> anyhow::Result<()> {

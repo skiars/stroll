@@ -227,18 +227,36 @@ impl TextViewState {
         extensions: MarkdownExtensions,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new(TextViewFormat::Markdown, text, Arc::new(extensions), cx)
+        Self::new(TextViewFormat::Markdown, text, Arc::new(extensions), None, cx)
+    }
+
+    /// Create a view and seed its Markdown update worker from prepared content.
+    #[doc(hidden)]
+    pub fn from_prepared_markdown(markdown: PreparedMarkdown, cx: &mut Context<Self>) -> Self {
+        let source = markdown.document.source.clone();
+        let content = ParsedContent {
+            document: markdown.document,
+            ..Default::default()
+        };
+        Self::new(
+            TextViewFormat::Markdown,
+            &source,
+            markdown.extensions,
+            Some(content),
+            cx,
+        )
     }
 
     /// Create a HTML TextViewState.
     pub fn html(text: &str, cx: &mut Context<Self>) -> Self {
-        Self::new(TextViewFormat::Html, text, Arc::default(), cx)
+        Self::new(TextViewFormat::Html, text, Arc::default(), None, cx)
     }
 
     fn new(
         format: TextViewFormat,
         text: &str,
         markdown_extensions: Arc<MarkdownExtensions>,
+        initial_content: Option<ParsedContent>,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -268,7 +286,10 @@ impl TextViewState {
             }
         });
 
-        let _parse_task = cx.background_spawn(UpdateFuture::new(format, rx, tx_result));
+        let initial_revision = usize::from(initial_content.is_some());
+        let parsed_content = initial_content.unwrap_or_default();
+        let _parse_task =
+            cx.background_spawn(UpdateFuture::new(format, parsed_content.clone(), rx, tx_result));
 
         let mut this = Self {
             entity_id: cx.entity_id(),
@@ -305,27 +326,29 @@ impl TextViewState {
             preserve_inline_selection: false,
             auto_scroll: AutoScroll::default(),
             selection_adapter,
-            parsed_content: Default::default(),
+            parsed_content,
             stream_fade: StreamFadeTracker::default(),
             fade_tick: None,
             format,
             parsed_error: None,
             text: text.to_string(),
             element_text: None,
-            revision: 0,
-            committed_revision: 0,
-            full_update_revision: 0,
+            revision: initial_revision,
+            committed_revision: initial_revision,
+            full_update_revision: initial_revision,
             rendered_index: Arc::default(),
             range_highlights: None,
             pending_reveal: None,
-            selection_revision: 0,
+            selection_revision: initial_revision,
             compatible_layout_update: false,
             layout_text_style: None,
             tx,
             _parse_task,
             _receive_task,
         };
-        this.increment_update(&text, false, cx);
+        if initial_revision == 0 {
+            this.increment_update(text, false, cx);
+        }
         this
     }
 
@@ -1592,6 +1615,34 @@ impl Render for TextViewState {
     }
 }
 
+/// Markdown converted to a native document for the text view.
+#[doc(hidden)]
+pub struct PreparedMarkdown {
+    document: ParsedDocument,
+    extensions: Arc<MarkdownExtensions>,
+}
+
+impl PreparedMarkdown {
+    /// Convert an AST returned by `MarkdownExtensions::parse_mdast` for the
+    /// same source and Markdown syntax configuration. May run on a background worker.
+    pub fn from_mdast(
+        source: SharedString,
+        root: markdown::mdast::Node,
+        extensions: MarkdownExtensions,
+    ) -> Self {
+        let extensions = Arc::new(extensions);
+        let mut node_cx = NodeContext {
+            markdown_extensions: extensions.clone(),
+            ..Default::default()
+        };
+        let document = format::markdown::from_mdast(source, root, &mut node_cx);
+        Self {
+            document,
+            extensions,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct ParsedContent {
     pub(crate) document: ParsedDocument,
@@ -1608,12 +1659,13 @@ struct UpdateFuture {
 impl UpdateFuture {
     fn new(
         format: TextViewFormat,
+        content: ParsedContent,
         rx: Receiver<UpdateOptions>,
         tx_result: Sender<ParsedUpdate>,
     ) -> Self {
         Self {
             format,
-            content: Default::default(),
+            content,
             rx: Box::pin(rx),
             tx_result,
         }
@@ -2594,7 +2646,12 @@ mod tests {
             .unwrap();
         }
 
-        let mut future = Box::pin(UpdateFuture::new(TextViewFormat::Markdown, rx, tx_result));
+        let mut future = Box::pin(UpdateFuture::new(
+            TextViewFormat::Markdown,
+            ParsedContent::default(),
+            rx,
+            tx_result,
+        ));
         let waker = futures::task::noop_waker();
         let mut task_cx = std::task::Context::from_waker(&waker);
 

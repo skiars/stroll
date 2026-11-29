@@ -18,15 +18,23 @@ use crate::text::{
 
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
-    let mut root = cx
+    let root = cx
         .markdown_extensions
         .parse_mdast(source)
         .map_err(|e| SharedString::from(e.to_string()))?;
+    Ok(from_mdast(source.to_owned().into(), root, cx))
+}
+
+pub(crate) fn from_mdast(
+    source: SharedString,
+    mut root: mdast::Node,
+    cx: &mut NodeContext,
+) -> ParsedDocument {
     let mut prose = cx.markdown_extensions.parse_options();
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
-    flatten_unclaimed_math(&mut root, source, &prose, cx);
-    Ok(ast_to_document(source, root, cx))
+    flatten_unclaimed_math(&mut root, &source, &prose, cx);
+    ast_to_document(source, root, cx)
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -997,7 +1005,7 @@ fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>
     }
 }
 
-fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
+fn ast_to_document(source: SharedString, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
     let mut definitions = BTreeMap::new();
     collect_definitions(&root, &mut definitions);
     for (identifier, definition) in definitions {
@@ -1014,12 +1022,12 @@ fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> Par
         .children
         .into_iter()
         .map(|node| match node {
-            Node::Blockquote(quote) if has_surfaces => blockquote_to_node(source, quote, cx),
-            node => ast_to_node(source, node, cx),
+            Node::Blockquote(quote) if has_surfaces => blockquote_to_node(&source, quote, cx),
+            node => ast_to_node(&source, node, cx),
         })
         .collect();
     ParsedDocument {
-        source: source.to_string().into(),
+        source,
         blocks: Arc::new(blocks),
     }
 }

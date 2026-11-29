@@ -684,8 +684,10 @@ impl Workspace {
                     (docs::PreparedDocument::from_editor(text, remote), edits)
                 })
                 .await;
-            let Ok(Some((reader, pending_parse))) = this.update_in(cx, |this, window, cx| {
-                let preview = this.editor_previews.markdown.get_mut(&key)?;
+            _ = this.update_in(cx, |this, window, cx| {
+                let Some(preview) = this.editor_previews.markdown.get_mut(&key) else {
+                    return;
+                };
                 let document = match result {
                     Ok(document) => document,
                     Err(error) => {
@@ -693,9 +695,20 @@ impl Workspace {
                             preview.reader = Some(Err(format!("{error:#}").into()));
                             cx.notify();
                         }
-                        return None;
+                        return;
                     }
                 };
+                let Some(editor) = this
+                    .files
+                    .get(&key)
+                    .map(|file| file.editor.read(cx))
+                    .filter(|editor| editor.text() == &snapshot)
+                else {
+                    preview.source = None;
+                    cx.notify();
+                    return;
+                };
+                let revision = editor.document_revision();
                 let standalone = this.standalone;
                 let reader = cx.new(|cx| {
                     let mut reader = docs::DocReader::new(
@@ -710,33 +723,6 @@ impl Workspace {
                     reader.set_editor_preview(standalone);
                     reader
                 });
-                let pending_parse =
-                    reader.update(cx, |reader, cx| reader.wait_for_document_parse(cx));
-                Some((reader, pending_parse))
-            }) else {
-                return;
-            };
-            // A new text view can still be parsing after its document has been prepared.
-            if let Some((_subscription, parsed)) = pending_parse
-                && parsed.await.is_err()
-            {
-                return;
-            }
-            _ = this.update_in(cx, |this, window, cx| {
-                let Some(preview) = this.editor_previews.markdown.get_mut(&key) else {
-                    return;
-                };
-                let Some(editor) = this
-                    .files
-                    .get(&key)
-                    .map(|file| file.editor.read(cx))
-                    .filter(|editor| editor.text() == &snapshot)
-                else {
-                    preview.source = None;
-                    cx.notify();
-                    return;
-                };
-                let revision = editor.document_revision();
                 let typography = this.config.current().docs;
                 reader.update(cx, |reader, cx| {
                     reader.set_typography(typography, cx);

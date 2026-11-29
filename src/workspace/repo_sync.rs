@@ -1318,48 +1318,31 @@ impl Workspace {
                     && this.doc_loading.is_none()
             };
             let result = load.await;
-            let Ok(Some((reader, pending, after, edits))) =
-                this.update_in(cx, |this, window, cx| {
-                    if !can_publish(this) {
-                        return None;
-                    }
-                    let (document, after, edits) = match result {
-                        Ok(DocumentReload::Updated(document, after, edits)) => {
-                            (*document, after, edits)
-                        }
-                        Ok(DocumentReload::Unchanged) => {
-                            this.doc_reload_warning = None;
-                            return None;
-                        }
-                        Err(error) => {
-                            let message = SharedString::from(format!("{error:#}"));
-                            if this.doc_reload_warning.as_ref() != Some(&message) {
-                                toast::warning(window, cx, message.clone());
-                                this.doc_reload_warning = Some(message);
-                            }
-                            return None;
-                        }
-                    };
-                    let workspace = cx.weak_entity();
-                    let reader = cx.new(|cx| {
-                        DocReader::new(root, path.clone(), document, None, workspace, window, cx)
-                    });
-                    let pending =
-                        reader.update(cx, |reader, cx| reader.wait_for_document_parse(cx));
-                    Some((reader, pending, after, edits))
-                })
-            else {
-                return;
-            };
-            if let Some((_subscription, parsed)) = pending
-                && parsed.await.is_err()
-            {
-                return;
-            }
             _ = this.update_in(cx, |this, window, cx| {
                 if !can_publish(this) {
                     return;
                 }
+                let (document, after, edits) = match result {
+                    Ok(DocumentReload::Updated(document, after, edits)) => {
+                        (*document, after, edits)
+                    }
+                    Ok(DocumentReload::Unchanged) => {
+                        this.doc_reload_warning = None;
+                        return;
+                    }
+                    Err(error) => {
+                        let message = SharedString::from(format!("{error:#}"));
+                        if this.doc_reload_warning.as_ref() != Some(&message) {
+                            toast::warning(window, cx, message.clone());
+                            this.doc_reload_warning = Some(message);
+                        }
+                        return;
+                    }
+                };
+                let workspace = cx.weak_entity();
+                let reader = cx.new(|cx| {
+                    DocReader::new(root, path.clone(), document, None, workspace, window, cx)
+                });
                 let typography = this.config.current().docs;
                 reader.update(cx, |reader, cx| {
                     reader.set_typography(typography, cx);

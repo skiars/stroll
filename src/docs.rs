@@ -10,9 +10,10 @@ use std::{
 use anyhow::{Context as _, Result};
 #[cfg(test)]
 use core::prelude::v1::test;
-use futures_channel::oneshot;
 use gpui::{prelude::FluentBuilder as _, *};
-use gpui_base::{CheckboxIndicator, CheckboxIndicatorColors, CheckboxState};
+use gpui_base::{
+    CheckboxIndicator, CheckboxIndicatorColors, CheckboxState, text::PreparedMarkdown,
+};
 use gpui_component::{
     ActiveTheme, Colorize as _, Selectable as _, StyledExt,
     button::Button,
@@ -51,7 +52,7 @@ pub(crate) mod link_preview;
 mod markdown_alerts;
 mod online_images;
 
-pub(crate) use markdown_alerts::strip_markers as strip_alert_markers;
+pub(crate) use markdown_alerts::quote_prose;
 
 pub fn is_markdown(path: &Path) -> bool {
     crate::repository::is_markdown(path)
@@ -189,6 +190,7 @@ impl Heading {
 
 pub struct PreparedDocument {
     source: SharedString,
+    prepared_markdown: Option<PreparedMarkdown>,
     headings: Vec<Heading>,
     editor_scroll_spans: Vec<Range<usize>>,
     prose_keys: Arc<HashMap<usize, String>>,
@@ -271,9 +273,13 @@ impl PreparedDocument {
             })
         });
         let html_anchors = html_anchors(&ast, &source);
-        let prose_keys = Arc::new(document_prose_keys(ast, &source));
+        let prose_keys = Arc::new(document_prose_keys(&ast, &source));
+        let source: SharedString = source.into();
+        let prepared_markdown =
+            PreparedMarkdown::from_mdast(source.clone(), ast, extensions.clone());
         Ok(Self {
-            source: source.into(),
+            source,
+            prepared_markdown: Some(prepared_markdown),
             headings,
             prose_keys,
             editor_scroll_spans,
@@ -283,6 +289,14 @@ impl PreparedDocument {
             graphics,
             remote: None,
         })
+    }
+
+    fn text_view(&mut self, cx: &mut Context<TextViewState>) -> TextViewState {
+        let markdown = self
+            .prepared_markdown
+            .take()
+            .expect("a prepared document is opened once");
+        TextViewState::from_prepared_markdown(markdown, cx)
     }
 }
 
@@ -844,6 +858,7 @@ impl DocReader {
         self.show_outline = Some(false);
     }
 
+    #[cfg(test)]
     pub(crate) fn document_parsed(&self, cx: &App) -> bool {
         self.text.read(cx).rendered_text().source() == self.document.source.as_ref()
     }
@@ -1026,26 +1041,6 @@ impl DocReader {
         self.cancel_editor_scroll_navigation(cx);
     }
 
-    pub(crate) fn wait_for_document_parse(
-        &self,
-        cx: &mut App,
-    ) -> Option<(Subscription, oneshot::Receiver<()>)> {
-        if self.document_parsed(cx) {
-            return None;
-        }
-        let source = self.document.source.clone();
-        let (ready, parsed) = oneshot::channel();
-        let mut ready = Some(ready);
-        let subscription = cx.observe(&self.text, move |text, cx| {
-            if text.read(cx).rendered_text().source() == source.as_ref()
-                && let Some(ready) = ready.take()
-            {
-                _ = ready.send(());
-            }
-        });
-        Some((subscription, parsed))
-    }
-
     pub(crate) fn inherit_document(
         &mut self,
         previous: &Entity<Self>,
@@ -1148,21 +1143,18 @@ impl DocReader {
     pub fn new(
         root: PathBuf,
         path: PathBuf,
-        document: PreparedDocument,
+        mut document: PreparedDocument,
         fragment: Option<String>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let text = cx.new(|cx| {
-            TextViewState::markdown_with_extensions(
-                &document.source,
-                document.extensions.clone(),
-                cx,
-            )
-            .scrollable(true)
-            .scrollable_content_width(px(860.), rems(1.25))
-            .track_viewport_line()
+            document
+                .text_view(cx)
+                .scrollable(true)
+                .scrollable_content_width(px(860.), rems(1.25))
+                .track_viewport_line()
         });
         text.read(cx).list_state().set_pixel_aligned_scroll(true);
         text.read(cx).list_state().set_scroll_past_end(true);
@@ -2317,22 +2309,14 @@ mod tests {
         let warning_marker = source.find("[!WARNING] **").unwrap();
         let body_start = source.find("Alert body.").unwrap();
 
-        for document in [
+        for mut document in [
             PreparedDocument::new(source.into()).unwrap(),
             PreparedDocument::from_editor(source.into(), None).unwrap(),
         ] {
             assert_eq!(document.prose_keys[&(paragraph - 2)], "**First paragraph**");
             assert!(document.prose_keys[&title_start].contains("Prepare"));
             assert_eq!(document.prose_keys[&body_start], "Alert body&#46;");
-            let state = cx.update(|cx| {
-                cx.new(|cx| {
-                    TextViewState::markdown_with_extensions(
-                        &document.source,
-                        document.extensions,
-                        cx,
-                    )
-                })
-            });
+            let state = cx.update(|cx| cx.new(|cx| document.text_view(cx)));
             state.read_with(cx, |state, _| {
                 let rendered = state.rendered_text();
                 assert_eq!(rendered.source(), source);

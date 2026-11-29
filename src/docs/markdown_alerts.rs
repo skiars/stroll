@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 use gpui::{
     AnyElement, App, Div, FontWeight, IntoElement as _, ParentElement as _, Styled as _, Window,
@@ -6,7 +6,10 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Icon, h_flex,
-    text::{MarkdownExtensions, markdown_ast::Node},
+    text::{
+        MarkdownExtensions,
+        markdown_ast::{Blockquote, Node},
+    },
 };
 use gpui_kit_assets::IconName;
 
@@ -71,15 +74,30 @@ pub(super) fn parser() -> &'static MarkdownExtensions {
     PARSER.get_or_init(|| register(MarkdownExtensions::default().frontmatter()))
 }
 
-pub(crate) fn strip_markers(root: &mut Node, source: &str) {
-    let Node::Root(root) = root else {
-        return;
-    };
-    for child in &mut root.children {
-        if let Node::Blockquote(quote) = child {
-            parser().take_block_surface_marker(source, quote);
+pub(crate) fn quote_prose<'a>(
+    quote: &'a Blockquote,
+    source: &str,
+) -> impl Iterator<Item = Cow<'a, Node>> {
+    let mut children = quote.children.iter();
+    let first = children.next().and_then(|first| {
+        if let Node::Paragraph(paragraph) = first
+            && matches!(paragraph.children.first(), Some(Node::Text(text)) if text.value.starts_with("[!"))
+        {
+            // The marker operation only edits the opening paragraph.
+            let mut opening = Blockquote {
+                children: vec![first.clone()],
+                position: None,
+            };
+            if parser()
+                .take_block_surface_marker(source, &mut opening)
+                .is_some()
+            {
+                return opening.children.pop().map(Cow::Owned);
+            }
         }
-    }
+        Some(Cow::Borrowed(first))
+    });
+    first.into_iter().chain(children.map(Cow::Borrowed))
 }
 
 impl Alert {
