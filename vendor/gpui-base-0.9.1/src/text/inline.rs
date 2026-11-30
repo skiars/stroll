@@ -1002,6 +1002,25 @@ impl Inline {
         links.iter().find(|(range, _)| range.contains(&offset))
     }
 
+    fn link_row_bounds(
+        layout: &TextLayout,
+        hitbox: &Hitbox,
+        flow_row: Option<Bounds<Pixels>>,
+        position: Point<Pixels>,
+    ) -> Bounds<Pixels> {
+        let (top, height) = flow_row.map_or_else(
+            || {
+                let height = layout.line_height();
+                let top = layout.bounds().top();
+                let row = ((position.y - top) / height).floor();
+                (top + height * row, height)
+            },
+            |row| (row.top(), row.size.height),
+        );
+        Bounds::new(point(hitbox.left(), top), size(hitbox.size.width, height))
+            .intersect(&hitbox.content_mask.bounds)
+    }
+
     /// Paint selected bounds for debug.
     #[allow(unused)]
     fn paint_selected_bounds(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -1363,10 +1382,16 @@ impl Element for Inline {
                 .and_then(|view| view.read(cx).link_preview.as_ref())
                 && let Some(target) = &preview.target
                 && target.owner == owner
-                && target.bounds == hitbox.bounds
                 && target.position == window.mouse_position()
                 && target.url == link.url
                 && window.content_mask().bounds.contains(&target.position)
+                && target.bounds
+                    == Self::link_row_bounds(
+                        &text_layout,
+                        hitbox,
+                        self.selection_bounds,
+                        target.position,
+                    )
             {
                 preview.confirmed.set(true);
             }
@@ -1520,6 +1545,7 @@ impl Element for Inline {
                 let hitbox = hitbox.clone();
                 let text_layout = text_layout.clone();
                 let links = self.links.clone();
+                let flow_row = self.selection_bounds;
                 let mut hovered_link = hovered_link.map(|(range, _)| range.clone());
                 move |event: &MouseMoveEvent, phase, window, cx| {
                     if !phase.bubble() {
@@ -1545,7 +1571,12 @@ impl Element for Inline {
                                     owner,
                                     url: link.url.clone(),
                                     position: event.position,
-                                    bounds: hitbox.bounds,
+                                    bounds: Self::link_row_bounds(
+                                        &text_layout,
+                                        &hitbox,
+                                        flow_row,
+                                        event.position,
+                                    ),
                                 },
                                 window,
                                 cx,

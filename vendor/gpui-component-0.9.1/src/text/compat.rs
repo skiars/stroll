@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Element, ElementId, Entity, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, Refineable as _, RenderOnce,
-    SharedString, StyleRefinement, Styled, Window,
+    SharedString, StyleRefinement, Styled, Task, Window,
 };
 
 use std::time::Duration;
@@ -261,7 +261,10 @@ impl TextView {
     #[doc(hidden)]
     pub fn interactive_link_tooltip<F, P>(mut self, builder: F, interactive: P) -> Self
     where
-        F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
+        F: Fn(&SharedString, &mut Window, &mut App) -> Task<Option<AnyView>>
+            + Send
+            + Sync
+            + 'static,
         P: Fn(&SharedString) -> bool + Send + Sync + 'static,
     {
         self.inner = self.inner.interactive_link_tooltip(builder, interactive);

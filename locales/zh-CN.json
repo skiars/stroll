@@ -75,7 +75,6 @@
   "docs.jump_to_section": "跳转到章节",
   "docs.link_preview_file_missing": "未找到链接指向的文件。",
   "docs.link_preview_fragment_missing": "未找到链接指向的章节或行。",
-  "docs.link_preview_loading": "正在加载预览…",
   "docs.link_preview_unavailable": "无法预览此内容。",
   "docs.next_match": "下一个匹配",
   "docs.no_mermaid": "没有可识别的 Mermaid 图表",

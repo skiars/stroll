@@ -336,10 +336,13 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   `commit_preview_waits_for_pointer_motion_after_scrolling` cover this behavior.
 - Markdown link previews wait for 300 ms of pointer rest, validate the link
   against the current frame, and leave the document's pointer hit targets
-  available. They use the shared tooltip overlay for viewport placement and
-  entrance and exit animation.
+  available. Text links anchor to the visible row under the pointer, including
+  in wrapped paragraphs. The shared tooltip overlay waits for document link
+  content before placing the panel and fades it in at its measured position.
+  Leaving the link during loading cancels the pending preview.
   Run `cargo test --release --locked --test documents` to check
-  pointer timing, switching destinations, and narrow-window placement.
+  pointer timing, switching destinations, and first-frame placement beside a
+  wrapped link row.
 - Client-decorated roots paint their background under the frame border and use
   concentric content corners to prevent a transparent seam. Check the frame
   and its content against a contrasting background in a native Wayland window.

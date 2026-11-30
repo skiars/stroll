@@ -6,7 +6,7 @@ use gpui::{
     Entity, Global, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseEvent,
     MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Refineable as _, ScrollEvent,
-    SharedString, StyleRefinement, Styled, Window, div, point, px,
+    SharedString, StyleRefinement, Styled, Task, Window, div, point, px,
 };
 
 use crate::StyledExt;
@@ -117,8 +117,14 @@ pub(crate) type ImageClickHandlerFn =
 pub(crate) type ImageContextMenuHandlerFn =
     dyn Fn(&SharedString, Option<&SharedString>, &ClickEvent, &mut Window, &mut App) + Send + Sync;
 
-pub(crate) type LinkTooltipFn =
-    dyn Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync;
+type LinkTooltipFn<R> = dyn Fn(&SharedString, &mut Window, &mut App) -> R + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) enum LinkTooltipBuilder {
+    Immediate(Arc<LinkTooltipFn<AnyView>>),
+    Deferred(Arc<LinkTooltipFn<Task<Option<AnyView>>>>),
+}
+
 pub(crate) type InteractiveLinkFn = dyn Fn(&SharedString) -> bool + Send + Sync;
 pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync;
 
@@ -222,7 +228,7 @@ pub struct TextView {
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     image_click_handler: Option<Arc<ImageClickHandlerFn>>,
     image_context_menu_handler: Option<Arc<ImageContextMenuHandlerFn>>,
-    link_tooltip: Option<Arc<LinkTooltipFn>>,
+    link_tooltip: Option<LinkTooltipBuilder>,
     interactive_link: Option<Arc<InteractiveLinkFn>>,
     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
@@ -572,19 +578,22 @@ impl TextView {
     where
         F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
     {
-        self.link_tooltip = Some(Arc::new(builder));
+        self.link_tooltip = Some(LinkTooltipBuilder::Immediate(Arc::new(builder)));
         self.interactive_link = None;
         self
     }
 
-    /// Shows a link tooltip that can accept pointer handoff for selected URLs.
+    /// Loads a link tooltip before showing it, with pointer handoff for selected URLs.
     #[doc(hidden)]
     pub fn interactive_link_tooltip<F, P>(mut self, builder: F, interactive: P) -> Self
     where
-        F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
+        F: Fn(&SharedString, &mut Window, &mut App) -> Task<Option<AnyView>>
+            + Send
+            + Sync
+            + 'static,
         P: Fn(&SharedString) -> bool + Send + Sync + 'static,
     {
-        self.link_tooltip = Some(Arc::new(builder));
+        self.link_tooltip = Some(LinkTooltipBuilder::Deferred(Arc::new(builder)));
         self.interactive_link = Some(Arc::new(interactive));
         self
     }
@@ -932,11 +941,14 @@ impl Element for TextView {
                         _ = text.update(cx, |text, cx| {
                             if text.link_preview.as_ref().is_some_and(|preview| {
                                 let overlay = preview.overlay.read(cx);
-                                overlay.interactive_popup_is_visible(window)
-                                    && (overlay.contains_interactive_popup(position)
-                                        || preview.target.as_ref().is_some_and(|target| {
-                                            target.bounds.contains(&position)
-                                        }))
+                                let over_trigger = preview
+                                    .target
+                                    .as_ref()
+                                    .is_some_and(|target| target.bounds.contains(&position));
+                                (over_trigger && overlay.loading_interactive())
+                                    || (overlay.interactive_popup_is_visible(window)
+                                        && (over_trigger
+                                            || overlay.contains_interactive_popup(position)))
                             }) {
                                 text.clear_link_tooltip(cx);
                                 cx.stop_propagation();

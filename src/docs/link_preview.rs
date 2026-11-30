@@ -10,6 +10,7 @@ use gpui::{
     Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_base::input::{HoverPreview, Rope};
+use gpui_base::text::PreparedMarkdown;
 use gpui_component::{
     ActiveTheme as _,
     input::{render_link_hover, style_hover_preview},
@@ -19,6 +20,7 @@ use gpui_component::{
 use rust_i18n::t;
 
 use crate::{
+    doc_graphics::Graphics,
     language::resources::LanguageResources,
     repository::{
         Document, Repository, canonical_local_file, decode_markdown, resources::read_local_resource,
@@ -32,10 +34,9 @@ use crate::{
 };
 
 use super::{
-    Destination, destination, heading_index, headings, hover_markdown_extensions, html_anchors,
-    is_markdown, line_fragment,
+    Destination, destination, heading_index, headings, html_anchors, is_markdown, line_fragment,
     online_images::{DisplayedImages, DocumentImages},
-    parse_markdown, single_line_fragment, visit,
+    parse_markdown, prepared_markdown_extensions, single_line_fragment, visit,
 };
 
 const MARKDOWN_PREVIEW_BYTES: usize = 24 * 1024;
@@ -55,16 +56,21 @@ pub(crate) struct LinkPreviewSource {
 pub(crate) enum LinkContent {
     Markdown {
         path: PathBuf,
-        text: String,
-        definitions: String,
+        text: PreviewText,
     },
     Code {
-        text: String,
-        language: SharedString,
+        text: PreviewText,
         first_line: usize,
         target_line: Option<usize>,
     },
     Image(Arc<RenderImage>),
+}
+
+pub(crate) struct PreviewText {
+    copy: String,
+    markdown: PreparedMarkdown,
+    extensions: MarkdownExtensions,
+    graphics: Option<Arc<Graphics>>,
 }
 
 enum PreviewError {
@@ -150,10 +156,18 @@ impl LinkPreviewSource {
                 decode_markdown(bytes()?)?
             };
             let (text, definitions) = markdown_excerpt(&text, fragment)?;
+            let markup = format!("{text}\n\n{definitions}");
+            let ast = parse_markdown(&markup)?;
+            let (extensions, graphics) = prepared_markdown_extensions(&ast, &markup, true);
+            let markdown = PreparedMarkdown::from_mdast(markup.into(), ast, extensions.clone());
             return Ok(LinkContent::Markdown {
                 path,
-                text,
-                definitions,
+                text: PreviewText {
+                    copy: text,
+                    markdown,
+                    extensions,
+                    graphics: Some(graphics),
+                },
             });
         }
         let text = if path == self.path {
@@ -180,9 +194,20 @@ impl LinkPreviewSource {
             } else {
                 PreviewError::Unavailable
             })?;
+        let markup =
+            crate::lsp::fenced_markdown(&language, text.strip_suffix('\n').unwrap_or(&text));
+        let extensions = MarkdownExtensions::default();
+        let ast = extensions
+            .parse_mdast(&markup)
+            .map_err(|_| PreviewError::Unavailable)?;
+        let markdown = PreparedMarkdown::from_mdast(markup.into(), ast, extensions.clone());
         Ok(LinkContent::Code {
-            text,
-            language,
+            text: PreviewText {
+                copy: text,
+                markdown,
+                extensions,
+                graphics: None,
+            },
             first_line: first_line + 1,
             target_line: target_line.map(|line| line + 1),
         })
@@ -236,7 +261,7 @@ impl LinkPreviewSource {
         let mut images = None;
         let mut path = None;
         let mut code_lines = None;
-        let (markup, copy) = match content {
+        let preview_text = match content {
             LinkContent::Image(image) => {
                 let size = display_size(&image, window.scale_factor());
                 let body = cx.new(|cx| {
@@ -255,22 +280,13 @@ impl LinkPreviewSource {
             }
             LinkContent::Code {
                 text,
-                language,
                 first_line,
                 target_line,
             } => {
                 code_lines = Some((first_line, target_line));
-                let markup = crate::lsp::fenced_markdown(
-                    &language,
-                    text.strip_suffix('\n').unwrap_or(&text),
-                );
-                (markup, text)
+                text
             }
-            LinkContent::Markdown {
-                path: target,
-                text,
-                definitions,
-            } => {
+            LinkContent::Markdown { path: target, text } => {
                 let root = if target.is_absolute() {
                     self.path.parent().unwrap_or(&self.path).to_owned()
                 } else {
@@ -292,18 +308,22 @@ impl LinkPreviewSource {
                     display: DisplayedImages::new(cx),
                 });
                 path = Some(target);
-                (format!("{text}\n\n{definitions}"), text)
+                text
             }
         };
-        let mut extensions = MarkdownExtensions::default();
-        let text = cx.new(|cx| {
-            extensions = if code_lines.is_some() {
-                Default::default()
-            } else {
-                hover_markdown_extensions(&markup, cx.weak_entity())
-            };
-            TextViewState::markdown_with_extensions(&markup, extensions.clone(), cx)
-        });
+        let PreviewText {
+            copy,
+            markdown,
+            extensions,
+            graphics,
+        } = preview_text;
+        let text = cx.new(|cx| TextViewState::from_prepared_markdown(markdown, cx));
+        if let Some(graphics) = graphics {
+            let text = text.downgrade();
+            graphics.observe(move |_, cx| {
+                _ = text.update(cx, TextViewState::invalidate_inline_layout);
+            });
+        }
         let code_languages = LanguageResources::for_file(
             self.repository.as_deref(),
             path.as_deref().unwrap_or(&self.path),
@@ -342,15 +362,16 @@ impl LinkPreviewSource {
         current: SharedString,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyView {
+    ) -> Task<Option<AnyView>> {
         let Some(Destination::Local { path, fragment }) = destination(&self.path, target) else {
             let target = target.clone();
-            return Tooltip::element(move |_, _| {
+            let address = Tooltip::element(move |_, _| {
                 div()
                     .debug_selector(|| "document-link-hover-address".into())
                     .child(target.clone())
             })
             .build(window, cx);
+            return Task::ready(Some(address));
         };
         let mut label = path.to_string_lossy().into_owned();
         if let Some(fragment) = &fragment {
@@ -363,23 +384,20 @@ impl LinkPreviewSource {
         let load = cx.background_spawn(async move {
             source.load_local(path, fragment.as_deref(), &current, svg, scale)
         });
-        cx.new(|cx| {
-            let source = self.clone();
-            let task = cx.spawn_in(window, async move |this, cx| {
-                let result = load.await;
-                _ = this.update_in(cx, |this: &mut LinkTooltip, window, cx| {
-                    this.state = Some(result.map(|content| source.preview(content, window, cx)));
-                    cx.notify();
-                });
-            });
-            LinkTooltip {
-                path_label: label.into(),
-                state: None,
-                scroll: ScrollHandle::new(),
-                _task: task,
-            }
+        let source = self.clone();
+        window.spawn(cx, async move |cx| {
+            let result = load.await;
+            cx.update(|window, cx| {
+                let content = result.map(|content| source.preview(content, window, cx));
+                cx.new(|_| LinkTooltip {
+                    path_label: label.into(),
+                    content,
+                    scroll: ScrollHandle::new(),
+                })
+                .into()
+            })
+            .ok()
         })
-        .into()
     }
 }
 
@@ -481,9 +499,8 @@ fn markdown_excerpt(
 
 struct LinkTooltip {
     path_label: SharedString,
-    state: Option<Result<HoverPreview, PreviewError>>,
+    content: Result<HoverPreview, PreviewError>,
     scroll: ScrollHandle,
-    _task: Task<()>,
 }
 
 impl Render for LinkTooltip {
@@ -493,7 +510,7 @@ impl Render for LinkTooltip {
             .min_w_0()
             .pl(px(12.))
             .pr(
-                if matches!(&self.state, Some(Ok(preview)) if preview.copy.is_some()) {
+                if matches!(&self.content, Ok(preview) if preview.copy.is_some()) {
                     px(36.)
                 } else {
                     px(12.)
@@ -504,37 +521,29 @@ impl Render for LinkTooltip {
             .whitespace_normal()
             .debug_selector(|| "document-link-hover-path".into())
             .child(self.path_label.clone());
-        let content = match &self.state {
-            Some(Ok(preview)) => Ok(preview),
-            state => {
-                let (message, selector) =
-                    match state.as_ref().and_then(|result| result.as_ref().err()) {
-                        None => (
-                            t!("docs.link_preview_loading"),
-                            "document-link-hover-loading",
-                        ),
-                        Some(PreviewError::FileMissing) => (
-                            t!("docs.link_preview_file_missing"),
-                            "document-link-hover-file-missing",
-                        ),
-                        Some(PreviewError::FragmentMissing) => (
-                            t!("docs.link_preview_fragment_missing"),
-                            "document-link-hover-fragment-missing",
-                        ),
-                        Some(PreviewError::Unavailable) => (
-                            t!("docs.link_preview_unavailable"),
-                            "document-link-hover-unavailable",
-                        ),
-                    };
-                Err(div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .text_color(cx.theme().muted_foreground)
-                    .debug_selector(move || selector.into())
-                    .child(message)
-                    .into_any_element())
-            }
-        };
+        let content = self.content.as_ref().map_err(|error| {
+            let (message, selector) = match error {
+                PreviewError::FileMissing => (
+                    t!("docs.link_preview_file_missing"),
+                    "document-link-hover-file-missing",
+                ),
+                PreviewError::FragmentMissing => (
+                    t!("docs.link_preview_fragment_missing"),
+                    "document-link-hover-fragment-missing",
+                ),
+                PreviewError::Unavailable => (
+                    t!("docs.link_preview_unavailable"),
+                    "document-link-hover-unavailable",
+                ),
+            };
+            div()
+                .px(px(12.))
+                .py(px(8.))
+                .text_color(cx.theme().muted_foreground)
+                .debug_selector(move || selector.into())
+                .child(message)
+                .into_any_element()
+        });
         render_link_hover(content, path.into_any_element(), &self.scroll, window, cx)
     }
 }

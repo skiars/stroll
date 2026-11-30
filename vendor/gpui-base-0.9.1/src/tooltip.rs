@@ -3,9 +3,9 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, ElementId, Global, Hitbox, HitboxBehavior,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, RenderOnce, Role, Stateful,
-    StatefulInteractiveElement, Styled, Task, Window, deferred, div, prelude::FluentBuilder as _,
-    px,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, RenderOnce, Role,
+    Stateful, StatefulInteractiveElement, Styled, Task, Window, deferred, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{ElementExt as _, Placement, Positioner};
@@ -16,8 +16,15 @@ const ENTER_DURATION: Duration = Duration::from_millis(150);
 const ENTER_OFFSET_Y: Pixels = px(4.);
 const SLIDE_DURATION: Duration = Duration::from_millis(200);
 
-type TooltipBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
+type TooltipLoader = Rc<dyn Fn(&mut Window, &mut App) -> Task<Option<AnyView>>>;
 type TooltipRenderer = Rc<dyn Fn(AnyView, TooltipTransition, &mut Window, &mut App) -> AnyElement>;
+
+#[derive(Clone)]
+enum TooltipContent {
+    Build(Rc<dyn Fn(&mut Window, &mut App) -> AnyView>),
+    Load(TooltipLoader),
+    Loaded(AnyView),
+}
 
 /// An unstyled tooltip popup.
 ///
@@ -120,7 +127,7 @@ impl Default for TooltipDefaults {
 /// Content requested by a tooltip trigger.
 #[derive(Clone)]
 pub struct TooltipRequest {
-    build: TooltipBuilder,
+    view: TooltipContent,
     trigger_bounds: Bounds<Pixels>,
     preferred_placement: Option<Placement>,
     priority: usize,
@@ -136,8 +143,19 @@ impl TooltipRequest {
         trigger_bounds: Bounds<Pixels>,
         build: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> Self {
+        Self::with_view(trigger_bounds, TooltipContent::Build(Rc::new(build)))
+    }
+
+    pub(crate) fn deferred(
+        trigger_bounds: Bounds<Pixels>,
+        load: impl Fn(&mut Window, &mut App) -> Task<Option<AnyView>> + 'static,
+    ) -> Self {
+        Self::with_view(trigger_bounds, TooltipContent::Load(Rc::new(load)))
+    }
+
+    fn with_view(trigger_bounds: Bounds<Pixels>, view: TooltipContent) -> Self {
         Self {
-            build: Rc::new(build),
+            view,
             trigger_bounds,
             preferred_placement: None,
             priority: TOOLTIP_PRIORITY,
@@ -216,6 +234,11 @@ pub enum TooltipTransition {
     },
 }
 
+struct PendingTooltip {
+    request: TooltipRequest,
+    loading: bool,
+}
+
 /// Per-window tooltip provider and overlay.
 ///
 /// Show requests are ignored on iOS and Android, where touch input must not
@@ -232,7 +255,7 @@ pub struct TooltipOverlay {
     animation_epoch: usize,
     is_switching: bool,
     show_task: Option<Task<()>>,
-    pending: Option<TooltipRequest>,
+    pending: Option<PendingTooltip>,
     hide_task: Option<Task<()>>,
     popup_hovered: bool,
     popup_hitbox: Rc<RefCell<Option<Hitbox>>>,
@@ -294,7 +317,11 @@ impl TooltipOverlay {
             .unwrap_or_else(|| TooltipDefaults::global(cx).show_delay);
         // An outgoing tooltip is still paintable but no longer eligible for a handoff.
         let was_visible = self.content.is_some() && !self.leaving;
-        if (!restart_delay && (was_visible || self.had_recent_tooltip)) || show_delay.is_zero() {
+        let wait_for_view = matches!(content.view, TooltipContent::Load(_));
+        if !wait_for_view
+            && ((!restart_delay && (was_visible || self.had_recent_tooltip))
+                || show_delay.is_zero())
+        {
             self.previous_bounds = self.content.as_ref().map(|content| content.trigger_bounds);
             self.content = Some(content);
             self.open_motion(was_visible);
@@ -314,12 +341,39 @@ impl TooltipOverlay {
         self.had_recent_tooltip = false;
 
         let epoch = self.next_epoch();
-        self.pending = Some(content);
+        self.pending = Some(PendingTooltip {
+            request: content,
+            loading: false,
+        });
         self.show_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(show_delay).await;
+            let view = if wait_for_view {
+                let Ok(Some(load)) = this.update_in(cx, |this, window, cx| {
+                    let pending = this.pending.as_mut().filter(|_| this.epoch == epoch)?;
+                    let TooltipContent::Load(load) = &pending.request.view else {
+                        return None;
+                    };
+                    pending.loading = true;
+                    Some(load(window, cx))
+                }) else {
+                    return;
+                };
+                load.await
+            } else {
+                None
+            };
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.epoch == epoch {
-                    this.content = this.pending.take();
+                if this.epoch == epoch
+                    && let Some(PendingTooltip {
+                        mut request,
+                        loading,
+                    }) = this.pending.take()
+                {
+                    if loading {
+                        let Some(view) = view else { return };
+                        request.view = TooltipContent::Loaded(view);
+                    }
+                    this.content = Some(request);
                     this.open_motion(false);
                     this.previous_bounds = None;
                     this.is_switching = false;
@@ -333,8 +387,8 @@ impl TooltipOverlay {
     /// Updates the current trigger's anchor without restarting its delay or motion.
     pub fn refresh_trigger(&mut self, mut request: TooltipRequest, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending.as_mut() {
-            request.priority = pending.priority;
-            *pending = request;
+            request.priority = pending.request.priority;
+            pending.request = request;
         } else if !self.leaving
             && let Some(content) = self.content.as_mut()
         {
@@ -346,7 +400,7 @@ impl TooltipOverlay {
 
     /// Restart the delay only while the pointer is waiting to open this tooltip.
     pub fn restart_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(request) = self.pending.take() {
+        if let Some(PendingTooltip { request, .. }) = self.pending.take() {
             self.request_show(request, window, cx);
         }
     }
@@ -378,9 +432,15 @@ impl TooltipOverlay {
                 .is_some_and(|content| content.interactive)
     }
 
+    pub(crate) fn loading_interactive(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.loading && pending.request.interactive)
+    }
+
     /// Keep the current interactive popup open on return to its trigger.
     pub fn resume_interactive(&mut self) -> bool {
-        if self.has_interactive_content() {
+        if self.has_interactive_content() || self.loading_interactive() {
             self.hide_task = None;
             true
         } else {
@@ -469,7 +529,11 @@ impl Render for TooltipOverlay {
         let Some(content) = self.content.as_ref() else {
             return div().into_any_element();
         };
-        let view = (content.build)(window, cx);
+        let view = match &content.view {
+            TooltipContent::Build(build) => build(window, cx),
+            TooltipContent::Loaded(view) => view.clone(),
+            TooltipContent::Load(_) => unreachable!("pending tooltip should not render"),
+        };
         let transition = match (self.is_switching, self.previous_bounds) {
             (true, Some(previous)) => TooltipTransition::Switch {
                 epoch: self.animation_epoch,
@@ -541,14 +605,17 @@ impl Render for TooltipOverlay {
         } else {
             popup.into_any_element()
         };
-        deferred(
+        // Loaded link previews fade in at the measured origin.
+        let positioner = if content.interactive && matches!(content.view, TooltipContent::Loaded(_))
+        {
             positioner
-                .transition_origin(self.origin_motion.clone(), policy, enter_offset_y)
-                .child(crate::PopupFrame::new(
-                    popup,
-                    self.leaving || content.paint_only,
-                )),
-        )
+        } else {
+            positioner.transition_origin(self.origin_motion.clone(), policy, enter_offset_y)
+        };
+        deferred(positioner.child(crate::PopupFrame::new(
+            popup,
+            self.leaving || content.paint_only,
+        )))
         .with_priority(content.priority)
         .into_any_element()
     }

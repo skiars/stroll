@@ -84,7 +84,7 @@ pub(super) struct LinkTooltipTarget {
 }
 
 pub(super) struct LinkPreview {
-    pub builder: Arc<super::text_view::LinkTooltipFn>,
+    pub builder: super::text_view::LinkTooltipBuilder,
     pub interactive: Option<Arc<super::text_view::InteractiveLinkFn>>,
     pub overlay: Entity<TooltipOverlay>,
     pub target: Option<LinkTooltipTarget>,
@@ -1422,11 +1422,19 @@ impl TextViewState {
         } else {
             Bounds::new(target.position, Default::default())
         };
-        // Keep the preview entity across tooltip animations and redraws.
-        let view = std::cell::OnceCell::new();
-        let request = TooltipRequest::new(anchor, move |window, cx| {
-            view.get_or_init(|| builder(&url, window, cx)).clone()
-        })
+        use super::text_view::LinkTooltipBuilder;
+        let request = match builder {
+            LinkTooltipBuilder::Immediate(builder) => {
+                // Keep the preview entity across tooltip animations and redraws.
+                let view = std::cell::OnceCell::new();
+                TooltipRequest::new(anchor, move |window, cx| {
+                    view.get_or_init(|| builder(&url, window, cx)).clone()
+                })
+            }
+            LinkTooltipBuilder::Deferred(builder) => {
+                TooltipRequest::deferred(anchor, move |window, cx| builder(&url, window, cx))
+            }
+        }
         .with_placement(Placement::Bottom)
         .with_show_delay(Duration::from_millis(300))
         .with_restart_delay(true);

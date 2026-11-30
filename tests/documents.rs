@@ -159,6 +159,88 @@ fn markdown_link_preview_waits_for_pointer_rest_and_stays_in_the_window(
 }
 
 #[cfg(target_os = "linux")]
+#[gpui::test]
+fn markdown_link_preview_opens_next_to_the_wrapped_row_on_its_first_frame(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::{fs, time::Duration};
+
+    use gpui::{AppContext as _, WeakEntity, point, px, size};
+    use gpui_component::Root;
+    use stroll::docs::{DocReader, PreparedDocument};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let paragraph = "This is one sentence of preview content. ".repeat(6) + "\n\n";
+    fs::write(
+        fixture.path().join("target.md"),
+        format!("# Target\n\n{}", paragraph.repeat(28)),
+    )
+    .unwrap();
+    let introduction = "A paragraph before the paragraph with the link.\n\n".repeat(4);
+    let filler = "Some filler for a long paragraph in the source document. ".repeat(12);
+    let source = format!("{introduction}{filler}[Open the target](target.md) {filler}\n");
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    for room_below in [px(112.), px(450.)] {
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| {
+                DocReader::new(
+                    fixture.path().to_owned(),
+                    fixture.path().join("source.md"),
+                    PreparedDocument::new(source.clone()).unwrap(),
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                )
+            });
+            Root::new(reader, window, cx)
+        });
+        visual.simulate_resize(size(px(720.), px(550.)));
+        draw(visual);
+        let anchor = visual.update(|window, _| {
+            let underline = window.painted_underlines().into_iter().next().unwrap();
+            let center = underline
+                .bounds
+                .map(|value| px(value.0 / window.scale_factor()))
+                .center();
+            point(center.x, center.y - px(8.))
+        });
+        visual.simulate_resize(size(px(720.), anchor.y + room_below));
+        draw(visual);
+        visual.simulate_mouse_move(anchor, None, Default::default());
+        draw(visual);
+        visual.executor().advance_clock(Duration::from_millis(299));
+        draw(visual);
+        assert!(visual.debug_bounds("link-hover-preview").is_none());
+
+        visual.executor().advance_clock(Duration::from_millis(1));
+        draw(visual);
+        let first = visual.debug_bounds("link-hover-preview").unwrap();
+        let gap = if room_below == px(112.) {
+            assert!(first.size.height > room_below);
+            anchor.y - first.bottom()
+        } else {
+            first.top() - anchor.y
+        };
+        assert!(
+            (px(0.)..=px(20.)).contains(&gap),
+            "first frame {first:?} should sit next to the link row at {anchor:?}, gap {gap}"
+        );
+
+        visual.executor().advance_clock(Duration::from_millis(200));
+        draw(visual);
+        assert_eq!(visual.debug_bounds("link-hover-preview"), Some(first));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn clipped_image_does_not_enter_the_atlas_until_visible() -> anyhow::Result<()> {
     use std::sync::Arc;
