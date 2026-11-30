@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -98,6 +98,16 @@ impl Store {
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     value BLOB NOT NULL
                 );",
+            )?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE locator_layout (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    width REAL,
+                    height REAL,
+                    split REAL
+                )",
             )?;
         }
         if version < SCHEMA_VERSION {

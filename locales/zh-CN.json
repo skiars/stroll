@@ -586,6 +586,8 @@
   "locator.refresh": "重新查询",
   "locator.regex": "正则表达式",
   "locator.regex_match_failed": "无法在 %{path} 中执行正则匹配",
+  "locator.resize_panel": "调整面板大小",
+  "locator.resize_split": "调整结果和预览栏宽度",
   "locator.rules": "*.md 和 node_modules 匹配任意层级。./docs 仅匹配根目录下的 docs，*.{rs,toml} 匹配多个扩展名。",
   "locator.scope": "当前仓库 · 工作区",
   "locator.search_timeout": "搜索超时，请缩小查询范围",

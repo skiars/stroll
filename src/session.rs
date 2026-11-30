@@ -28,6 +28,20 @@ pub(crate) enum EditorPreviewMode {
     Full,
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LocatorLayout {
+    pub size: Option<(f32, f32)>,
+    pub split: Option<f32>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy)]
+pub(crate) enum LocatorLayoutChange {
+    Size(Option<(f32, f32)>),
+    Split(Option<f32>),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorktreeSession {

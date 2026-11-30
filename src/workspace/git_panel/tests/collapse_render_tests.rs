@@ -258,8 +258,28 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
     let locator_open = record(&mut cx, handle, "locator", "open")?;
     assert!(locator_opening != locator_closed && locator_opening != locator_open);
 
-    let popup_left = (VIEWPORT.width - px(960.)) / 2.;
-    let popup_top = px(92.) + VIEWPORT.height * 0.07;
+    let popup_width = 800.;
+    let popup_height = VIEWPORT.height * 0.62;
+    let locator_origin = |cx: &mut HeadlessAppContext| {
+        cx.update_window(handle, |_, window, _| {
+            let scale = window.scale_factor();
+            let quad = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| {
+                    (quad.bounds.size.width.0 / scale - popup_width).abs() <= 1.
+                        && (quad.bounds.size.height.0 / scale - popup_height.as_f32()).abs() <= 1.
+                })
+                .expect("locator surface");
+            point(
+                px(quad.bounds.origin.x.0 / scale),
+                px(quad.bounds.origin.y.0 / scale),
+            )
+        })
+    };
+    let origin = locator_origin(&mut cx)?;
+    let popup_left = origin.x;
+    let popup_top = origin.y;
     click(
         &mut cx,
         handle,
@@ -280,24 +300,6 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
     );
     assert!(opening != open, "the opening frame matches the open frame");
 
-    let locator_origin = |cx: &mut HeadlessAppContext| {
-        cx.update_window(handle, |_, window, _| {
-            let scale = window.scale_factor();
-            let quad = window
-                .painted_quads()
-                .into_iter()
-                .find(|quad| {
-                    quad.bounds.size.width.0 == 960. * scale
-                        && quad.bounds.size.height.0 == 504. * scale
-                })
-                .expect("locator surface");
-            point(
-                px(quad.bounds.origin.x.0 / scale),
-                px(quad.bounds.origin.y.0 / scale),
-            )
-        })
-    };
-    let origin = locator_origin(&mut cx)?;
     let drag_start = point(popup_left + px(660.), popup_top + px(18.));
     let offset = point(px(40.), px(-36.));
     drag(&mut cx, handle, drag_start, drag_start + offset)?;
@@ -327,7 +329,7 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
     click(
         &mut cx,
         handle,
-        point(popup_left + px(940.), popup_top + px(18.)),
+        point(popup_left + px(popup_width - 20.), popup_top + px(18.)),
     )?;
     cx.advance_clock(Duration::from_millis(75));
     draw(&mut cx, handle)?;

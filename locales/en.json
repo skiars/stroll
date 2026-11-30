@@ -586,6 +586,8 @@
   "locator.refresh": "Refresh",
   "locator.regex": "Regular expression",
   "locator.regex_match_failed": "Could not match the regular expression in %{path}",
+  "locator.resize_panel": "Resize panel",
+  "locator.resize_split": "Resize the results and preview panes",
   "locator.rules": "Patterns such as *.md and node_modules match at any depth. Use ./docs for the root directory and *.{rs,toml} for alternatives.",
   "locator.scope": "Current repository · Worktree",
   "locator.search_timeout": "Search timed out; narrow the query",

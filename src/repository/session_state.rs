@@ -10,7 +10,10 @@ use crate::{session::WorktreeSession, tabs::TabSession};
 #[cfg(feature = "desktop")]
 use {
     super::{DraftRelocation, WindowGeometry, WindowSlot},
-    crate::session::{EditorPreviewMode, StandaloneSession, TerminalSession, WorkspaceView},
+    crate::session::{
+        EditorPreviewMode, LocatorLayout, LocatorLayoutChange, StandaloneSession, TerminalSession,
+        WorkspaceView,
+    },
     rusqlite::{OptionalExtension as _, TransactionBehavior},
     std::{
         path::Path,
@@ -375,6 +378,46 @@ impl Store {
                  ON CONFLICT(id) DO UPDATE SET height = excluded.height",
                 [height],
             )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn locator_layout(&self) -> Result<LocatorLayout> {
+        self.with_state(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT width, height, split FROM locator_layout WHERE id = 1",
+                    [],
+                    |row| {
+                        let width = row.get::<_, Option<f32>>(0)?;
+                        let height = row.get::<_, Option<f32>>(1)?;
+                        Ok(LocatorLayout {
+                            size: width.zip(height),
+                            split: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?
+                .unwrap_or_default())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_locator_layout(&self, change: LocatorLayoutChange) -> Result<()> {
+        self.with_state(|db| {
+            match change {
+                LocatorLayoutChange::Size(size) => db.execute(
+                    "INSERT INTO locator_layout (id, width, height) VALUES (1, ?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET width = excluded.width, height = excluded.height",
+                    params![size.map(|size| size.0), size.map(|size| size.1)],
+                )?,
+                LocatorLayoutChange::Split(split) => db.execute(
+                    "INSERT INTO locator_layout (id, split) VALUES (1, ?1)
+                     ON CONFLICT(id) DO UPDATE SET split = excluded.split",
+                    [split],
+                )?,
+            };
             Ok(())
         })
     }

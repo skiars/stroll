@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::Result;
 use gpui::{prelude::FluentBuilder as _, *};
+use gpui_base::InteractiveElementExt as _;
 use gpui_component::{
     ActiveTheme, Disableable as _, MODAL_POPUP_PRIORITY, PopupFrame, PopupMotion, PopupMotionKind,
     Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
@@ -36,11 +37,109 @@ use crate::{
     lsp, paths,
     remote::{Request, SshSession},
     repository::{Document, Repository},
+    session::{LocatorLayout, LocatorLayoutChange},
 };
 
 use super::{
-    FileOpen, Palette, Workspace, WorkspaceView, file_name, icon, icon_button, status_button,
+    FileOpen, Palette, Workspace, WorkspaceView, file_name, icon, icon_button, pane_resize_handle,
+    status_button,
 };
+
+#[cfg(test)]
+#[path = "locator_layout_tests.rs"]
+mod layout_tests;
+
+const LOCATOR_MARGIN: Pixels = px(12.);
+const DEFAULT_SPLIT: f32 = 0.43;
+const MIN_RESULTS_WIDTH: Pixels = px(220.);
+const MIN_PREVIEW_WIDTH: Pixels = px(300.);
+
+struct LocatorGeometry {
+    bounds: Bounds<Pixels>,
+    split: Option<Pixels>,
+}
+
+impl LocatorGeometry {
+    fn new(viewport: Size<Pixels>, layout: LocatorLayout, position: Option<Point<Pixels>>) -> Self {
+        let top = px(92.) + (viewport.height * 0.07).min(px(56.));
+        let default_height = if viewport.width < px(700.) {
+            (viewport.height * 0.70).min(px(600.))
+        } else {
+            (viewport.height * 0.62).min(px(480.))
+        };
+        let preferred = layout
+            .size
+            .filter(|(width, height)| {
+                width.is_finite() && *width > 0. && height.is_finite() && *height > 0.
+            })
+            .map(|(width, height)| size(px(width), px(height)))
+            .unwrap_or_else(|| {
+                size(
+                    (viewport.width * 0.8).min(px(800.)),
+                    default_height.min((viewport.height - top - LOCATOR_MARGIN).max(px(120.))),
+                )
+            });
+        let size = size(
+            preferred
+                .width
+                .clamp(px(0.), Self::available(viewport.width)),
+            preferred
+                .height
+                .clamp(px(0.), Self::available(viewport.height)),
+        );
+        let origin = Self::clamp_position(
+            position.unwrap_or_else(|| point((viewport.width - size.width) / 2., top)),
+            viewport,
+            size,
+        );
+        let split = (viewport.width >= px(700.) && size.width >= px(560.)).then(|| {
+            let fraction = layout
+                .split
+                .filter(|value| value.is_finite())
+                .unwrap_or(DEFAULT_SPLIT);
+            Self::clamp_split(size.width, size.width * fraction)
+        });
+        Self {
+            bounds: Bounds::new(origin, size),
+            split,
+        }
+    }
+
+    fn available(extent: Pixels) -> Pixels {
+        (extent - LOCATOR_MARGIN * 2.).max(px(0.))
+    }
+
+    fn clamp_position(
+        position: Point<Pixels>,
+        viewport: Size<Pixels>,
+        size: Size<Pixels>,
+    ) -> Point<Pixels> {
+        let clamp = |offset: Pixels, extent: Pixels, length: Pixels| {
+            let inset = LOCATOR_MARGIN.min(extent / 2.);
+            offset.clamp(inset, (extent - length - inset).max(inset))
+        };
+        point(
+            clamp(position.x, viewport.width, size.width),
+            clamp(position.y, viewport.height, size.height),
+        )
+    }
+
+    fn clamp_split(width: Pixels, left: Pixels) -> Pixels {
+        left.clamp(MIN_RESULTS_WIDTH, width - MIN_PREVIEW_WIDTH - px(2.))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResizeTarget {
+    Panel(Bounds<Pixels>),
+    Divider(Pixels),
+}
+
+struct LocatorResize {
+    target: ResizeTarget,
+    pointer: Point<Pixels>,
+    change: Option<LocatorLayoutChange>,
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
@@ -308,6 +407,15 @@ impl Render for LocatorDrag {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocatorResizeDrag;
+
+impl Render for LocatorResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 impl Render for LocatorPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0
@@ -336,6 +444,8 @@ pub(super) struct Locator {
     motion: Option<PopupMotion>,
     position: Option<Point<Pixels>>,
     drag_anchor: Option<Point<Pixels>>,
+    layout: LocatorLayout,
+    resizing: Option<LocatorResize>,
     return_focus: Option<FocusHandle>,
     history_origin: Option<crate::session::SourceLocation>,
     mode: Mode,
@@ -417,6 +527,8 @@ impl Locator {
             motion: None,
             position: None,
             drag_anchor: None,
+            layout: LocatorLayout::default(),
+            resizing: None,
             return_focus: None,
             history_origin: None,
             mode: Mode::Files,
@@ -639,6 +751,10 @@ impl Workspace {
         self.locator.mode = mode;
         self.locator.references = None;
         self.locator.position = None;
+        self.locator.layout = self.store.locator_layout().unwrap_or_else(|error| {
+            eprintln!("Could not load Locator layout: {error:#}");
+            LocatorLayout::default()
+        });
         self.locator.return_focus = window.focused(cx);
         self.locator.history_origin = Some(self.locator_history_origin(window, cx));
         self.locator
@@ -673,6 +789,7 @@ impl Workspace {
         self.locator.open = false;
         self.locator.history_origin = None;
         self.locator.drag_anchor = None;
+        self.locator.resizing = None;
         self.locator.search_cancel = None;
         self.locator.streaming = false;
         self.locator.search_task = Task::ready(());
@@ -1691,6 +1808,74 @@ fn symbols(
 }
 
 impl Workspace {
+    fn resize_locator(
+        &mut self,
+        pointer: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(resize) = &mut self.locator.resizing else {
+            return;
+        };
+        let geometry = LocatorGeometry::new(viewport, self.locator.layout, self.locator.position);
+        let delta = pointer - resize.pointer;
+        let change = match resize.target {
+            ResizeTarget::Panel(start) => {
+                let limit =
+                    |extent: Pixels, origin: Pixels| (extent - origin - LOCATOR_MARGIN).max(px(0.));
+                let max_width = limit(viewport.width, start.origin.x);
+                let max_height = limit(viewport.height, start.origin.y);
+                let min_width = px(440.).min(start.size.width).min(max_width);
+                let min_height = px(320.).min(start.size.height).min(max_height);
+                let width = (start.size.width + delta.x).clamp(min_width, max_width);
+                let height = (start.size.height + delta.y).clamp(min_height, max_height);
+                if size(width, height) == geometry.bounds.size {
+                    return;
+                }
+                self.locator.position = Some(start.origin);
+                LocatorLayoutChange::Size(Some((width.as_f32(), height.as_f32())))
+            }
+            ResizeTarget::Divider(start) => {
+                let Some(left) = geometry.split else {
+                    return;
+                };
+                let width = geometry.bounds.size.width;
+                let target = LocatorGeometry::clamp_split(width, start + delta.x);
+                if target == left {
+                    return;
+                }
+                LocatorLayoutChange::Split(Some(target / width))
+            }
+        };
+        resize.change = Some(change);
+        self.apply_locator_layout(change, cx);
+    }
+
+    fn apply_locator_layout(&mut self, change: LocatorLayoutChange, cx: &mut Context<Self>) {
+        match change {
+            LocatorLayoutChange::Size(size) => self.locator.layout.size = size,
+            LocatorLayoutChange::Split(split) => self.locator.layout.split = split,
+        }
+        self.notify_locator(cx);
+    }
+
+    fn save_locator_layout(&self, change: LocatorLayoutChange) {
+        if let Err(error) = self.store.save_locator_layout(change) {
+            eprintln!("Could not save Locator layout: {error:#}");
+        }
+    }
+
+    fn finish_locator_resize(&mut self) {
+        if let Some(change) = self
+            .locator
+            .resizing
+            .take()
+            .and_then(|resize| resize.change)
+        {
+            self.save_locator_layout(change);
+        }
+    }
+
     fn locator_popup(
         &self,
         window: &Window,
@@ -1709,25 +1894,14 @@ impl Workspace {
         let tab = self.locator_tab();
         let line_only = locator.line_command(tab);
         let viewport = window.viewport_size();
-        let narrow = viewport.width < px(700.);
-        let stacked_tabs = viewport.width < px(600.);
-        let top = px(92.) + (viewport.height * 0.07).min(px(56.));
-        let height = (viewport.height * 0.70)
-            .min(px(600.))
-            .min((viewport.height - top - px(12.)).max(px(120.)));
-        let width =
-            (viewport.width - px(if stacked_tabs { 16. } else { 24. })).clamp(px(0.), px(960.));
-        let limit = point(
-            (viewport.width - width).max(px(0.)),
-            (viewport.height - height).max(px(0.)),
-        );
-        let clamp_position = move |position: Point<Pixels>| {
-            point(
-                position.x.clamp(px(0.), limit.x),
-                position.y.clamp(px(0.), limit.y),
-            )
-        };
-        let origin = clamp_position(locator.position.unwrap_or_else(|| point(limit.x / 2., top)));
+        let geometry = LocatorGeometry::new(viewport, locator.layout, locator.position);
+        let bounds = geometry.bounds;
+        let origin = bounds.origin;
+        let Size { width, height } = bounds.size;
+        let narrow = geometry.split.is_none();
+        let stacked_tabs = width < px(480.);
+        let clamp_position =
+            move |position| LocatorGeometry::clamp_position(position, viewport, bounds.size);
         let status = if let Some(error) = &locator.error {
             error.clone()
         } else if locator.busy || locator.streaming {
@@ -1878,8 +2052,34 @@ impl Workspace {
                 .with_size(px(16.))
                 .on_click(cx.listener(|this, _, window, cx| this.close_locator(true, window, cx))),
             );
+        let press_resize = |target| {
+            cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                this.locator.resizing = Some(LocatorResize {
+                    target,
+                    pointer: event.position,
+                    change: None,
+                });
+            })
+        };
+        let start_resize = {
+            let workspace = cx.weak_entity();
+            move |window: &mut Window, cx: &mut App| {
+                let _ = workspace.update(cx, |this, cx| {
+                    this.resize_locator(window.mouse_position(), window.viewport_size(), cx);
+                });
+                cx.new(|_| LocatorResizeDrag)
+            }
+        };
+        let reset_layout = |change| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.apply_locator_layout(change, cx);
+                this.save_locator_layout(change);
+            })
+        };
         let popup = v_flex()
             .id("locator")
+            .relative()
+            .debug_selector(|| "locator-panel".into())
             .key_context("Locator")
             .role(Role::Dialog)
             .aria_label(if references {
@@ -1994,10 +2194,42 @@ impl Workspace {
                         .flex()
                         .flex_1()
                         .min_h_0()
+                        .relative()
                         .overflow_hidden()
                         .when(narrow, |body| body.flex_col())
-                        .child(self.locator_results(cx, colors, narrow, width))
-                        .child(self.locator_preview_view(cx, colors, narrow)),
+                        .child(self.locator_results(cx, colors, geometry.split))
+                        .child(self.locator_preview_view(cx, colors, narrow))
+                        .when_some(geometry.split, |body, split| {
+                            let start_resize = start_resize.clone();
+                            body.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(split)
+                                    .w(px(1.))
+                                    .child(
+                                        pane_resize_handle(
+                                            "locator-divider",
+                                            Axis::Horizontal,
+                                            false,
+                                        )
+                                        .debug_selector(|| "locator-divider".into())
+                                        .aria_label(t!("locator.resize_split"))
+                                        .with_hit_padding(px(4.), px(4.))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            press_resize(ResizeTarget::Divider(split)),
+                                        )
+                                        .on_drag(LocatorResizeDrag, move |_, _, window, cx| {
+                                            start_resize(window, cx)
+                                        })
+                                        .on_double_click(
+                                            reset_layout(LocatorLayoutChange::Split(None)),
+                                        ),
+                                    ),
+                            )
+                        }),
                 )
             })
             .child(
@@ -2006,17 +2238,73 @@ impl Workspace {
                     .border_color(colors.border)
                     .px_3()
                     .py_2()
+                    .when(!line_only, |footer| footer.pr(px(22.)))
                     .text_size(px(11.))
                     .text_color(colors.muted)
                     .child(div().flex_1().child(t!("locator.hint").into_owned()))
                     .when(line_only, |footer| {
                         footer.child(self.locator_jump_button("locator-line-open", false, cx))
                     }),
-            );
+            )
+            .when(!line_only, |popup| {
+                popup.child(
+                    div()
+                        .id("locator-resize-corner")
+                        .debug_selector(|| "locator-resize-corner".into())
+                        .aria_label(t!("locator.resize_panel"))
+                        .group("locator-resize-corner")
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .child(
+                            div()
+                                .flex()
+                                .opacity(0.)
+                                .group_hover("locator-resize-corner", |icon| icon.opacity(1.))
+                                .child(icon(IconName::MoveDiagonal2, colors.muted, 11.)),
+                        )
+                        .on_mouse_down(MouseButton::Left, press_resize(ResizeTarget::Panel(bounds)))
+                        .on_drag(LocatorResizeDrag, move |_, _, window, cx| {
+                            start_resize(window, cx)
+                        })
+                        .on_double_click(reset_layout(LocatorLayoutChange::Size(None))),
+                )
+            });
         div()
             .id("locator-backdrop")
             .size_full()
             .block_mouse_except_scroll()
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<LocatorResizeDrag>, window, cx| {
+                    this.resize_locator(event.event.position, window.viewport_size(), cx);
+                },
+            ))
+            .child(
+                canvas(|_, _, _| (), {
+                    let workspace = cx.weak_entity();
+                    move |_, (), window, _| {
+                        let moved = workspace.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase.capture() && !event.dragging() {
+                                let _ = moved.update(cx, |this, _| this.finish_locator_resize());
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture() && event.button == MouseButton::Left {
+                                let _ =
+                                    workspace.update(cx, |this, _| this.finish_locator_resize());
+                            }
+                        });
+                    }
+                })
+                .absolute()
+                .size_0(),
+            )
             .child(
                 gpui_component::popup_material(popup, cx)
                     .absolute()
@@ -2229,8 +2517,7 @@ impl Workspace {
         &self,
         cx: &Context<Self>,
         colors: Palette,
-        narrow: bool,
-        width: Pixels,
+        split: Option<Pixels>,
     ) -> impl IntoElement {
         let scroll = self.locator_tab().scroll.clone();
         let owner = cx.weak_entity();
@@ -2254,8 +2541,8 @@ impl Workspace {
             .role(Role::ListBox)
             .min_h_0()
             .min_w_0()
-            .when(narrow, |list| list.flex_1())
-            .when(!narrow, |list| list.w(width * 0.43).flex_shrink_0())
+            .when(split.is_none(), |list| list.flex_1())
+            .when_some(split, |list, split| list.w(split).flex_shrink_0())
             .child(results)
             .vertical_popup_scrollbar(&list_state)
     }
