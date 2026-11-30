@@ -93,6 +93,23 @@ impl SystemFiles {
         self.can_open()
     }
 
+    /// Builds the file-manager reveal item shared by the file tree and tab context menus.
+    pub(super) fn reveal_menu_item(
+        &self,
+        reveal: Option<PathBuf>,
+        historical: bool,
+    ) -> PopupMenuItem {
+        let actions = self.clone();
+        PopupMenuItem::new(actions.manager_label(historical))
+            .icon(IconName::FolderOpen)
+            .disabled(!actions.can_reveal() || reveal.is_none())
+            .on_click(move |_, window, cx| {
+                if let Some(path) = &reveal {
+                    actions.clone().open(path.clone(), true, window, cx);
+                }
+            })
+    }
+
     pub(super) fn open(self, path: PathBuf, reveal: bool, window: &mut Window, cx: &mut App) {
         #[cfg(target_os = "linux")]
         {
@@ -206,15 +223,6 @@ impl Workspace {
                     }),
             );
         }
-        menu.item(
-            PopupMenuItem::new(actions.manager_label(historical))
-                .icon(IconName::FolderOpen)
-                .disabled(!actions.can_reveal() || reveal.is_none())
-                .on_click(move |_, window, cx| {
-                    if let Some(path) = &reveal {
-                        actions.clone().open(path.clone(), true, window, cx);
-                    }
-                }),
-        )
+        menu.item(actions.reveal_menu_item(reveal, historical))
     }
 }

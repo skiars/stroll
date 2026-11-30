@@ -356,26 +356,29 @@ impl TreeAction {
         }
     }
 
-    fn icon(self) -> IconName {
-        match self {
-            Self::Open(true) => IconName::FileInput,
-            Self::Open(false) => IconName::Pin,
-            Self::OpenInDocs => IconName::BookOpen,
-            Self::OpenStandalone => IconName::FileInput,
-            Self::OpenSource => IconName::FileCode,
-            Self::PreviewAudio => IconName::Play,
-            Self::SaveCopy => IconName::Download,
-            Self::Create(false) => IconName::FilePlus,
-            Self::Create(true) => IconName::FolderPlus,
-            Self::CopyPath(_) => IconName::Link2,
-            Self::CopyEntry(false) => IconName::Copy,
-            Self::CopyEntry(true) => IconName::Scissors,
-            Self::PasteEntry => IconName::ClipboardPaste,
-            Self::Rename => IconName::Pencil,
-            Self::Delete => IconName::Trash,
-            Self::Refresh => IconName::RefreshCw,
-            Self::Collapse => IconName::ChevronsDownUp,
-        }
+    fn icon(self, colors: Palette, enabled: bool) -> Icon {
+        let (name, color) = match self {
+            Self::Open(true) => (IconName::FileInput, None),
+            Self::Open(false) => (IconName::Pin, None),
+            Self::OpenInDocs => (IconName::BookOpen, None),
+            Self::OpenStandalone => (IconName::FileInput, None),
+            Self::OpenSource => (IconName::FileCode, None),
+            Self::PreviewAudio => (IconName::Play, None),
+            Self::SaveCopy => (IconName::Download, None),
+            Self::Create(false) => (IconName::FilePlus, None),
+            Self::Create(true) => (IconName::FolderPlus, None),
+            Self::CopyPath(_) => (IconName::Link2, None),
+            Self::CopyEntry(false) => (IconName::Copy, None),
+            Self::CopyEntry(true) => (IconName::Scissors, None),
+            Self::PasteEntry => (IconName::ClipboardPaste, None),
+            Self::Rename => (IconName::Pencil, None),
+            Self::Delete => (IconName::Trash, Some(colors.danger)),
+            Self::Refresh => (IconName::RefreshCw, None),
+            Self::Collapse => (IconName::ChevronsDownUp, None),
+        };
+        Icon::new(name).when_some(color.filter(|_| enabled), |icon, color| {
+            icon.text_color(color)
+        })
     }
 }
 
@@ -426,7 +429,8 @@ pub(super) fn tree_menu(
                     )
                     .separator();
             }
-            let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Editor);
+            let colors = Palette::for_mode(cx.theme().mode);
+            let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Editor, colors);
             if entry.as_ref().is_none_or(|entry| entry.directory) {
                 menu = menu
                     .item(item(
@@ -551,7 +555,8 @@ pub(super) fn document_tree_menu(
             else {
                 return menu;
             };
-            let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Docs);
+            let colors = Palette::for_mode(cx.theme().mode);
+            let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Docs, colors);
             let menu = menu.when(
                 entry
                     .as_ref()
@@ -581,13 +586,14 @@ fn tree_action_item<'a>(
     repo: &'a Arc<Repository>,
     entry: &'a Option<Entry>,
     view: WorkspaceView,
+    colors: Palette,
 ) -> impl Fn(TreeAction, SharedString, bool) -> PopupMenuItem + 'a {
     move |action, label, enabled| {
         let workspace = workspace.clone();
         let repo = repo.clone();
         let entry = entry.clone();
         PopupMenuItem::new(label)
-            .icon(action.icon())
+            .icon(action.icon(colors, enabled))
             .when_some(action.shortcut_action(), |item, action| item.action(action))
             .disabled(!enabled)
             .on_click(move |_, window, cx| {
@@ -5557,6 +5563,162 @@ mod tests {
         settle(visual, &workspace, |this| {
             this.tabs.index(Path::new("dirty.txt")).is_none() && !this.confirming_close
         });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn file_tree_delete_menu_item_paints_danger_icon() -> Result<()> {
+        use gpui::{HeadlessAppContext, MouseDownEvent, MouseUpEvent, PlatformInput};
+        use gpui_wgpu::WgpuHeadlessRenderer;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        fs::write(root.join("alpha.txt"), "alpha\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", root.to_str().unwrap(), "add", "."])
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    root.to_str().unwrap(),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@e",
+                    "commit",
+                    "-qm",
+                    "init",
+                ])
+                .status()?
+                .success()
+        );
+
+        let color_bytes = |color: gpui::Hsla| -> [u8; 4] {
+            let rgba: gpui::Rgba = color.into();
+            [
+                (rgba.r * 255.).round() as u8,
+                (rgba.g * 255.).round() as u8,
+                (rgba.b * 255.).round() as u8,
+                (rgba.a * 255.).round() as u8,
+            ]
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let repo = Repository::open(&root)?;
+            let mut cx = HeadlessAppContext::with_platform(
+                crate::test_support::text_system(true),
+                Arc::new(gpui_kit_assets::AllAssets),
+                || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+            );
+            let store = Arc::new(Store::new(fixture.path().join(format!("state-{mode:?}")))?);
+            let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+            let mut workspace = None;
+            let handle = cx.update(|cx| {
+                gpui_component::init(cx);
+                cx.set_reduce_motion(true);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(900.), px(720.)),
+                        ))),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let view = cx.new(|cx| {
+                            Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+                        });
+                        view.update(cx, |this, cx| {
+                            this.apply_repository(repo, Default::default(), None, None, window, cx);
+                        });
+                        workspace = Some(view.clone());
+                        cx.new(|cx| gpui_component::Root::new(view, window, cx))
+                    },
+                )
+            })?;
+            let workspace = workspace.unwrap();
+            let bounds = loop {
+                cx.run_until_parked();
+                let bounds = cx.update_window(handle.into(), |_, window, cx| {
+                    super::apply_theme(mode, cx);
+                    window.set_scale_factor(1.);
+                    window.draw(cx).clear(cx);
+                    let this = workspace.read(cx);
+                    (!this.rows.is_empty())
+                        .then(|| this.tree_scroll.0.borrow().base_handle.bounds())
+                })?;
+                if let Some(bounds) = bounds.filter(|bounds| bounds.size.height > px(0.)) {
+                    break bounds;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "file tree viewport should lay out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+
+            let position = point(bounds.left() + px(40.), bounds.top() + px(12.));
+            let expected = color_bytes(Palette::for_mode(mode).danger);
+            let (left, top) = (position.x.as_f32() as u32, position.y.as_f32() as u32);
+            let find_danger = |image: &image::RgbaImage| {
+                (top..image.height()).find(|&y| {
+                    (left..(left + 48).min(image.width())).any(|x| {
+                        let pixel = image.get_pixel(x, y).0;
+                        (0..3).all(|channel| pixel[channel].abs_diff(expected[channel]) <= 8)
+                    })
+                })
+            };
+            let before = cx.capture_screenshot(handle.into())?;
+            assert!(
+                find_danger(&before).is_none(),
+                "tree pane should not paint {mode:?} danger color before opening menu"
+            );
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_mouse_move(position, cx);
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Right,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Right,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })?;
+            cx.run_until_parked();
+            let _ = cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            let after = cx.capture_screenshot(handle.into())?;
+            assert!(
+                find_danger(&after).is_some(),
+                "file tree Delete menu item must paint the {mode:?} theme danger icon color"
+            );
+        }
         Ok(())
     }
 }

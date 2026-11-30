@@ -413,6 +413,23 @@ impl Workspace {
         self.tab_context_menu(row, path, cx)
     }
 
+    fn tab_reveal_menu_item(&self, path: &Path) -> Option<PopupMenuItem> {
+        if super::untitled::is_untitled(path) {
+            return None;
+        }
+        let target = if path.is_absolute() {
+            Some(path.to_owned())
+        } else {
+            self.repository
+                .as_ref()
+                .filter(|repo| repo.ssh.is_none())
+                .filter(|_| crate::remote::RepoPath::from_local(path).is_ok())
+                .map(|repo| repo.root.join(path))
+        }?;
+        let reveal = target.exists().then_some(target);
+        Some(self.system_files.reveal_menu_item(reveal, false))
+    }
+
     fn tab_context_menu(
         &self,
         element: Stateful<Div>,
@@ -473,35 +490,25 @@ impl Workspace {
                             }),
                     );
                 }
-                let (
-                    standalone,
-                    is_untitled,
-                    can_open_standalone,
-                    can_reveal_in_tree,
-                    effective_markdown,
-                ) = workspace
-                    .read_with(cx, |this, _| {
-                        let is_untitled = super::untitled::is_untitled(&path);
-                        let can_open_standalone = !this.standalone
-                            && !is_untitled
-                            && (path.is_absolute()
-                                || this
-                                    .repository
-                                    .as_ref()
-                                    .is_some_and(|repo| repo.ssh.is_none()));
-                        let can_reveal_in_tree =
-                            !this.standalone && !is_untitled && !path.is_absolute();
-                        (
-                            this.standalone,
-                            is_untitled,
-                            can_open_standalone,
-                            can_reveal_in_tree,
-                            this.is_effective_markdown(&path),
-                        )
-                    })
-                    .unwrap_or((false, false, false, false, docs::is_markdown(&path)));
-                let _ = standalone;
-                if effective_markdown || can_open_standalone || can_reveal_in_tree || !is_untitled {
+                let (is_untitled, can_reveal_in_tree, reveal_in_manager, effective_markdown) =
+                    workspace
+                        .read_with(cx, |this, _| {
+                            let is_untitled = super::untitled::is_untitled(&path);
+                            let can_reveal_in_tree =
+                                !this.standalone && !is_untitled && !path.is_absolute();
+                            (
+                                is_untitled,
+                                can_reveal_in_tree,
+                                this.tab_reveal_menu_item(&path),
+                                this.is_effective_markdown(&path),
+                            )
+                        })
+                        .unwrap_or((false, false, None, docs::is_markdown(&path)));
+                if effective_markdown
+                    || can_reveal_in_tree
+                    || reveal_in_manager.is_some()
+                    || !is_untitled
+                {
                     menu = menu.separator();
                 }
                 if effective_markdown {
@@ -537,39 +544,8 @@ impl Workspace {
                             }),
                     );
                 }
-                if can_open_standalone {
-                    let target = path.clone();
-                    let workspace = workspace.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(t!("workspace.open_in_standalone_window"))
-                            .icon(IconName::FileInput)
-                            .on_click(move |_, _, cx| {
-                                let abs = if target.is_absolute() {
-                                    Some(target.clone())
-                                } else {
-                                    workspace
-                                        .read_with(cx, |this, _| {
-                                            this.repository
-                                                .as_ref()
-                                                .map(|repo| repo.root.join(&target))
-                                        })
-                                        .ok()
-                                        .flatten()
-                                };
-                                if let Some(abs) = abs {
-                                    let _ =
-                                        super::app_coordinator::AppCoordinator::open_local_files(
-                                            vec![abs],
-                                            None,
-                                            true,
-                                            None,
-                                            None,
-                                            false,
-                                            cx,
-                                        );
-                                }
-                            }),
-                    );
+                if let Some(item) = reveal_in_manager {
+                    menu = menu.item(item);
                 }
                 if !is_untitled {
                     for (label, absolute) in [
@@ -1309,6 +1285,175 @@ mod tests {
             "rewritten\n",
             "the menu's Save entry must write the draft"
         );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_context_menu_includes_file_manager_item_for_local_tabs() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        let file = root.join("alpha.rs");
+        fs::write(&file, "fn main() {}\n")?;
+        let outside = fixture.path().join("outside.txt");
+        fs::write(&outside, "outside\n")?;
+        let git = |args: &[&str]| -> anyhow::Result<()> {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "."])?;
+        git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "init",
+        ])?;
+
+        let canonical_file = file.canonicalize()?;
+        let repo = Repository::open(&root)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        cx.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, mut visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(420.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repo, Default::default(), None, None, window, cx);
+                this.open_file(PathBuf::from("alpha.rs"), false, window, cx);
+            });
+        });
+        for _ in 0..100 {
+            visual.run_until_parked();
+            draw(&mut visual);
+            if visual.update(|_, cx| workspace.read(cx).active_file().is_some()) {
+                break;
+            }
+        }
+
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            let expected_label = this.system_files.manager_label(false);
+            let expected_disabled = !this.system_files.can_reveal();
+
+            match this.tab_reveal_menu_item(Path::new("alpha.rs")) {
+                Some(PopupMenuItem::Item {
+                    label, disabled, ..
+                }) => {
+                    assert_eq!(label, expected_label);
+                    assert_eq!(disabled, expected_disabled);
+                }
+                other => panic!(
+                    "expected file manager menu item for repo tab, got {}",
+                    other.is_some()
+                ),
+            }
+
+            assert!(
+                this.tab_reveal_menu_item(&super::super::untitled::next_untitled_path())
+                    .is_none()
+            );
+
+            match this.tab_reveal_menu_item(Path::new("missing.rs")) {
+                Some(PopupMenuItem::Item { disabled, .. }) => assert!(disabled),
+                other => panic!(
+                    "expected disabled item for missing repo tab, got {}",
+                    other.is_some()
+                ),
+            }
+
+            match this.tab_reveal_menu_item(&outside) {
+                Some(PopupMenuItem::Item {
+                    label, disabled, ..
+                }) => {
+                    assert_eq!(label, expected_label);
+                    assert_eq!(disabled, expected_disabled);
+                }
+                other => panic!(
+                    "expected file manager menu item for external tab, got {}",
+                    other.is_some()
+                ),
+            }
+        });
+
+        fs::remove_file(&outside)?;
+        visual.update(
+            |_, cx| match workspace.read(cx).tab_reveal_menu_item(&outside) {
+                Some(PopupMenuItem::Item { disabled, .. }) => assert!(disabled),
+                other => panic!(
+                    "expected disabled item after external file removal, got {}",
+                    other.is_some()
+                ),
+            },
+        );
+
+        let tab = visual
+            .debug_bounds("select-tab:alpha.rs")
+            .expect("the open tab renders in the tab bar")
+            .center();
+        visual.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(tab, MouseButton::Right, Modifiers::default());
+        draw(&mut visual);
+        visual.simulate_keystrokes("up enter");
+        draw(&mut visual);
+        assert_eq!(
+            visual
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(paths::display(&canonical_file).as_str()),
+        );
+
+        visual.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(tab, MouseButton::Right, Modifiers::default());
+        draw(&mut visual);
+        visual.simulate_keystrokes("up up enter");
+        draw(&mut visual);
+        assert_eq!(
+            visual
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("alpha.rs"),
+        );
+
+        if visual.update(|_, cx| !workspace.read(cx).system_files.can_reveal()) {
+            visual.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+            visual.simulate_mouse_up(tab, MouseButton::Right, Modifiers::default());
+            draw(&mut visual);
+            visual.simulate_keystrokes("up up up enter");
+            draw(&mut visual);
+            visual.update(|window, cx| {
+                let this = workspace.read(cx);
+                assert!(this.tree_focus.is_focused(window));
+                assert_eq!(this.tree_keyboard_path, Path::new("alpha.rs"));
+            });
+        }
         Ok(())
     }
 }
