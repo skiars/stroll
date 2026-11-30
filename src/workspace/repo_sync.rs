@@ -210,7 +210,10 @@ impl Workspace {
     }
 
     pub(super) fn reveal_file_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.tabs.active().filter(|path| !path.is_absolute());
+        let active = self
+            .tabs
+            .active()
+            .filter(|path| !path.is_absolute() && !untitled::is_untitled(path));
         if self.tree_selected.as_deref() != active {
             if self
                 .tree_operation_reveal
@@ -1157,6 +1160,7 @@ impl Workspace {
         }
         let changed = |path: &Path| {
             !path.is_absolute()
+                && !untitled::is_untitled(path)
                 && (changes.rescan
                     || changes.refs
                     || changes

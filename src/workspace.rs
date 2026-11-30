@@ -614,6 +614,7 @@ enum FileOpen {
         position: Option<FilePosition>,
         editor_preview: Option<EditorPreviewLocation>,
     },
+    Background,
     Startup,
     Restore {
         from: Option<SourceLocation>,
@@ -929,7 +930,7 @@ pub struct Workspace {
     open_files_scroll: UniformListScrollHandle,
     close_queue: VecDeque<PathBuf>,
     confirming_close: bool,
-    closing_standalone_window: bool,
+    after_tab_close: Option<AfterTabClose>,
     view: WorkspaceView,
     git: Option<Entity<GitPanel>>,
     git_edit: HashSet<PathBuf>,
@@ -986,6 +987,15 @@ enum RepositoryOpen {
     Direct,
     Remembered,
     Recovery,
+}
+
+enum AfterTabClose {
+    Window,
+    Repository {
+        location: Location,
+        ssh: Option<crate::remote::SshSession>,
+        open: RepositoryOpen,
+    },
 }
 
 impl Workspace {
@@ -1172,7 +1182,7 @@ impl Workspace {
             open_files_scroll: UniformListScrollHandle::new(),
             close_queue: VecDeque::new(),
             confirming_close: false,
-            closing_standalone_window: false,
+            after_tab_close: None,
             view: view.unwrap_or_default(),
             git: None,
             git_edit: HashSet::new(),
@@ -1313,6 +1323,20 @@ impl Workspace {
         if self.confirming_close || self.repository_ui.opening.is_some() || !self.saving.is_empty()
         {
             return;
+        }
+        if self.repository.as_ref().is_some_and(|repo| {
+            repo.root != location.root || (repo.ssh.is_none() && location.file.is_some())
+        }) {
+            let dirty = self.dirty_untitled_tabs();
+            if !dirty.is_empty() {
+                self.after_tab_close = Some(AfterTabClose::Repository {
+                    location,
+                    ssh,
+                    open,
+                });
+                self.close_tabs(dirty, window, cx);
+                return;
+            }
         }
         self.cancel_tree_operation_reveal();
         self.repository_ui.error = None;
@@ -1888,6 +1912,7 @@ impl Workspace {
         self.restore_panel_preferences();
         self.session_revision += 1;
         self.files.clear();
+        self.untitled_titles.clear();
         self.file_information.clear();
         self.file_formats = Rc::default();
         self.file_probes = Default::default();
@@ -2828,6 +2853,7 @@ impl Workspace {
             && loading == &path
         {
             match request {
+                _ if matches!(pending, FileOpen::Background) => *pending = request,
                 FileOpen::Select { .. } | FileOpen::Locate { .. }
                     if matches!(pending, FileOpen::History { .. }) =>
                 {
@@ -2851,6 +2877,7 @@ impl Workspace {
                     | FileOpen::ImageBrowse
                     | FileOpen::DocumentLink { .. }
                     | FileOpen::History { .. }
+                    | FileOpen::Background
                     | FileOpen::Startup
                     | FileOpen::Restore { .. } => *pending = request,
                 },
@@ -2919,6 +2946,10 @@ impl Workspace {
                         this.select_loaded_file(path, request, window, cx);
                     }
                     Err(error) => {
+                        if matches!(request, FileOpen::Background) {
+                            cx.notify();
+                            return;
+                        }
                         let missing = error.chain().any(|cause| {
                             cause
                                 .downcast_ref::<std::io::Error>()
@@ -2963,6 +2994,7 @@ impl Workspace {
                             | FileOpen::ImageBrowse
                             | FileOpen::Jump { .. }
                             | FileOpen::Locate { .. }
+                            | FileOpen::Background
                             | FileOpen::History { .. } => {}
                             FileOpen::DocumentLink { .. } => {
                                 this.switch_view(WorkspaceView::Docs, window, cx);
@@ -2987,6 +3019,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(request, FileOpen::Background) {
+            cx.notify();
+            return;
+        }
         let navigate = self.view == WorkspaceView::Editor
             && !matches!(
                 request,
@@ -3041,6 +3077,7 @@ impl Workspace {
                 editor_preview,
             } => (true, None, None, Some((index, position, editor_preview))),
             FileOpen::Startup | FileOpen::Restore { .. } => (true, None, None, None),
+            FileOpen::Background => unreachable!("Background opens do not select files"),
         };
         self.remember_editor_preview(&path);
         if let Some((_, _, Some(preview))) = &replay {
@@ -3426,7 +3463,7 @@ impl Workspace {
         let line_numbers = self.config.current().editor.line_numbers;
         let vim_mode = self.config.current().keyboard.vim_mode;
         let stale_project = self.repository.as_ref().is_some_and(|repo| {
-            if path.is_absolute() {
+            if path.is_absolute() || untitled::is_untitled(path) {
                 return false;
             }
             let current = repo.worktree_lsp.read().unwrap();
@@ -3436,7 +3473,6 @@ impl Workspace {
                 .map_or(!current.is_empty(), |loaded| !Arc::ptr_eq(loaded, &current))
         });
         let project = if stale_project { None } else { project };
-        let key = project.as_ref().map(|project| project.key.clone());
         let FileBuffer {
             document,
             text,
@@ -3549,14 +3585,7 @@ impl Workspace {
                 vim: Default::default(),
             },
         );
-        if self.startup_lsp.enabled
-            && let Some(key) = key
-            && !self.language_servers.contains_key(&key)
-        {
-            self.start_language_service(&key, cx);
-        } else {
-            self.connect_file_to_language_service(path, cx);
-        }
+        self.refresh_file_language_service(path, cx);
         if stale_project {
             self.resolve_worktree_language_file(path, cx);
         }
@@ -3862,21 +3891,11 @@ impl Workspace {
         if !self.files.contains_key(&source_path) {
             return;
         }
-        let (directory, suggested) = if untitled::is_untitled(&source_path) {
-            let base = self.display_file_name(&source_path);
-            let name = if self.is_effective_markdown(&source_path) {
-                format!("{base}.md")
-            } else {
-                format!("{base}.txt")
-            };
-            let dir = self
-                .repository
-                .as_ref()
-                .map(|repo| repo.root.clone())
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."));
-            (dir, name)
-        } else if source_path.is_absolute() {
+        if untitled::is_untitled(&source_path) {
+            self.prompt_untitled_destination(source_path, close_after, window, cx);
+            return;
+        }
+        let (directory, suggested) = if source_path.is_absolute() {
             let dir = source_path
                 .parent()
                 .map(Path::to_path_buf)
@@ -3911,7 +3930,7 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn finish_save_as(
+    fn finish_save_as(
         &mut self,
         source_path: PathBuf,
         dest: PathBuf,
@@ -3924,7 +3943,6 @@ impl Workspace {
         };
         let text = file.editor.read(cx).text().to_string();
         let encoded = file.document.encode_text(&text);
-        let language_override = file.language_override.clone();
         let write_dest = dest.clone();
         let write_task = cx.background_spawn(async move {
             if let Some(parent) = write_dest.parent() {
@@ -3956,45 +3974,7 @@ impl Workspace {
                     let _ = this.store.record_standalone_opened(&saved_path);
                 }
 
-                if untitled::is_untitled(&source_path) {
-                    if let Some(file) = this.files.get_mut(&source_path) {
-                        file.dirty = false;
-                        file.pending_draft = false;
-                        file.saved = file.committed.clone();
-                    }
-                    let previous = this.tabs.active().map(Path::to_path_buf);
-                    this.remove_tab(&source_path, window, cx);
-                    if !close_after {
-                        if this.standalone {
-                            this.open_files_in_standalone(
-                                vec![saved_path.clone()],
-                                None,
-                                None,
-                                window,
-                                cx,
-                            );
-                        } else if cx.has_global::<app_coordinator::AppCoordinator>() {
-                            let handle = window.window_handle();
-                            let target = saved_path.clone();
-                            cx.defer(move |cx| {
-                                let _ = app_coordinator::AppCoordinator::open_local_files(
-                                    vec![target],
-                                    Some(handle),
-                                    false,
-                                    None,
-                                    None,
-                                    false,
-                                    cx,
-                                );
-                            });
-                        } else {
-                            this.open_chosen_local_file(saved_path.clone(), window, cx);
-                        }
-                        let _ = language_override;
-                    } else if this.confirming_close {
-                        this.drain_close_queue(previous.as_deref(), window, cx);
-                    }
-                } else if !close_after {
+                if !close_after {
                     if this.standalone {
                         this.open_files_in_standalone(vec![saved_path], None, None, window, cx);
                     } else if cx.has_global::<app_coordinator::AppCoordinator>() {
@@ -5018,10 +4998,22 @@ impl Workspace {
         }
         if let Some(path) = pending {
             self.confirm_tab_close(path, window, cx);
-        } else if std::mem::take(&mut self.closing_standalone_window) {
-            if self.request_window_close(window, cx) {
-                window.remove_window();
-                return;
+        } else if let Some(after) = self.after_tab_close.take() {
+            match after {
+                AfterTabClose::Window => {
+                    if self.request_window_close(window, cx) {
+                        window.remove_window();
+                        return;
+                    }
+                }
+                AfterTabClose::Repository {
+                    location,
+                    ssh,
+                    open,
+                } => {
+                    self.restore_active_file(window, cx);
+                    self.open_repository_inner(location, ssh, open, window, cx);
+                }
             }
         } else {
             if self.standalone {
@@ -5105,7 +5097,13 @@ impl Workspace {
                     _ = cancel.update(cx, |this, cx| this.cancel_tab_close(window, cx));
                     true
                 })
-                .child(div().child(paths::display(&path)))
+                .child(
+                    div().child(
+                        workspace
+                            .read_with(cx, |this, _| this.display_file_path(&path))
+                            .unwrap_or_else(|_| paths::display(&path)),
+                    ),
+                )
                 .footer(
                     h_flex()
                         .justify_end()
@@ -5152,7 +5150,7 @@ impl Workspace {
     fn cancel_tab_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming_close = false;
         self.vim.close_preference = None;
-        self.closing_standalone_window = false;
+        self.after_tab_close = None;
         self.close_queue.clear();
         if self.active_file().is_none()
             && self.active_image_tab().is_none()
@@ -6781,6 +6779,7 @@ impl Render for Workspace {
                 view.key_context(key_context)
             })
             .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(Self::new_file))
             .on_action(cx.listener(|this, _: &OpenLocator, window, cx| {
                 if !this.standalone && !this.terminal_focused(window, cx) {
                     this.open_locator(window, cx);

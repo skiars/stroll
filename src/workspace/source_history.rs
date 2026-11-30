@@ -583,6 +583,9 @@ impl Workspace {
             return None;
         }
         let path = self.tabs.active()?.to_owned();
+        if super::untitled::is_untitled(&path) {
+            return None;
+        }
         let position = if let Some(file) = self.files.get(&path) {
             Some(source_file_position(
                 file.editor.read(cx),

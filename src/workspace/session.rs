@@ -183,8 +183,16 @@ impl Workspace {
             self.session.view = Some(self.view);
             self.session_revision += 1;
         }
-        if self.session.tabs != self.tabs {
-            self.session.tabs = self.tabs.clone();
+        let mut tabs = self.tabs.clone();
+        if tabs
+            .paths()
+            .iter()
+            .any(|path| super::untitled::is_untitled(path))
+        {
+            tabs.restore(|path| !super::untitled::is_untitled(path));
+        }
+        if self.session.tabs != tabs {
+            self.session.tabs = tabs;
             self.session_revision += 1;
         }
         if let Some(panel) = &self.git {
@@ -219,6 +227,7 @@ impl Workspace {
 
     pub(super) fn capture_active_file_position(&mut self, cx: &App) {
         if let Some(path) = self.tabs.active().map(Path::to_owned)
+            && !super::untitled::is_untitled(&path)
             && let Some(file) = self.files.get(&path)
             && file.restore_position.is_none()
             && let Some(position) = file_position(file.editor.read(cx))

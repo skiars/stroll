@@ -1,0 +1,272 @@
+use std::process::Command;
+
+use gpui::{TestAppContext, TestDispatcher};
+use gpui_component::{Root, input::Undo};
+
+use super::*;
+use crate::workspace::app_coordinator::AppCoordinator;
+
+fn app(root: &Path) -> Result<TestAppContext> {
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store, config, cx);
+        app_menu::init(cx);
+        cx.bind_keys([KeyBinding::new(new_file_key(), NewFile, None)]);
+    });
+    Ok(app)
+}
+
+fn new_file_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-n"
+    }
+}
+
+fn workspace(app: &mut TestAppContext, handle: AnyWindowHandle) -> Result<Entity<Workspace>> {
+    app.update_window(handle, |root, window, cx| {
+        let workspace = root
+            .downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap();
+        window.draw(cx).clear(cx);
+        workspace
+    })
+}
+
+fn repo(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = root.join(name);
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&path)
+            .status()?
+            .success()
+    );
+    fs::write(path.join("existing.txt"), "existing\n")?;
+    Ok(path)
+}
+
+fn open_repo(app: &mut TestAppContext, root: &Path) -> Result<AnyWindowHandle> {
+    app.update(|cx| {
+        AppCoordinator::open_repository_window(
+            Some(Location {
+                root: root.to_owned(),
+                file: Some(PathBuf::from("existing.txt")),
+            }),
+            Some(WorkspaceView::Editor),
+            true,
+            false,
+            cx,
+        )
+    })
+}
+
+fn edit(
+    app: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    text: &str,
+) -> Result<(PathBuf, Entity<EditorState>)> {
+    app.update_window(handle, |_, window, cx| {
+        let this = workspace.read(cx);
+        let path = this.tabs.active().unwrap().to_owned();
+        assert!(is_untitled(&path));
+        let editor = this.files[&path].editor.clone();
+        editor.update(cx, |editor, cx| editor.insert(text, window, cx));
+        window.draw(cx).clear(cx);
+        (path, editor)
+    })
+}
+
+#[::core::prelude::v1::test]
+fn new_file_and_first_save_stay_in_the_dispatching_window_and_tab() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let repo_a = repo(&root, "repo-a")?;
+    let repo_b = repo(&root, "repo-b")?;
+    let mut app = app(&root)?;
+    let repo_a_handle = open_repo(&mut app, &repo_a)?;
+    let repo_b_handle = open_repo(&mut app, &repo_b)?;
+    let standalone_a = app.update(|cx| AppCoordinator::open_new_file(true, cx))?;
+    let standalone_b = app.update(|cx| AppCoordinator::open_new_file(true, cx))?;
+    app.run_until_parked();
+    let repo_a_workspace = workspace(&mut app, repo_a_handle)?;
+    let repo_b_workspace = workspace(&mut app, repo_b_handle)?;
+    let standalone_a_workspace = workspace(&mut app, standalone_a)?;
+    let standalone_b_workspace = workspace(&mut app, standalone_b)?;
+
+    // The coordinator's active window deliberately differs from the action's origin.
+    app.update(|cx| AppCoordinator::mark_active(standalone_b, cx));
+    app.dispatch_action(standalone_a, NewFile);
+    app.simulate_keystrokes(repo_a_handle, new_file_key());
+    app.update(|cx| {
+        assert_eq!(cx.windows().len(), 4);
+        assert_eq!(
+            standalone_a_workspace.read(cx).tab_labels(),
+            ["Untitled", "Untitled 2"]
+        );
+        assert_eq!(standalone_b_workspace.read(cx).tab_labels(), ["Untitled"]);
+        assert_eq!(
+            repo_a_workspace.read(cx).tab_labels(),
+            ["existing.txt", "Untitled"]
+        );
+        assert_eq!(repo_b_workspace.read(cx).tab_labels(), ["existing.txt"]);
+    });
+
+    let (standalone_draft, standalone_editor) = edit(
+        &mut app,
+        standalone_a,
+        &standalone_a_workspace,
+        "standalone\n",
+    )?;
+    // Add a later tab and reselect this draft, so removing and reopening would move it.
+    app.simulate_keystrokes(standalone_a, new_file_key());
+    app.update_window(standalone_a, |_, window, cx| {
+        standalone_a_workspace.update(cx, |this, cx| {
+            this.activate_tab(&standalone_draft, window, cx)
+        });
+        window.draw(cx).clear(cx);
+    })?;
+    let standalone_path = root.join("standalone.txt");
+    app.dispatch_action(standalone_a, SaveFile);
+    app.simulate_new_path_selection(|_| Some(standalone_path.clone()));
+    app.run_until_parked();
+    assert_eq!(fs::read_to_string(&standalone_path)?, "standalone\n");
+
+    let (repo_draft, repo_editor) = edit(&mut app, repo_a_handle, &repo_a_workspace, "worktree\n")?;
+    let save_to = |app: &mut TestAppContext, path: Option<PathBuf>| {
+        app.dispatch_action(repo_a_handle, SaveFile);
+        app.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, repo_a);
+            path
+        });
+        app.run_until_parked();
+    };
+    save_to(&mut app, None);
+    save_to(&mut app, Some(repo_b.join("out-of-worktree.txt")));
+    save_to(&mut app, Some(repo_a.join("existing.txt")));
+    assert!(!repo_b.join("out-of-worktree.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo_a.join("existing.txt"))?,
+        "existing\n"
+    );
+    app.update(|cx| {
+        let ws = repo_a_workspace.read(cx);
+        assert_eq!(ws.tabs.active(), Some(repo_draft.as_path()));
+        assert_eq!(ws.files[&repo_draft].editor, repo_editor);
+        assert_eq!(repo_editor.read(cx).text(), "worktree\n");
+    });
+
+    let saved = PathBuf::from("subdir/worktree.txt");
+    save_to(&mut app, Some(repo_a.join(&saved)));
+    assert_eq!(fs::read_to_string(repo_a.join(&saved))?, "worktree\n");
+    app.update(|cx| {
+        let standalone = standalone_a_workspace.read(cx);
+        assert_eq!(standalone.tabs.index(&standalone_path), Some(1));
+        assert_eq!(standalone.tabs.active(), Some(standalone_path.as_path()));
+        assert_eq!(standalone.files[&standalone_path].editor, standalone_editor);
+        assert_eq!(
+            standalone.tab_labels(),
+            ["Untitled", "standalone.txt", "Untitled 3"]
+        );
+        let ws = repo_a_workspace.read(cx);
+        assert_eq!(ws.tabs.active(), Some(saved.as_path()));
+        assert_eq!(ws.tabs.index(&saved), Some(1));
+        assert_eq!(ws.files[&saved].editor, repo_editor);
+        assert!(!ws.tab_is_dirty(&saved));
+        assert!(
+            ws.repository_snapshot.as_ref().unwrap().children[&PathBuf::from("subdir")]
+                .iter()
+                .any(|entry| entry.path == saved)
+        );
+        assert_eq!(repo_b_workspace.read(cx).tab_labels(), ["existing.txt"]);
+        assert_eq!(standalone_b_workspace.read(cx).tab_labels(), ["Untitled"]);
+        assert_eq!(cx.windows().len(), 4);
+    });
+    workspace(&mut app, repo_a_handle)?;
+    app.dispatch_action(repo_a_handle, Undo);
+    app.update(|cx| {
+        assert_eq!(repo_editor.read(cx).text(), "");
+        assert!(repo_a_workspace.read(cx).tab_is_dirty(&saved));
+    });
+    assert_eq!(fs::read_to_string(repo_a.join(saved))?, "worktree\n");
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn dirty_untitled_is_protected_when_closing_or_switching_worktrees() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let repo_a = repo(&root, "repo-a")?;
+    let repo_b = repo(&root, "repo-b")?;
+    let mut app = app(&root)?;
+    let handle = open_repo(&mut app, &repo_a)?;
+    app.run_until_parked();
+    let workspace = workspace(&mut app, handle)?;
+    app.dispatch_action(handle, NewFile);
+    let (draft, editor) = edit(&mut app, handle, &workspace, "keep me\n")?;
+
+    app.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert!(!this.request_window_close(window, cx));
+            assert!(this.confirming_close);
+            assert!(
+                !this
+                    .session
+                    .tabs
+                    .paths()
+                    .iter()
+                    .any(|path| is_untitled(path))
+            );
+            this.cancel_tab_close(window, cx);
+            window.close_dialog(cx);
+            this.open_repository(
+                Location {
+                    root: repo_b.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+            assert!(this.confirming_close);
+        });
+    })?;
+    app.run_until_parked();
+    app.update(|cx| {
+        assert_eq!(workspace.read(cx).repository.as_ref().unwrap().root, repo_a);
+        assert_eq!(editor.read(cx).text(), "keep me\n");
+    });
+
+    let file = repo_a.join("before-switch.txt");
+    app.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.resolve_tab_close(&draft, true, window, cx)
+        });
+    })?;
+    app.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, repo_a);
+        Some(file.clone())
+    });
+    app.run_until_parked();
+    assert_eq!(fs::read_to_string(file)?, "keep me\n");
+    app.update(|cx| {
+        let this = workspace.read(cx);
+        assert_eq!(this.repository.as_ref().unwrap().root, repo_b);
+        assert!(!this.confirming_close);
+        assert!(!this.tabs.paths().iter().any(|path| is_untitled(path)));
+    });
+    Ok(())
+}

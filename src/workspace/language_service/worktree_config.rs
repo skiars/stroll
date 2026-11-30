@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    language::worktree::CONFIG_PATH, remote::Request, repository::Repository, workspace::toast,
+    language::worktree::CONFIG_PATH,
+    remote::Request,
+    repository::Repository,
+    workspace::{toast, untitled},
 };
 
 pub(in crate::workspace) struct WorktreeLanguageState {
@@ -38,7 +41,7 @@ impl Workspace {
         let paths: Vec<_> = self
             .files
             .keys()
-            .filter(|path| !path.is_absolute())
+            .filter(|path| !path.is_absolute() && !untitled::is_untitled(path))
             .cloned()
             .collect();
         let reading = {

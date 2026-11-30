@@ -1884,39 +1884,7 @@ impl Workspace {
                             .label(t!("workspace.new_file"))
                             .disabled(self.repository_ui.opening.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if cx.has_global::<super::app_coordinator::AppCoordinator>() {
-                                    let ws = cx.weak_entity();
-                                    let handle = window.window_handle();
-                                    cx.defer(move |cx| {
-                                        if let Err(error) =
-                                            super::app_coordinator::AppCoordinator::open_new_file(
-                                                false, cx,
-                                            )
-                                        {
-                                            _ = handle.update(cx, |_, window, cx| {
-                                                _ = ws.update(cx, |this, cx| {
-                                                    this.show_error(error, window, cx)
-                                                });
-                                            });
-                                        }
-                                    });
-                                } else {
-                                    let store = this.store.clone();
-                                    let config = this.config.clone();
-                                    let ws = cx.weak_entity();
-                                    let handle = window.window_handle();
-                                    cx.defer(move |cx| {
-                                        if let Err(error) =
-                                            Self::open_new_untitled(store, config, false, cx)
-                                        {
-                                            _ = handle.update(cx, |_, window, cx| {
-                                                _ = ws.update(cx, |this, cx| {
-                                                    this.show_error(error, window, cx)
-                                                });
-                                            });
-                                        }
-                                    });
-                                }
+                                this.new_file(&super::NewFile, window, cx);
                             })),
                     ),
             )

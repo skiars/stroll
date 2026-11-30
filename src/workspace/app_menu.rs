@@ -54,9 +54,20 @@ pub struct FocusManagedWindow(pub u64);
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &NewFile, cx| {
-        if let Err(error) = AppCoordinator::open_new_file(false, cx) {
-            eprintln!("Could not create new file: {error:#}");
-        }
+        let origin = cx.active_window();
+        cx.defer(move |cx| {
+            if let Some(handle) = origin {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<gpui_component::Root>()
+                        && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                    {
+                        workspace.update(cx, |this, cx| this.new_file(&NewFile, window, cx));
+                    }
+                });
+            } else if let Err(error) = AppCoordinator::open_new_file(false, cx) {
+                eprintln!("Could not create new file: {error:#}");
+            }
+        });
     });
     cx.on_action(|_: &NewWindow, cx| {
         if let Err(error) = AppCoordinator::open_repository_window(None, None, true, false, cx) {

@@ -273,37 +273,6 @@ impl Workspace {
         None
     }
 
-    pub(super) fn create_untitled_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> PathBuf {
-        let path = untitled::next_untitled_path();
-        let title = untitled::allocate_title(&self.untitled_titles);
-        self.untitled_titles.insert(path.clone(), title);
-        if self.view != WorkspaceView::Editor {
-            self.switch_view(WorkspaceView::Editor, window, cx);
-        }
-        self.install_file(
-            &path,
-            FileBuffer::new(Document::untitled()),
-            None,
-            window,
-            cx,
-        );
-        self.capture_active_file_position(cx);
-        let previous = self.tabs.active().map(Path::to_owned);
-        self.tabs.open(path.clone(), false);
-        self.finish_tab_selection(previous.as_deref(), window, cx);
-        if let Some(file) = self.files.get(&path) {
-            file.editor
-                .update(cx, |editor, cx| editor.focus(window, cx));
-        }
-        self.sync_standalone_title(window, cx);
-        cx.notify();
-        path
-    }
-
     pub(super) fn focus_standalone_path(
         &mut self,
         path: PathBuf,
@@ -1291,7 +1260,7 @@ fn untitled_tabs_number_sequentially_default_to_plain_text_and_save_as_file() ->
                 .update(cx, |editor, cx| {
                     editor.insert("# Saved Heading\n", window, cx);
                 });
-            this.finish_save_as(first_path.clone(), saved_dest.clone(), false, window, cx);
+            this.save_untitled(first_path.clone(), saved_dest.clone(), false, window, cx);
         });
     })?;
     app.run_until_parked();
@@ -1299,8 +1268,8 @@ fn untitled_tabs_number_sequentially_default_to_plain_text_and_save_as_file() ->
     assert_eq!(fs::read_to_string(&saved_dest)?, "# Saved Heading\n");
     app.update(|cx| {
         let ws = workspace.read(cx);
-        assert_eq!(ws.tabs.paths(), &[second_path.clone(), saved_dest.clone()]);
-        assert_eq!(ws.tab_labels(), vec!["Untitled 2", "saved-note.md"]);
+        assert_eq!(ws.tabs.paths(), &[saved_dest.clone(), second_path.clone()]);
+        assert_eq!(ws.tab_labels(), vec!["saved-note.md", "Untitled 2"]);
         assert_eq!(ws.display_file_name(&second_path), "Untitled 2");
         assert_eq!(
             ws.effective_language_display(&ws.files[&saved_dest]),

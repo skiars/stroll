@@ -1553,7 +1553,7 @@ impl Workspace {
 }
 
 fn git_path(repo: &Repository, path: &Path) -> Option<String> {
-    if path.is_absolute() {
+    if path.is_absolute() || untitled::is_untitled(path) {
         return None;
     }
     if repo.ssh.is_some() || cfg!(windows) {

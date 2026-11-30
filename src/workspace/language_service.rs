@@ -564,6 +564,17 @@ impl Workspace {
             .collect()
     }
 
+    pub(super) fn refresh_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.startup_lsp.enabled
+            && let Some(project) = &self.files[path].server_project
+            && !self.language_servers.contains_key(&project.key)
+        {
+            self.start_language_service(&project.key.clone(), cx);
+        } else {
+            self.connect_file_to_language_service(path, cx);
+        }
+    }
+
     pub(super) fn connect_file_to_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
         let file = &self.files[path];
         let connection = file.server_project.as_ref().and_then(|project| {
