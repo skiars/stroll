@@ -405,12 +405,11 @@ fn hover_surface(
                     .accessibility_label(label),
             )
     });
+    // Block layout measures the scroll body at its final width after wrapping.
     div()
         .id("hover-popover-content")
         .debug_selector(|| "hover-popover-content".into())
         .relative()
-        .flex()
-        .flex_col()
         .flex_none()
         .occlude()
         .popover_style(cx)

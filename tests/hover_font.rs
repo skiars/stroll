@@ -324,6 +324,60 @@ fn hover_markdown_shapes_code_in_the_editor_font() {
     }
 }
 
+#[test]
+fn hover_grows_when_translated_documentation_wraps() {
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        Some("hover_grows_when_translated_documentation_wraps"),
+        Arc::new(RecordingTextSystem::default()),
+    );
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let mut editor = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx).default_value("fn source_line() {}");
+            state.lsp_mut().hover_provider = Some(Rc::new(Documentation(
+                "This operation reports whether the supplied option lacks a value.",
+            )));
+            state
+        });
+        editor = Some(state.clone());
+        let probe = cx.new(|_| EditorProbe(state, CODE_FONT.into()));
+        Root::new(probe, window, cx)
+    });
+    let editor = editor.unwrap();
+    visual.simulate_resize(size(px(760.), px(400.)));
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let anchor = visual.update(|_, cx| editor.read(cx).range_to_bounds(&(3..9)).unwrap().center());
+    visual.simulate_mouse_move(anchor, None, Default::default());
+
+    let mut next_frame = || {
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(500));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds("hover-popover-content").unwrap()
+    };
+    let before = next_frame();
+    let after = next_frame();
+    let original = visual.debug_bounds("hover-original-paragraph").unwrap();
+    let translation = visual.debug_bounds("hover-translated-paragraph").unwrap();
+
+    assert!(original.bottom() <= translation.top());
+    assert!(
+        after.size.height > before.size.height,
+        "hover should grow when the translation wraps: before {before:?}, after {after:?}"
+    );
+    assert!(
+        translation.bottom() <= after.bottom(),
+        "hover {after:?} should contain the translated paragraph {translation:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hover_translation_prose_uses_a_stronger_foreground_in_both_themes() -> anyhow::Result<()> {

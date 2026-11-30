@@ -401,6 +401,10 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   renderer and wrap independently. Run
   `cargo test --release --locked --test popups editor_hover_enrichment` to
   verify the delayed update, layout and cancellation.
+- The shared hover surface measures its scroll body at the final width, so the
+  popup grows when a translated paragraph wraps. Run
+  `cargo test --release --locked --test hover_font hover_grows_when_translated_documentation_wraps`
+  to verify that the translated paragraph fits inside the popup.
 - Paired hover paragraphs preserve the editor's code font. Applications can
   set `Theme::hover_inline_code_size` to override the default inline code
   scaling. Translated Markdown and plaintext use a shade close to the main
