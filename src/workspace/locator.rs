@@ -41,8 +41,8 @@ use crate::{
 };
 
 use super::{
-    FileOpen, Palette, Workspace, WorkspaceView, file_name, icon, icon_button, pane_resize_handle,
-    status_button,
+    FileOpen, Palette, Workspace, WorkspaceView, file_name, file_type_icon, icon, icon_button,
+    pane_resize_handle, status_button,
 };
 
 #[cfg(test)]
@@ -248,6 +248,7 @@ struct Symbol {
 struct Entry {
     path: PathBuf,
     title: Option<String>,
+    directory: bool,
     hit: Option<Arc<TextHit>>,
     symbol: Option<Symbol>,
     reference: Option<Reference>,
@@ -272,6 +273,7 @@ impl Entry {
         Self {
             path,
             title: None,
+            directory: false,
             hit: None,
             symbol: None,
             reference: None,
@@ -282,6 +284,7 @@ impl Entry {
         Self {
             path: hit.path,
             title: hit.title,
+            directory: hit.directory,
             hit: None,
             symbol: None,
             reference: None,
@@ -315,13 +318,42 @@ impl Entry {
     }
 }
 
-struct Preview {
+enum Preview {
+    File(FilePreview),
+    Directory(DirectoryPreview),
+}
+
+struct FilePreview {
     entry: Entry,
     text: Rope,
     range: Option<Range<usize>>,
     stale: bool,
     editor: Entity<EditorState>,
     _decoration: RangeDecorationCollection,
+}
+
+struct DirectoryPreview {
+    path: PathBuf,
+    entries: Vec<crate::repository::Entry>,
+    total: usize,
+    truncated: bool,
+}
+
+impl DirectoryPreview {
+    fn from_entries(path: PathBuf, mut entries: Vec<crate::repository::Entry>) -> Self {
+        const LIMIT: usize = 200;
+        let total = entries.len();
+        let truncated = total > LIMIT;
+        if truncated {
+            entries.truncate(LIMIT);
+        }
+        Self {
+            path,
+            entries,
+            total,
+            truncated,
+        }
+    }
 }
 
 struct CancelSearch {
@@ -980,11 +1012,16 @@ impl Workspace {
             } else if let Some(repo) = repo {
                 if mode == Mode::Files {
                     let cancelled = cancelled.clone();
+                    let include_directories = repo
+                        .ssh
+                        .as_ref()
+                        .is_none_or(|ssh| ssh.supports_locator_directories());
                     let query = FileQuery {
                         query: query.query,
                         scope: query.scope,
                         recent,
                         file_type,
+                        include_directories,
                     };
                     let page: Result<_> = cx
                         .background_spawn(async move {
@@ -1344,6 +1381,56 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
+        if entry.directory {
+            let Some(repo) = repo else {
+                self.notify_locator(cx);
+                return;
+            };
+            if let Some(entries) = repo.children.get(&entry.path).cloned() {
+                self.locator.preview = Some(Preview::Directory(DirectoryPreview::from_entries(
+                    entry.path, entries,
+                )));
+                self.notify_locator(cx);
+                return;
+            }
+            let dir_path = entry.path;
+            self.locator.preview_busy = true;
+            self.locator.preview_task = cx.spawn_in(window, async move |this, cx| {
+                let target = dir_path.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let mut listing = if let Some(ssh) = &repo.ssh {
+                            ssh.call::<std::collections::BTreeMap<
+                                    PathBuf,
+                                    Vec<crate::repository::Entry>,
+                                >>(Request::TreeDirectories(
+                                    vec![target.clone()],
+                                ))?
+                        } else {
+                            crate::repository::files::scan_directories(
+                                &repo.root,
+                                vec![target.clone()],
+                            )?
+                        };
+                        Ok::<_, anyhow::Error>(listing.remove(&target).unwrap_or_default())
+                    })
+                    .await;
+                _ = this.update_in(cx, |this, _, cx| {
+                    this.locator.preview_busy = false;
+                    match result {
+                        Ok(entries) => {
+                            this.locator.preview = Some(Preview::Directory(
+                                DirectoryPreview::from_entries(dir_path, entries),
+                            ));
+                        }
+                        Err(error) => this.locator.preview_error = Some(error.to_string()),
+                    }
+                    this.notify_locator(cx);
+                });
+            });
+            self.notify_locator(cx);
+            return;
+        }
         let store = self.store.clone();
         let live_text = |workspace: &Workspace, path: &Path, cx: &App| {
             workspace
@@ -1465,14 +1552,14 @@ impl Workspace {
                                 });
                             }
                         }
-                        this.locator.preview = Some(Preview {
+                        this.locator.preview = Some(Preview::File(FilePreview {
                             entry,
                             text,
                             range,
                             stale,
                             editor,
                             _decoration: decoration,
-                        });
+                        }));
                     }
                     Err(error) => this.locator.preview_error = Some(error.to_string()),
                 }
@@ -1500,8 +1587,13 @@ impl Workspace {
             return;
         }
         if self.locator.mode == Mode::Files {
-            if let Some(entry) = self.locator.items.get(self.locator_tab().selected) {
-                self.locator_open_target(entry.path.clone(), None, window, cx);
+            let selected = self.locator_tab().selected;
+            if let Some(entry) = self.locator.items.get(selected).cloned() {
+                if entry.directory {
+                    self.locator_reveal_row(selected, window, cx);
+                } else {
+                    self.locator_open_target(entry.path, None, window, cx);
+                }
             }
             return;
         }
@@ -1509,7 +1601,7 @@ impl Workspace {
             self.locator.open_after_preview = true;
             return;
         }
-        let Some(preview) = &self.locator.preview else {
+        let Some(Preview::File(preview)) = &self.locator.preview else {
             return;
         };
         if preview.stale {
@@ -2128,6 +2220,30 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.locator_composing(window, cx) || this.locator.busy {
+                    return;
+                }
+                if !this.standalone
+                    && event.keystroke.key == "enter"
+                    && event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.shift
+                {
+                    let selected = this.locator_tab().selected;
+                    if this
+                        .locator
+                        .items
+                        .get(selected)
+                        .is_some_and(|entry| !entry.path.is_absolute())
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.locator_reveal_row(selected, window, cx);
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.locator_composing(window, cx) {
                     return;
@@ -2577,9 +2693,13 @@ impl Workspace {
                 t!(&key),
                 path_with_line(entry)
             )
+        } else if entry.directory {
+            format!("{}/", display_path(&entry.path))
         } else {
             path_with_line(entry)
         };
+        let can_reveal = !self.standalone && !entry.path.is_absolute();
+        let is_directory = entry.directory;
         let title = if let Some(hit) = &entry.hit {
             let accent = colors.accent;
             let mut snippet = StyledText::new(format!(
@@ -2613,6 +2733,18 @@ impl Workspace {
                         .child(format!("{}:", hit.line + 1)),
                 )
                 .child(div().flex_1().min_w_0().child(snippet))
+                .into_any_element()
+        } else if is_directory {
+            h_flex()
+                .gap(px(5.))
+                .items_center()
+                .child(icon(IconName::Folder, colors.muted, 13.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{}/", file_name(&entry.path))),
+                )
                 .into_any_element()
         } else {
             div()
@@ -2682,26 +2814,53 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        div()
-                            .when(!selected, |icon| {
-                                icon.opacity(0.)
+                        h_flex()
+                            .gap_1()
+                            .when(!selected, |actions| {
+                                actions
+                                    .opacity(0.)
                                     .group_hover("locator-result", |style| style.opacity(1.))
                             })
-                            .child(
-                                icon_button(
-                                    ("locator-result-open", index),
-                                    IconName::LogIn,
-                                    t!("locator.open").into_owned(),
+                            .when(can_reveal, |actions| {
+                                actions.child(
+                                    icon_button(
+                                        ("locator-result-reveal", index),
+                                        IconName::FolderOpen,
+                                        t!("locator.reveal_in_tree").into_owned(),
+                                    )
+                                    .debug_selector(move || {
+                                        format!("locator-result-reveal:{index}")
+                                    })
+                                    .with_size(px(16.))
+                                    .tab_stop(selected)
+                                    .disabled(self.locator.busy)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.locator_reveal_row(index, window, cx)
+                                        },
+                                    )),
                                 )
-                                .with_size(px(16.))
-                                .tab_stop(selected)
-                                .disabled(self.locator.busy)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.locator_open_row(index, window, cx)
-                                    },
-                                )),
-                            ),
+                            })
+                            .when(!is_directory, |actions| {
+                                actions.child(
+                                    icon_button(
+                                        ("locator-result-open", index),
+                                        IconName::LogIn,
+                                        t!("locator.open").into_owned(),
+                                    )
+                                    .with_size(px(16.))
+                                    .tab_stop(selected)
+                                    .disabled(self.locator.busy)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.locator_open_row(index, window, cx)
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.click_count() >= 2 {
@@ -2728,6 +2887,16 @@ impl Workspace {
         narrow: bool,
     ) -> impl IntoElement {
         let locator = &self.locator;
+        let preview_header = match locator.preview.as_ref() {
+            Some(Preview::File(preview)) => format!(
+                "{}:{}",
+                display_path(&preview.entry.path),
+                preview.entry.line().unwrap_or(0) + 1
+            ),
+            Some(Preview::Directory(dir)) => format!("{}/", display_path(&dir.path)),
+            None => t!("locator.preview").into_owned(),
+        };
+        let preview_is_dir = matches!(locator.preview.as_ref(), Some(Preview::Directory(_)));
         v_flex()
             .flex_1()
             .min_h_0()
@@ -2744,28 +2913,35 @@ impl Workspace {
                     .text_size(px(12.))
                     .text_color(colors.muted)
                     .child(
-                        div().flex_1().min_w_0().text_ellipsis_middle().child(
-                            locator
-                                .preview
-                                .as_ref()
-                                .map(|preview| {
-                                    format!(
-                                        "{}:{}",
-                                        display_path(&preview.entry.path),
-                                        preview.entry.line().unwrap_or(0) + 1
-                                    )
-                                })
-                                .unwrap_or_else(|| t!("locator.preview").into_owned()),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis_middle()
+                            .child(preview_header),
                     )
-                    .child(self.locator_jump_button(
-                        "locator-preview-open",
-                        locator.preview.is_none(),
-                        cx,
-                    )),
+                    .child(
+                        icon_button(
+                            "locator-preview-open",
+                            if preview_is_dir {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::LogIn
+                            },
+                            if preview_is_dir {
+                                t!("locator.reveal_in_tree").into_owned()
+                            } else {
+                                t!("locator.open").into_owned()
+                            },
+                        )
+                        .with_size(px(16.))
+                        .disabled(locator.preview.is_none())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.locator_accept(window, cx)),
+                        ),
+                    ),
             )
-            .when_some(locator.preview.as_ref(), |panel, preview| {
-                panel.child(
+            .when_some(locator.preview.as_ref(), |panel, preview| match preview {
+                Preview::File(preview) => panel.child(
                     div()
                         .key_context("LocatorPreview")
                         .flex_1()
@@ -2778,7 +2954,70 @@ impl Workspace {
                                 .line_height(relative(1.7))
                                 .aria_label(t!("locator.preview").into_owned()),
                         ),
-                )
+                ),
+                Preview::Directory(dir) => {
+                    let summary = if dir.entries.is_empty() {
+                        t!("locator.directory_empty").into_owned()
+                    } else if dir.total == 1 {
+                        t!("locator.directory_items_one").into_owned()
+                    } else {
+                        t!("locator.directory_items_other", count = dir.total).into_owned()
+                    };
+                    panel.child(
+                        v_flex()
+                            .id("locator-directory-preview")
+                            .debug_selector(|| "locator-directory-preview".into())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .child(div().text_xs().text_color(colors.muted).child(summary))
+                            .children(dir.entries.iter().map(|entry| {
+                                let name = file_name(&entry.path);
+                                let label = if entry.directory {
+                                    format!("{name}/")
+                                } else {
+                                    name.to_owned()
+                                };
+                                h_flex()
+                                    .gap(px(6.))
+                                    .py(px(2.))
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .text_color(if entry.ignored {
+                                        colors.muted
+                                    } else {
+                                        colors.ink
+                                    })
+                                    .child(if entry.directory {
+                                        icon(IconName::Folder, colors.muted, 13.).into_any_element()
+                                    } else if entry.symlink {
+                                        icon(IconName::Link, colors.muted, 13.).into_any_element()
+                                    } else {
+                                        file_type_icon(
+                                            self.repository.as_deref(),
+                                            &self.config.file_associations,
+                                            &entry.path,
+                                            self.file_formats.get(&entry.path).copied(),
+                                            colors,
+                                            13.,
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .child(div().min_w_0().truncate().child(label))
+                            }))
+                            .when(dir.truncated, |body| {
+                                body.child(div().pt_1().text_xs().text_color(colors.muted).child(
+                                    t!(
+                                        "workspace.tree_more_drafts",
+                                        count = dir.total - dir.entries.len()
+                                    ),
+                                ))
+                            }),
+                    )
+                }
             })
             .when(locator.preview.is_none(), |panel| {
                 panel.child(
@@ -2812,10 +3051,10 @@ impl Workspace {
     }
 
     fn locator_preview_focused(&self, window: &Window, cx: &App) -> bool {
-        self.locator
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.editor.read(cx).focus_handle(cx).is_focused(window))
+        matches!(
+            &self.locator.preview,
+            Some(Preview::File(preview)) if preview.editor.read(cx).focus_handle(cx).is_focused(window)
+        )
     }
 
     fn locator_jump_button(&self, id: &'static str, disabled: bool, cx: &Context<Self>) -> Button {
@@ -2823,6 +3062,24 @@ impl Workspace {
             .with_size(px(16.))
             .disabled(disabled)
             .on_click(cx.listener(|this, _, window, cx| this.locator_accept(window, cx)))
+    }
+
+    fn locator_reveal_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.locator.items.get(index).cloned() else {
+            return;
+        };
+        if self.standalone || entry.path.is_absolute() {
+            return;
+        }
+        self.close_locator(false, window, cx);
+        self.reveal_in_file_tree(
+            entry.path,
+            entry.directory,
+            entry.directory,
+            true,
+            window,
+            cx,
+        );
     }
 
     fn locator_open_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

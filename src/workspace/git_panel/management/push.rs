@@ -84,6 +84,11 @@ impl PushDialog {
                             cx.notify();
                         }
                     }
+                    InputEvent::PressEnter { .. } => {
+                        if !this.loading && !this.pushing {
+                            this.run(window, cx);
+                        }
+                    }
                     _ => {}
                 });
             Self {
@@ -114,6 +119,7 @@ impl PushDialog {
         dialog.update(cx, |this, cx| this.load_options(window, cx));
         window.open_dialog(cx, move |surface, _, _| {
             let cancel = dialog.clone();
+            let confirm = dialog.clone();
             git_operation_dialog(surface)
                 .overlay_closable(false)
                 .child(dialog.clone())
@@ -128,7 +134,14 @@ impl PushDialog {
                         }
                     })
                 })
-                .on_ok(|_, _, _| false)
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |dialog, cx| {
+                        if !dialog.loading && !dialog.pushing && !dialog.show_completions {
+                            dialog.run(window, cx);
+                        }
+                    });
+                    false
+                })
         });
     }
 
@@ -879,16 +892,16 @@ impl Render for PushDialog {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
+                            .child(crate::workspace::dialog_action_button(
                                 action_button("git-push-cancel")
                                     .debug_selector(|| "git-push-cancel".into())
                                     .small()
                                     .secondary()
-                                    .label(t!("common.cancel"))
-                                    .disabled(self.pushing)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
+                                    .label(t!("common.cancel")),
+                                self.pushing,
+                                |window, cx| window.close_dialog(cx),
+                            ))
+                            .child(crate::workspace::dialog_action_button(
                                 action_button("git-push-apply")
                                     .debug_selector(|| "git-push-apply".into())
                                     .small()
@@ -900,12 +913,15 @@ impl Render for PushDialog {
                                     } else {
                                         t!("git.push")
                                     })
-                                    .loading(self.pushing)
-                                    .disabled(self.operation(cx).is_none())
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.run(window, cx)),
-                                    ),
-                            ),
+                                    .loading(self.pushing),
+                                self.operation(cx).is_none(),
+                                {
+                                    let dialog = cx.entity();
+                                    move |window, cx| {
+                                        dialog.update(cx, |this, cx| this.run(window, cx));
+                                    }
+                                },
+                            )),
                     ),
             )
     }

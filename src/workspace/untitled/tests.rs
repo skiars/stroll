@@ -92,6 +92,78 @@ fn edit(
 }
 
 #[::core::prelude::v1::test]
+fn new_standalone_file_menu_opens_a_fresh_window_each_time() -> Result<()> {
+    use crate::workspace::OpenLocalFileStandalone;
+    use crate::workspace::app_menu::NewStandaloneFile;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let repo = repo(&root, "repo")?;
+    let mut app = app(&root)?;
+    let repository = open_repo(&mut app, &repo)?;
+    let standalone = app.update(|cx| AppCoordinator::open_new_file(true, cx))?;
+    app.run_until_parked();
+    let repo_workspace = workspace(&mut app, repository)?;
+    let standalone_workspace = workspace(&mut app, standalone)?;
+
+    let file_menu = |app: &TestAppContext, handle| {
+        app.update(|cx| {
+            AppCoordinator::mark_active(handle, cx);
+            app_menu::build_app_menus(cx)
+                .into_iter()
+                .find(|menu| menu.name.as_ref() == t!("menu.file").as_ref())
+                .unwrap()
+                .items
+        })
+    };
+    let mut new_standalone = None;
+    for (handle, is_repository) in [(standalone, false), (repository, true)] {
+        let mut new_file_count = 0;
+        for item in file_menu(&app, handle) {
+            if let MenuItem::Action { name, action, .. } = item {
+                assert!(!action.as_any().is::<OpenLocalFileStandalone>());
+                if action.as_any().is::<NewFile>() {
+                    new_file_count += 1;
+                }
+                if action.as_any().is::<NewStandaloneFile>() {
+                    assert!(is_repository);
+                    assert_eq!(name.as_ref(), t!("menu.new_standalone_file").as_ref());
+                    assert!(new_standalone.replace(action).is_none());
+                }
+            }
+        }
+        assert_eq!(new_file_count, 1);
+    }
+
+    let new_standalone = new_standalone.unwrap();
+    for count in [3, 4] {
+        app.update_window(repository, |_, window, cx| {
+            window.dispatch_action(new_standalone.boxed_clone(), cx);
+        })?;
+        app.run_until_parked();
+        let windows = app.update(|cx| cx.windows());
+        assert_eq!(windows.len(), count);
+    }
+    let new_windows = app.update(|cx| cx.windows());
+    for handle in new_windows
+        .into_iter()
+        .filter(|handle| *handle != repository && *handle != standalone)
+    {
+        let created = workspace(&mut app, handle)?;
+        app.update(|cx| {
+            let ws = created.read(cx);
+            assert!(ws.standalone);
+            assert_eq!(ws.tab_labels(), ["Untitled"]);
+        });
+    }
+    app.update(|cx| {
+        assert_eq!(repo_workspace.read(cx).tab_labels(), ["existing.txt"]);
+        assert_eq!(standalone_workspace.read(cx).tab_labels(), ["Untitled"]);
+    });
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn new_file_and_first_save_stay_in_the_dispatching_window_and_tab() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;

@@ -386,6 +386,24 @@ impl AppCoordinator {
         reuse_window: bool,
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
+        Self::open_repository_window_with_directory(
+            location,
+            None,
+            view,
+            new_window,
+            reuse_window,
+            cx,
+        )
+    }
+
+    fn open_repository_window_with_directory(
+        location: Option<Location>,
+        directory: Option<PathBuf>,
+        view: Option<WorkspaceView>,
+        new_window: bool,
+        reuse_window: bool,
+        cx: &mut App,
+    ) -> Result<AnyWindowHandle> {
         let (store, config) = {
             let state = cx
                 .try_global::<Self>()
@@ -394,12 +412,14 @@ impl AppCoordinator {
         };
 
         if let Some(loc) = location {
-            if let Some((handle, workspace)) = Self::find_repository_window(&loc.root, cx) {
+            if !new_window
+                && let Some((handle, workspace)) = Self::find_repository_window(&loc.root, cx)
+            {
                 let file = loc.file.clone();
                 _ = handle.update(cx, |_, window, cx| {
                     window.activate_window();
                     workspace.update(cx, |this, cx| {
-                        this.open_location_in_current_repository(file, view, window, cx);
+                        this.open_location_in_current_repository(file, directory, view, window, cx);
                     });
                 });
                 cx.activate(true);
@@ -430,14 +450,22 @@ impl AppCoordinator {
                         if let Some(view) = view {
                             this.startup_view = Some(view);
                         }
-                        this.open_repository(loc, window, cx);
+                        this.open_repository_at_directory(loc, directory, window, cx);
                     });
                 });
                 cx.activate(true);
                 return Ok(handle);
             }
 
-            return Self::spawn_repository_window(store, config, Some(loc), view, false, cx);
+            return Self::spawn_repository_window(
+                store,
+                config,
+                Some(loc),
+                directory,
+                view,
+                false,
+                cx,
+            );
         }
 
         if !new_window && let Some((handle, _)) = Self::active_workspace_and_window(cx) {
@@ -446,13 +474,14 @@ impl AppCoordinator {
             return Ok(handle);
         }
 
-        Self::spawn_repository_window(store, config, None, view, !new_window, cx)
+        Self::spawn_repository_window(store, config, None, None, view, !new_window, cx)
     }
 
     fn spawn_repository_window(
         store: Arc<Store>,
         config: ConfigFile,
         requested: Option<Location>,
+        directory: Option<PathBuf>,
         view: Option<WorkspaceView>,
         restore_if_empty: bool,
         cx: &mut App,
@@ -483,7 +512,7 @@ impl AppCoordinator {
             });
             ws.update(cx, |workspace, cx| {
                 if let Some(location) = requested {
-                    workspace.open_repository(location, window, cx);
+                    workspace.open_repository_at_directory(location, directory, window, cx);
                 } else if restore_if_empty {
                     workspace.restore_repository(window, cx);
                 } else {
@@ -564,7 +593,7 @@ impl AppCoordinator {
             _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 workspace.update(cx, |this, cx| {
-                    this.open_location_in_current_repository(Some(key), view, window, cx);
+                    this.open_location_in_current_repository(Some(key), None, view, window, cx);
                 });
             });
             if !handles.contains(&handle) {
@@ -624,11 +653,10 @@ impl AppCoordinator {
 
         if let Some((host, path)) = request.ssh {
             let root = PathBuf::from(format!("ssh://{host}{path}"));
-            let handle = Self::open_repository_window(
-                Some(Location {
-                    root,
-                    file: request.repo_file,
-                }),
+            let (loc, directory) = resolve_repository_location(root, request.repo_file, cx);
+            let handle = Self::open_repository_window_with_directory(
+                Some(loc),
+                directory,
                 request.view,
                 request.new_window,
                 request.reuse_window,
@@ -671,12 +699,11 @@ impl AppCoordinator {
                 || request.paths[0].is_dir()
                 || request.paths[0].to_string_lossy().starts_with("ssh://"))
         {
-            let loc = Location {
-                root: request.paths[0].clone(),
-                file: request.repo_file,
-            };
-            let handle = Self::open_repository_window(
+            let (loc, directory) =
+                resolve_repository_location(request.paths[0].clone(), request.repo_file, cx);
+            let handle = Self::open_repository_window_with_directory(
                 Some(loc),
+                directory,
                 request.view,
                 request.new_window,
                 request.reuse_window,
@@ -728,6 +755,7 @@ impl AppCoordinator {
                         store.clone(),
                         config.clone(),
                         Some(Location { root, file: None }),
+                        None,
                         view_override.or(view),
                         false,
                         cx,
@@ -787,7 +815,8 @@ impl AppCoordinator {
                 return Ok(restored);
             }
         }
-        let handle = Self::spawn_repository_window(store, config, None, view_override, true, cx)?;
+        let handle =
+            Self::spawn_repository_window(store, config, None, None, view_override, true, cx)?;
         Ok(vec![handle])
     }
 
@@ -828,16 +857,34 @@ impl AppCoordinator {
             }
         }
         for root in ssh_roots {
-            let _ = Self::open_repository_window(
-                Some(Location { root, file: None }),
+            let (loc, directory) = resolve_repository_location(root, None, cx);
+            let _ = Self::open_repository_window_with_directory(
+                Some(loc),
+                directory,
                 None,
                 false,
                 false,
                 cx,
             );
         }
-        if !local_paths.is_empty() {
-            let _ = Self::open_local_files(local_paths, None, false, None, None, false, cx);
+        let mut file_paths = Vec::new();
+        for path in local_paths {
+            if path.is_dir() {
+                let (loc, directory) = resolve_repository_location(path, None, cx);
+                let _ = Self::open_repository_window_with_directory(
+                    Some(loc),
+                    directory,
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+            } else {
+                file_paths.push(path);
+            }
+        }
+        if !file_paths.is_empty() {
+            let _ = Self::open_local_files(file_paths, None, false, None, None, false, cx);
         }
     }
 
@@ -1087,6 +1134,117 @@ impl AppCoordinator {
     }
 }
 
+fn combine_subdir_and_file(
+    subdir: PathBuf,
+    file: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    match file {
+        Some(file) if file.is_relative() => (Some(subdir.join(file)), None),
+        Some(file) => (Some(file), None),
+        None => (None, Some(subdir)),
+    }
+}
+
+fn resolve_repository_location(
+    path: PathBuf,
+    file: Option<PathBuf>,
+    cx: &App,
+) -> (Location, Option<PathBuf>) {
+    if let Ok(Some(target)) = crate::remote::SshTarget::parse(&path) {
+        if let Some(state) = cx.try_global::<AppCoordinator>() {
+            let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+            for item in &state.windows {
+                if item.standalone || item.workspace.upgrade().is_none() {
+                    continue;
+                }
+                let Some(open_root) = item.repo_root.as_ref() else {
+                    continue;
+                };
+                let Ok(Some(open_target)) = crate::remote::SshTarget::parse(open_root) else {
+                    continue;
+                };
+                if open_target.host != target.host || open_target.port != target.port {
+                    continue;
+                }
+                if let Ok(subdir) = target.path.strip_prefix(&open_target.path)
+                    && !subdir.as_os_str().is_empty()
+                {
+                    let len = open_target.path.as_os_str().len();
+                    if best.as_ref().is_none_or(|(best_len, _, _)| len > *best_len) {
+                        best = Some((len, open_root.clone(), subdir.to_owned()));
+                    }
+                }
+            }
+            if let Some((_, open_root, subdir)) = best {
+                let (file, directory) = combine_subdir_and_file(subdir, file);
+                return (
+                    Location {
+                        root: open_root,
+                        file,
+                    },
+                    directory,
+                );
+            }
+        }
+        return (Location { root: path, file }, None);
+    }
+
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let norm_target = paths::simplified(&canonical);
+    if let Ok(repo_root) = repository_root(&canonical) {
+        let norm_root = paths::simplified(&repo_root);
+        if let Ok(subdir) = norm_target.strip_prefix(&norm_root)
+            && !subdir.as_os_str().is_empty()
+        {
+            let (file, directory) = combine_subdir_and_file(subdir.to_owned(), file);
+            return (
+                Location {
+                    root: repo_root,
+                    file,
+                },
+                directory,
+            );
+        }
+        return (Location { root: path, file }, None);
+    }
+
+    if let Some(state) = cx.try_global::<AppCoordinator>() {
+        let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+        for item in &state.windows {
+            if item.standalone || item.workspace.upgrade().is_none() {
+                continue;
+            }
+            let Some(open_root) = item.repo_root.as_ref() else {
+                continue;
+            };
+            if open_root.to_string_lossy().starts_with("ssh://") {
+                continue;
+            }
+            let norm_open = normalize_repo_path(open_root);
+            if let Ok(subdir) = norm_target.strip_prefix(&norm_open)
+                && !subdir.as_os_str().is_empty()
+            {
+                let len = norm_open.as_os_str().len();
+                if best.as_ref().is_none_or(|(best_len, _, _)| len > *best_len) {
+                    best = Some((len, open_root.clone(), subdir.to_owned()));
+                }
+            }
+        }
+        if let Some((_, open_root, subdir)) = best {
+            let (file, directory) = combine_subdir_and_file(subdir, file);
+            return (
+                Location {
+                    root: open_root,
+                    file,
+                },
+                directory,
+            );
+        }
+    }
+
+    (Location { root: path, file }, None)
+}
+
 fn normalize_repo_path(path: &Path) -> PathBuf {
     if path.to_string_lossy().starts_with("ssh://") {
         path.to_path_buf()
@@ -1259,6 +1417,145 @@ mod tests {
                 "deferred toggle_settings should open the global settings window"
             );
         });
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn launch_request_routes_subdirectories_to_open_window_and_isolates_nested_repos() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let repo_a = root.join("repo-a");
+        let subdir = repo_a.join("src/nested_dir");
+        let nested_repo = repo_a.join("vendor_repo");
+        std::fs::create_dir_all(&subdir)?;
+        std::fs::create_dir_all(&nested_repo)?;
+        std::fs::write(subdir.join("mod.rs"), "pub fn ok() {}\n")?;
+        std::fs::write(nested_repo.join("lib.rs"), "pub fn nested() {}\n")?;
+        for repo_dir in [&repo_a, &nested_repo] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .arg(repo_dir)
+                    .status()?
+                    .success()
+            );
+        }
+
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+            AppCoordinator::handle_launch_request(
+                LaunchRequest {
+                    paths: vec![repo_a.clone()],
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            app.run_until_parked();
+            let ready = app.read(|cx| {
+                AppCoordinator::find_repository_window(&repo_a, cx)
+                    .and_then(|(_, ws)| ws.read(cx).repository.as_ref().map(|r| r.root == repo_a))
+                    .unwrap_or(false)
+            });
+            if ready {
+                break;
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "repo_a did not open");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Launching a subdirectory of repo_a must reuse its window and reveal & expand it.
+        app.update(|cx| {
+            AppCoordinator::handle_launch_request(
+                LaunchRequest {
+                    paths: vec![subdir.clone()],
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            app.run_until_parked();
+            let revealed = app.read(|cx| {
+                let coord = cx.global::<AppCoordinator>();
+                if coord.windows.len() != 1 {
+                    return false;
+                }
+                AppCoordinator::find_repository_window(&repo_a, cx).is_some_and(|(_, ws)| {
+                    let ws = ws.read(cx);
+                    ws.expanded.contains(Path::new("src"))
+                        && ws.expanded.contains(Path::new("src/nested_dir"))
+                        && ws.tree_keyboard_path == Path::new("src/nested_dir")
+                })
+            });
+            if revealed {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "subdir was not revealed in open window"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Launching a nested git repo inside repo_a must open its own separate window.
+        app.update(|cx| {
+            AppCoordinator::handle_launch_request(
+                LaunchRequest {
+                    paths: vec![nested_repo.clone()],
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            app.run_until_parked();
+            let separated = app.read(|cx| {
+                cx.global::<AppCoordinator>().windows.len() == 2
+                    && AppCoordinator::find_repository_window(&nested_repo, cx)
+                        .and_then(|(_, ws)| {
+                            ws.read(cx)
+                                .repository
+                                .as_ref()
+                                .map(|r| r.root == nested_repo)
+                        })
+                        .unwrap_or(false)
+            });
+            if separated {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "nested git repo did not open independent window"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         Ok(())
     }
 }

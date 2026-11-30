@@ -435,6 +435,22 @@ fn git_menus_confirm_restore_and_discard_for_files_and_filtered_directories() {
     click_dialog(visual, "git-cancel-file-restore");
     assert!(root.join(untracked).is_file());
 
+    // Verify Esc cancels and Enter confirms the Git restore/discard dialog.
+    open_action(visual, "git-tree-row:file:folder/untracked.txt", "up enter");
+    assert!(visual.debug_bounds("git-restore-count:1").is_some());
+    visual.simulate_keystrokes("escape");
+    settle(visual);
+    assert!(root.join(untracked).is_file());
+
+    open_action(visual, "git-tree-row:file:folder/untracked.txt", "up enter");
+    assert!(visual.debug_bounds("git-restore-count:1").is_some());
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert!(!root.join(untracked).exists());
+    // Recreate untracked file to continue testing folder discard below.
+    fs::write(root.join(untracked), "untracked\n").unwrap();
+    settle(visual);
+
     open_action(visual, "git-tree-row:folder:folder", "up enter");
     assert!(visual.debug_bounds("git-restore-count:2").is_some());
     assert!(visual.debug_bounds("git-restore-hidden:1").is_some());

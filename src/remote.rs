@@ -65,6 +65,8 @@ pub(crate) const FILE_DETAILS_VERSION: u32 = 40;
 pub(crate) const READ_EDITOR_VERSION: u32 = 41;
 pub(crate) const FILE_KIND_VERSION: u32 = 42;
 pub(crate) const MARKDOWN_TITLES_VERSION: u32 = 43;
+pub(crate) const WORKSPACE_TRANSFER_OVERWRITE_VERSION: u32 = 44;
+pub(crate) const LOCATOR_DIRECTORY_VERSION: u32 = 45;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -304,6 +306,7 @@ pub(crate) enum Request {
     FileOperation(RepoPath, crate::repository::files::FileOperation),
     ReadCopyChunk(RepoPath, crate::repository::files::EntryVersion, u64),
     BeginImport(RepoPath),
+    BeginImportOverwrite(RepoPath),
     ImportEntry(u64, RepoPath, crate::repository::files::ImportEntry),
     ImportChunk(u64, RepoPath, u64, Bytes),
     FinishImport(u64, bool),

@@ -618,6 +618,7 @@ enum FileOpen {
     Startup,
     Restore {
         from: Option<SourceLocation>,
+        preserve_tree: bool,
     },
 }
 
@@ -872,11 +873,11 @@ pub struct Workspace {
     recent_ssh_repositories: VecDeque<Arc<Repository>>,
     tree_status_task: Task<()>,
     tree_load_pending: BTreeSet<PathBuf>,
-    tree_reveal: Option<PathBuf>,
+    tree_reveal: Option<repo_sync::TreeRevealTarget>,
     tree_operation_reveal: Option<repo_sync::TreeOperationReveal>,
     tree_selected: Option<PathBuf>,
     docs_tree_task: Task<()>,
-    docs_tree_reveal: Option<PathBuf>,
+    docs_tree_reveal: Option<repo_sync::TreeRevealTarget>,
     docs_tree_seeded: bool,
     docs_scan_pending: bool,
     docs_tree_complete: bool,
@@ -892,6 +893,7 @@ pub struct Workspace {
     tree_busy: bool,
     tree_focus: FocusHandle,
     tree_keyboard_path: PathBuf,
+    tree_drop_target: Option<(PathBuf, bool)>,
     tree_clipboard: Option<tree_transfer::TreeClipboard>,
     system_files: system_files::SystemFiles,
     standalone: bool,
@@ -993,6 +995,7 @@ enum AfterTabClose {
     Window,
     Repository {
         location: Location,
+        directory: Option<PathBuf>,
         ssh: Option<crate::remote::SshSession>,
         open: RepositoryOpen,
     },
@@ -1144,6 +1147,7 @@ impl Workspace {
             tree_busy: false,
             tree_focus: cx.focus_handle(),
             tree_keyboard_path: PathBuf::new(),
+            tree_drop_target: None,
             tree_clipboard: None,
             system_files: Default::default(),
             standalone,
@@ -1299,7 +1303,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repository_with_ssh(location, None, window, cx);
+        self.open_repository_at_directory(location, None, window, cx);
+    }
+
+    pub(super) fn open_repository_at_directory(
+        &mut self,
+        location: Location,
+        directory: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repository_with_directory(
+            location,
+            directory,
+            None,
+            RepositoryOpen::Direct,
+            window,
+            cx,
+        );
     }
 
     fn open_repository_with_ssh(
@@ -1314,7 +1335,19 @@ impl Workspace {
 
     fn open_repository_inner(
         &mut self,
+        location: Location,
+        ssh: Option<crate::remote::SshSession>,
+        open: RepositoryOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repository_with_directory(location, None, ssh, open, window, cx);
+    }
+
+    fn open_repository_with_directory(
+        &mut self,
         mut location: Location,
+        directory: Option<PathBuf>,
         ssh: Option<crate::remote::SshSession>,
         open: RepositoryOpen,
         window: &mut Window,
@@ -1331,6 +1364,7 @@ impl Workspace {
             if !dirty.is_empty() {
                 self.after_tab_close = Some(AfterTabClose::Repository {
                     location,
+                    directory,
                     ssh,
                     open,
                 });
@@ -1552,10 +1586,16 @@ impl Workspace {
                                 }
                             }
                         } else {
-                            if restore_view && this.startup_view.is_none() && file.is_none() {
+                            if restore_view
+                                && this.startup_view.is_none()
+                                && file.is_none()
+                                && directory.is_none()
+                            {
                                 this.startup_view = Some(session.view.unwrap_or_default());
                             }
-                            this.apply_repository(repo, session, file, docs, window, cx);
+                            this.apply_repository_at_directory(
+                                repo, session, file, directory, docs, window, cx,
+                            );
                             if reused && this.view != WorkspaceView::Docs {
                                 this.rescan_workspace(window, cx);
                             }
@@ -1835,11 +1875,26 @@ impl Workspace {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_repository(
+        &mut self,
+        repo: Repository,
+        session: WorktreeSession,
+        file: Option<PathBuf>,
+        prepared_docs: Option<DocumentTree>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_repository_at_directory(repo, session, file, None, prepared_docs, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_repository_at_directory(
         &mut self,
         repo: Repository,
         mut session: WorktreeSession,
         file: Option<PathBuf>,
+        directory: Option<PathBuf>,
         prepared_docs: Option<DocumentTree>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1878,7 +1933,7 @@ impl Workspace {
         self.repository_ui.reset_worktrees();
         if let Some(view) = self.startup_view.take() {
             self.view = view;
-        } else if file.is_some() {
+        } else if file.is_some() || directory.is_some() {
             self.view = WorkspaceView::Editor;
         } else if self
             .repository
@@ -2007,6 +2062,9 @@ impl Workspace {
                 self.load_expanded_tree_directories(window, cx);
                 if let Some(file) = file {
                     self.request_file(file, FileOpen::Startup, window, cx);
+                } else if let Some(directory) = directory {
+                    self.restore_active_file_preserving_tree(window, cx);
+                    self.reveal_in_file_tree(directory, true, true, true, window, cx);
                 } else {
                     self.restore_active_file(window, cx);
                 }
@@ -2215,7 +2273,7 @@ impl Workspace {
             if self.doc.is_none() && self.doc_open_failed {
                 return;
             }
-        } else if let Some((_, FileOpen::Restore { from: pending })) = &mut self.loading_file {
+        } else if let Some((_, FileOpen::Restore { from: pending, .. })) = &mut self.loading_file {
             *pending = Some(from);
             return;
         }
@@ -2270,7 +2328,7 @@ impl Workspace {
         self.rebuild_tree();
         if view == WorkspaceView::Docs {
             self.load_docs_tree(window, cx);
-            self.resume_document_tree_reveal(cx);
+            self.resume_document_tree_reveal(window, cx);
             if let Some((path, prepared)) = document {
                 self.open_doc_at(path, None, None, prepared, window, cx);
             } else if self.doc.is_none() && self.doc_loading.is_none() && !self.doc_open_failed {
@@ -2546,8 +2604,8 @@ impl Workspace {
                     let entering_docs = self.view != WorkspaceView::Docs;
                     self.finish_document_navigation(navigation, window, cx);
                     if entering_docs && !path.is_absolute() {
-                        self.docs_tree_reveal = Some(path);
-                        self.resume_document_tree_reveal(cx);
+                        self.docs_tree_reveal = Some(repo_sync::TreeRevealTarget::active_tab(path));
+                        self.resume_document_tree_reveal(window, cx);
                     }
                 }
                 return;
@@ -2629,7 +2687,8 @@ impl Workspace {
                             this.session_revision += 1;
                         }
                         this.update_document_title(&path, document.title());
-                        this.docs_tree_reveal = (!path.is_absolute()).then(|| path.clone());
+                        this.docs_tree_reveal = (!path.is_absolute())
+                            .then(|| repo_sync::TreeRevealTarget::active_tab(path.clone()));
                         this.locator_visit(&path);
                         let workspace = cx.entity().downgrade();
                         let typography = this.config.current().docs;
@@ -2667,7 +2726,7 @@ impl Workspace {
                         if let Some(navigation) = navigation {
                             this.finish_document_navigation(navigation, window, cx);
                         }
-                        this.resume_document_tree_reveal(cx);
+                        this.resume_document_tree_reveal(window, cx);
                     }
                     Err(error) => {
                         this.pause_document_images(false, cx);
@@ -2864,7 +2923,7 @@ impl Workspace {
                     position: None,
                 }
                 | FileOpen::Startup
-                | FileOpen::Restore { from: None } => {}
+                | FileOpen::Restore { from: None, .. } => {}
                 FileOpen::Tree { preview: true }
                     if matches!(pending, FileOpen::Tree { preview: false }) => {}
                 FileOpen::Select {
@@ -2976,7 +3035,10 @@ impl Workspace {
                             return;
                         }
                         match request {
-                            FileOpen::Restore { from } => {
+                            FileOpen::Restore {
+                                from,
+                                preserve_tree,
+                            } => {
                                 if this
                                     .repository
                                     .as_ref()
@@ -2985,7 +3047,12 @@ impl Workspace {
                                 {
                                     this.tabs.close(&path);
                                     this.forget_editor_preview(&path);
-                                    this.restore_active_file_from_view(from, window, cx);
+                                    this.restore_active_file_with_options(
+                                        from,
+                                        preserve_tree,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }
                             FileOpen::Startup => this.restore_active_file(window, cx),
@@ -3026,13 +3093,20 @@ impl Workspace {
         let navigate = self.view == WorkspaceView::Editor
             && !matches!(
                 request,
-                FileOpen::Startup | FileOpen::Restore { from: None }
+                FileOpen::Startup | FileOpen::Restore { from: None, .. }
             );
         let source_jump = matches!(&request, FileOpen::Jump { .. });
         let explicit_jump = source_jump || matches!(&request, FileOpen::Locate { .. });
+        let reveal_tree = !matches!(
+            request,
+            FileOpen::Restore {
+                preserve_tree: true,
+                ..
+            }
+        );
         let source = match &request {
             FileOpen::DocumentLink { from, .. } | FileOpen::Jump { from, .. } => Some(from.clone()),
-            FileOpen::Restore { from } | FileOpen::Locate { from, .. } => from.clone(),
+            FileOpen::Restore { from, .. } | FileOpen::Locate { from, .. } => from.clone(),
             _ => navigate.then(|| self.source_location(cx)).flatten(),
         };
         let same_file = self.tabs.active() == Some(path.as_path());
@@ -3094,7 +3168,7 @@ impl Workspace {
         {
             self.set_editor_preview_mode(&path, EditorPreviewMode::Split);
         }
-        self.select_file_tab(&path, preview, tree_preview, window, cx);
+        self.select_file_tab(&path, preview, tree_preview, reveal_tree, window, cx);
         if let Some(position) = position
             && let Some(file) = self.files.get(&path)
         {
@@ -3300,6 +3374,7 @@ impl Workspace {
         path: &Path,
         preview: bool,
         tree_preview: Option<bool>,
+        reveal_tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3312,9 +3387,10 @@ impl Workspace {
             self.remove_image_tab(&replaced, window);
             self.forget_editor_preview(&replaced);
         }
-        self.finish_tab_selection_with_tree_focus(
+        self.finish_tab_selection_with_options(
             previous.as_deref(),
             tree_preview.unwrap_or(self.tree_keyboard_path == path),
+            reveal_tree,
             window,
             cx,
         );
@@ -3595,20 +3671,37 @@ impl Workspace {
     }
 
     fn restore_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.restore_active_file_from_view(None, window, cx);
+        self.restore_active_file_with_options(None, false, window, cx);
     }
 
-    fn restore_active_file_from_view(
+    pub(super) fn restore_active_file_preserving_tree(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_active_file_with_options(None, true, window, cx);
+    }
+
+    fn restore_active_file_with_options(
         &mut self,
         from: Option<SourceLocation>,
+        preserve_tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Only the selected buffer is needed at startup, even for large tab sets.
         if let Some(path) = self.tabs.active().map(Path::to_owned) {
-            self.request_file(path, FileOpen::Restore { from }, window, cx);
+            self.request_file(
+                path,
+                FileOpen::Restore {
+                    from,
+                    preserve_tree,
+                },
+                window,
+                cx,
+            );
         } else {
-            self.finish_tab_selection(None, window, cx);
+            self.finish_tab_selection_with_options(None, preserve_tree, !preserve_tree, window, cx);
             if let Some(from) = from {
                 self.record_navigation(Some(from), SourceLocation::empty(WorkspaceView::Editor));
             }
@@ -4184,6 +4277,7 @@ impl Workspace {
     pub(super) fn open_location_in_current_repository(
         &mut self,
         file: Option<PathBuf>,
+        directory: Option<PathBuf>,
         view: Option<WorkspaceView>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4191,6 +4285,14 @@ impl Workspace {
         self.repository_ui.menu_open = false;
         self.repository_ui.picker_open = false;
         let Some(file) = file else {
+            if let Some(directory) = directory {
+                let target_view = view.unwrap_or(WorkspaceView::Editor);
+                self.switch_view(target_view, window, cx);
+                if target_view != WorkspaceView::Git {
+                    self.reveal_in_file_tree(directory, true, true, true, window, cx);
+                }
+                return;
+            }
             if let Some(view) = view {
                 self.switch_view(view, window, cx);
             }
@@ -4599,48 +4701,53 @@ impl Workspace {
                 .width(px(480.))
                 .close_button(false)
                 .title(t!("workspace.conflict_title"))
+                .on_ok(|_, _, _| true)
                 .child(div().child(paths::display(&path)))
                 .child(div().text_sm().child(t!("workspace.draft_conflict")))
                 .footer(
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(
+                        .child(dialog_action_button(
                             action_button("keep-draft")
                                 .primary()
-                                .label(t!("workspace.keep_draft"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
+                                .label(t!("workspace.keep_draft")),
+                            false,
+                            |window, cx| window.close_dialog(cx),
+                        ))
+                        .child(dialog_action_button(
                             action_button("reload-from-disk")
                                 .secondary()
-                                .label(t!("workspace.reload_from_disk"))
-                                .on_click(move |_, window, cx| {
-                                    _ = reload.update(cx, |this, cx| {
-                                        this.reload_from_disk(&reload_path, window, cx)
-                                    });
-                                    window.close_dialog(cx);
-                                }),
-                        )
+                                .label(t!("workspace.reload_from_disk")),
+                            false,
+                            move |window, cx| {
+                                _ = reload.update(cx, |this, cx| {
+                                    this.reload_from_disk(&reload_path, window, cx)
+                                });
+                                window.close_dialog(cx);
+                            },
+                        ))
                         .when_some(overwrite, |footer, expected| {
                             footer.child(
-                                div().debug_selector(|| "overwrite-disk".into()).child(
+                                dialog_action_button(
                                     action_button("overwrite-disk")
                                         .secondary()
-                                        .label(t!("workspace.overwrite_disk"))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            _ = save.update(cx, |this, cx| {
-                                                this.save_buffer(
-                                                    save_path.clone(),
-                                                    false,
-                                                    Some(expected),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                ),
+                                        .label(t!("workspace.overwrite_disk")),
+                                    false,
+                                    move |window, cx| {
+                                        window.close_dialog(cx);
+                                        _ = save.update(cx, |this, cx| {
+                                            this.save_buffer(
+                                                save_path.clone(),
+                                                false,
+                                                Some(expected),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )
+                                .debug_selector(|| "overwrite-disk".into()),
                             )
                         }),
                 )
@@ -4830,18 +4937,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.finish_tab_selection_with_tree_focus(
+        self.finish_tab_selection_with_options(
             previous,
             self.tabs.active() == Some(self.tree_keyboard_path.as_path()),
+            true,
             window,
             cx,
         );
     }
 
-    fn finish_tab_selection_with_tree_focus(
+    fn finish_tab_selection_with_options(
         &mut self,
         previous: Option<&Path>,
         keep_tree_focus: bool,
+        reveal_tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4871,19 +4980,59 @@ impl Workspace {
         }
         let active = self.tabs.active();
         if self.view == WorkspaceView::Editor && !self.confirming_close {
+            let explicit_tree_focus = self
+                .tree_reveal
+                .as_ref()
+                .is_some_and(|reveal| !reveal.from_active_tab && reveal.focus_tree);
             let keep_focus = self.locator.open
                 || self.repository_overlay_open()
                 || self.terminal_focused(window, cx)
-                || (keep_tree_focus && self.tree_focus.is_focused(window));
+                || explicit_tree_focus
+                || (keep_tree_focus && self.tree_focus.is_focused(window))
+                || (!reveal_tree && self.tree_focus.is_focused(window));
             if !keep_focus {
                 self.focus_workspace_content(None, window, cx);
             }
             if active.is_some() {
                 self.reveal_active_tab();
             }
-            self.reveal_file_in_tree(window, cx);
+            if reveal_tree {
+                self.reveal_file_in_tree(window, cx);
+            } else {
+                self.tree_selected = active
+                    .filter(|path| !path.is_absolute() && !untitled::is_untitled(path))
+                    .map(Path::to_owned);
+            }
             self.watch_editor_git(window, cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn reveal_in_file_tree(
+        &mut self,
+        path: PathBuf,
+        directory: bool,
+        expand_target: bool,
+        focus_tree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repository.is_none() || self.standalone || path.is_absolute() {
+            return;
+        }
+        if self.view == WorkspaceView::Git {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+        }
+        self.set_file_tree_visible(true);
+        self.cancel_tree_operation_reveal();
+        let target =
+            repo_sync::TreeRevealTarget::explicit(path, directory, expand_target, focus_tree);
+        if self.view == WorkspaceView::Docs {
+            self.docs_tree_reveal = Some(target);
+        } else {
+            self.tree_reveal = Some(target);
+        }
+        self.resume_tree_reveal(window, cx);
         cx.notify();
     }
 
@@ -5008,11 +5157,12 @@ impl Workspace {
                 }
                 AfterTabClose::Repository {
                     location,
+                    directory,
                     ssh,
                     open,
                 } => {
                     self.restore_active_file(window, cx);
-                    self.open_repository_inner(location, ssh, open, window, cx);
+                    self.open_repository_with_directory(location, directory, ssh, open, window, cx);
                 }
             }
         } else {
@@ -5084,6 +5234,8 @@ impl Workspace {
                 })
                 .unwrap_or_default();
             let cancel = workspace.clone();
+            let confirm = workspace.clone();
+            let confirm_path = path.clone();
             let discard = workspace.clone();
             let save = workspace.clone();
             let discard_path = path.clone();
@@ -5093,6 +5245,14 @@ impl Workspace {
                 .width(px(480.))
                 .close_button(false)
                 .title(t!("workspace.unsaved_changes"))
+                .on_ok(move |_, window, cx| {
+                    if !locked {
+                        _ = confirm.update(cx, |this, cx| {
+                            this.resolve_tab_close(&confirm_path, true, window, cx)
+                        });
+                    }
+                    false
+                })
                 .on_cancel(move |_, window, cx| {
                     _ = cancel.update(cx, |this, cx| this.cancel_tab_close(window, cx));
                     true
@@ -5108,41 +5268,42 @@ impl Workspace {
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(
+                        .child(dialog_action_button(
                             action_button("cancel-tab-close")
                                 .secondary()
-                                .label(t!("common.cancel"))
-                                .on_click({
-                                    let workspace = workspace.clone();
-                                    move |_, window, cx| {
-                                        _ = workspace.update(cx, |this, cx| {
-                                            this.cancel_tab_close(window, cx)
-                                        });
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        )
-                        .child(
+                                .label(t!("common.cancel")),
+                            false,
+                            {
+                                let workspace = workspace.clone();
+                                move |window, cx| {
+                                    _ = workspace
+                                        .update(cx, |this, cx| this.cancel_tab_close(window, cx));
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        ))
+                        .child(dialog_action_button(
                             action_button("discard-tab")
                                 .danger()
-                                .label(t!("workspace.discard_changes"))
-                                .on_click(move |_, window, cx| {
-                                    _ = discard.update(cx, |this, cx| {
-                                        this.resolve_tab_close(&discard_path, false, window, cx)
-                                    });
-                                }),
-                        )
-                        .child(
+                                .label(t!("workspace.discard_changes")),
+                            false,
+                            move |window, cx| {
+                                _ = discard.update(cx, |this, cx| {
+                                    this.resolve_tab_close(&discard_path, false, window, cx)
+                                });
+                            },
+                        ))
+                        .child(dialog_action_button(
                             action_button("save-and-close-tab")
                                 .primary()
-                                .disabled(locked)
-                                .label(t!("workspace.save_and_close"))
-                                .on_click(move |_, window, cx| {
-                                    _ = save.update(cx, |this, cx| {
-                                        this.resolve_tab_close(&save_path, true, window, cx)
-                                    });
-                                }),
-                        ),
+                                .label(t!("workspace.save_and_close")),
+                            locked,
+                            move |window, cx| {
+                                _ = save.update(cx, |this, cx| {
+                                    this.resolve_tab_close(&save_path, true, window, cx)
+                                });
+                            },
+                        )),
                 )
         });
     }
@@ -5455,6 +5616,17 @@ impl Workspace {
         };
         let weak = cx.entity().downgrade();
         let root_menu = weak.clone();
+        let drop_hover: tree_transfer::DropHover = Rc::default();
+        let active_drop_target = if in_workspace && cx.has_active_drag() {
+            self.tree_drop_target.as_ref().map(|(dir, _)| dir.clone())
+        } else {
+            None
+        };
+        let repo_name = self
+            .repository
+            .as_ref()
+            .map(|repo| repo.name.clone())
+            .unwrap_or_default();
         let frame = self.tree_motion.borrow_mut().frame(
             &rows,
             |row| row.entry.path.clone(),
@@ -5477,6 +5649,8 @@ impl Workspace {
                     weak.clone(),
                     active.clone(),
                     in_workspace,
+                    drop_hover.clone(),
+                    active_drop_target.clone(),
                     colors,
                     gradient.clone(),
                 )
@@ -5512,6 +5686,8 @@ impl Workspace {
         let probed = self.file_probes.checked.clone();
         let title_probe_paths = Rc::new(RefCell::new(Vec::new()));
         let font_size = px(file_name_font_size(cx));
+        let row_drop_hover = drop_hover.clone();
+        let row_drop_target = active_drop_target.clone();
         let list = tree_motion::tree_list(
             cx.entity(),
             "file-tree",
@@ -5728,18 +5904,31 @@ impl Workspace {
                     element
                 };
                 Some(if in_workspace {
+                    let drop_dir = if entry.directory {
+                        entry.path.clone()
+                    } else {
+                        entry.path.parent().unwrap_or(Path::new("")).to_owned()
+                    };
+                    let parent_drop_highlight =
+                        entry.directory && row_drop_target.as_ref() == Some(&entry.path);
+                    let element = element.when(parent_drop_highlight, |row| {
+                        row.bg(colors.accent.opacity(0.18))
+                    });
                     let element =
                         tree_transfer::tree_drag_source(element, &entry, drag_repo.as_ref());
-                    let element = if entry.directory {
-                        tree_transfer::tree_drop_target(
-                            element,
-                            entry.path.clone(),
-                            weak.clone(),
-                            colors,
-                        )
+                    let drop_zone = if entry.directory {
+                        tree_transfer::DropZone::Directory
                     } else {
-                        element
+                        tree_transfer::DropZone::File
                     };
+                    let element = tree_transfer::tree_drop_target(
+                        element,
+                        drop_dir,
+                        drop_zone,
+                        row_drop_hover.clone(),
+                        weak.clone(),
+                        colors,
+                    );
                     file_tree::tree_menu(element, Some(entry), weak.clone())
                 } else {
                     file_tree::document_tree_menu(element, Some(entry), weak.clone())
@@ -5899,6 +6088,8 @@ impl Workspace {
                     let header = tree_transfer::tree_drop_target(
                         header,
                         PathBuf::new(),
+                        tree_transfer::DropZone::Directory,
+                        drop_hover.clone(),
                         root_menu.clone(),
                         colors,
                     );
@@ -5945,13 +6136,32 @@ impl Workspace {
                                                 )
                                             })
                                             .child(if in_workspace {
-                                                file_tree::tree_menu(
+                                                let root_area = tree_transfer::tree_drop_target(
                                                     div()
                                                         .id("workspace-tree-root-menu")
                                                         .size_full()
+                                                        .when(
+                                                            active_drop_target.as_deref()
+                                                                == Some(Path::new("")),
+                                                            |el| {
+                                                                el.bg(colors.accent.opacity(0.06))
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        colors.accent.opacity(0.35),
+                                                                    )
+                                                            },
+                                                        )
                                                         .child(list),
+                                                    PathBuf::new(),
+                                                    tree_transfer::DropZone::RootContainer,
+                                                    drop_hover.clone(),
+                                                    root_menu.clone(),
+                                                    colors,
+                                                );
+                                                file_tree::tree_menu(
+                                                    root_area,
                                                     None,
-                                                    root_menu,
+                                                    root_menu.clone(),
                                                 )
                                             } else {
                                                 list.into_any_element()
@@ -5959,6 +6169,16 @@ impl Workspace {
                                             .children(sticky),
                                     ),
                             )
+                            .when(in_workspace, |pane| {
+                                pane.child(tree_transfer::drop_indicator_overlay(
+                                    drop_hover,
+                                    self.tree_drop_target.clone(),
+                                    repo_name,
+                                    root_menu,
+                                    colors,
+                                    cx,
+                                ))
+                            })
                             .child(
                                 div().absolute().inset_0().child(
                                     pane_scrollbar(&self.tree_scroll)
@@ -7238,6 +7458,28 @@ pub(crate) fn action_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).rounded(px(5.))
 }
 
+pub(crate) fn dialog_action_button(
+    button: Button,
+    disabled: bool,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let activate = Rc::new(on_activate);
+    let click = activate.clone();
+    div()
+        .on_action(move |_: &gpui_base::actions::Confirm, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !disabled {
+                activate(window, cx);
+            }
+        })
+        .child(
+            button
+                .disabled(disabled)
+                .on_click(move |_, window, cx| click(window, cx)),
+        )
+}
+
 fn quiet_button(id: impl Into<ElementId>) -> Button {
     action_button(id).ghost()
 }
@@ -7322,6 +7564,24 @@ fn file_name(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
+pub(super) fn format_binary_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    const TIB: u64 = GIB * 1024;
+    if bytes >= TIB {
+        format!("{:.2} TiB", bytes as f64 / TIB as f64)
+    } else if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.2} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn associated_highlight<'a>(
     associations: &'a crate::config::FileAssociations,
     resources: &crate::language::resources::LanguageResources,
@@ -7401,12 +7661,28 @@ fn preview_click(event: &ClickEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{language_for, language_for_source};
+    use super::{format_binary_size, language_for, language_for_source};
     use gpui_component::{
         Rope,
         highlighter::{HighlightTheme, SyntaxHighlighter},
     };
     use std::path::Path;
+
+    #[::core::prelude::v1::test]
+    fn format_binary_size_uses_non_localized_iec_units() {
+        assert_eq!(format_binary_size(0), "0 B");
+        assert_eq!(format_binary_size(512), "512 B");
+        assert_eq!(format_binary_size(1023), "1023 B");
+        assert_eq!(format_binary_size(1024), "1.00 KiB");
+        assert_eq!(format_binary_size(1536), "1.50 KiB");
+        assert_eq!(format_binary_size(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_binary_size(5 * 1024 * 1024 / 2), "2.50 MiB");
+        assert_eq!(format_binary_size(5 * 1024 * 1024 * 1024 / 2), "2.50 GiB");
+        assert_eq!(
+            format_binary_size(5 * 1024 * 1024 * 1024 * 1024 / 4),
+            "1.25 TiB"
+        );
+    }
 
     #[gpui::test]
     fn file_tree_edge_paints_inside_the_resize_band(cx: &mut gpui::TestAppContext) {

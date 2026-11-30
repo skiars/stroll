@@ -499,7 +499,7 @@ pub(super) fn tree_menu(
                         clipboard,
                     ));
             }
-            if entry.as_ref().is_none_or(|entry| entry.directory) {
+            if entry.as_ref().is_some() || entry.is_none() {
                 menu = menu.item(item(
                     TreeAction::PasteEntry,
                     t!("workspace.tree_paste_entry").into(),
@@ -709,7 +709,15 @@ impl Workspace {
         });
     }
 
-    pub(super) fn reveal_tree_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+    pub(super) fn reveal_tree_path_with_expand(
+        &mut self,
+        path: &Path,
+        expand_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
         let expanded = if self.view == WorkspaceView::Docs {
             &mut self.docs_expanded
         } else {
@@ -718,7 +726,7 @@ impl Workspace {
         let count = expanded.len();
         expanded.extend(
             path.ancestors()
-                .skip(1)
+                .skip(usize::from(!expand_target))
                 .take_while(|parent| !parent.as_os_str().is_empty())
                 .map(Path::to_owned),
         );
@@ -890,7 +898,15 @@ impl Workspace {
                     self.tree_copy(entry, cut, window, cx);
                 }
             }
-            TreeAction::PasteEntry => self.tree_paste(path, false, window, cx),
+            TreeAction::PasteEntry => {
+                let directory = match entry.as_ref() {
+                    Some(entry) if !entry.directory => {
+                        entry.path.parent().unwrap_or(Path::new("")).to_owned()
+                    }
+                    _ => path,
+                };
+                self.tree_paste(directory, false, window, cx);
+            }
             TreeAction::Create(directory) => {
                 self.begin_tree_edit(path, directory, None, window, cx)
             }
@@ -1088,7 +1104,7 @@ impl Workspace {
         self.run_tree_operation(path, operation, window, cx);
     }
 
-    fn affected_tree_files(&self, path: &Path) -> BTreeSet<PathBuf> {
+    pub(super) fn affected_tree_files(&self, path: &Path) -> BTreeSet<PathBuf> {
         self.repository_snapshot
             .as_ref()
             .or(self.repository.as_ref())
@@ -1136,14 +1152,39 @@ impl Workspace {
             .map(|path| paths::display(&path))
             .collect();
         window.open_dialog(cx, move |dialog, _, _| {
-            let workspace = workspace.clone();
-            let path = path.clone();
-            let version = version.clone();
-            let repo = repo.clone();
+            let confirm = {
+                let workspace = workspace.clone();
+                let path = path.clone();
+                let version = version.clone();
+                let repo = repo.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this
+                            .repository
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                        {
+                            this.run_tree_operation(
+                                path.clone(),
+                                FileOperation::Delete {
+                                    version: version.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }
+            };
+            let ok = confirm.clone();
             dialog
                 .centered()
                 .width(px(480.))
                 .title(t!("workspace.tree_delete_title"))
+                .on_ok(move |_, window, cx| {
+                    ok(window, cx);
+                    true
+                })
                 .child(div().child(paths::display(&path)))
                 .when(!drafts.is_empty(), |dialog| {
                     dialog.child(
@@ -1169,36 +1210,23 @@ impl Workspace {
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(
+                        .child(dialog_action_button(
                             action_button("cancel-file-delete")
                                 .secondary()
-                                .label(t!("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
+                                .label(t!("common.cancel")),
+                            false,
+                            |window, cx| window.close_dialog(cx),
+                        ))
+                        .child(dialog_action_button(
                             action_button("confirm-file-delete")
                                 .danger()
-                                .label(t!("workspace.tree_delete"))
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    _ = workspace.update(cx, |this, cx| {
-                                        if this
-                                            .repository
-                                            .as_ref()
-                                            .is_some_and(|current| Arc::ptr_eq(current, &repo))
-                                        {
-                                            this.run_tree_operation(
-                                                path.clone(),
-                                                FileOperation::Delete {
-                                                    version: version.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                        ),
+                                .label(t!("workspace.tree_delete")),
+                            false,
+                            move |window, cx| {
+                                window.close_dialog(cx);
+                                confirm(window, cx);
+                            },
+                        )),
                 )
         });
     }
@@ -1275,6 +1303,7 @@ impl Workspace {
                         } else {
                             action.clone().flatten()
                         };
+                        let deleted = matches!(action, Some(None));
                         if let Some(action) = action {
                             if let Some(destination) = action {
                                 this.relocate_tree_path(&path, &destination, affected, window, cx);
@@ -1288,6 +1317,15 @@ impl Workspace {
                             if !open {
                                 this.tree_focus.focus(window, cx);
                             }
+                        } else if deleted
+                            && this.view == WorkspaceView::Editor
+                            && this.session.panels.editor_tree
+                            && !window.has_active_dialog(cx)
+                            && !this.locator.open
+                            && !this.repository_overlay_open()
+                            && !this.confirming_close
+                        {
+                            this.tree_focus.focus(window, cx);
                         }
                         let parents = path.ancestors().skip(1);
                         if create {
@@ -1509,7 +1547,7 @@ impl Workspace {
         self.affected_tree_files(source)
     }
 
-    fn remove_tree_path(
+    pub(super) fn remove_tree_path(
         &mut self,
         repo: &Repository,
         target: &Path,
@@ -1518,8 +1556,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.tree_keyboard_path.starts_with(target) {
-            self.tree_keyboard_path = target.parent().unwrap_or(Path::new("")).to_owned();
+            self.tree_keyboard_path =
+                if let Some(index) = self.rows.iter().position(|row| row.entry.path == target) {
+                    let parent = self.rows[index].parent;
+                    let subtree_end = self.rows[index].subtree_end;
+                    self.rows
+                        .get(subtree_end)
+                        .filter(|next| next.parent == parent)
+                        .or_else(|| {
+                            self.rows[..index]
+                                .iter()
+                                .rev()
+                                .find(|prev| prev.parent == parent)
+                        })
+                        .map(|row| row.entry.path.clone())
+                        .unwrap_or_else(|| target.parent().unwrap_or(Path::new("")).to_owned())
+                } else {
+                    target.parent().unwrap_or(Path::new("")).to_owned()
+                };
         }
+        self.tree_reveal = None;
+        self.docs_tree_reveal = None;
+        self.cancel_tree_operation_reveal();
         let previous = self.tabs.active().map(Path::to_owned);
         if matches!(
             self.loading_file,
@@ -1576,8 +1634,13 @@ impl Workspace {
         }
         self.expanded.retain(|path| !path.starts_with(target));
         self.docs_expanded.retain(|path| !path.starts_with(target));
+        self.tree_selected = self
+            .tabs
+            .active()
+            .filter(|path| !path.is_absolute() && !untitled::is_untitled(path))
+            .map(Path::to_owned);
         if previous.as_deref() != self.tabs.active() {
-            self.restore_active_file(window, cx);
+            self.restore_active_file_preserving_tree(window, cx);
         }
         self.session_revision += 1;
     }
@@ -1613,19 +1676,64 @@ impl Workspace {
                     )
                     .await?;
                 if target.exists() {
-                    let confirmation = this.update_in(cx, |_, window, cx| {
-                        window.prompt(
-                            PromptLevel::Warning,
-                            &t!("workspace.tree_replace_title"),
-                            Some(&paths::display(target.path())),
-                            &[
-                                PromptButton::new(t!("common.cancel")),
-                                PromptButton::new(t!("workspace.tree_replace")),
-                            ],
-                            cx,
-                        )
+                    let (tx, rx) = async_channel::bounded::<bool>(1);
+                    let display = paths::display(target.path());
+                    this.update_in(cx, |_, window, cx| {
+                        let ok = tx.clone();
+                        let cancel = tx.clone();
+                        let close = tx.clone();
+                        let click_cancel = tx.clone();
+                        let click_replace = tx.clone();
+                        window.open_dialog(cx, move |dialog, _, _| {
+                            let ok = ok.clone();
+                            let cancel = cancel.clone();
+                            let close = close.clone();
+                            let click_cancel = click_cancel.clone();
+                            let click_replace = click_replace.clone();
+                            dialog
+                                .centered()
+                                .width(px(460.))
+                                .title(t!("workspace.tree_replace_title"))
+                                .on_ok(move |_, _, _| {
+                                    let _ = ok.try_send(true);
+                                    true
+                                })
+                                .on_cancel(move |_, _, _| {
+                                    let _ = cancel.try_send(false);
+                                    true
+                                })
+                                .on_close(move |_, _, _| {
+                                    let _ = close.try_send(false);
+                                })
+                                .child(div().child(display.clone()))
+                                .footer(
+                                    h_flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(dialog_action_button(
+                                            action_button("cancel-save-replace")
+                                                .secondary()
+                                                .label(t!("common.cancel")),
+                                            false,
+                                            move |window, cx| {
+                                                let _ = click_cancel.try_send(false);
+                                                window.close_dialog(cx);
+                                            },
+                                        ))
+                                        .child(dialog_action_button(
+                                            action_button("confirm-save-replace")
+                                                .danger()
+                                                .label(t!("workspace.tree_replace")),
+                                            false,
+                                            move |window, cx| {
+                                                let _ = click_replace.try_send(true);
+                                                window.close_dialog(cx);
+                                            },
+                                        )),
+                                )
+                        });
                     })?;
-                    if confirmation.await? != 1 {
+                    if !rx.recv().await.unwrap_or(false) {
                         return Ok(());
                     }
                 }
@@ -4795,6 +4903,659 @@ mod tests {
         settle(reopened_visual, &reopened, |this| this.docs_tree_complete);
         reopened_visual.update(|_, cx| {
             assert!(reopened.read(cx).session.panels.docs_tree_titles);
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn delete_active_tab_file_keeps_tree_focus_and_position_and_supports_enter_esc_tab_cancel()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(root.join("a"))?;
+        fs::create_dir_all(root.join("z"))?;
+        fs::write(root.join("a/1.txt"), "one\n")?;
+        fs::write(root.join("a/2.txt"), "two\n")?;
+        fs::write(root.join("a/3.txt"), "three\n")?;
+        fs::write(root.join("z/other.txt"), "other\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(640.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| this.repository_watch_active);
+
+        // Open z/other.txt first (background tab) then open & collapse back/focus a/2.txt.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(PathBuf::from("z/other.txt"), false, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.tabs.active() == Some(Path::new("z/other.txt"))
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.expanded.remove(Path::new("z"));
+                this.open_file(PathBuf::from("a/2.txt"), false, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.tabs.active() == Some(Path::new("a/2.txt")) && tree_row(this, "a/2.txt").is_some()
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.focus_tree(PathBuf::from("a/2.txt"), window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+
+        // Escape cancels delete dialog without removing the file.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_key_action(TreeAction::Delete, window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        visual.simulate_keystrokes("escape");
+        settle(visual, &workspace, |_| true);
+        visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(root.join("a/2.txt").is_file());
+
+        // Tab to Cancel + Enter must cancel rather than confirm delete.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_key_action(TreeAction::Delete, window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("tab enter");
+        settle(visual, &workspace, |_| true);
+        assert!(root.join("a/2.txt").is_file());
+
+        // Direct Enter confirms delete; tree must not jump to z/other.txt and must focus next sibling a/3.txt.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_key_action(TreeAction::Delete, window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |this| {
+            !this.tree_busy
+                && !root.join("a/2.txt").exists()
+                && this.tabs.active() == Some(Path::new("z/other.txt"))
+                && tree_row(this, "a/2.txt").is_none()
+        });
+        visual.update(|window, cx| {
+            let this = workspace.read(cx);
+            assert_eq!(this.tree_keyboard_path, Path::new("a/3.txt"));
+            assert!(!this.expanded.contains(Path::new("z")));
+            assert!(this.tree_focus.is_focused(window));
+        });
+
+        // Reveal in file tree (used by tab context menu) jumps to z/other.txt and expands z.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.reveal_in_file_tree(
+                    PathBuf::from("z/other.txt"),
+                    false,
+                    false,
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.expanded.contains(Path::new("z"))
+                && this.tree_keyboard_path == Path::new("z/other.txt")
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fallback()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join("dst"))?;
+        fs::write(root.join("src/dup.txt"), "new-copy\n")?;
+        fs::write(root.join("dst/dup.txt"), "old-content\n")?;
+        fs::write(root.join("dst/other.txt"), "other\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(640.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| this.repository_watch_active);
+
+        // Make dst/dup.txt open with an unsaved draft.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(PathBuf::from("dst/dup.txt"), false, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.tabs.active() == Some(Path::new("dst/dup.txt"))
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let editor = this.active_file().unwrap().editor.clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("unsaved draft\n", window, cx)
+                });
+                this.editor_changed(editor, window, cx);
+                assert!(this.tab_is_dirty(Path::new("dst/dup.txt")));
+            });
+        });
+
+        // Expand src and select src/dup.txt; Ctrl+C then Paste onto file row src/dup.txt (parent = src).
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.reveal_in_file_tree(
+                    PathBuf::from("src/dup.txt"),
+                    false,
+                    false,
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| {
+            tree_row(this, "src/dup.txt").is_some()
+        });
+        visual.simulate_keystrokes("ctrl-c");
+        settle(visual, &workspace, |this| this.tree_clipboard.is_some());
+
+        // Trigger PasteEntry on file row src/dup.txt (same dir copy must open rename dialog, NO auto-naming).
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_action(
+                    TreeAction::PasteEntry,
+                    Some(Entry {
+                        path: PathBuf::from("src/dup.txt"),
+                        directory: false,
+                        symlink: false,
+                        ignored: false,
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| this.tree_busy);
+        // Check dialog is open with rename input.
+        visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        assert!(visual.debug_bounds("tree-conflict-rename-input").is_some());
+        visual.simulate_input("dup-copy");
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |this| {
+            !this.tree_busy && root.join("src/dup-copy.txt").is_file()
+        });
+        assert_eq!(
+            fs::read_to_string(root.join("src/dup-copy.txt"))?,
+            "new-copy\n"
+        );
+        assert!(!root.join("src/dup copy.txt").exists());
+
+        // Cross-directory conflict: copy src/dup.txt and paste onto file row dst/other.txt (parent = dst).
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_action(
+                    TreeAction::PasteEntry,
+                    Some(Entry {
+                        path: PathBuf::from("dst/other.txt"),
+                        directory: false,
+                        symlink: false,
+                        ignored: false,
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        // Escape cancels and resets tree_busy.
+        visual.simulate_keystrokes("escape");
+        settle(visual, &workspace, |this| !this.tree_busy);
+        assert_eq!(
+            fs::read_to_string(root.join("dst/dup.txt"))?,
+            "old-content\n"
+        );
+
+        // Re-paste and press Enter (Replace): overwrites dst/dup.txt and discards dirty draft.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_action(
+                    TreeAction::PasteEntry,
+                    Some(Entry {
+                        path: PathBuf::from("dst/other.txt"),
+                        directory: false,
+                        symlink: false,
+                        ignored: false,
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |this| {
+            !this.tree_busy
+                && fs::read_to_string(root.join("dst/dup.txt")).ok().as_deref()
+                    == Some("new-copy\n")
+                && !this.tab_is_dirty(Path::new("dst/dup.txt"))
+        });
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert_eq!(this.tree_keyboard_path, Path::new("dst/dup.txt"));
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn drop_on_file_row_sticky_header_and_root_area_with_indicator_overlay() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(root.join("00-src"))?;
+        fs::create_dir_all(root.join("dir"))?;
+        fs::write(root.join("00-src/aaa.txt"), "top\n")?;
+        fs::write(root.join("00-src/empty-root.txt"), "root\n")?;
+        fs::write(root.join("dir/anchor.txt"), "anchor\n")?;
+        for idx in 0..24 {
+            fs::write(root.join(format!("dir/item-{idx:02}.txt")), "item\n")?;
+        }
+        fs::write(root.join("z-bottom.txt"), "bottom\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, mut visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(520.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| this.repository_watch_active);
+
+        // Expand 00-src and dir so both 00-src/aaa.txt and dir/anchor.txt are in the top rows.
+        let src_center = visual
+            .debug_bounds("workspace-tree-row:00-src")
+            .unwrap()
+            .center();
+        visual.simulate_click(src_center, Modifiers::default());
+        settle(visual, &workspace, |this| {
+            tree_row(this, "00-src/aaa.txt").is_some()
+        });
+        let dir_center = visual
+            .debug_bounds("workspace-tree-row:dir")
+            .unwrap()
+            .center();
+        visual.simulate_click(dir_center, Modifiers::default());
+        settle(visual, &workspace, |this| {
+            tree_row(this, "dir/anchor.txt").is_some()
+        });
+
+        let top_bounds = visual
+            .debug_bounds("workspace-tree-row:00-src/aaa.txt")
+            .unwrap()
+            .center();
+        let anchor_bounds = visual
+            .debug_bounds("workspace-tree-row:dir/anchor.txt")
+            .unwrap()
+            .center();
+        let modifiers = Modifiers::default();
+
+        // 1. Drag 00-src/aaa.txt over file row dir/anchor.txt -> indicator appears, drop moves to dir/aaa.txt.
+        visual.simulate_mouse_move(top_bounds, None, modifiers);
+        visual.simulate_mouse_down(top_bounds, MouseButton::Left, modifiers);
+        visual.simulate_mouse_move(
+            top_bounds + point(px(30.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        visual.simulate_mouse_move(anchor_bounds, MouseButton::Left, modifiers);
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-drop-indicator")
+                .is_some(),
+            "drop indicator should appear when hovering a valid file row"
+        );
+        visual.simulate_mouse_up(anchor_bounds, MouseButton::Left, modifiers);
+        settle(&mut visual, &workspace, |this| {
+            !this.tree_busy
+                && root.join("dir/aaa.txt").is_file()
+                && !root.join("00-src/aaa.txt").exists()
+        });
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-row:dir/aaa.txt")
+                .is_some()
+        );
+
+        // 2. Invalid same-parent drag (dir/anchor.txt over dir/aaa.txt) must NOT show drop indicator.
+        let anchor_center = visual
+            .debug_bounds("workspace-tree-row:dir/anchor.txt")
+            .unwrap()
+            .center();
+        let dir_top_center = visual
+            .debug_bounds("workspace-tree-row:dir/aaa.txt")
+            .unwrap()
+            .center();
+        visual.simulate_mouse_move(anchor_center, None, modifiers);
+        visual.simulate_mouse_down(anchor_center, MouseButton::Left, modifiers);
+        visual.simulate_mouse_move(
+            anchor_center + point(px(30.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        visual.simulate_mouse_move(dir_top_center, MouseButton::Left, modifiers);
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-drop-indicator")
+                .is_none(),
+            "drop indicator must stay hidden for invalid same-parent hover"
+        );
+        visual.simulate_mouse_up(dir_top_center, MouseButton::Left, modifiers);
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+
+        // 3. Scroll down near end of dir so sticky header `dir` and `z-bottom.txt` are both visible;
+        //    drag z-bottom.txt onto sticky header `workspace-tree-sticky-row:dir` -> moves to dir/z-bottom.txt.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, _| {
+                let target = this.rows.len().saturating_sub(1);
+                this.tree_scroll
+                    .scroll_to_item(target, ScrollStrategy::Bottom);
+            });
+        });
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        let sticky_center = visual
+            .debug_bounds("workspace-tree-sticky-row:dir")
+            .expect("sticky dir header should be pinned")
+            .center();
+        let bottom_center = visual
+            .debug_bounds("workspace-tree-row:z-bottom.txt")
+            .expect("z-bottom.txt should be visible below dir")
+            .center();
+        visual.simulate_mouse_move(bottom_center, None, modifiers);
+        visual.simulate_mouse_down(bottom_center, MouseButton::Left, modifiers);
+        visual.simulate_mouse_move(
+            bottom_center + point(px(30.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        visual.simulate_mouse_move(sticky_center, MouseButton::Left, modifiers);
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-drop-indicator")
+                .is_some(),
+            "drop indicator should appear on sticky dir header"
+        );
+        visual.simulate_mouse_up(sticky_center, MouseButton::Left, modifiers);
+        settle(&mut visual, &workspace, |this| {
+            !this.tree_busy
+                && root.join("dir/z-bottom.txt").is_file()
+                && !root.join("z-bottom.txt").exists()
+        });
+
+        // 4. Collapse `dir` to expose empty root area below rows, and drag `00-src/empty-root.txt`
+        //    onto empty tree space to move it to the repository root.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.expanded.remove(Path::new("dir"));
+                this.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.rebuild_tree();
+                cx.notify();
+            });
+        });
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        let empty_root_center = visual
+            .debug_bounds("workspace-tree-row:00-src/empty-root.txt")
+            .unwrap()
+            .center();
+        let empty_space = visual
+            .debug_bounds("workspace-file-tree-viewport")
+            .map(|b| point(b.center().x, b.bottom() - px(24.)))
+            .unwrap();
+        visual.simulate_mouse_move(empty_root_center, None, modifiers);
+        visual.simulate_mouse_down(empty_root_center, MouseButton::Left, modifiers);
+        visual.simulate_mouse_move(
+            empty_root_center + point(px(30.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        visual.simulate_mouse_move(empty_space, MouseButton::Left, modifiers);
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        draw_tree_frame(&mut visual, Duration::from_millis(16));
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-drop-indicator")
+                .is_some(),
+            "drop indicator should appear over empty tree root area"
+        );
+        visual.simulate_mouse_up(empty_space, MouseButton::Left, modifiers);
+        settle(&mut visual, &workspace, |this| {
+            !this.tree_busy
+                && root.join("empty-root.txt").is_file()
+                && !root.join("00-src/empty-root.txt").exists()
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn unsaved_tab_close_dialog_enter_esc_and_lock_safety() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        fs::write(root.join("dirty.txt"), "saved\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(560.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| this.repository_watch_active);
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(PathBuf::from("dirty.txt"), false, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.tabs.active() == Some(Path::new("dirty.txt"))
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let editor = this.active_file().unwrap().editor.clone();
+                editor.update(cx, |editor, cx| editor.set_value("edited\n", window, cx));
+                this.editor_changed(editor, window, cx);
+                this.confirm_tab_close(PathBuf::from("dirty.txt"), window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("escape");
+        settle(visual, &workspace, |_| true);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(!this.confirming_close);
+            assert!(this.tabs.index(Path::new("dirty.txt")).is_some());
+        });
+
+        // Locked path during confirm_tab_close must not close on Enter and must clear confirming_close on Esc.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.confirm_tab_close(PathBuf::from("dirty.txt"), window, cx);
+                this.saving.insert(PathBuf::from("dirty.txt"));
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |_| true);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(this.tabs.index(Path::new("dirty.txt")).is_some());
+            assert!(this.confirming_close);
+        });
+        visual.simulate_keystrokes("escape");
+        settle(visual, &workspace, |_| true);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(!this.confirming_close);
+        });
+
+        // Unlocked confirm_tab_close closes tab on Enter.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.saving.remove(Path::new("dirty.txt"));
+                this.confirm_tab_close(PathBuf::from("dirty.txt"), window, cx);
+            });
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |this| {
+            this.tabs.index(Path::new("dirty.txt")).is_none() && !this.confirming_close
         });
         Ok(())
     }

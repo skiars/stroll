@@ -96,6 +96,10 @@ struct Connection {
     #[cfg(feature = "desktop")]
     markdown_titles: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
+    workspace_transfer_overwrite: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
+    locator_directories: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
     worktree_lsp: std::sync::OnceLock<bool>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
@@ -361,6 +365,22 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_workspace_transfer_overwrite(&self) -> bool {
+        *self.0.workspace_transfer_overwrite.get_or_init(|| {
+            let version = super::WORKSPACE_TRANSFER_OVERWRITE_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn supports_locator_directories(&self) -> bool {
+        *self.0.locator_directories.get_or_init(|| {
+            let version = super::LOCATOR_DIRECTORY_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub fn supports_revision_comparison(&self) -> bool {
         self.0.supports_revision_comparison()
     }
@@ -519,6 +539,10 @@ impl Connection {
             file_kind: Default::default(),
             #[cfg(feature = "desktop")]
             markdown_titles: Default::default(),
+            #[cfg(feature = "desktop")]
+            workspace_transfer_overwrite: Default::default(),
+            #[cfg(feature = "desktop")]
+            locator_directories: Default::default(),
             #[cfg(feature = "desktop")]
             worktree_lsp: Default::default(),
             repository_events: Default::default(),

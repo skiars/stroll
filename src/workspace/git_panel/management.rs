@@ -167,6 +167,7 @@ struct ManagementDialog {
     loading: bool,
     pending: bool,
     error: Option<String>,
+    _field_events: [Subscription; 3],
 }
 
 impl ManagementDialog {
@@ -191,24 +192,55 @@ impl ManagementDialog {
             })
         });
         let owner = cx.weak_entity();
-        let dialog = cx.new(|_| Self {
-            panel: owner,
-            page,
-            form: form.map(|(form, _)| form),
-            fields,
-            data: None,
-            loading: false,
-            pending: false,
-            error: None,
+        let dialog = cx.new(|cx: &mut Context<Self>| {
+            let field_events = std::array::from_fn(|ix| {
+                cx.subscribe_in(&fields[ix], window, |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.confirm_active_form(window, cx);
+                    }
+                })
+            });
+            Self {
+                panel: owner,
+                page,
+                form: form.map(|(form, _)| form),
+                fields,
+                data: None,
+                loading: false,
+                pending: false,
+                error: None,
+                _field_events: field_events,
+            }
         });
         if needs_data {
             dialog.update(cx, |dialog, cx| dialog.load(backend, window, cx));
         }
         window.open_dialog(cx, move |surface, _, _| {
+            let confirm = dialog.clone();
             git_operation_dialog(surface)
                 .child(dialog.clone())
-                .on_ok(|_, _, _| false)
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |this, cx| this.confirm_active_form(window, cx));
+                    false
+                })
         });
+    }
+
+    fn confirm_active_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending || self.loading {
+            return;
+        }
+        let Some(form) = self.form.as_ref() else {
+            return;
+        };
+        if (matches!(form, Form::Tree) && self.data.is_none())
+            || matches!(form, Form::RemoveTree { preview: None, .. })
+        {
+            return;
+        }
+        if let Some(operation) = self.make_operation(cx) {
+            self.run(operation, window, cx);
+        }
     }
 
     fn load(&mut self, backend: git::Backend, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,49 +647,56 @@ impl ManagementDialog {
                 .flex_shrink_0()
                 .justify_end()
                 .gap_2()
-                .child(
+                .child(crate::workspace::dialog_action_button(
                     action_button("git-management-cancel")
                         .debug_selector(|| "git-management-cancel".into())
                         .secondary()
-                        .label(t!("common.cancel"))
-                        .disabled(
-                            self.pending || self.loading && matches!(form, Form::RemoveTree { .. }),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.page == Page::Standalone {
-                                window.close_dialog(cx);
-                            } else {
-                                if matches!(this.form, Some(Form::RemoveTree { .. }))
-                                    && this.error.is_some()
-                                    && let Ok(backend) =
-                                        this.panel.read_with(cx, |panel, _| panel.backend.clone())
-                                {
-                                    this.load(backend, window, cx);
+                        .label(t!("common.cancel")),
+                    self.pending || self.loading && matches!(form, Form::RemoveTree { .. }),
+                    {
+                        let dialog = cx.entity();
+                        move |window, cx| {
+                            dialog.update(cx, |this, cx| {
+                                if this.page == Page::Standalone {
+                                    window.close_dialog(cx);
+                                } else {
+                                    if matches!(this.form, Some(Form::RemoveTree { .. }))
+                                        && this.error.is_some()
+                                        && let Ok(backend) = this
+                                            .panel
+                                            .read_with(cx, |panel, _| panel.backend.clone())
+                                    {
+                                        this.load(backend, window, cx);
+                                    }
+                                    this.form = None;
+                                    this.error = None;
+                                    cx.notify();
                                 }
-                                this.form = None;
-                                this.error = None;
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
+                            });
+                        }
+                    },
+                ))
+                .child(crate::workspace::dialog_action_button(
                     action_button("git-management-apply")
                         .debug_selector(|| "git-management-apply".into())
                         .when(destructive, |button| button.danger())
                         .when(!destructive, |button| button.primary())
-                        .label(label)
-                        .disabled(
-                            self.pending
-                                || self.loading
-                                || matches!(form, Form::Tree) && self.data.is_none()
-                                || matches!(form, Form::RemoveTree { preview: None, .. }),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(operation) = this.make_operation(cx) {
-                                this.run(operation, window, cx);
-                            }
-                        })),
-                ),
+                        .label(label),
+                    self.pending
+                        || self.loading
+                        || matches!(form, Form::Tree) && self.data.is_none()
+                        || matches!(form, Form::RemoveTree { preview: None, .. }),
+                    {
+                        let dialog = cx.entity();
+                        move |window, cx| {
+                            dialog.update(cx, |this, cx| {
+                                if let Some(operation) = this.make_operation(cx) {
+                                    this.run(operation, window, cx);
+                                }
+                            });
+                        }
+                    },
+                )),
         )
     }
 }

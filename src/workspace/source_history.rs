@@ -234,7 +234,7 @@ impl Workspace {
             let pending_origin = match self.view {
                 WorkspaceView::Editor => match &self.loading_file {
                     Some((_, FileOpen::Jump { from, .. })) => Some(from),
-                    Some((_, FileOpen::Restore { from } | FileOpen::Locate { from, .. })) => {
+                    Some((_, FileOpen::Restore { from, .. } | FileOpen::Locate { from, .. })) => {
                         from.as_ref()
                     }
                     _ => None,

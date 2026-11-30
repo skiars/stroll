@@ -427,7 +427,7 @@ impl Card {
                     if let Ok(details) = details {
                         _ = this.update(cx, |this: &mut Self, _| {
                             this.info
-                                .row(t!("hover.size"), t!("hover.bytes", count = details.size));
+                                .row(t!("hover.size"), format_binary_size(details.size));
                             if let Some(modified) = details.modified {
                                 this.info
                                     .row(t!("hover.modified"), modified_label(modified));

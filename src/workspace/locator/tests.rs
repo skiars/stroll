@@ -164,7 +164,7 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                             locator
                                 .items
                                 .iter()
-                                .all(|item| docs::is_markdown(&item.path))
+                                .all(|item| item.directory || docs::is_markdown(&item.path))
                         );
                     }
                     ready
@@ -411,7 +411,9 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
         let locator = &workspace.read(cx).locator;
         assert!(!locator.references.as_ref().unwrap().include_declaration);
         assert_eq!(locator.skipped, 1);
-        let preview = locator.preview.as_ref().unwrap();
+        let Some(Preview::File(preview)) = locator.preview.as_ref() else {
+            panic!("expected file preview");
+        };
         assert_eq!(preview.entry.path, usage);
         assert_eq!(preview.text, draft);
         let offset = "// draft\n😀 ".len();
@@ -425,7 +427,10 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
         let locator = &workspace.read(cx).locator;
         assert!(locator.references.as_ref().unwrap().include_declaration);
         assert_eq!(locator.items[0].path, declaration);
-        assert_eq!(locator.preview.as_ref().unwrap().entry.path, usage);
+        let Some(Preview::File(preview)) = locator.preview.as_ref() else {
+            panic!("expected file preview");
+        };
+        assert_eq!(preview.entry.path, usage);
     });
     visual.simulate_keystrokes("escape");
     visual.update(|window, cx| {
@@ -624,5 +629,189 @@ fn locator_matches_markdown_titles_in_docs_and_editor() -> Result<()> {
                 && this.session.document.as_deref() == Some(Path::new("docs/2026-11-30-y2w.md"))
         })
     })?;
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?.join("repo");
+    fs::create_dir_all(root.join("docs/api"))?;
+    fs::create_dir_all(root.join("empty_dir"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("docs/api/readme.md"), "# API\n")?;
+    fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["add", "docs/api/readme.md", "src/main.rs"])
+            .status()?
+            .success()
+    );
+
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(960.), px(640.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(crate::repository::Location { root, file: None }, window, cx);
+        });
+    });
+    wait_for(visual, "workspace ready", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.repository.is_some() && !this.rows.is_empty()
+        })
+    })?;
+
+    // 1. Search with trailing '/' matches directories and shows directory preview; Enter reveals & expands.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "locator open", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("docs/api/");
+    wait_for(visual, "directory result + preview", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.preview_busy
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.directory && item.path == Path::new("docs/api"))
+                && matches!(
+                    locator.preview.as_ref(),
+                    Some(Preview::Directory(dir)) if dir.path == Path::new("docs/api")
+                )
+        })
+    })?;
+    assert!(visual.debug_bounds("locator-directory-preview").is_some());
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "directory revealed and expanded", |visual| {
+        visual.update(|window, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open
+                && this.tabs.paths().is_empty()
+                && this.expanded.contains(Path::new("docs"))
+                && this.expanded.contains(Path::new("docs/api"))
+                && this.tree_keyboard_path == Path::new("docs/api")
+                && this.tree_focus.is_focused(window)
+        })
+    })?;
+
+    // 2. Empty directory is searchable and previews cleanly.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "locator reopen", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("empty_dir/");
+    wait_for(visual, "empty dir preview", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.preview_busy
+                && matches!(
+                    locator.preview.as_ref(),
+                    Some(Preview::Directory(dir)) if dir.path == Path::new("empty_dir") && dir.entries.is_empty()
+                )
+        })
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait_for(visual, "locator closed after empty dir", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).locator.open)
+    })?;
+
+    // 3. Alt+Enter on a file reveals it in the file tree without opening a tab.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "locator open for alt-enter", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("main.rs");
+    wait_for(visual, "main.rs match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| !item.directory && item.path == Path::new("src/main.rs"))
+        })
+    })?;
+    visual.simulate_keystrokes("alt-enter");
+    wait_for(
+        visual,
+        "src/main.rs revealed without opening tab",
+        |visual| {
+            visual.update(|window, cx| {
+                let this = workspace.read(cx);
+                !this.locator.open
+                    && this.tabs.paths().is_empty()
+                    && this.expanded.contains(Path::new("src"))
+                    && this.tree_keyboard_path == Path::new("src/main.rs")
+                    && this.tree_focus.is_focused(window)
+            })
+        },
+    )?;
+
+    // 4. Inline reveal button clicks through to tree without opening a tab.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "locator open for reveal button", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("readme.md");
+    wait_for(visual, "readme.md match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.path == Path::new("docs/api/readme.md"))
+        })
+    })?;
+    let reveal_btn = visual.debug_bounds("locator-result-reveal:0").unwrap();
+    visual.simulate_click(reveal_btn.center(), Modifiers::default());
+    wait_for(
+        visual,
+        "readme.md revealed via button without opening tab",
+        |visual| {
+            visual.update(|_, cx| {
+                let this = workspace.read(cx);
+                !this.locator.open
+                    && this.tabs.paths().is_empty()
+                    && this.tree_keyboard_path == Path::new("docs/api/readme.md")
+            })
+        },
+    )?;
     Ok(())
 }

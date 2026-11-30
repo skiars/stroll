@@ -1123,7 +1123,7 @@ impl Workspace {
             .child(service_detail(t!("lsp.status"), status.label(), colors))
             .when(project.is_some() && setup.is_none(), |panel| {
                 let rss = memory
-                    .map(|sample| format!("{:.1} MiB", sample.bytes as f64 / 1_048_576.))
+                    .map(|sample| super::format_binary_size(sample.bytes))
                     .unwrap_or_else(|| t!("lsp.memory_unavailable").into_owned());
                 panel.child(
                     service_detail(t!("lsp.memory_rss"), rss, colors)

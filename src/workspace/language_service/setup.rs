@@ -163,13 +163,15 @@ impl Setup {
                 .child(div().h(PROGRESS_ROW_HEIGHT).when_some(
                     transfer,
                     |slot, (received, size)| {
-                        let received = download_size(received);
+                        let received = super::super::format_binary_size(received);
                         let value = size.map_or_else(
                             || {
                                 t!("lsp.install_received", received = received.as_str())
                                     .into_owned()
                             },
-                            |size| format!("{received} / {}", download_size(size)),
+                            |size| {
+                                format!("{received} / {}", super::super::format_binary_size(size))
+                            },
                         );
                         slot.child(progress_detail(t!("lsp.install_transfer"), value, colors))
                     },
@@ -207,18 +209,6 @@ fn progress_detail(
     )
     .h(PROGRESS_ROW_HEIGHT)
     .line_height(PROGRESS_ROW_HEIGHT)
-}
-
-fn download_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = KIB * 1024;
-    if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 struct Probe {

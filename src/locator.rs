@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -137,7 +137,7 @@ fn compile_globs(raw: &str) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum FileType {
     #[default]
     All,
@@ -163,6 +163,8 @@ enum Priority {
 pub(crate) struct Candidate {
     priority: Priority,
     path: PathBuf,
+    directory: bool,
+    has_markdown: bool,
 }
 
 fn valid_path(path: &Path) -> bool {
@@ -183,6 +185,8 @@ fn visible_candidates(paths: Vec<PathBuf>) -> Vec<Candidate> {
         .map(|path| Candidate {
             priority: Priority::Visible,
             path,
+            directory: false,
+            has_markdown: false,
         })
         .collect()
 }
@@ -265,6 +269,8 @@ fn collect_paths(root: &Path, cancelled: &impl Fn() -> bool) -> Result<Catalog> 
     let visible = git_paths(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut pending = vec![PathBuf::new()];
     let mut paths = Vec::new();
+    let mut dir_priorities: BTreeMap<PathBuf, Option<Priority>> = BTreeMap::new();
+    let mut markdown_dirs: HashSet<PathBuf> = HashSet::new();
     while let Some(parent) = pending.pop() {
         if cancelled() {
             return Ok(Arc::from([]));
@@ -277,7 +283,9 @@ fn collect_paths(root: &Path, cancelled: &impl Fn() -> bool) -> Result<Catalog> 
         }
         crate::repository::files::visit_tree_directory(root, &parent, |name, kind| {
             if kind.is_dir() {
-                pending.push(parent.join(name));
+                let dir = parent.join(name);
+                dir_priorities.entry(dir.clone()).or_insert(None);
+                pending.push(dir);
             } else if kind.is_file() {
                 let path = parent.join(name);
                 let priority = if tracked.contains(&path) {
@@ -287,11 +295,61 @@ fn collect_paths(root: &Path, cancelled: &impl Fn() -> bool) -> Result<Catalog> 
                 } else {
                     Priority::Other
                 };
-                paths.push(Candidate { priority, path });
+                let markdown = is_markdown(&path);
+                for ancestor in path.ancestors().skip(1) {
+                    if ancestor.as_os_str().is_empty() {
+                        break;
+                    }
+                    let slot = dir_priorities.entry(ancestor.to_owned()).or_insert(None);
+                    *slot = Some(slot.map_or(priority, |existing| existing.min(priority)));
+                    if markdown {
+                        markdown_dirs.insert(ancestor.to_owned());
+                    }
+                }
+                paths.push(Candidate {
+                    priority,
+                    path,
+                    directory: false,
+                    has_markdown: false,
+                });
             }
         })?;
     }
-    paths.sort_unstable_by(|a, b| (a.priority, &a.path).cmp(&(b.priority, &b.path)));
+    if cancelled() {
+        return Ok(Arc::from([]));
+    }
+    let empty_dirs: Vec<_> = dir_priorities
+        .iter()
+        .filter(|(_, priority)| priority.is_none())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let ignored_dirs = if empty_dirs.is_empty() {
+        Default::default()
+    } else {
+        crate::repository::files::check_ignored_paths(root, &empty_dirs, false)?
+    };
+    for (path, priority) in dir_priorities {
+        if cancelled() {
+            return Ok(Arc::from([]));
+        }
+        let priority = priority.unwrap_or_else(|| {
+            if ignored_dirs.contains(&path) {
+                Priority::Other
+            } else {
+                Priority::Visible
+            }
+        });
+        let has_markdown = markdown_dirs.contains(&path);
+        paths.push(Candidate {
+            priority,
+            path,
+            directory: true,
+            has_markdown,
+        });
+    }
+    paths.sort_unstable_by(|a, b| {
+        (a.priority, a.directory, &a.path).cmp(&(b.priority, b.directory, &b.path))
+    });
     Ok(paths.into())
 }
 
@@ -316,6 +374,21 @@ impl PathFilter {
             && (self.include.is_empty() || self.include.is_match(path))
             && !self.exclude.is_match(path)
     }
+
+    fn accepts_candidate(&self, candidate: &Candidate, include_directories: bool) -> bool {
+        if !candidate.directory {
+            return self.accepts(&candidate.path);
+        }
+        if !include_directories {
+            return false;
+        }
+        if self.file_type == FileType::Markdown && !candidate.has_markdown {
+            return false;
+        }
+        (self.include.is_empty() || self.include.is_match(&candidate.path))
+            && !self.exclude.is_match(&candidate.path)
+            && !self.exclude.is_match(candidate.path.join("_"))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -324,12 +397,16 @@ pub(crate) struct FileQuery {
     pub scope: Scope,
     pub recent: Vec<PathBuf>,
     pub file_type: FileType,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_directories: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FileHit {
     pub path: PathBuf,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -437,7 +514,18 @@ pub(crate) struct FileSearch {
     titles: Arc<TitleCache>,
     revision: u64,
     needle: String,
+    dirs_only: bool,
     recent: HashMap<PathBuf, usize>,
+}
+
+fn parse_file_query(raw: &str) -> (bool, String) {
+    let normalized = raw.replace(std::path::MAIN_SEPARATOR, "/").to_lowercase();
+    let trimmed = normalized.trim_end();
+    if trimmed.ends_with('/') {
+        (true, trimmed.trim_end_matches('/').to_owned())
+    } else {
+        (false, normalized)
+    }
 }
 
 impl FileSearch {
@@ -449,10 +537,7 @@ impl FileSearch {
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
         let filter = PathFilter::new(&query.scope, query.file_type)?;
-        let needle = query
-            .query
-            .replace(std::path::MAIN_SEPARATOR, "/")
-            .to_lowercase();
+        let (dirs_only, needle) = parse_file_query(&query.query);
         let recent: HashMap<_, _> = query
             .recent
             .into_iter()
@@ -462,18 +547,21 @@ impl FileSearch {
         let mut accepted = Vec::new();
         let mut pending = VecDeque::new();
         let cache = titles.0.lock().unwrap();
-        for (index, Candidate { priority, path }) in paths.iter().enumerate() {
+        for (index, candidate) in paths.iter().enumerate() {
             if cancelled() {
                 accepted.clear();
                 pending.clear();
                 break;
             }
-            if filter.accepts(path) {
+            if filter.accepts_candidate(candidate, query.include_directories)
+                && (!dirs_only || candidate.directory)
+            {
                 accepted.push(index);
-                if *priority != Priority::Other
-                    && is_markdown(path)
+                if !candidate.directory
+                    && candidate.priority != Priority::Other
+                    && is_markdown(&candidate.path)
                     && cache
-                        .get(path)
+                        .get(&candidate.path)
                         .is_none_or(|entry| entry.revision != revision)
                 {
                     pending.push_back(index);
@@ -488,6 +576,7 @@ impl FileSearch {
             titles,
             revision,
             needle,
+            dirs_only,
             recent,
         })
     }
@@ -540,12 +629,25 @@ impl FileSearch {
                     indexing: false,
                 });
             }
-            let Candidate { priority, path } = &self.paths[index];
-            let cached = (*priority != Priority::Other && is_markdown(path))
+            let Candidate {
+                priority,
+                path,
+                directory,
+                ..
+            } = &self.paths[index];
+            if self.dirs_only && !*directory {
+                continue;
+            }
+            let cached = (!*directory && *priority != Priority::Other && is_markdown(path))
                 .then(|| cache.get(path))
                 .flatten();
             let title_lower = cached.and_then(|entry| entry.lower.as_deref());
-            if let Some((quality, score)) = score_file(path, title_lower, &self.needle) {
+            let score_hit = if *directory {
+                file_score(path, &self.needle)
+            } else {
+                score_file(path, title_lower, &self.needle)
+            };
+            if let Some((quality, score)) = score_hit {
                 let visit = self.recent.get(path).copied().unwrap_or(usize::MAX);
                 let title = cached.and_then(|entry| entry.title.as_deref());
                 ranked.push((
@@ -553,6 +655,7 @@ impl FileSearch {
                     *priority,
                     Reverse(score),
                     visit,
+                    *directory,
                     path,
                     title,
                 ));
@@ -566,9 +669,10 @@ impl FileSearch {
         ranked.sort_unstable();
         let items = ranked
             .into_iter()
-            .map(|(_, _, _, _, path, title)| FileHit {
+            .map(|(_, _, _, _, directory, path, title)| FileHit {
                 path: path.clone(),
                 title: title.map(str::to_owned),
+                directory,
             })
             .collect();
         Ok(FileSearchPage {
@@ -589,10 +693,7 @@ pub(crate) fn search_files(
 ) -> Result<Results<PathBuf>> {
     const LIMIT: usize = 200;
     let filter = PathFilter::new(&query.scope, query.file_type)?;
-    let needle = query
-        .query
-        .replace(std::path::MAIN_SEPARATOR, "/")
-        .to_lowercase();
+    let (dirs_only, needle) = parse_file_query(&query.query);
     let recent: HashMap<_, _> = query
         .recent
         .iter()
@@ -600,15 +701,23 @@ pub(crate) fn search_files(
         .map(|(i, p)| (p, i))
         .collect();
     let mut ranked = Vec::new();
-    for Candidate { priority, path } in paths {
+    for candidate in paths {
         if cancelled() {
             return Ok(Results::default());
         }
-        if filter.accepts(path)
-            && let Some((quality, score)) = file_score(path, &needle)
+        if filter.accepts_candidate(candidate, query.include_directories)
+            && (!dirs_only || candidate.directory)
+            && let Some((quality, score)) = file_score(&candidate.path, &needle)
         {
-            let visit = recent.get(path).copied().unwrap_or(usize::MAX);
-            ranked.push((Reverse(quality), *priority, Reverse(score), visit, path));
+            let visit = recent.get(&candidate.path).copied().unwrap_or(usize::MAX);
+            ranked.push((
+                Reverse(quality),
+                candidate.priority,
+                Reverse(score),
+                visit,
+                candidate.directory,
+                &candidate.path,
+            ));
         }
     }
     let truncated = ranked.len() > LIMIT;
@@ -622,7 +731,7 @@ pub(crate) fn search_files(
         skipped: 0,
         items: ranked
             .into_iter()
-            .map(|(_, _, _, _, path)| path.clone())
+            .map(|(_, _, _, _, _, path)| path.clone())
             .collect(),
     })
 }
@@ -844,7 +953,7 @@ impl TextSearch {
                     matching.clear();
                     break;
                 }
-                if filter.accepts(&candidate.path) {
+                if !candidate.directory && filter.accepts(&candidate.path) {
                     matching.push(index);
                 }
             }
@@ -1008,6 +1117,7 @@ mod tests {
             scope: Scope::default(),
             recent: vec![PathBuf::from("build/guide.MDX")],
             file_type: FileType::All,
+            include_directories: false,
         };
         assert_eq!(
             search_files(&paths, &query, || false)?.items,
@@ -1207,6 +1317,7 @@ mod tests {
                 scope: Scope::default(),
                 recent: Vec::new(),
                 file_type: FileType::All,
+                include_directories: false,
             },
             titles.clone(),
             1,
@@ -1220,6 +1331,7 @@ mod tests {
             FileHit {
                 path: PathBuf::from("plans/2026-11-30-a1b2.md"),
                 title: Some("用户鉴权与会话设计方案".into()),
+                directory: false,
             }
         );
 
@@ -1236,6 +1348,7 @@ mod tests {
                 scope: Scope::default(),
                 recent: Vec::new(),
                 file_type: FileType::Markdown,
+                include_directories: false,
             },
             titles.clone(),
             1,
@@ -1248,6 +1361,7 @@ mod tests {
             vec![FileHit {
                 path: PathBuf::from("plans/2026-11-30-c3d4.md"),
                 title: Some("Architecture Overview".into()),
+                directory: false,
             }]
         );
 
@@ -1259,6 +1373,7 @@ mod tests {
                 scope: Scope::default(),
                 recent: Vec::new(),
                 file_type: FileType::Markdown,
+                include_directories: false,
             },
             titles.clone(),
             1,
@@ -1270,6 +1385,7 @@ mod tests {
             vec![FileHit {
                 path: PathBuf::from("ignored/secret.md"),
                 title: None,
+                directory: false,
             }]
         );
 
@@ -1285,6 +1401,7 @@ mod tests {
                 scope: Scope::default(),
                 recent: Vec::new(),
                 file_type: FileType::Markdown,
+                include_directories: false,
             },
             titles,
             2,
@@ -1296,8 +1413,123 @@ mod tests {
             vec![FileHit {
                 path: PathBuf::from("plans/2026-11-30-a1b2.md"),
                 title: Some("Updated Auth Design".into()),
+                directory: false,
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn locator_includes_directories_empty_dirs_and_trailing_slash_filter() -> Result<()> {
+        use std::fs;
+
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        init(root, &["init", "-q"])?;
+        fs::write(root.join(".gitignore"), "ignored_empty/\n")?;
+        fs::create_dir_all(root.join("docs/api"))?;
+        fs::create_dir_all(root.join("empty_dir"))?;
+        fs::create_dir_all(root.join("ignored_empty"))?;
+        fs::create_dir_all(root.join("code"))?;
+        fs::write(root.join("docs/api/readme.md"), "# API\n")?;
+        fs::write(root.join("code/lib.rs"), "pub fn empty_dir() {}\n")?;
+        init(root, &["add", "docs/api/readme.md", "code/lib.rs"])?;
+
+        let repo = Repository::open(root)?;
+        let paths = collect_paths(&repo.root, &|| false)?;
+        let titles = Arc::new(TitleCache::default());
+
+        // Directories (including empty ones) appear when include_directories is enabled.
+        let dir_hits = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: "empty_dir/".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::All,
+                include_directories: true,
+            },
+            titles.clone(),
+            1,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert_eq!(
+            dir_hits.results.items,
+            vec![FileHit {
+                path: PathBuf::from("empty_dir"),
+                title: None,
+                directory: true,
+            }]
+        );
+
+        // Trailing '/' restricts to directories even if a file matches without '/'.
+        let docs_dirs = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: "docs/".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::All,
+                include_directories: true,
+            },
+            titles.clone(),
+            1,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert!(docs_dirs.results.items.iter().all(|hit| hit.directory));
+        assert!(
+            docs_dirs
+                .results
+                .items
+                .iter()
+                .any(|hit| hit.path == Path::new("docs"))
+        );
+
+        // Markdown mode includes ancestor directories containing markdown files, not code/empty dirs.
+        let markdown_hits = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: String::new(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::Markdown,
+                include_directories: true,
+            },
+            titles,
+            1,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert!(
+            markdown_hits
+                .results
+                .items
+                .iter()
+                .any(|hit| hit.directory && hit.path == Path::new("docs/api"))
+        );
+        assert!(
+            !markdown_hits
+                .results
+                .items
+                .iter()
+                .any(|hit| hit.path == Path::new("empty_dir") || hit.path == Path::new("code"))
+        );
+
+        // Text search skips directories.
+        let text_hits = TextSearch::new(
+            paths,
+            &TextQuery {
+                query: "empty_dir".into(),
+                ..Default::default()
+            },
+            FileType::All,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert_eq!(text_hits.items.len(), 1);
+        assert_eq!(text_hits.items[0].path, Path::new("code/lib.rs"));
         Ok(())
     }
 }

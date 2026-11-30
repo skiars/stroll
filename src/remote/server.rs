@@ -285,6 +285,8 @@ impl Server {
                             | super::READ_EDITOR_VERSION
                             | super::FILE_KIND_VERSION
                             | super::MARKDOWN_TITLES_VERSION
+                            | super::WORKSPACE_TRANSFER_OVERWRITE_VERSION
+                            | super::LOCATOR_DIRECTORY_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -488,6 +490,14 @@ impl Server {
                 let mut imports = self.imports.lock().unwrap();
                 ensure!(imports.len() < 8, "Too many active workspace imports");
                 let upload = WorkspaceImport::new(root, destination)?;
+                let id = self.next_import.fetch_add(1, Ordering::Relaxed);
+                imports.insert(id, upload);
+                value(id)
+            }
+            Request::BeginImportOverwrite(destination) => {
+                let mut imports = self.imports.lock().unwrap();
+                ensure!(imports.len() < 8, "Too many active workspace imports");
+                let upload = WorkspaceImport::new_with_overwrite(root, destination, true)?;
                 let id = self.next_import.fetch_add(1, Ordering::Relaxed);
                 imports.insert(id, upload);
                 value(id)

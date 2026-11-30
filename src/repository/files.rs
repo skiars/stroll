@@ -33,6 +33,8 @@ pub(crate) enum FileOperation {
         destination: crate::remote::RepoPath,
         version: EntryVersion,
         move_entry: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        overwrite: bool,
     },
 }
 
@@ -45,12 +47,23 @@ pub(crate) enum ImportEntry {
 pub(crate) struct WorkspaceImport {
     destination: crate::remote::RepoPath,
     staging: tempfile::TempDir,
+    overwrite: bool,
 }
 
 impl WorkspaceImport {
     pub(crate) fn new(root: &Path, destination: crate::remote::RepoPath) -> Result<Self> {
+        Self::new_with_overwrite(root, destination, false)
+    }
+
+    pub(crate) fn new_with_overwrite(
+        root: &Path,
+        destination: crate::remote::RepoPath,
+        overwrite: bool,
+    ) -> Result<Self> {
         let target = operation_path(root, destination.as_path())?;
-        check_destination(&target)?;
+        if !overwrite {
+            check_destination(&target)?;
+        }
         let mut staging = tempfile::Builder::new();
         #[cfg(unix)]
         {
@@ -60,6 +73,7 @@ impl WorkspaceImport {
         Ok(Self {
             destination,
             staging: staging.tempdir_in(target.parent().context(t!("storage.no_parent"))?)?,
+            overwrite,
         })
     }
 
@@ -111,8 +125,13 @@ impl WorkspaceImport {
 
     pub(crate) fn publish(self, root: &Path) -> Result<()> {
         let target = operation_path(root, self.destination.as_path())?;
-        check_destination(&target)?;
-        rename_no_replace(&self.staging.path().join("entry"), &target)
+        let staged = self.staging.path().join("entry");
+        if self.overwrite {
+            replace_entry(&staged, &target)
+        } else {
+            check_destination(&target)?;
+            rename_no_replace(&staged, &target)
+        }
     }
 }
 
@@ -287,6 +306,19 @@ impl Repository {
 
     pub(crate) fn operate(&self, path: &Path, operation: FileOperation) -> Result<()> {
         if let Some(ssh) = &self.ssh {
+            #[cfg(feature = "desktop")]
+            if matches!(
+                operation,
+                FileOperation::Transfer {
+                    overwrite: true,
+                    ..
+                }
+            ) {
+                ensure!(
+                    ssh.supports_workspace_transfer_overwrite(),
+                    t!("workspace.tree_overwrite_requires_helper")
+                );
+            }
             return ssh.call(crate::remote::Request::FileOperation(
                 crate::remote::RepoPath::from_local(path)?,
                 operation,
@@ -331,12 +363,35 @@ impl Repository {
                 destination,
                 version,
                 move_entry,
+                overwrite,
             } => {
                 let destination = operation_path(&self.root, destination.as_path())?;
-                transfer_entry(&target, &destination, &version, move_entry)?;
+                transfer_entry(&target, &destination, &version, move_entry, overwrite)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn entry_exists_for_transfer(&self, path: &Path) -> Result<Option<bool>> {
+        if let Some(ssh) = &self.ssh {
+            let parent = path.parent().unwrap_or(Path::new("")).to_owned();
+            let listing: BTreeMap<PathBuf, Vec<Entry>> =
+                ssh.call(crate::remote::Request::TreeDirectories(vec![
+                    parent.clone(),
+                ]))?;
+            let found = listing
+                .get(&parent)
+                .and_then(|entries| entries.iter().find(|entry| entry.path == path))
+                .map(|entry| entry.directory);
+            return Ok(found);
+        }
+        let target = operation_path(&self.root, path)?;
+        match target.symlink_metadata() {
+            Ok(metadata) => Ok(Some(metadata.is_dir())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[cfg(feature = "desktop")]
@@ -345,6 +400,7 @@ impl Repository {
         source: &Path,
         destination: &Path,
         move_entry: bool,
+        overwrite: bool,
     ) -> Result<Option<PathBuf>> {
         ensure!(source.is_absolute(), t!("common.path_outside_repo"));
         let parent = source
@@ -361,7 +417,13 @@ impl Repository {
                 t!("workspace.tree_import_requires_helper")
             );
             ensure!(!move_entry, t!("workspace.tree_import_copy_only"));
-            import_over_ssh(ssh, &source, destination)?;
+            if overwrite {
+                ensure!(
+                    ssh.supports_workspace_transfer_overwrite(),
+                    t!("workspace.tree_overwrite_requires_helper")
+                );
+            }
+            import_over_ssh(ssh, &source, destination, overwrite)?;
             return Ok(None);
         }
         let relative = source.strip_prefix(&self.root).ok();
@@ -370,7 +432,7 @@ impl Repository {
         }
         let destination = operation_path(&self.root, destination)?;
         let version = entry_kind(&source)?.1;
-        transfer_entry(&source, &destination, &version, move_entry)?;
+        transfer_entry(&source, &destination, &version, move_entry, overwrite)?;
         Ok(relative.map(Path::to_owned))
     }
 
@@ -433,10 +495,16 @@ fn import_over_ssh(
     ssh: &crate::remote::SshSession,
     source: &Path,
     destination: &Path,
+    overwrite: bool,
 ) -> Result<()> {
     use crate::remote::{Bytes, RepoPath, Request};
 
-    let id = ssh.call(Request::BeginImport(RepoPath::from_local(destination)?))?;
+    let target = RepoPath::from_local(destination)?;
+    let id = ssh.call(if overwrite {
+        Request::BeginImportOverwrite(target)
+    } else {
+        Request::BeginImport(target)
+    })?;
     let result = copy_tree(
         source,
         Path::new("entry"),
@@ -490,11 +558,31 @@ fn import_over_ssh(
     ssh.call(Request::FinishImport(id, true))
 }
 
+fn replace_entry(source: &Path, destination: &Path) -> Result<()> {
+    match destination.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return rename_no_replace(source, destination);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let parent = destination.parent().context(t!("storage.no_parent"))?;
+    let backup = tempfile::tempdir_in(parent)?;
+    let previous = backup.path().join("previous");
+    rename_no_replace(destination, &previous)?;
+    if let Err(error) = rename_no_replace(source, destination) {
+        let _ = rename_no_replace(&previous, destination);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn transfer_entry(
     source: &Path,
     destination: &Path,
     version: &EntryVersion,
     move_entry: bool,
+    overwrite: bool,
 ) -> Result<()> {
     let (metadata, current) = entry_kind(source)?;
     ensure!(&current == version, t!("workspace.tree_entry_changed"));
@@ -502,9 +590,15 @@ fn transfer_entry(
         source != destination && !(metadata.is_dir() && destination.starts_with(source)),
         t!("workspace.tree_invalid_destination")
     );
-    check_destination(destination)?;
+    if !overwrite {
+        check_destination(destination)?;
+    }
     if move_entry {
-        return rename_no_replace(source, destination);
+        return if overwrite {
+            replace_entry(source, destination)
+        } else {
+            rename_no_replace(source, destination)
+        };
     }
 
     let staging = tempfile::tempdir_in(destination.parent().context(t!("storage.no_parent"))?)?;
@@ -514,7 +608,11 @@ fn transfer_entry(
         &entry_kind(source)?.1 == version,
         t!("workspace.tree_entry_changed")
     );
-    rename_no_replace(&staged, destination)
+    if overwrite {
+        replace_entry(&staged, destination)
+    } else {
+        rename_no_replace(&staged, destination)
+    }
 }
 
 fn check_destination(path: &Path) -> Result<()> {
@@ -1118,6 +1216,7 @@ mod transfer_tests {
                 destination: crate::remote::RepoPath::from_local(destination.as_ref())?,
                 version: repo.entry_version(source)?,
                 move_entry,
+                overwrite: false,
             })
         };
         assert!(
@@ -1155,9 +1254,61 @@ mod transfer_tests {
         let source = root.join("source");
         let destination = root.join("destination");
         let version = entry_kind(&source)?.1;
-        assert!(transfer_entry(&source, &destination.join("copy"), &version, false).is_err());
+        assert!(
+            transfer_entry(&source, &destination.join("copy"), &version, false, false).is_err()
+        );
         assert_eq!(fs::read_dir(&destination)?.count(), 0);
         assert_eq!(fs::read(root.join("source/file.txt"))?, b"contents");
+        Ok(())
+    }
+
+    #[test]
+    fn overwrite_transfer_replaces_files_and_directories_and_rolls_back_on_error() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::create_dir_all(root.join("src_dir/nested"))?;
+        fs::create_dir_all(root.join("dst_dir/stale"))?;
+        fs::write(root.join("src_dir/nested/new.txt"), "new-dir-file")?;
+        fs::write(root.join("dst_dir/stale/old.txt"), "old-dir-file")?;
+        fs::write(root.join("new.txt"), "new-file")?;
+        fs::write(root.join("existing.txt"), "old-file")?;
+
+        let repo = Repository::open(&root)?;
+        let file_version = repo.entry_version(Path::new("new.txt"))?;
+        repo.operate(
+            Path::new("new.txt"),
+            FileOperation::Transfer {
+                destination: crate::remote::RepoPath::from_local(Path::new("existing.txt"))?,
+                version: file_version,
+                move_entry: false,
+                overwrite: true,
+            },
+        )?;
+        assert_eq!(fs::read_to_string(root.join("existing.txt"))?, "new-file");
+        assert_eq!(fs::read_to_string(root.join("new.txt"))?, "new-file");
+
+        let dir_version = repo.entry_version(Path::new("src_dir"))?;
+        repo.operate(
+            Path::new("src_dir"),
+            FileOperation::Transfer {
+                destination: crate::remote::RepoPath::from_local(Path::new("dst_dir"))?,
+                version: dir_version,
+                move_entry: false,
+                overwrite: true,
+            },
+        )?;
+        assert!(root.join("dst_dir/nested/new.txt").is_file());
+        assert!(!root.join("dst_dir/stale").exists());
+
+        assert!(replace_entry(&root.join("does-not-exist"), &root.join("existing.txt")).is_err());
+        assert_eq!(fs::read_to_string(root.join("existing.txt"))?, "new-file");
         Ok(())
     }
 }

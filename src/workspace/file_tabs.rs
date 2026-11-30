@@ -473,7 +473,13 @@ impl Workspace {
                             }),
                     );
                 }
-                let (standalone, is_untitled, can_open_standalone, effective_markdown) = workspace
+                let (
+                    standalone,
+                    is_untitled,
+                    can_open_standalone,
+                    can_reveal_in_tree,
+                    effective_markdown,
+                ) = workspace
                     .read_with(cx, |this, _| {
                         let is_untitled = super::untitled::is_untitled(&path);
                         let can_open_standalone = !this.standalone
@@ -483,16 +489,19 @@ impl Workspace {
                                     .repository
                                     .as_ref()
                                     .is_some_and(|repo| repo.ssh.is_none()));
+                        let can_reveal_in_tree =
+                            !this.standalone && !is_untitled && !path.is_absolute();
                         (
                             this.standalone,
                             is_untitled,
                             can_open_standalone,
+                            can_reveal_in_tree,
                             this.is_effective_markdown(&path),
                         )
                     })
-                    .unwrap_or((false, false, false, docs::is_markdown(&path)));
+                    .unwrap_or((false, false, false, false, docs::is_markdown(&path)));
                 let _ = standalone;
-                if effective_markdown || can_open_standalone || !is_untitled {
+                if effective_markdown || can_open_standalone || can_reveal_in_tree || !is_untitled {
                     menu = menu.separator();
                 }
                 if effective_markdown {
@@ -504,6 +513,26 @@ impl Workspace {
                             .on_click(move |_, window, cx| {
                                 _ = workspace.update(cx, |this, cx| {
                                     this.open_markdown_in_docs(target.clone(), window, cx)
+                                });
+                            }),
+                    );
+                }
+                if can_reveal_in_tree {
+                    let target = path.clone();
+                    let workspace = workspace.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("tabs.reveal_in_tree"))
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.reveal_in_file_tree(
+                                        target.clone(),
+                                        false,
+                                        false,
+                                        true,
+                                        window,
+                                        cx,
+                                    )
                                 });
                             }),
                     );

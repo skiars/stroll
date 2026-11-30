@@ -1163,10 +1163,12 @@ impl Workspace {
         .filter(|path| !path.is_absolute());
         if let Some(path) = path {
             if self.view == WorkspaceView::Docs {
-                self.docs_tree_reveal = Some(path.clone());
+                self.docs_tree_reveal =
+                    Some(super::repo_sync::TreeRevealTarget::active_tab(path.clone()));
             } else {
                 self.tree_selected = Some(path.clone());
-                self.tree_reveal = Some(path.clone());
+                self.tree_reveal =
+                    Some(super::repo_sync::TreeRevealTarget::active_tab(path.clone()));
             }
             self.focus_tree(path, window, cx);
         } else {

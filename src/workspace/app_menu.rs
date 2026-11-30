@@ -24,6 +24,7 @@ actions!(
     workspace,
     [
         NewFile,
+        NewStandaloneFile,
         NewWindow,
         OpenLocalFile,
         OpenLocalFileStandalone,
@@ -66,6 +67,13 @@ pub fn init(cx: &mut App) {
                 });
             } else if let Err(error) = AppCoordinator::open_new_file(false, cx) {
                 eprintln!("Could not create new file: {error:#}");
+            }
+        });
+    });
+    cx.on_action(|_: &NewStandaloneFile, cx| {
+        cx.defer(|cx| {
+            if let Err(error) = AppCoordinator::open_new_file(true, cx) {
+                eprintln!("Could not create standalone file: {error:#}");
             }
         });
     });
@@ -226,21 +234,23 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
 
     let recent_menu = build_recent_menu(cx);
 
-    let mut file_items = vec![
-        MenuItem::action(t!("menu.new_file").into_owned(), NewFile),
+    let mut file_items = vec![MenuItem::action(t!("menu.new_file").into_owned(), NewFile)];
+    if ctx.has_window && !ctx.standalone {
+        file_items.push(MenuItem::action(
+            t!("menu.new_standalone_file").into_owned(),
+            NewStandaloneFile,
+        ));
+    }
+    file_items.extend([
         MenuItem::action(t!("menu.new_window").into_owned(), NewWindow),
         MenuItem::separator(),
         MenuItem::action(t!("menu.open_repository").into_owned(), OpenRepository),
         MenuItem::action(t!("menu.open_file").into_owned(), OpenLocalFile),
-        MenuItem::action(
-            t!("menu.open_in_standalone_window").into_owned(),
-            OpenLocalFileStandalone,
-        ),
         MenuItem::submenu(recent_menu),
         MenuItem::separator(),
         MenuItem::action(t!("menu.save").into_owned(), SaveFile).disabled(!ctx.can_save),
         MenuItem::action(t!("menu.save_as").into_owned(), SaveFileAs).disabled(!ctx.can_save_as),
-    ];
+    ]);
     if ctx.standalone {
         file_items.push(
             MenuItem::action(

@@ -555,11 +555,22 @@ impl GitPanel {
             } else {
                 t!("git.restore_file_detail", path = &path)
             };
+            let confirm_panel = panel.clone();
+            let confirm_selection = selection.clone();
+            let confirm_edits = edits.clone();
             let edits = edits.clone();
             dialog
                 .centered()
                 .width(px(440.))
                 .title(title)
+                .on_ok(move |_, window, cx| {
+                    _ = confirm_panel.update(cx, |this, cx| {
+                        if this.selection == confirm_selection {
+                            this.edit_worktree_files(confirm_edits.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
                 .child(
                     div()
                         .debug_selector(|| format!("git-restore-count:{count}"))
@@ -591,15 +602,16 @@ impl GitPanel {
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(
+                        .child(crate::workspace::dialog_action_button(
                             action_button("git-cancel-file-restore")
                                 .debug_selector(|| "git-cancel-file-restore".into())
                                 .secondary()
                                 .label_size(GIT_TEXT_SIZE)
-                                .label(t!("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
+                                .label(t!("common.cancel")),
+                            false,
+                            |window, cx| window.close_dialog(cx),
+                        ))
+                        .child(crate::workspace::dialog_action_button(
                             action_button("git-confirm-file-restore")
                                 .debug_selector(|| "git-confirm-file-restore".into())
                                 .danger()
@@ -608,16 +620,17 @@ impl GitPanel {
                                     t!("git.discard_changes")
                                 } else {
                                     t!("git.restore")
-                                })
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    _ = panel.update(cx, |this, cx| {
-                                        if this.selection == selection {
-                                            this.edit_worktree_files(edits.clone(), window, cx);
-                                        }
-                                    });
                                 }),
-                        ),
+                            false,
+                            move |window, cx| {
+                                window.close_dialog(cx);
+                                _ = panel.update(cx, |this, cx| {
+                                    if this.selection == selection {
+                                        this.edit_worktree_files(edits.clone(), window, cx);
+                                    }
+                                });
+                            },
+                        )),
                 )
         });
     }

@@ -15,15 +15,74 @@ use std::ops::Range;
 
 static NEXT_DOCUMENT_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[derive(Clone)]
+pub(super) struct TreeRevealTarget {
+    pub(super) path: PathBuf,
+    pub(super) directory: bool,
+    pub(super) expand_target: bool,
+    pub(super) focus_tree: bool,
+    pub(super) from_active_tab: bool,
+}
+
+impl TreeRevealTarget {
+    pub(super) fn active_tab(path: PathBuf) -> Self {
+        Self {
+            path,
+            directory: false,
+            expand_target: false,
+            focus_tree: false,
+            from_active_tab: true,
+        }
+    }
+
+    pub(super) fn explicit(
+        path: PathBuf,
+        directory: bool,
+        expand_target: bool,
+        focus_tree: bool,
+    ) -> Self {
+        Self {
+            path,
+            directory,
+            expand_target,
+            focus_tree,
+            from_active_tab: false,
+        }
+    }
+}
+
+impl std::ops::Deref for TreeRevealTarget {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
 pub(super) struct TreeOperationReveal {
     pub(super) path: Rc<Path>,
+    pub(super) directory: bool,
+    pub(super) expand_target: bool,
+    pub(super) focus_tree: bool,
     refreshed: bool,
 }
 
 impl TreeOperationReveal {
     pub(super) fn new(path: &Path) -> Self {
+        Self::with_options(path, false, false, false)
+    }
+
+    pub(super) fn with_options(
+        path: &Path,
+        directory: bool,
+        expand_target: bool,
+        focus_tree: bool,
+    ) -> Self {
         Self {
             path: Rc::from(path),
+            directory,
+            expand_target,
+            focus_tree,
             refreshed: false,
         }
     }
@@ -223,14 +282,20 @@ impl Workspace {
                 self.tree_operation_reveal = None;
             }
             self.tree_selected = active.map(Path::to_owned);
-            self.tree_reveal = self.tree_selected.clone();
+            if !self
+                .tree_reveal
+                .as_ref()
+                .is_some_and(|reveal| !reveal.from_active_tab)
+            {
+                self.tree_reveal = self.tree_selected.clone().map(TreeRevealTarget::active_tab);
+            }
         }
         self.resume_tree_reveal(window, cx);
     }
 
     pub(super) fn resume_tree_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.view == WorkspaceView::Docs {
-            self.resume_document_tree_reveal(cx);
+            self.resume_document_tree_reveal(window, cx);
         } else {
             self.finish_tree_reveal(&BTreeSet::new(), window, cx);
         }
@@ -265,28 +330,71 @@ impl Workspace {
             if !reveal.refreshed {
                 return;
             }
-            let path = self.tree_operation_reveal.take().unwrap().path;
+            let reveal = self.tree_operation_reveal.take().unwrap();
             self.tree_reveal = None;
-            if self.reveal_tree_path(&path, cx) {
-                self.tree_keyboard_path = path.to_path_buf();
+            if reveal.directory
+                && reveal.expand_target
+                && self.tree_snapshot().is_some_and(|repo| {
+                    repo.lazy_tree && !repo.children.contains_key(reveal.path.as_ref())
+                })
+            {
+                let target = reveal.path.to_path_buf();
+                self.expanded.insert(target.clone());
+                self.tree_load_pending.insert(target.clone());
+                self.tree_reveal = Some(TreeRevealTarget::explicit(
+                    target,
+                    true,
+                    true,
+                    reveal.focus_tree,
+                ));
+                self.queue_workspace_refresh(Default::default(), window, cx);
+                return;
+            }
+            if self.reveal_tree_path_with_expand(
+                &reveal.path,
+                reveal.directory && reveal.expand_target,
+                cx,
+            ) {
+                self.tree_keyboard_path = reveal.path.to_path_buf();
+                if reveal.focus_tree
+                    && !window.has_active_dialog(cx)
+                    && !self.locator.open
+                    && !self.repository_overlay_open()
+                    && !self.confirming_close
+                {
+                    self.tree_focus.focus(window, cx);
+                }
             }
             return;
         }
-        let Some(path) = self
-            .tree_reveal
-            .clone()
-            .filter(|path| self.tabs.active() == Some(path))
-        else {
+        let Some(target) = self.tree_reveal.clone().filter(|target| {
+            !target.from_active_tab || self.tabs.active() == Some(target.path.as_path())
+        }) else {
             return;
         };
+        if target.path.as_os_str().is_empty() {
+            self.tree_reveal = None;
+            if target.focus_tree {
+                self.tree_keyboard_path.clear();
+                if !window.has_active_dialog(cx)
+                    && !self.locator.open
+                    && !self.repository_overlay_open()
+                    && !self.confirming_close
+                {
+                    self.tree_focus.focus(window, cx);
+                }
+                cx.notify();
+            }
+            return;
+        }
         let Some(repo) = self.tree_snapshot() else {
             return;
         };
-        let mut chain: Vec<_> = path.ancestors().collect();
+        let mut chain: Vec<_> = target.path.ancestors().collect();
         chain.reverse();
         let mut missing = BTreeSet::new();
         for pair in chain.windows(2) {
-            let directory = pair[1] != path;
+            let directory = pair[1] != target.path.as_path() || target.directory;
             let listed = repo.children.get(pair[0]).is_some_and(|entries| {
                 entries
                     .iter()
@@ -303,33 +411,89 @@ impl Workspace {
                 missing.insert(pair[0].to_owned());
             }
         }
+        if target.directory
+            && target.expand_target
+            && repo.lazy_tree
+            && !repo.children.contains_key(&target.path)
+            && !(attempted.contains(&target.path)
+                && !self
+                    .workspace_refresh_pending
+                    .directories
+                    .contains(&target.path))
+        {
+            missing.insert(target.path.clone());
+        }
         if !missing.is_empty() {
+            if target.directory && target.expand_target {
+                self.expanded.insert(target.path.clone());
+            }
             self.tree_load_pending.extend(missing);
             self.queue_workspace_refresh(Default::default(), window, cx);
             return;
         }
         self.tree_reveal = None;
-        self.reveal_tree_path(&path, cx);
+        if self.reveal_tree_path_with_expand(
+            &target.path,
+            target.directory && target.expand_target,
+            cx,
+        ) && target.focus_tree
+        {
+            self.tree_keyboard_path = target.path;
+            if !window.has_active_dialog(cx)
+                && !self.locator.open
+                && !self.repository_overlay_open()
+                && !self.confirming_close
+            {
+                self.tree_focus.focus(window, cx);
+            }
+        }
     }
 
-    pub(super) fn resume_document_tree_reveal(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn resume_document_tree_reveal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.view != WorkspaceView::Docs || !self.session.panels.docs_tree {
             return;
         }
-        let Some(path) = self.docs_tree_reveal.as_ref() else {
+        let Some(target) = self.docs_tree_reveal.as_ref() else {
             return;
         };
-        if self.session.document.as_ref() != Some(path) {
+        if target.from_active_tab && self.session.document.as_ref() != Some(&target.path) {
             self.docs_tree_reveal = None;
             return;
         }
-        let listed = path
-            .parent()
-            .and_then(|parent| self.docs_tree.children.get(parent))
-            .is_some_and(|entries| entries.iter().any(|entry| &entry.path == path));
+        let listed = if target.path.as_os_str().is_empty() {
+            true
+        } else {
+            target
+                .path
+                .parent()
+                .and_then(|parent| self.docs_tree.children.get(parent))
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.path == target.path && entry.directory == target.directory
+                    })
+                })
+        };
         if listed {
-            let path = self.docs_tree_reveal.take().unwrap();
-            self.reveal_tree_path(&path, cx);
+            let target = self.docs_tree_reveal.take().unwrap();
+            if self.reveal_tree_path_with_expand(
+                &target.path,
+                target.directory && target.expand_target,
+                cx,
+            ) && target.focus_tree
+            {
+                self.tree_keyboard_path = target.path;
+                if !window.has_active_dialog(cx)
+                    && !self.locator.open
+                    && !self.repository_overlay_open()
+                    && !self.confirming_close
+                {
+                    self.tree_focus.focus(window, cx);
+                }
+            }
         } else if !self.docs_tree_loading && !self.docs_tree_dirty {
             self.docs_tree_reveal = None;
         }
@@ -487,7 +651,7 @@ impl Workspace {
                     this.show_error(error, window, cx);
                 }
                 this.load_docs_tree(window, cx);
-                this.resume_document_tree_reveal(cx);
+                this.resume_document_tree_reveal(window, cx);
                 cx.notify();
             });
         });
@@ -505,7 +669,7 @@ impl Workspace {
         self.docs_tree_complete = complete;
         if self.view == WorkspaceView::Docs {
             self.rebuild_refreshed_tree(&self.rows.clone(), cx);
-            self.resume_document_tree_reveal(cx);
+            self.resume_document_tree_reveal(window, cx);
             if self.doc.is_none()
                 && self.doc_loading.is_none()
                 && !self.doc_open_failed
@@ -1191,7 +1355,10 @@ impl Workspace {
             {
                 self.request_file(
                     path.to_owned(),
-                    FileOpen::Restore { from: None },
+                    FileOpen::Restore {
+                        from: None,
+                        preserve_tree: false,
+                    },
                     window,
                     cx,
                 );

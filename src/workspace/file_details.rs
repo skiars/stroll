@@ -214,7 +214,7 @@ impl Workspace {
                             .when_some(size, |list, size| {
                                 list.child(row(
                                     t!("hover.size").into(),
-                                    t!("hover.bytes", count = size).into(),
+                                    format_binary_size(size).into(),
                                 ))
                             })
                             .when_some(modified, |list, modified| {
@@ -316,5 +316,23 @@ mod tests {
         assert_eq!(buffer.document.disk_issue, Some(Binary));
         assert!(!buffer.document.missing);
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_binary_size_ignores_locale_and_formats_two_decimals() {
+        assert_eq!(super::super::format_binary_size(512), "512 B");
+        assert_eq!(super::super::format_binary_size(1536), "1.50 KiB");
+        assert_eq!(
+            super::super::format_binary_size(2 * 1024 * 1024 + 256 * 1024),
+            "2.25 MiB"
+        );
+        assert_eq!(
+            super::super::format_binary_size(3 * 1024 * 1024 * 1024 + 512 * 1024 * 1024),
+            "3.50 GiB"
+        );
+        assert_eq!(
+            super::super::format_binary_size(2 * 1024_u64.pow(4) + 256 * 1024_u64.pow(3)),
+            "2.25 TiB"
+        );
     }
 }

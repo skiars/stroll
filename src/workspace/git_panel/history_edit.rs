@@ -1151,12 +1151,24 @@ impl HistoryDialog {
             }
         });
         window.open_dialog(cx, move |dialog, _, _| {
+            let confirm = state.clone();
             dialog
                 .centered()
                 .width(px(if wide { 680. } else { 500. }))
                 .title(title.clone())
                 .child(state.clone())
-                .on_ok(|_, _, _| false)
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |this, cx| {
+                        if matches!(
+                            this.content,
+                            DialogContent::Confirm(..) | DialogContent::Reset(..)
+                        ) && this.valid(cx)
+                        {
+                            this.submit(window, cx);
+                        }
+                    });
+                    false
+                })
         });
         if let Some(focus) = focus {
             window.on_next_frame(move |window, cx| focus.focus(window, cx));
@@ -1627,14 +1639,15 @@ impl Render for HistoryDialog {
                 h_flex()
                     .justify_end()
                     .gap_2()
-                    .child(
+                    .child(crate::workspace::dialog_action_button(
                         action_button("git-history-edit-cancel")
                             .secondary()
                             .small()
-                            .label(t!("common.cancel"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
+                            .label(t!("common.cancel")),
+                        false,
+                        |window, cx| window.close_dialog(cx),
+                    ))
+                    .child(crate::workspace::dialog_action_button(
                         action_button("git-history-edit-apply")
                             .small()
                             .debug_selector(|| "git-history-edit-apply".into())
@@ -1643,10 +1656,15 @@ impl Render for HistoryDialog {
                             } else {
                                 t!("git.history_edit_apply")
                             })
-                            .when(danger, |button| button.danger())
-                            .disabled(!valid)
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
+                            .when(danger, |button| button.danger()),
+                        !valid,
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
+                                dialog.update(cx, |this, cx| this.submit(window, cx));
+                            }
+                        },
+                    )),
             )
     }
 }

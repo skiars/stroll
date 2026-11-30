@@ -537,7 +537,7 @@ fn source_history_replays_files_jumps_and_worktree_positions() -> Result<()> {
             workspace.switch_view_from_topbar(WorkspaceView::Editor, window, cx);
             assert!(matches!(
                 workspace.loading_file,
-                Some((_, FileOpen::Restore { from: Some(_) }))
+                Some((_, FileOpen::Restore { from: Some(_), .. }))
             ));
             workspace.source_back(&SourceBack, window, cx);
             assert_eq!(workspace.view, WorkspaceView::Docs);

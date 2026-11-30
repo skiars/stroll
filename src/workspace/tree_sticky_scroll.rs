@@ -76,6 +76,7 @@ fn pinned_rows(
     pinned
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn overlay(
     rows: Rc<Vec<TreeRow>>,
     frame: Option<Rc<tree_motion::TreeFrame<TreeRow>>>,
@@ -83,6 +84,8 @@ pub(super) fn overlay(
     workspace: WeakEntity<Workspace>,
     active: Option<PathBuf>,
     in_workspace: bool,
+    drop_hover: tree_transfer::DropHover,
+    drop_target: Option<PathBuf>,
     colors: Palette,
     gradient: Option<PaneGradient>,
 ) -> impl IntoElement {
@@ -141,7 +144,22 @@ pub(super) fn overlay(
                     colors,
                     cx,
                 );
-                let element = element.top(pinned.height - row_height);
+                let element = element.top(pinned.height - row_height).when(
+                    in_workspace && drop_target.as_ref() == Some(&row.entry.path),
+                    |element| element.bg(colors.accent.opacity(0.18)),
+                );
+                let element = if in_workspace {
+                    tree_transfer::tree_drop_target(
+                        element,
+                        row.entry.path.clone(),
+                        tree_transfer::DropZone::Directory,
+                        drop_hover.clone(),
+                        workspace.clone(),
+                        colors,
+                    )
+                } else {
+                    element
+                };
                 let menu = if in_workspace {
                     file_tree::tree_menu
                 } else {
