@@ -700,12 +700,27 @@ pub(crate) fn local_document_uri(
 }
 
 pub(crate) fn line_fragment(fragment: &str) -> Option<u32> {
+    let Some((start, end)) = fragment.split_once('-') else {
+        return single_line_fragment(fragment);
+    };
+    if !start.starts_with(['L', 'l']) {
+        return None;
+    }
+    let start = fragment_line_number(start)?;
+    let end = fragment_line_number(end)?;
+    (start <= end).then_some(start.checked_sub(1)?)
+}
+
+pub(crate) fn single_line_fragment(fragment: &str) -> Option<u32> {
+    fragment_line_number(fragment).map(|line| line.saturating_sub(1))
+}
+
+fn fragment_line_number(fragment: &str) -> Option<u32> {
     fragment
         .strip_prefix(['L', 'l'])
         .unwrap_or(fragment)
         .parse::<u32>()
         .ok()
-        .map(|line| line.saturating_sub(1))
 }
 
 enum DocumentFragment {
@@ -1154,6 +1169,7 @@ impl DocReader {
                 .text_view(cx)
                 .scrollable(true)
                 .scrollable_content_width(px(860.), rems(1.25))
+                .adaptive_markdown_tables()
                 .track_viewport_line()
         });
         text.read(cx).list_state().set_pixel_aligned_scroll(true);
@@ -3022,6 +3038,190 @@ while header := reader.read(4):
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn markdown_roadmap_table_reflows_by_content(cx: &mut TestAppContext) {
+        const SOURCE: &str = concat!(
+            "| Phase | Dependencies | Deliverables | Acceptance |\n",
+            "| --- | --- | --- | --- |\n",
+            "| **Phase U1: Asset pipeline and native rendering** | [Prerequisite](plan.md) M1, M2, M4 | ",
+            "`WindowId` throughout the protocol; `StylesheetAsset` with CSS diagnostics and ",
+            "`gio::FileMonitor` live reload; `Picture`, `Icon`, `TextureCache`, Fontconfig and media ",
+            "fallback; `Store<D>`, `LocalStore`, `Synced<A>`, monotonic route identifiers and ",
+            "incremental validation for native container reordering. | ",
+            "First check: edit CSS and see it reload.<br>Second check: reorder a child without ",
+            "remounting its siblings.<br>Third check: verify stable route allocation. |\n",
+            "| **Phase U2: Forms and interaction** | Phase U1 | ",
+            "Controlled inputs, keyboard shortcuts, menus, drop targets, and coalesced slider updates. | ",
+            "Verify focused input, close interception, and rapid event delivery. |\n",
+            "| **Phase U3: Desktop integration** | Phase U2 | ",
+            "Virtual lists, file dialogs, clipboard integration, and window lifecycles. | ",
+            "Open and dismiss each dialog. |\n",
+            "| **Phase U4: Release** | Phase U3 | Ship the complete example and integration tests. | ",
+            "Exercise the development and snapshot workflows. |\n",
+        );
+        let markers = [
+            ("Phase", rgb(0x711122)),
+            ("Dependencies", rgb(0x712233)),
+            ("Deliverables", rgb(0x713344)),
+            ("Acceptance", rgb(0x714455)),
+            ("First check", rgb(0x715566)),
+            ("Second check", rgb(0x716677)),
+            ("U4: Release", rgb(0x717788)),
+        ];
+        cx.update(gpui_component::init);
+        let (reader, visual) = cx.add_window_view(|window, cx| {
+            DocReader::new(
+                PathBuf::new(),
+                "roadmap.md".into(),
+                PreparedDocument::new(SOURCE.into()).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        let text = visual.update(|_, cx| reader.read(cx).text.clone());
+        visual.update(|_, cx| {
+            text.update(cx, |state, cx| {
+                let rendered = state.rendered_text();
+                let highlights = markers.map(|(needle, color)| {
+                    let start = rendered.as_str().find(needle).unwrap();
+                    RangeHighlight::new(start..start + needle.len(), color)
+                });
+                state.set_range_highlights(highlights, cx).unwrap();
+                state.select_all(cx);
+            });
+        });
+        let copy = visual.update(|_, cx| text.read(cx).selected_text());
+        let snapshot = |visual: &mut VisualTestContext, width: f32| {
+            visual.simulate_resize(size(px(width), px(1700.)));
+            draw_scroll_test_frame(visual);
+            let (viewport, bounds, table_height) = visual.update(|window, cx| {
+                let state = text.read(cx);
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let bounds = markers.map(|(needle, color)| {
+                    let quad = quads
+                        .iter()
+                        .find(|quad| quad.background.as_solid() == Some(color.into()))
+                        .unwrap_or_else(|| panic!("missing {needle} at width {width}"));
+                    quad.bounds.map(|value| px(value.as_f32() / scale))
+                });
+                let list = state.list_state();
+                assert_eq!(state.selected_text(), copy, "copy at width {width}");
+                (
+                    list.viewport_bounds(),
+                    bounds,
+                    list.bounds_for_item(0).unwrap().size.height,
+                )
+            });
+            assert!(
+                bounds
+                    .iter()
+                    .all(|bounds| viewport.contains(&bounds.center()))
+            );
+            assert!(document_scroll_thumb(visual, Axis::Horizontal, viewport).is_none());
+            (bounds, table_height)
+        };
+
+        let (
+            [
+                phase,
+                dependency,
+                deliverables,
+                acceptance,
+                first,
+                second,
+                _,
+            ],
+            wide_height,
+        ) = snapshot(visual, 860.);
+        assert_eq!(phase.top(), acceptance.top());
+        assert!(acceptance.left() - deliverables.left() > dependency.left() - phase.left());
+        assert!(acceptance.left() - deliverables.left() > deliverables.left() - dependency.left());
+        assert_eq!(first.left(), second.left());
+        assert!(second.top() > first.top());
+
+        let ([phase, dependency, deliverables, acceptance, _, _, _], medium_height) =
+            snapshot(visual, 600.);
+        assert_eq!(phase.top(), acceptance.top());
+        assert!(dependency.left() < deliverables.left() && deliverables.left() < acceptance.left());
+        assert!(medium_height > wide_height);
+
+        let ([phase, dependency, deliverables, acceptance, _, _, _], _) = snapshot(visual, 450.);
+        assert!(dependency.left() < deliverables.left() && deliverables.left() < acceptance.left());
+        assert_eq!(phase.top(), acceptance.top());
+
+        let ([phase, dependency, deliverables, acceptance, _, _, _], _) = snapshot(visual, 365.);
+        assert_eq!(phase.left(), acceptance.left());
+        assert!(phase.top() < dependency.top() && dependency.top() < deliverables.top());
+        assert!(deliverables.top() < acceptance.top());
+        assert_eq!(snapshot(visual, 860.).1, wide_height);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_table_wraps_long_code_in_a_nested_grid(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let identifier = format!("StartToken{}TailToken", "_segment".repeat(28));
+        let source = format!(
+            "> | Key | Value |\n> | --- | ---: |\n> | ID | `{identifier}` |\n> | Other | Short |\n"
+        );
+        let (reader, visual) = cx.add_window_view(|window, cx| {
+            DocReader::new(
+                PathBuf::new(),
+                "code.md".into(),
+                PreparedDocument::new(source.into()).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        visual.simulate_resize(size(px(390.), px(650.)));
+        let markers = [
+            ("StartToken", rgb(0x581122)),
+            ("TailToken", rgb(0x582233)),
+            ("Short", rgb(0x583344)),
+        ];
+        visual.update(|_, cx| {
+            reader.read(cx).text.clone().update(cx, |state, cx| {
+                let rendered = state.rendered_text();
+                state
+                    .set_range_highlights(
+                        markers.map(|(word, color)| {
+                            let start = rendered.as_str().find(word).unwrap();
+                            RangeHighlight::new(start..start + word.len(), color)
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                state.select_all(cx);
+            });
+        });
+        draw_scroll_test_frame(visual);
+        let viewport = visual.update(|window, cx| {
+            let text = reader.read(cx).text.read(cx);
+            assert!(text.selected_text().contains(&identifier));
+            let viewport = text.list_state().viewport_bounds();
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let [first, last, short] = markers.map(|(word, color)| {
+                let quad = quads
+                    .iter()
+                    .find(|quad| quad.background.as_solid() == Some(color.into()))
+                    .unwrap_or_else(|| panic!("missing {word}"));
+                quad.bounds.map(|value| px(value.as_f32() / scale))
+            });
+            assert!(viewport.contains(&last.center()));
+            assert!(last.top() > first.top());
+            assert!(short.top() > last.top() && short.left() > first.left());
+            viewport
+        });
+        assert!(document_scroll_thumb(visual, Axis::Horizontal, viewport).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn markdown_reader_scrolls_from_both_margins_and_paints_the_thumb_at_the_pane_edge(
         cx: &mut TestAppContext,
     ) {
@@ -3107,10 +3307,9 @@ while header := reader.read(4):
             );
         let formula = format!("$$\n{}z\n$$", "x+".repeat(110));
         let table = format!(
-            "|{}|\n|{}|\n|{}|",
-            " Column header |".repeat(27).trim_end_matches('|'),
-            "---|".repeat(27).trim_end_matches('|'),
-            " entry |".repeat(27).trim_end_matches('|'),
+            "<table><thead><tr>{}</tr></thead><tbody><tr>{}</tr></tbody></table>",
+            "<th>Column header</th>".repeat(12),
+            "<td>Entry</td>".repeat(12),
         );
         let code = format!("```text\n{}\n```", "0123456789".repeat(40));
         for (kind, block) in [

@@ -35,7 +35,7 @@ use super::{
     Destination, destination, heading_index, headings, hover_markdown_extensions, html_anchors,
     is_markdown, line_fragment,
     online_images::{DisplayedImages, DocumentImages},
-    parse_markdown, visit,
+    parse_markdown, single_line_fragment, visit,
 };
 
 const MARKDOWN_PREVIEW_BYTES: usize = 24 * 1024;
@@ -166,10 +166,11 @@ impl LinkPreviewSource {
             .for_path(&path)
             .unwrap_or_else(|| language_for_source(&path, &Rope::from_str(&text)).into());
         let target_line = if let Some(fragment) = fragment {
-            Some(
-                line_fragment(fragment.split_once(',').map_or(fragment, |(line, _)| line))
-                    .ok_or(PreviewError::FragmentMissing)? as usize,
-            )
+            let line = match fragment.split_once(',') {
+                Some((line, _)) => single_line_fragment(line),
+                None => line_fragment(fragment),
+            };
+            Some(line.ok_or(PreviewError::FragmentMissing)? as usize)
         } else {
             None
         };

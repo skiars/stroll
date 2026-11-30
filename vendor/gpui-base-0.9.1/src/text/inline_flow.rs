@@ -1767,13 +1767,15 @@ fn push_text_wrap_fragments<'a>(
             fragments.push(WrapLineFragment::element(width, span.len()));
         } else {
             for word in span.split_word_bounds() {
-                let width = measure(word) + padding;
-                if width <= wrap_width {
+                let width = measure(word);
+                if width + padding <= wrap_width {
                     fragments.push(WrapLineFragment::element(width, word.len()));
                 } else {
+                    // Fragments within the same code span share one pair of
+                    // insets per visual line. The shaped line check adds it.
                     for grapheme in word.graphemes(true) {
                         fragments.push(WrapLineFragment::element(
-                            measure(grapheme) + padding,
+                            measure(grapheme),
                             grapheme.len(),
                         ));
                     }

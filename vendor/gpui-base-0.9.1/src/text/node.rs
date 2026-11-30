@@ -2242,6 +2242,8 @@ struct TableColumnWidths {
     inline_code: HighlightStyle,
     /// Maxima from ordinary text only. Custom cells may shrink after an update.
     widths: Vec<f32>,
+    /// The largest total shaped line width of any ordinary cell in each column.
+    demands: Vec<f32>,
     custom_cells: Vec<(usize, usize)>,
 }
 
@@ -3663,6 +3665,127 @@ struct TableColumn {
     divider: f32,
 }
 
+struct MeasuredTableColumns {
+    widths: Vec<f32>,
+    fixed: Vec<f32>,
+    demands: Vec<f32>,
+}
+
+enum FittedTable {
+    Natural,
+    Grid { widths: Vec<f32>, padding: f32 },
+    Stacked { padding: f32 },
+    Scroll,
+}
+
+impl MeasuredTableColumns {
+    /// Gives the cells with the most wrapping work more of the width budget.
+    /// The same widths are used for every row. The measurements contain only
+    /// shaped line widths, so resizing does not wrap candidate layouts.
+    fn fit(&self, width: f32, padding: f32, em: f32, scale: f32) -> FittedTable {
+        let column_count = self.widths.len();
+        let dividers = column_count.saturating_sub(1) as f32 * CELL_BORDER_PX;
+        let inside = width - TABLE_BORDER_PX;
+        let budget = ((inside - dividers) * scale).floor() / scale;
+        let ceil = |value: f32| (value * scale).ceil() / scale;
+        let column_width = |ix: usize, width: f32, padding: f32| {
+            let border = if ix + 1 < column_count {
+                CELL_BORDER_PX
+            } else {
+                0.
+            };
+            ceil((width - CELL_PAD_PX - border).max(0.) + padding)
+        };
+        let natural_width = self
+            .widths
+            .iter()
+            .enumerate()
+            .map(|(ix, &width)| column_width(ix, width, padding))
+            .sum::<f32>();
+        if natural_width <= budget {
+            return FittedTable::Natural;
+        }
+
+        let compact_padding = padding.min(12.);
+        for candidate_padding in [padding, compact_padding] {
+            let mut widths = Vec::with_capacity(column_count);
+            let mut room = Vec::with_capacity(column_count);
+            for (ix, &natural) in self.widths.iter().enumerate() {
+                let cap = column_width(ix, natural, candidate_padding);
+                let fixed = column_width(ix, self.fixed[ix], candidate_padding);
+                // Dense columns need more room before a grid is readable.
+                // Bound the estimate so one long cell or identifier cannot
+                // force an otherwise useful grid to stack.
+                let readable = (self.demands[ix] / 8.).clamp(em * 4., em * 7.);
+                let minimum = cap.min(ceil(readable + candidate_padding)).max(fixed);
+                widths.push(minimum);
+                room.push((cap - minimum).max(0.));
+            }
+            let mut spare = budget - widths.iter().sum::<f32>();
+            if spare < 0. {
+                continue;
+            }
+            // Once a column fits on its original lines, give its unused
+            // share to the remaining columns. A capped column drops out of
+            // the next pass, so there are at most as many passes as columns.
+            while spare >= 1. / scale {
+                let demand: f32 = self
+                    .demands
+                    .iter()
+                    .zip(&room)
+                    .filter_map(|(&demand, &room)| (room > 0.).then_some(demand.max(em)))
+                    .sum();
+                if demand == 0. {
+                    break;
+                }
+                let mut used = 0.;
+                let mut capped = false;
+                for (ix, room) in room.iter_mut().enumerate().filter(|(_, room)| **room > 0.) {
+                    let share = spare * self.demands[ix].max(em) / demand;
+                    let added = share.min(*room);
+                    widths[ix] += added;
+                    *room -= added;
+                    used += added;
+                    capped |= share > added;
+                }
+                spare -= used;
+                if !capped {
+                    break;
+                }
+            }
+            // Round the cumulative widths down to the available device pixels.
+            // Rounding each column up independently could push the last cell
+            // outside the frame.
+            let mut total = 0.;
+            let mut previous = 0.;
+            for width in &mut widths {
+                total += *width;
+                let next = ((total * scale + 0.001).floor() / scale).min(budget);
+                *width = next - previous;
+                previous = next;
+            }
+            return FittedTable::Grid {
+                widths,
+                padding: candidate_padding,
+            };
+        }
+
+        let widest_fixed = self
+            .fixed
+            .iter()
+            .enumerate()
+            .map(|(ix, &width)| column_width(ix, width, compact_padding))
+            .fold(0., f32::max);
+        if inside >= widest_fixed.max(em * 2. + compact_padding) {
+            FittedTable::Stacked {
+                padding: compact_padding,
+            }
+        } else {
+            FittedTable::Scroll
+        }
+    }
+}
+
 /// Horizontal padding of a table cell: `px_3` unless `style.table_cell`
 /// sets it.
 fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
@@ -3677,6 +3800,7 @@ fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
 const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding
 const CELL_MIN_PX: f32 = 48.0;
 const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the last
+const TABLE_BORDER_PX: f32 = 2.0; // the frame's border_1, left + right
 
 /// The max-content width of every table column: the widest cell line,
 /// shaped with the runs the cell renders with, plus the cell's padding and
@@ -3688,7 +3812,7 @@ fn measure_table_columns(
     node_cx: &NodeContext,
     window: &mut Window,
     cx: &mut App,
-) -> (Vec<f32>, Vec<f32>) {
+) -> MeasuredTableColumns {
     let text_styles = TableTextStyles::new(&node_cx.style, window);
     let rem_size = window.rem_size();
     let mono_family = cx.theme().tokens.typography.mono.clone();
@@ -3707,7 +3831,7 @@ fn measure_table_columns(
             .cloned()
     });
     let measured = cached.unwrap_or_else(|| {
-        let (widths, custom_cells) =
+        let (widths, demands, custom_cells) =
             measure_table_text_columns(table, col_count, &text_styles, node_cx, window, cx);
         let measured = Arc::new(TableColumnWidths {
             text_system: text_system_id(window),
@@ -3716,6 +3840,7 @@ fn measure_table_columns(
             mono_family,
             inline_code,
             widths,
+            demands,
             custom_cells,
         });
         if let Ok(mut cache) = table.column_widths_cache.0.lock() {
@@ -3728,6 +3853,7 @@ fn measure_table_columns(
     // unchanged. Keep callbacks outside the cache lock and do not retain their
     // widths: a loaded image or a plugin can get narrower as well as wider.
     let mut col_w = measured.widths.clone();
+    let mut demands = measured.demands.clone();
     let mut fixed = vec![0_f32; col_count];
     for &(row_ix, ix) in &measured.custom_cells {
         let cell = &table.children[row_ix].children[ix];
@@ -3743,11 +3869,16 @@ fn measure_table_columns(
             0.
         };
         col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
+        demands[ix] = demands[ix].max(f32::from(width));
         if minimum > Pixels::ZERO {
             fixed[ix] = fixed[ix].max(f32::from(minimum) + CELL_PAD_PX + border);
         }
     }
-    (col_w, fixed)
+    MeasuredTableColumns {
+        widths: col_w,
+        fixed,
+        demands,
+    }
 }
 
 // The first measurement still visits all ordinary cells. This cache avoids
@@ -3759,8 +3890,9 @@ fn measure_table_text_columns(
     node_cx: &NodeContext,
     window: &mut Window,
     cx: &mut App,
-) -> (Vec<f32>, Vec<(usize, usize)>) {
+) -> (Vec<f32>, Vec<f32>, Vec<(usize, usize)>) {
     let mut col_w = vec![CELL_MIN_PX; col_count];
+    let mut demands = vec![0_f32; col_count];
     let mut custom_cells = Vec::new();
     for (row_ix, row) in table.children.iter().enumerate() {
         let header_row = table.is_header_row(row_ix);
@@ -3782,6 +3914,7 @@ fn measure_table_text_columns(
             let text = cell.children.text();
             let highlights = cell.children.inline_highlights(node_cx, cx);
             let mut w = 0.0_f32;
+            let mut total = 0.;
             let mut line_start = 0;
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());
@@ -3823,6 +3956,7 @@ fn measure_table_text_columns(
                         .width;
                 }
                 w = w.max(f32::from(line_w));
+                total += f32::from(line_w);
             }
             // Border-box widths, so the padding and border the cell draws
             // must leave the measured text its full width.
@@ -3832,9 +3966,10 @@ fn measure_table_text_columns(
                 0.
             };
             *slot = slot.max(w + CELL_PAD_PX + border);
+            demands[ix] = demands[ix].max(total);
         }
     }
-    (col_w, custom_cells)
+    (col_w, demands, custom_cells)
 }
 
 impl Paragraph {
@@ -4222,7 +4357,7 @@ impl BlockNode {
                                             depth: options.depth + 1,
                                             todo: checked.is_some(),
                                             is_last: true,
-                                            ..options
+                                            ..options.inset_table_width(indent)
                                         },
                                         node_cx,
                                         window,
@@ -4237,12 +4372,17 @@ impl BlockNode {
                                 | BlockNode::Custom { .. }
                                 | BlockNode::Table(_)
                                 | BlockNode::HorizontalRule { .. } => {
+                                    let inset = if child_ix != 0 || checked.is_none() {
+                                        indent
+                                    } else {
+                                        body * 1.53
+                                    };
                                     let block = child.render_block(
                                         NodeRenderOptions {
                                             depth: options.depth + 1,
                                             todo: checked.is_some(),
                                             is_last: true,
-                                            ..options
+                                            ..options.inset_table_width(inset)
                                         },
                                         node_cx,
                                         window,
@@ -4319,8 +4459,6 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
-        const TABLE_BORDER_PX: f32 = 2.0; // the frame's border_1, left + right
-
         let table = match item {
             BlockNode::Table(table) => table,
             _ => return div().into_any_element(),
@@ -4333,7 +4471,7 @@ impl BlockNode {
             .map(|row| row.children.len())
             .max()
             .unwrap_or(0);
-        let (col_w, fixed) = measure_table_columns(table, col_count, node_cx, window, cx);
+        let measured = measure_table_columns(table, col_count, node_cx, window, cx);
         if style.compact_tables() {
             let mut cell_index = 0;
             let rows = table
@@ -4361,7 +4499,7 @@ impl BlockNode {
                                         TextLeafKey::table_cell(span.start, cell_index)
                                     });
                                     cell_index += 1;
-                                    let width = px(col_w[column].clamp(48., 112.) * 0.8);
+                                    let width = px(measured.widths[column].clamp(48., 112.) * 0.8);
                                     div()
                                         .flex_basis(width)
                                         .flex_grow(1.)
@@ -4388,38 +4526,60 @@ impl BlockNode {
                 )
                 .into_any_element();
         }
-        let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
         let rem_size = window.rem_size();
+        let scale_factor = window.scale_factor();
+        let cell_padding = table_cell_padding_x(style, rem_size);
+        let fit = options
+            .table_width
+            .filter(|_| table.html_rows.is_none() && !nowrap)
+            .map_or(FittedTable::Scroll, |width| {
+                measured.fit(
+                    f32::from(width),
+                    cell_padding,
+                    f32::from(text_size),
+                    scale_factor,
+                )
+            });
+        let scroll = matches!(fit, FittedTable::Scroll)
+            && matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
         // Widths were measured with the default cell padding.
-        let padding_delta = table_cell_padding_x(style, rem_size) - CELL_PAD_PX;
+        let padding_delta = cell_padding - CELL_PAD_PX;
         // Lengths are rounded to device pixels for layout. Round the content
         // widths up, or a column can lose the fraction of a pixel that keeps
         // its text on one line.
-        let scale_factor = window.scale_factor();
         let device_ceil = |width: f32| (width * scale_factor).ceil() / scale_factor;
-        let columns: Vec<TableColumn> = col_w
+        let columns: Vec<TableColumn> = measured
+            .widths
             .iter()
             .enumerate()
             .map(|(ix, &w)| {
+                let divider = if ix + 1 < col_count {
+                    CELL_BORDER_PX
+                } else {
+                    0.
+                };
+                if let FittedTable::Grid { widths, .. } = &fit {
+                    let width = widths[ix];
+                    return TableColumn {
+                        min: width,
+                        max: width,
+                        divider,
+                    };
+                }
                 let w = w + padding_delta;
                 let floor = if scroll && nowrap {
                     w
                 } else if scroll {
                     // Text and images wrap or fit within the cell. Fixed
                     // inline elements need their full width to stay reachable.
-                    (fixed[ix] + padding_delta)
+                    (measured.fixed[ix] + padding_delta)
                         .max(wrap_min_px)
                         .max(CELL_PAD_PX + padding_delta + f32::from(text_size))
                         .min(w)
                 } else {
                     w.min(wrap_min_px)
-                };
-                let divider = if ix + 1 < col_count {
-                    CELL_BORDER_PX
-                } else {
-                    0.
                 };
                 let max = device_ceil(w - divider);
                 TableColumn {
@@ -4440,8 +4600,27 @@ impl BlockNode {
                 .read(cx)
                 .clone()
         });
-        let rows = Self::render_table_rows(table, &columns, scroll_handle.as_ref(), node_cx, window, cx);
-        let frame = StyleRefinement::default()
+        let rows = match fit {
+            FittedTable::Stacked { padding } => {
+                Self::render_stacked_table_rows(table, text_size, padding, node_cx, window, cx)
+            }
+            _ => {
+                let padding = match fit {
+                    FittedTable::Grid { padding, .. } if padding < cell_padding => Some(padding),
+                    _ => None,
+                };
+                Self::render_table_rows(
+                    table,
+                    &columns,
+                    padding,
+                    scroll_handle.as_ref(),
+                    node_cx,
+                    window,
+                    cx,
+                )
+            }
+        };
+        let mut frame = StyleRefinement::default()
             .text_size(text_size)
             .bg(style
                 .table_background()
@@ -4449,6 +4628,9 @@ impl BlockNode {
             .border_1()
             .border_color(style.border())
             .refine_style(style.table());
+        if !scroll {
+            frame.overflow.x = Some(Overflow::Hidden);
+        }
         let body = if let Some(scroll_handle) = scroll_handle {
             let min_total_w = columns
                 .iter()
@@ -4532,6 +4714,127 @@ impl BlockNode {
         ]
     }
 
+    fn table_row(
+        row: usize,
+        row_count: usize,
+        header: bool,
+        [top_left, top_right, bottom_left, bottom_right]: [Option<Pixels>; 4],
+        style: &TextViewStyle,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(("row", row))
+            .w_full()
+            .when(row + 1 < row_count, |row| row.border_b_1())
+            .border_color(style.border())
+            .when(row == 0, |row| {
+                row.when_some(top_left, |row, radius| row.rounded_tl(radius))
+                    .when_some(top_right, |row, radius| row.rounded_tr(radius))
+            })
+            .when(row + 1 == row_count, |row| {
+                row.when_some(bottom_left, |row, radius| row.rounded_bl(radius))
+                    .when_some(bottom_right, |row, radius| row.rounded_br(radius))
+            })
+            .when(header, |row| {
+                row.bg(style.code_background())
+                    .text_color(style.foreground())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .refine_style(style.table_head())
+            })
+            .when_some(style.table_row_hover().filter(|_| !header), |row, color| {
+                row.hover(|row| row.bg(color))
+            })
+    }
+
+    fn render_stacked_table_rows(
+        table: &Table,
+        text_size: Pixels,
+        padding: f32,
+        node_cx: &NodeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let Some((header, body)) = table.children.split_first() else {
+            return Vec::new();
+        };
+        let style = &node_cx.style;
+        let label_style = StyleRefinement {
+            text: style.table_head().text.clone(),
+            ..Default::default()
+        }
+        .text_size(text_size * 0.875)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(style.muted_foreground());
+        let radii = Self::table_row_corner_radii(style, window);
+        let headings: Vec<SharedString> = header
+            .children
+            .iter()
+            .map(|cell| cell.children.text().into())
+            .collect();
+        let mut ordinal = header.children.len();
+        let mut render_cell = |cell: &TableCell, index, is_label| {
+            let paragraph = &cell.children;
+            let leaf = table
+                .span
+                .map(|span| TextLeafKey::table_cell(span.start, index));
+            let content = paragraph.render(leaf, node_cx, window, cx);
+            let suffix =
+                node_cx
+                    .markdown_extensions
+                    .render_prose_suffix(paragraph.span, window, cx);
+            TableCellElement(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .refine_style(style.table_cell())
+                    .px(px(padding / 2.))
+                    .when(is_label, |label| label.refine_style(&label_style))
+                    .child(content)
+                    .children(suffix)
+                    .into_any_element(),
+                None,
+            )
+        };
+
+        // The first record carries the actual source-backed header cells.
+        // Later records repeat their labels as plain text, so resizing keeps
+        // one selectable/revealable leaf per source cell.
+        let mut rows = Vec::with_capacity(body.len().max(1));
+        for row_ix in 0..body.len().max(1) {
+            let cells = body
+                .get(row_ix)
+                .map_or(&[][..], |row| row.children.as_slice());
+            let column_count = if row_ix == 0 {
+                cells.len().max(headings.len())
+            } else {
+                cells.len()
+            };
+            let mut row = Self::table_row(row_ix, body.len().max(1), false, radii, style).py_2();
+            for ix in 0..column_count {
+                let mut field = div().py_1().w_full();
+                if row_ix == 0 {
+                    if let Some(heading) = header.children.get(ix) {
+                        field = field.child(render_cell(heading, ix, true));
+                    }
+                } else if let Some(heading) = headings.get(ix).filter(|heading| !heading.is_empty())
+                {
+                    field = field.child(
+                        div()
+                            .px(px(padding / 2.))
+                            .refine_style(&label_style)
+                            .child(heading.clone()),
+                    );
+                }
+                if let Some(cell) = cells.get(ix) {
+                    field = field.child(render_cell(cell, ordinal, false));
+                    ordinal += 1;
+                }
+                row = row.child(field);
+            }
+            rows.push(row.into_any_element());
+        }
+        rows
+    }
+
     /// The table rows, each a flex row laid out on the same column grid.
     ///
     /// Every column is a cell plus slack beside it. A cell grows from zero up
@@ -4548,6 +4851,7 @@ impl BlockNode {
     fn render_table_rows(
         table: &Table,
         columns: &[TableColumn],
+        compact_padding: Option<f32>,
         scroll: Option<&ScrollHandle>,
         node_cx: &NodeContext,
         window: &mut Window,
@@ -4579,8 +4883,7 @@ impl BlockNode {
         };
 
         let row_count = table.children.len();
-        let [top_left, top_right, bottom_left, bottom_right] =
-            Self::table_row_corner_radii(style, window);
+        let radii = Self::table_row_corner_radii(style, window);
         let mut rows = Vec::with_capacity(row_count);
         let mut cell_ordinal = 0;
         for (row_ix, row) in table.children.iter().enumerate() {
@@ -4646,6 +4949,7 @@ impl BlockNode {
                                     })
                             })
                             .refine_style(&style.table_cell())
+                            .when_some(compact_padding, |this, padding| this.px(px(padding / 2.)))
                             .children(content)
                             .children(suffix)
                             .into_any_element(),
@@ -4662,34 +4966,9 @@ impl BlockNode {
                 }
             }
             rows.push(
-                div()
-                    // GPUI keys hover state by element id, so each row needs
-                    // its own for its hover highlight to follow the pointer.
-                    .id(("row", row_ix))
-                    .w_full()
-                    .when(row_ix < row_count - 1, |this| this.border_b_1())
-                    .border_color(style.border())
+                Self::table_row(row_ix, row_count, header_row, radii, style)
                     .flex()
                     .flex_row()
-                    .when(row_ix == 0, |this| {
-                        this.when_some(top_left, |this, radius| this.rounded_tl(radius))
-                            .when_some(top_right, |this, radius| this.rounded_tr(radius))
-                    })
-                    .when(header_row, |this| {
-                        this.bg(style.code_background())
-                            .text_color(style.foreground())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .refine_style(&style.table_head())
-                    })
-                    .when(row_ix + 1 == row_count, |this| {
-                        this.when_some(bottom_left, |this, radius| this.rounded_bl(radius))
-                            .when_some(bottom_right, |this, radius| this.rounded_br(radius))
-                    })
-                    // Body rows only: the header keeps its own fill.
-                    .when_some(
-                        style.table_row_hover().filter(|_| !header_row),
-                        |this, color| this.hover(|this| this.bg(color)),
-                    )
                     .children(cells)
                     .into_any_element(),
             );
@@ -4857,6 +5136,7 @@ impl BlockNode {
                         .pl(indent + px(2.))
                         .content_left_rule(width, color);
                 }
+                let options = options.table_width_inside(quote.style(), window.rem_size());
                 gapped(
                     quote
                         // Nested tables measure while rendering, before this div applies its text style.
@@ -4911,6 +5191,7 @@ impl BlockNode {
                     });
                 // Nested tables measure while rendering, before the container
                 // applies its text style.
+                let options = options.table_width_inside(container.style(), window.rem_size());
                 let text_style = container.style().text.clone();
                 let blocks = window.with_text_style(Some(text_style), |window| {
                     children
@@ -5662,7 +5943,7 @@ mod tests {
             let mut cached = None;
             for expected in [400, 600, 10, 400] {
                 width.store(expected, std::sync::atomic::Ordering::Relaxed);
-                let measured = measure_table_columns(&table, 1, &node_cx, window, cx).0[0];
+                let measured = measure_table_columns(&table, 1, &node_cx, window, cx).widths[0];
                 let current = cached_column_widths(&table);
                 assert_eq!(
                     measured,
@@ -5818,7 +6099,7 @@ mod tests {
             let cached =
                 window.with_text_style(Some(style.subtract(&Default::default())), |window| {
                     let (widths, shaped) = record_shaped_lines(|| {
-                        measure_table_columns(&table, 2, &node_cx, window, cx).0
+                        measure_table_columns(&table, 2, &node_cx, window, cx).widths
                     });
                     assert_eq!(widths, vec![40960. + CELL_PAD_PX + CELL_BORDER_PX, 184.]);
                     assert!(shaped.iter().any(|line| line == &long));
@@ -5832,7 +6113,7 @@ mod tests {
                     let cloned = table.clone();
                     for same in [&table, &cloned] {
                         let (again, shaped) = record_shaped_lines(|| {
-                            measure_table_columns(same, 2, &node_cx, window, cx).0
+                            measure_table_columns(same, 2, &node_cx, window, cx).widths
                         });
                         assert_eq!(again, widths);
                         assert!(shaped.is_empty());
@@ -5841,14 +6122,14 @@ mod tests {
 
                     // A different column count changes which cells draw borders.
                     assert_eq!(
-                        measure_table_columns(&cloned, 3, &node_cx, window, cx).0,
+                        measure_table_columns(&cloned, 3, &node_cx, window, cx).widths,
                         vec![widths[0], widths[1] + CELL_BORDER_PX, CELL_MIN_PX]
                     );
                     assert!(!Arc::ptr_eq(&cached, &cached_column_widths(&cloned)));
                     assert!(Arc::ptr_eq(&cached, &cached_column_widths(&table)));
                     assert!(
                         measure_table_columns(&Table::default(), 0, &node_cx, window, cx)
-                            .0
+                            .widths
                             .is_empty()
                     );
                     cached
@@ -5862,7 +6143,7 @@ mod tests {
             window.with_text_style(
                 Some(cached.text_styles.body.subtract(&Default::default())),
                 |window| {
-                    measure_table_columns(&table, 2, &node_cx, window, cx).0;
+                    measure_table_columns(&table, 2, &node_cx, window, cx).widths;
                     assert!(!Arc::ptr_eq(&cached, &cached_column_widths(&table)));
                 },
             );
@@ -5928,7 +6209,7 @@ mod tests {
                     ..Default::default()
                 };
                 window.with_text_style(Some(style.subtract(&Default::default())), |window| {
-                    let widths = measure_table_columns(&table, 2, &node_cx, window, cx).0;
+                    let widths = measure_table_columns(&table, 2, &node_cx, window, cx).widths;
                     for (width, expected) in widths.iter().zip(expected) {
                         assert!((width - expected).abs() < 0.01, "{width} != {expected}");
                     }
@@ -5937,7 +6218,7 @@ mod tests {
                         assert!(!Arc::ptr_eq(&previous, &cached));
                     }
                     assert_eq!(
-                        measure_table_columns(&table, 2, &node_cx, window, cx).0,
+                        measure_table_columns(&table, 2, &node_cx, window, cx).widths,
                         widths
                     );
                     assert!(Arc::ptr_eq(&cached, &cached_column_widths(&table)));
@@ -5971,7 +6252,7 @@ mod tests {
                     };
                     assert!(table.column_widths_cache.0.lock().unwrap().is_none());
                     assert_eq!(
-                        measure_table_columns(table, 1, &node_cx, window, cx).0,
+                        measure_table_columns(table, 1, &node_cx, window, cx).widths,
                         vec![expected]
                     );
                     let cached = cached_column_widths(table);
@@ -6019,7 +6300,7 @@ mod tests {
             cx.set_global(theme);
             let font_size = window.text_style().font_size.to_pixels(window.rem_size());
             (
-                measure_table_columns(&table, 1, &node_cx, window, cx).0,
+                measure_table_columns(&table, 1, &node_cx, window, cx).widths,
                 font_size,
             )
         });
@@ -6078,7 +6359,7 @@ mod tests {
             };
             window.with_text_style(Some(style.subtract(&Default::default())), |window| {
                 assert_eq!(
-                    measure_table_columns(&table, 1, &node_cx, window, cx).0,
+                    measure_table_columns(&table, 1, &node_cx, window, cx).widths,
                     vec![100. + CELL_PAD_PX]
                 );
             });

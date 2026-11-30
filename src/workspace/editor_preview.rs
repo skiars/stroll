@@ -962,15 +962,17 @@ impl Workspace {
                             return;
                         }
                         let position = fragment.and_then(|fragment| {
-                            if (self.is_effective_markdown(&path) || docs::is_markdown(&path))
-                                && docs::line_fragment(&fragment).is_none()
-                            {
-                                Some(SourcePosition::MarkdownFragment(fragment))
+                            let markdown =
+                                self.is_effective_markdown(&path) || docs::is_markdown(&path);
+                            let line = if markdown {
+                                docs::single_line_fragment(&fragment)
                             } else {
-                                docs::line_fragment(&fragment).map(|line| {
-                                    SourcePosition::Lsp(lsp_types::Position::new(line, 0))
+                                docs::line_fragment(&fragment)
+                            };
+                            line.map(|line| SourcePosition::Lsp(lsp_types::Position::new(line, 0)))
+                                .or_else(|| {
+                                    markdown.then_some(SourcePosition::MarkdownFragment(fragment))
                                 })
-                            }
                         });
                         self.request_file(
                             path,

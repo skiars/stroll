@@ -69,9 +69,13 @@ example and benchmark targets. The application tests live in `tests/`.
   Run the `docs::tests::markdown_` reader tests and the `documents` and
   `smooth_scroll` integration tests.
 
-- Scrollable Markdown tables fit wrap-capable cells to the available width
-  and reserve full width for fixed inline elements and no-wrap cells.
-  Run the narrow-table and wide-block reader tests with the document suite.
+- The Markdown reader and editor preview lay out GFM tables using the
+  virtual list's current item width. Column widths use cached shaped text
+  measurements, with tighter padding and then labeled rows for narrow
+  panes. Wrapped inline code counts its insets once per visual line. Fixed
+  inline elements that exceed the viewport can still scroll horizontally.
+  Run the `markdown_roadmap_table`, `markdown_table_`,
+  narrow-table, and wide-block tests with the document suite.
 
 - Markdown prose companions render below native paragraphs, headings, and
   table cells at their source offsets. The companion stays outside the

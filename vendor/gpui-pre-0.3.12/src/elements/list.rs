@@ -18,12 +18,24 @@ use refineable::Refineable as _;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use sum_tree::{Bias, Dimensions, SumTree};
 
-type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
+type RenderItemFn = dyn FnMut(usize, Option<Pixels>, &mut Window, &mut App) -> AnyElement + 'static;
 
 /// Construct a new list element
 pub fn list(
     state: ListState,
-    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    mut render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+) -> List {
+    list_with_item_width(state, move |index, _, window, cx| {
+        render_item(index, window, cx)
+    })
+}
+
+/// Constructs a list whose renderer receives the width available to the item.
+/// Intrinsic measurement can call the renderer without a width constraint.
+#[doc(hidden)]
+pub fn list_with_item_width(
+    state: ListState,
+    render_item: impl FnMut(usize, Option<Pixels>, &mut Window, &mut App) -> AnyElement + 'static,
 ) -> List {
     List {
         state,
@@ -88,7 +100,7 @@ impl List {
                     let Some(row) = cursor.item() else { return };
                     let row = row.clone();
                     let top = cursor.start().height;
-                    let mut element = (self.render_item)(item, window, cx);
+                    let mut element = (self.render_item)(item, Some(item_width), window, cx);
                     let size = element.layout_as_root(
                         size(item_width.into(), AvailableSpace::MinContent),
                         window,
@@ -1375,7 +1387,7 @@ impl StateInner {
 
         for (ix, item) in cursor.enumerate() {
             let size = item.size().unwrap_or_else(|| {
-                let mut element = render_item(ix, window, cx);
+                let mut element = render_item(ix, Some(available_width), window, cx);
                 element.layout_as_root(available_item_space, window, cx)
             });
 
@@ -1444,7 +1456,7 @@ impl StateInner {
             {
                 (size, self.is_item_ready(item_index, cx))
             } else {
-                let mut element = render_item(item_index, window, cx);
+                let mut element = render_item(item_index, available_width, window, cx);
                 let element_size = element.layout_as_root(available_item_space, window, cx);
                 let ready = self.is_item_ready(item_index, cx);
                 if ix == 0
@@ -1495,7 +1507,7 @@ impl StateInner {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
-                    let mut element = render_item(item_index, window, cx);
+                    let mut element = render_item(item_index, available_width, window, cx);
                     let element_size = element.layout_as_root(available_item_space, window, cx);
                     let ready = self.is_item_ready(item_index, cx);
                     provisional |= !ready;
@@ -1557,7 +1569,8 @@ impl StateInner {
                     let size = if let ListItem::Measured { size, .. } = item {
                         *size
                     } else {
-                        let mut element = render_item(cursor.start().0, window, cx);
+                        let mut element =
+                            render_item(cursor.start().0, available_width, window, cx);
                         element.layout_as_root(available_item_space, window, cx)
                     };
 
@@ -1607,7 +1620,7 @@ impl StateInner {
             while let Some(item) = cursor.item() {
                 if item.contains_focused(window, cx) {
                     let item_index = cursor.start().0;
-                    let mut element = render_item(cursor.start().0, window, cx);
+                    let mut element = render_item(cursor.start().0, available_width, window, cx);
                     let size = element.layout_as_root(available_item_space, window, cx);
                     item_layouts.push_back(ItemLayout {
                         index: item_index,
@@ -1717,7 +1730,12 @@ impl StateInner {
                                         break;
                                     };
                                     let size = prev_item.size().unwrap_or_else(|| {
-                                        let mut element = render_item(cursor.start().0, window, cx);
+                                        let mut element = render_item(
+                                            cursor.start().0,
+                                            Some(item_width),
+                                            window,
+                                            cx,
+                                        );
                                         let item_available_size =
                                             size(item_width.into(), AvailableSpace::MinContent);
                                         element.layout_as_root(item_available_size, window, cx)
@@ -1745,7 +1763,8 @@ impl StateInner {
                                 let Some(item) = cursor.item() else { break };
 
                                 let size = item.size().unwrap_or_else(|| {
-                                    let mut item = render_item(cursor.start().0, window, cx);
+                                    let mut item =
+                                        render_item(cursor.start().0, Some(item_width), window, cx);
                                     let item_available_size =
                                         size(item_width.into(), AvailableSpace::MinContent);
                                     item.layout_as_root(item_available_size, window, cx)

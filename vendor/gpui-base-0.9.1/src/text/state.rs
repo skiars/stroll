@@ -159,6 +159,7 @@ pub struct TextViewState {
     pub(super) selection_format: SelectionFormat,
     pub(super) scrollable: bool,
     scrollable_content_width: Option<(Pixels, gpui::AbsoluteLength)>,
+    adaptive_markdown_tables: bool,
     pub(super) max_lines: Option<usize>,
     /// Line spans reported by `Inline` during prepaint (collected only while
     /// [`Self::max_lines`] is set); cleared by `TextView` at each frame start.
@@ -302,6 +303,7 @@ impl TextViewState {
             selection_format: SelectionFormat::default(),
             scrollable: false,
             scrollable_content_width: None,
+            adaptive_markdown_tables: false,
             max_lines: None,
             line_spans: Arc::default(),
             clamped: false,
@@ -399,6 +401,14 @@ impl TextViewState {
         side_padding: impl Into<gpui::AbsoluteLength>,
     ) -> Self {
         self.scrollable_content_width = Some((max_width, side_padding.into()));
+        self
+    }
+
+    /// Fits GFM tables to scrollable document rows, with a vertical layout
+    /// when a shared column grid would make the cells too narrow.
+    #[doc(hidden)]
+    pub fn adaptive_markdown_tables(mut self) -> Self {
+        self.adaptive_markdown_tables = true;
         self
     }
 
@@ -1544,6 +1554,7 @@ impl Render for TextViewState {
                         None
                     },
                     self.scrollable_content_width,
+                    self.adaptive_markdown_tables,
                     &node_cx,
                     window,
                     cx,

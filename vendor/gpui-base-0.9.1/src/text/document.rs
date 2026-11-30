@@ -1,6 +1,6 @@
 use gpui::{
-    AbsoluteLength, App, IntoElement, ListState, ParentElement as _, Pixels, SharedString,
-    Styled as _, Window, div,
+    AbsoluteLength, App, IntoElement, Length, ListState, ParentElement as _, Pixels, SharedString,
+    StyleRefinement, Styled as _, Window, div,
 };
 
 use std::{
@@ -28,6 +28,8 @@ pub(crate) struct NodeRenderOptions {
     pub(crate) ordered: bool,
     pub(crate) list_start: Option<u32>,
     pub(crate) depth: usize,
+    /// Width available for responsive tables in a scrollable document.
+    pub(crate) table_width: Option<Pixels>,
     pub(crate) is_last: bool,
     /// Whether this block opens its flow -- the document or a blockquote --
     /// and so takes no gap above it. An HTML block container passes it on to
@@ -74,6 +76,39 @@ pub(crate) fn flow_position<B: std::borrow::Borrow<BlockNode>>(
 impl NodeRenderOptions {
     pub(crate) fn is_last(mut self, is_last: bool) -> Self {
         self.is_last = is_last;
+        self
+    }
+
+    pub(crate) fn inset_table_width(self, inset: Pixels) -> Self {
+        Self {
+            table_width: self
+                .table_width
+                .map(|width| (width - inset).max(Pixels::ZERO)),
+            ..self
+        }
+    }
+
+    pub(crate) fn table_width_inside(mut self, style: &StyleRefinement, rem: Pixels) -> Self {
+        if let Some(available) = self.table_width {
+            let resolve_width = |length| match length {
+                Some(Length::Definite(length)) => Some(length.to_pixels(available.into(), rem)),
+                _ => None,
+            };
+            let width = resolve_width(style.size.width).unwrap_or(available);
+            let width = width.min(resolve_width(style.max_size.width).unwrap_or(width));
+            let width = width.max(resolve_width(style.min_size.width).unwrap_or(width));
+            let padding = [style.padding.left, style.padding.right]
+                .into_iter()
+                .flatten()
+                .map(|length| length.to_pixels(available.into(), rem))
+                .sum::<Pixels>();
+            let borders = [style.border_widths.left, style.border_widths.right]
+                .into_iter()
+                .flatten()
+                .map(|length| length.to_pixels(rem))
+                .sum::<Pixels>();
+            self.table_width = Some((width - padding - borders).max(Pixels::ZERO));
+        }
         self
     }
 }
@@ -242,6 +277,7 @@ impl ParsedDocument {
         &self,
         list_state: Option<ListState>,
         content_width: Option<(Pixels, AbsoluteLength)>,
+        adaptive_tables: bool,
         node_cx: &NodeContext,
         window: &mut Window,
         cx: &mut App,
@@ -283,12 +319,18 @@ impl ParsedDocument {
         }
 
         div().size_full().child(
-            gpui::list(list_state, {
+            gpui::list_with_item_width(list_state, {
                 let node_cx = node_cx.clone();
                 let blocks = blocks.clone();
-                move |ix, window, cx| {
+                move |ix, item_width, window, cx| {
                     let is_last = ix + 1 == blocks.len();
                     let (is_first, prev) = flow_position(&blocks, ix);
+                    let table_width = item_width.filter(|_| adaptive_tables).map(|width| {
+                        content_width.map_or(width, |(limit, padding)| {
+                            (width.min(limit) - padding.to_pixels(window.rem_size()) * 2.)
+                                .max(Pixels::ZERO)
+                        })
+                    });
                     let node_cx = NodeContext {
                         block_index: Some(ix),
                         ..node_cx.clone()
@@ -300,6 +342,7 @@ impl ParsedDocument {
                                 is_last,
                                 is_first,
                                 prev,
+                                table_width,
                                 ..options
                             },
                             &node_cx,

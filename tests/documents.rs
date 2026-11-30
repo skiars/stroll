@@ -337,6 +337,101 @@ fn html_table_headers_follow_the_markup_and_gfm_keeps_its_header(cx: &mut gpui::
     assert_eq!(tables[2].rows, [vec!["One", "Two"]]);
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn markdown_table_scrolls_when_a_fixed_inline_element_cannot_fit(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, Modifiers,
+        Overflow, Render, ScrollDelta, ScrollEvent, ScrollSource, StyleRefinement, Styled,
+        TouchPhase, Window, div, point, px, size,
+    };
+    use gpui_component::text::{
+        MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
+        TextViewState, TextViewStyle, markdown_ast::Node,
+    };
+
+    struct Graphic;
+    impl MarkdownPlugin for Graphic {
+        fn name(&self) -> &str {
+            "test-graphic"
+        }
+
+        fn parse(&self, node: &Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+            matches!(node, Node::Text(text) if text.value == "Graphic")
+                .then(|| MarkdownNode::new(self.name(), ()).text("Graphic"))
+        }
+
+        fn render(&self, _: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+            div()
+                .w(px(500.))
+                .h(px(30.))
+                .debug_selector(|| "table-fixed-graphic".into())
+        }
+    }
+
+    struct View {
+        text: Entity<TextViewState>,
+        extensions: MarkdownExtensions,
+    }
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut table = StyleRefinement::default();
+            table.overflow.x = Some(Overflow::Scroll);
+            TextView::new(&self.text)
+                .scrollable(true)
+                .size_full()
+                .style(TextViewStyle::default().table(table))
+                .markdown_extensions(self.extensions.clone())
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_smooth_scrolling(false);
+    });
+    let (_, visual) = cx.add_window_view(|_, cx| {
+        let extensions = MarkdownExtensions::default().plugin(Graphic);
+        View {
+            text: cx.new(|cx| {
+                TextViewState::markdown_with_extensions(
+                    "| Preview | Caption |\n| --- | --- |\n| Graphic | Fixed width |",
+                    extensions.clone(),
+                    cx,
+                )
+                .adaptive_markdown_tables()
+            }),
+            extensions,
+        }
+    });
+    let graphic = |visual: &mut gpui::VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds("table-fixed-graphic").unwrap()
+    };
+    let wheel = |visual: &mut gpui::VisualTestContext, position| {
+        visual.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -5.)),
+            source: ScrollSource::Pointer,
+            touch_phase: TouchPhase::Moved,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        });
+    };
+    visual.simulate_resize(size(px(740.), px(400.)));
+    let wide = graphic(visual);
+    wheel(visual, wide.center());
+    assert_eq!(graphic(visual), wide);
+
+    visual.simulate_resize(size(px(370.), px(400.)));
+    let narrow = graphic(visual);
+    wheel(visual, point(px(100.), narrow.center().y));
+    assert!(graphic(visual).left() < narrow.left());
+    assert_eq!(narrow.size.width, px(500.));
+}
+
 #[test]
 fn resolves_repository_paths_and_rejects_escapes() {
     let path = Path::new("docs/intro.md");

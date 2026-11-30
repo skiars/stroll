@@ -3646,10 +3646,12 @@ impl Workspace {
                     Some(SourcePosition::MarkdownFragment(fragment.into_owned()))
                 } else {
                     let (line, column) = match fragment.split_once(',') {
-                        Some((line, column)) => (line, column.parse::<u32>().ok()?.checked_sub(1)?),
-                        None => (fragment.as_ref(), 0),
+                        Some((line, column)) => (
+                            docs::single_line_fragment(line)?,
+                            column.parse::<u32>().ok()?.checked_sub(1)?,
+                        ),
+                        None => (docs::line_fragment(&fragment)?, 0),
                     };
-                    let line = docs::line_fragment(line)?;
                     Some(SourcePosition::Lsp(lsp_types::Position::new(line, column)))
                 }
             })

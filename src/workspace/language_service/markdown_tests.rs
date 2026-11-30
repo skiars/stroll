@@ -49,7 +49,8 @@ fn jump(
     wait(visual, target, |visual| {
         visual.update(|_, cx| {
             workspace.read(cx).active_file().is_some_and(|file| {
-                file.path == Path::new(target) && file.editor.read(cx).cursor() == target_offset
+                file.path == Path::new(target)
+                    && file.editor.read(cx).selected_range() == (target_offset..target_offset)
             })
         })
     })
@@ -62,13 +63,16 @@ fn workspace_markdown_links_without_lsp() -> Result<()> {
     fs::create_dir_all(&docs)?;
     let guide = "# Guide\n\n## 标题\n\n## 标题\n";
     fs::write(docs.join("guide space.md"), guide)?;
-    fs::write(docs.join("example.txt"), "first\nsecond\n")?;
+    let code = "first\nsecond\nthird\nfourth\n";
+    fs::write(docs.join("example.txt"), code)?;
     let source = concat!(
         "# Overview\n\n",
         "😀 [local](#overview)\n",
         "[other](docs/guide%20space.md#%E6%A0%87%E9%A2%98-1)\n",
         "[file](docs/example.txt)\n",
         "[line](docs/example.txt#L2)\n",
+        "[range](docs/example.txt#L3-4)\n",
+        "[range with prefix](docs/example.txt#L2-L4)\n",
     );
     with_workspace_editor(
         fixture.path(),
@@ -103,7 +107,21 @@ fn workspace_markdown_links_without_lsp() -> Result<()> {
                 workspace,
                 source.find("[line]").unwrap() + 1,
                 "docs/example.txt",
-                "first\n".len(),
+                code.find("second").unwrap(),
+            )?;
+            jump(
+                visual,
+                workspace,
+                source.find("[range]").unwrap() + 1,
+                "docs/example.txt",
+                code.find("third").unwrap(),
+            )?;
+            jump(
+                visual,
+                workspace,
+                source.find("[range with prefix]").unwrap() + 1,
+                "docs/example.txt",
+                code.find("second").unwrap(),
             )
         },
     )
@@ -374,7 +392,7 @@ fn workspace_markdown_link_previews_in_source_and_reader_without_lsp() -> Result
         "# Guide\n\n{section}\n\n## Next section\n\nUnrelated\n\n[picture]: assets/diagram.png\n"
     );
     fs::write(root.join("docs/guide.md"), guide)?;
-    let source = "[Guide](docs/guide.md#selected)\n\n[Source][code]\n\n[Image](docs/assets/diagram.png)\n\n![Inline image](docs/assets/diagram.png)\n\n[code]: sample.rs#L2\n";
+    let source = "[Guide](docs/guide.md#selected)\n\n[Source][code]\n\n[Image](docs/assets/diagram.png)\n\n![Inline image](docs/assets/diagram.png)\n\n[code]: sample.rs#L2-L4\n";
 
     with_workspace_editor(
         fixture.path(),
@@ -569,7 +587,7 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
     const CODE: &str = "fn main() {\n    return;\n}\n";
     const SOURCE: &str = concat!(
         "[Guide](guide.md#setup)\n\n",
-        "[Code](example.rs#L2)\n\n",
+        "[Code](example.rs#L2-3)\n\n",
         "[Image](picture.png)\n\n",
         "[Missing file](a-very-long-directory-name-for-the-markdown-hover/",
         "averylongunbrokenfilenameforcheckinglinewrappinginthepreviewwithouttruncation.md)\n\n",
@@ -739,6 +757,39 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
                     escape.get(),
                     "the previous reader intercepted Escape in {name}"
                 );
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        let path = Path::new("working.md").to_owned();
+                        if let Some(mode) = mode {
+                            workspace.open_file(path.clone(), false, window, cx);
+                            workspace.set_editor_preview_mode(&path, mode);
+                            cx.notify();
+                        } else {
+                            workspace.navigate_document(path, None, window, cx);
+                        }
+                    });
+                });
+                wait(visual, "returned to the source document", |visual| {
+                    visual.update(|_, cx| {
+                        read(workspace.read(cx)).is_some_and(|reader| {
+                            let reader = reader.read(cx);
+                            reader.path == Path::new("working.md") && reader.document_parsed(cx)
+                        })
+                    })
+                })?;
+                let reader = visual.update(|_, cx| read(workspace.read(cx)).unwrap());
+                let position = reader_link_point(visual, &reader, 1);
+                visual.simulate_click(position, Modifiers::default());
+                let start = CODE.find("    return;").unwrap();
+                wait(visual, "opened the start of the code range", |visual| {
+                    visual.update(|_, cx| {
+                        workspace.read(cx).active_file().is_some_and(|file| {
+                            file.path == Path::new("example.rs")
+                                && file.editor.read(cx).selected_range() == (start..start)
+                        })
+                    })
+                })?;
                 Ok(())
             },
         )
