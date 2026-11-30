@@ -1487,6 +1487,76 @@ fn vim_shift_insert_pastes_from_the_system_clipboard() -> anyhow::Result<()> {
 }
 
 #[::core::prelude::v1::test]
+fn vim_escape_after_editing_across_unicode_boundaries_in_a_standalone_file() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("standalone.txt");
+    let config = fixture.path().join("config.toml");
+    fs::write(&path, "az\n")?;
+    fs::write(
+        &config,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )?;
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(config));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let handle = app.update(|cx| {
+        Workspace::open_standalone_files(store, config, vec![path], None, None, true, cx)
+    })?;
+    let workspace = app.update_window(handle, |root, _, cx| {
+        root.downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap()
+    })?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    draw(&mut visual);
+
+    for glyph in ["é", "中", "🙂", "👩‍💻"] {
+        visual.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(glyph.into())));
+        for (original, keys, expected, cursor) in [
+            (
+                "az\n".to_owned(),
+                "i delete shift-insert",
+                format!("{glyph}z\n"),
+                0,
+            ),
+            (
+                format!("a{glyph}z\n"),
+                "a backspace right x",
+                format!("{glyph}xz\n"),
+                glyph.len(),
+            ),
+        ] {
+            reset_editor(&mut visual, &workspace, &original);
+            visual.simulate_keystrokes(keys);
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                assert!(file.vim.mode() == source::Mode::Insert, "{keys}");
+                assert_eq!(file.editor.read(cx).value().as_str(), expected, "{keys}");
+            });
+            visual.simulate_keystrokes("escape escape");
+            draw(&mut visual);
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                let editor = file.editor.read(cx);
+                assert!(file.vim.mode() == source::Mode::Normal, "{keys}");
+                assert_eq!(editor.value().as_str(), expected, "{keys}");
+                assert_eq!(editor.cursor(), cursor, "{keys}");
+            });
+        }
+    }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn vim_ctrl_v_selects_and_edits_rectangles() -> anyhow::Result<()> {
     let text = "abcd\nxy\n1234\nlonger\n";
     with_vim_workspace(text, |visual, workspace| {

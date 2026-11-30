@@ -23,7 +23,10 @@ impl Source {
         let suffix = session.baseline.len() - session.start;
         let text = editor.text();
         let entered = text.len().checked_sub(suffix).and_then(|end| {
+            // Editing the surrounding text can invalidate the inferred insertion bounds.
             (end >= session.start
+                && text.is_char_boundary(session.start)
+                && text.is_char_boundary(end)
                 && text.slice(..session.start) == session.baseline.slice(..session.start)
                 && text.slice(end..) == session.baseline.slice(session.start..))
             .then(|| text.slice(session.start..end).to_string())
