@@ -900,6 +900,7 @@ pub struct Workspace {
     untitled_titles: HashMap<PathBuf, String>,
     standalone_watched_dirs: BTreeSet<PathBuf>,
     language_picker: language_picker::LanguagePicker,
+    #[cfg(not(target_os = "macos"))]
     app_menu: app_menu::InlineAppMenu,
     docs_tree_width: Pixels,
     editor_tree_width: Pixels,
@@ -1154,6 +1155,7 @@ impl Workspace {
             untitled_titles: HashMap::new(),
             standalone_watched_dirs: BTreeSet::new(),
             language_picker: language_picker::LanguagePicker::new(cx),
+            #[cfg(not(target_os = "macos"))]
             app_menu: app_menu::InlineAppMenu::new(cx),
             docs_tree_width: px(240.),
             editor_tree_width: px(240.),
@@ -1250,6 +1252,7 @@ impl Workspace {
             this.refresh_active_selection_highlight(window, cx);
             if !window.is_window_active() {
                 app_coordinator::AppCoordinator::mark_inactive(window.window_handle(), cx);
+                #[cfg(not(target_os = "macos"))]
                 this.close_inline_menu_bar(false, window, cx);
                 this.cancel_vim_keys(cx);
             }
@@ -7162,7 +7165,6 @@ fn centered_topbar(
             let padding = window_paddings(window);
             let center = (padding.left + window.viewport_size().width - padding.right) / 2.;
             let gap = window.rem_size() * 0.5;
-            let menu_gap = px(4.);
             let available = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             let mut actions = actions.into_any_element();
             let actions_size = actions.layout_as_root(available, window, cx);
@@ -7171,6 +7173,7 @@ fn centered_topbar(
 
             #[cfg(not(target_os = "macos"))]
             {
+                let menu_gap = px(4.);
                 let mut menu_el =
                     workspace.update(cx, |this, cx| this.app_menu_trigger(cx).into_any_element());
                 let menu_size = menu_el.layout_as_root(available, window, cx);

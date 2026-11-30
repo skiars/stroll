@@ -671,6 +671,9 @@ impl Workspace {
                 },
             )
             .child(self.theme_button(cx, colors));
+        let topbar = h_flex().w_full().min_w_0().gap_2().pl_1().pr_2();
+        #[cfg(not(target_os = "macos"))]
+        let topbar = topbar.child(self.app_menu_dropdown_button(cx));
         TitleBar::new()
             .h(px(36.))
             .bg(colors.bg)
@@ -681,15 +684,7 @@ impl Workspace {
                 }
             }))
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .pl_1()
-                    .pr_2()
-                    .when(!cfg!(target_os = "macos"), |bar| {
-                        bar.child(self.app_menu_dropdown_button(cx))
-                    })
+                topbar
                     .when(!show_tabs && document_list_title.is_none(), |bar| {
                         bar.when_some(path, |bar, path| {
                             bar.child(file_type_icon(
@@ -1388,10 +1383,9 @@ fn app_coordinator_routes_files_by_active_repository_and_shared_standalone_windo
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
 #[::core::prelude::v1::test]
-fn standalone_topbar_hides_save_and_find_and_uses_dropdown_menu() -> Result<()> {
-    use gpui::{Modifiers, TestAppContext, TestDispatcher, VisualTestContext};
+fn standalone_topbar_shows_platform_menu_controls() -> Result<()> {
+    use gpui::{TestAppContext, TestDispatcher, VisualTestContext};
 
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;
@@ -1431,17 +1425,23 @@ fn standalone_topbar_hides_save_and_find_and_uses_dropdown_menu() -> Result<()> 
     assert!(visual.debug_bounds("standalone-save").is_none());
     assert!(visual.debug_bounds("standalone-file-title").is_some());
 
-    let trigger = visual
-        .debug_bounds("app-menu-trigger")
-        .expect("app-menu-trigger must appear in standalone topbar");
-    visual.simulate_click(trigger.center(), Modifiers::none());
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        window.simulate_next_frame(cx);
-        window.draw(cx).clear(cx);
-    });
-    assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
-    assert!(visual.debug_bounds("standalone-file-title").is_some());
-    assert!(visual.debug_bounds("popup-menu-surface").is_some());
+    #[cfg(target_os = "macos")]
+    assert!(visual.debug_bounds("app-menu-trigger").is_none());
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let trigger = visual
+            .debug_bounds("app-menu-trigger")
+            .expect("app-menu-trigger must appear in standalone topbar");
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
+        assert!(visual.debug_bounds("standalone-file-title").is_some());
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+    }
     Ok(())
 }

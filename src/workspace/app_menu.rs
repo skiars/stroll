@@ -1,12 +1,15 @@
 use std::path::PathBuf;
 
-use gpui::{prelude::FluentBuilder as _, *};
+#[cfg(not(target_os = "macos"))]
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
+use gpui_component::GlobalState;
+#[cfg(not(target_os = "macos"))]
 use gpui_component::{
-    GlobalState,
+    Selectable as _, Sizable as _,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 #[cfg(not(target_os = "macos"))]
-use gpui_component::{Selectable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
@@ -466,6 +469,7 @@ fn flush_app_menus(cx: &mut App) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn populate_popup_menu(
     mut menu: PopupMenu,
     items: &[OwnedMenuItem],
@@ -503,6 +507,7 @@ fn populate_popup_menu(
     menu
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) struct InlineAppMenu {
     pub(super) open: bool,
     menus: Vec<OwnedMenu>,
@@ -516,6 +521,7 @@ pub(super) struct InlineAppMenu {
     suppress_next_trigger_click: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl InlineAppMenu {
     pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
         Self {
@@ -534,17 +540,12 @@ impl InlineAppMenu {
 }
 
 impl Workspace {
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn inline_menu_bar_open(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            false
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.app_menu.open
-        }
+        self.app_menu.open
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn close_inline_menu_bar(
         &mut self,
         restore_focus: bool,
