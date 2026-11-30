@@ -29,7 +29,10 @@ use serde_json::Value;
 
 use crate::{
     docs,
-    locator::{self, FileQuery, FileType, PathCache, Results, TextHit, TextQuery, TextSearch},
+    locator::{
+        self, FileHit, FileQuery, FileSearch, FileSearchPage, FileType, PathCache, Results,
+        TextHit, TextQuery, TextSearch, TitleCache,
+    },
     lsp, paths,
     remote::{Request, SshSession},
     repository::{Document, Repository},
@@ -122,6 +125,7 @@ struct Session {
     tabs: [Tab; 7],
     recent: Vec<PathBuf>,
     paths: Arc<PathCache>,
+    titles: Arc<TitleCache>,
     path_revision: u64,
     scope_open: [bool; 2],
 }
@@ -144,6 +148,7 @@ struct Symbol {
 #[derive(Clone)]
 struct Entry {
     path: PathBuf,
+    title: Option<String>,
     hit: Option<Arc<TextHit>>,
     symbol: Option<Symbol>,
     reference: Option<Reference>,
@@ -167,6 +172,17 @@ impl Entry {
     fn file(path: PathBuf) -> Self {
         Self {
             path,
+            title: None,
+            hit: None,
+            symbol: None,
+            reference: None,
+        }
+    }
+
+    fn file_hit(hit: FileHit) -> Self {
+        Self {
+            path: hit.path,
+            title: hit.title,
             hit: None,
             symbol: None,
             reference: None,
@@ -239,6 +255,45 @@ impl TextContinuation {
         };
         let continuation = result.truncated.then_some(self);
         Ok((text_entries(result), continuation))
+    }
+}
+
+enum FileContinuation {
+    Local(Arc<Repository>, Box<FileSearch>),
+    Remote(SshSession, u64),
+}
+
+impl FileContinuation {
+    fn next_page(mut self, cancelled: impl Fn() -> bool) -> Result<(Results<Entry>, Option<Self>)> {
+        let page: FileSearchPage = match &mut self {
+            Self::Local(repo, search) => search.next_page(repo, cancelled)?,
+            Self::Remote(ssh, id) => ssh.call(Request::ContinueWorkspaceFileSearch(*id))?,
+        };
+        let continuation = page.indexing.then_some(self);
+        Ok((map_results(page.results, Entry::file_hit), continuation))
+    }
+}
+
+enum SearchContinuation {
+    Text(TextContinuation),
+    Files(FileContinuation),
+}
+
+impl SearchContinuation {
+    fn next_page(
+        self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(bool, Results<Entry>, Option<Self>)> {
+        match self {
+            Self::Text(search) => {
+                let (results, more) = search.next_page(cancelled)?;
+                Ok((false, results, more.map(Self::Text)))
+            }
+            Self::Files(search) => {
+                let (results, more) = search.next_page(cancelled)?;
+                Ok((true, results, more.map(Self::Files)))
+            }
+        }
     }
 }
 
@@ -461,6 +516,14 @@ impl Workspace {
             && let Some(session) = self.locator.sessions.get_mut(repo.storage_key())
         {
             session.path_revision = next_search_id();
+        }
+    }
+
+    pub(super) fn invalidate_locator_titles(&self, changed: impl Fn(&Path) -> bool) {
+        if let Some(repo) = &self.repository
+            && let Some(session) = self.locator.sessions.get(repo.storage_key())
+        {
+            session.titles.invalidate(changed);
         }
     }
 
@@ -740,6 +803,7 @@ impl Workspace {
         });
         let recent = self.locator_session().recent.clone();
         let paths = self.locator_session().paths.clone();
+        let titles = self.locator_session().titles.clone();
         let revision = self.locator_session().path_revision;
         let file_type = if self.view == WorkspaceView::Docs {
             FileType::Markdown
@@ -805,21 +869,50 @@ impl Workspace {
                         recent,
                         file_type,
                     };
-                    cx.background_spawn(async move {
-                        let cancelled = || cancelled.load(Ordering::Relaxed);
-                        let result = if let Some((ssh, id)) = remote {
-                            ssh.call(Request::SearchWorkspaceFiles {
-                                id,
-                                revision,
-                                query,
-                            })?
-                        } else {
-                            let paths = paths.load(&repo, revision, &cancelled)?;
-                            locator::search_files(&paths, &query, cancelled)?
-                        };
-                        Ok(map_results(result, Entry::file))
+                    let page: Result<_> = cx
+                        .background_spawn(async move {
+                            let cancelled = || cancelled.load(Ordering::Relaxed);
+                            if let Some((ssh, id)) = remote {
+                                if ssh.supports_markdown_titles() {
+                                    let page: FileSearchPage =
+                                        ssh.call(Request::SearchWorkspaceFilesWithTitles {
+                                            id,
+                                            revision,
+                                            query,
+                                        })?;
+                                    let more = page.indexing.then(|| {
+                                        SearchContinuation::Files(FileContinuation::Remote(ssh, id))
+                                    });
+                                    Ok((map_results(page.results, Entry::file_hit), more))
+                                } else {
+                                    let result = ssh.call(Request::SearchWorkspaceFiles {
+                                        id,
+                                        revision,
+                                        query,
+                                    })?;
+                                    Ok((map_results(result, Entry::file), None))
+                                }
+                            } else if repo.ssh.is_some() {
+                                let paths = paths.load(&repo, revision, &cancelled)?;
+                                let result = locator::search_files(&paths, &query, cancelled)?;
+                                Ok((map_results(result, Entry::file), None))
+                            } else {
+                                let paths = paths.load(&repo, revision, &cancelled)?;
+                                let mut search = Box::new(FileSearch::new(
+                                    paths, query, titles, revision, &cancelled,
+                                )?);
+                                let page = search.next_page(&repo, &cancelled)?;
+                                let more = page.indexing.then(|| {
+                                    SearchContinuation::Files(FileContinuation::Local(repo, search))
+                                });
+                                Ok((map_results(page.results, Entry::file_hit), more))
+                            }
+                        })
+                        .await;
+                    page.map(|(result, more)| {
+                        continuation = more;
+                        result
                     })
-                    .await
                 } else if mode == Mode::Text {
                     let cancelled = cancelled.clone();
                     let page: Result<_> = cx
@@ -833,8 +926,9 @@ impl Workspace {
                                         query,
                                         file_type,
                                     })?;
-                                let more =
-                                    hits.truncated.then_some(TextContinuation::Remote(ssh, id));
+                                let more = hits.truncated.then_some(SearchContinuation::Text(
+                                    TextContinuation::Remote(ssh, id),
+                                ));
                                 (hits, more)
                             } else if let Some(ssh) = &repo.ssh {
                                 anyhow::ensure!(
@@ -847,9 +941,9 @@ impl Workspace {
                                 let mut search =
                                     Box::new(TextSearch::new(paths, &query, file_type, cancelled)?);
                                 let hits = search.next_page(&repo, cancelled)?;
-                                let more = hits
-                                    .truncated
-                                    .then_some(TextContinuation::Local(repo, search));
+                                let more = hits.truncated.then_some(SearchContinuation::Text(
+                                    TextContinuation::Local(repo, search),
+                                ));
                                 (hits, more)
                             };
                             Ok((text_entries(hits), more))
@@ -913,8 +1007,10 @@ impl Workspace {
                                 })
                                 .unwrap_or(selected);
                         }
+                        this.warm_markdown_titles_from_locator(&result.items);
                         this.locator_set_items(result.items);
-                        this.locator.truncated = result.truncated && !has_more;
+                        this.locator.truncated =
+                            result.truncated && (mode == Mode::Files || !has_more);
                         this.locator.skipped = result.skipped;
                     }
                     Err(error) => {
@@ -937,9 +1033,9 @@ impl Workspace {
                         search.next_page(|| cancelled.load(Ordering::Relaxed))
                     })
                     .await;
-                let (result, more) = match page {
-                    Ok((result, more)) => (Ok(result), more),
-                    Err(error) => (Err(error), None),
+                let (replace, result, more) = match page {
+                    Ok((replace, result, more)) => (replace, Ok(result), more),
+                    Err(error) => (false, Err(error), None),
                 };
                 continuation = more;
                 if this
@@ -950,11 +1046,26 @@ impl Workspace {
                         }
                         match result {
                             Ok(result) => {
-                                let was_empty = this.locator.items.is_empty();
-                                this.locator.skipped += result.skipped;
-                                this.locator_append_items(result.items);
-                                if was_empty && !this.locator.items.is_empty() {
-                                    this.locator_select(0, false, window, cx);
+                                this.warm_markdown_titles_from_locator(&result.items);
+                                if replace {
+                                    let mut selected = this.locator_tab().selected;
+                                    if let Some(old) = this.locator.items.get(selected) {
+                                        selected = result
+                                            .items
+                                            .iter()
+                                            .position(|item| item.path == old.path)
+                                            .unwrap_or(selected);
+                                    }
+                                    this.locator_set_items(result.items);
+                                    this.locator.truncated = result.truncated;
+                                    this.locator_select(selected, false, window, cx);
+                                } else {
+                                    let was_empty = this.locator.items.is_empty();
+                                    this.locator.skipped += result.skipped;
+                                    this.locator_append_items(result.items);
+                                    if was_empty && !this.locator.items.is_empty() {
+                                        this.locator_select(0, false, window, cx);
+                                    }
                                 }
                             }
                             Err(error) => this.locator.error = Some(error.to_string()),
@@ -968,6 +1079,19 @@ impl Workspace {
             }
         });
         self.notify_locator(cx);
+    }
+
+    fn warm_markdown_titles_from_locator(&mut self, items: &[Entry]) {
+        for item in items {
+            if !item.path.is_absolute()
+                && item.title.is_some()
+                && docs::is_markdown(&item.path)
+                && !self.files.contains_key(&item.path)
+            {
+                self.markdown_titles
+                    .set_known(item.path.clone(), item.title.clone());
+            }
+        }
     }
 
     fn locator_disarm_remote_cancel(&mut self) {
@@ -2211,6 +2335,7 @@ impl Workspace {
                         .symbol
                         .as_ref()
                         .map(|symbol| symbol.name.clone())
+                        .or_else(|| entry.title.clone())
                         .unwrap_or_else(|| file_name(&entry.path).to_owned()),
                 )
                 .into_any_element()

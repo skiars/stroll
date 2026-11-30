@@ -72,6 +72,7 @@ pub(super) struct TreeHorizontalScroll {
 
 struct TreeWidth {
     rows: Weak<Vec<TreeRow>>,
+    titles_version: Option<u64>,
     font: Font,
     font_size: Pixels,
     width: Pixels,
@@ -81,6 +82,7 @@ impl TreeHorizontalScroll {
     pub(super) fn content_width(
         &self,
         rows: &Rc<Vec<TreeRow>>,
+        titles: Option<(&HashMap<PathBuf, Option<SharedString>>, u64)>,
         window: &Window,
         cx: &App,
     ) -> Pixels {
@@ -89,9 +91,11 @@ impl TreeHorizontalScroll {
         font.fallbacks = theme.font_fallbacks.clone();
         let font_size = px(file_name_font_size(cx));
         let rows_key = Rc::downgrade(rows);
+        let titles_version = titles.map(|(_, version)| version);
         let mut measured = self.measured.borrow_mut();
         if let Some(cached) = measured.as_ref()
             && cached.rows.ptr_eq(&rows_key)
+            && cached.titles_version == titles_version
             && cached.font == font
             && cached.font_size == font_size
         {
@@ -108,6 +112,12 @@ impl TreeHorizontalScroll {
                 let label = if row.entry.directory && row.depth > 0 {
                     // The first sticky row may include a marker for omitted ancestors.
                     std::borrow::Cow::Owned(format!("…/{name}"))
+                } else if !row.entry.directory
+                    && !row.entry.symlink
+                    && let Some((map, _)) = titles
+                    && let Some(title) = map.get(&row.entry.path).and_then(|t| t.as_deref())
+                {
+                    std::borrow::Cow::Borrowed(title)
                 } else {
                     std::borrow::Cow::Borrowed(name)
                 };
@@ -126,6 +136,7 @@ impl TreeHorizontalScroll {
             .unwrap_or(px(0.));
         *measured = Some(TreeWidth {
             rows: rows_key,
+            titles_version,
             font,
             font_size,
             width,
@@ -1329,6 +1340,9 @@ impl Workspace {
         }
         self.file_probes
             .invalidate(|path| path.starts_with(from) || path.starts_with(to));
+        self.markdown_titles
+            .invalidate(|path| path.starts_with(from) || path.starts_with(to));
+        self.invalidate_locator_titles(|path| path.starts_with(from) || path.starts_with(to));
         let repo = self.repository.clone();
         let map = |path: &Path| {
             path.strip_prefix(from).map_or_else(
@@ -1517,6 +1531,9 @@ impl Workspace {
             history.remove(target);
         }
         self.file_probes.invalidate(|path| path.starts_with(target));
+        self.markdown_titles
+            .invalidate(|path| path.starts_with(target));
+        self.invalidate_locator_titles(|path| path.starts_with(target));
         Rc::make_mut(&mut self.file_formats).retain(|path, _| !path.starts_with(target));
         for path in paths {
             self.file_information.remove(&path);
@@ -4550,6 +4567,230 @@ mod tests {
             this.tabs.active() == Some(Path::new("empty/created.txt"))
         });
         assert!(root.join("empty/created.txt").is_file());
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn docs_tree_title_toggle_and_hover_markdown_titles() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?.join("repo");
+        fs::create_dir(&root)?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(
+            root.join("plan-a.md"),
+            "---\ntitle: 认证架构方案\n---\n# 忽略的副标题\n",
+        )?;
+        fs::write(
+            root.join("plan-b.md"),
+            "# Very Long Markdown Document Title For Horizontal Scroll Verification\n",
+        )?;
+        fs::write(
+            root.join("untitled.md"),
+            "Plain paragraph without any heading.\n",
+        )?;
+        fs::write(root.join("notes.txt"), "plain text\n")?;
+
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Workspace::with_config(
+                    store.clone(),
+                    config.clone(),
+                    WorkspaceView::Editor,
+                    window,
+                    cx,
+                )
+            });
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(560.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                let previous = this.config.clone();
+                let mut updated = previous.current().clone();
+                updated.appearance.file_tree_horizontal_scroll = true;
+                this.config.save(updated).unwrap();
+                this.apply_config(&previous, window, cx);
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        settle(visual, &workspace, |this| {
+            this.rows
+                .iter()
+                .any(|row| row.entry.path == Path::new("plan-a.md"))
+        });
+        // Toggle button is only rendered in Docs view.
+        assert!(visual.debug_bounds("toggle-docs-tree-titles").is_none());
+
+        let hover_delay = visual
+            .update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+        let plan_a = visual.debug_bounds("workspace-tree-row:plan-a.md").unwrap();
+        visual.simulate_mouse_move(plan_a.center(), None, Modifiers::default());
+        visual
+            .executor()
+            .advance_clock(hover_delay + Duration::from_millis(32));
+        settle(visual, &workspace, |this| {
+            this.markdown_titles.get(Path::new("plan-a.md")) == Some(Some(&"认证架构方案".into()))
+        });
+        assert!(visual.debug_bounds("hover-info").is_some());
+        assert!(
+            visual
+                .debug_bounds("hover-info-title:认证架构方案")
+                .is_some()
+        );
+
+        // Hovering an open, dirty markdown file uses its live editor buffer immediately.
+        let plan_b = visual.debug_bounds("workspace-tree-row:plan-b.md").unwrap();
+        visual.simulate_click(plan_b.center(), Modifiers::default());
+        settle(visual, &workspace, |this| {
+            this.tabs.active() == Some(Path::new("plan-b.md"))
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let editor = this.active_file().unwrap().editor.clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("# Live Draft Heading\n", window, cx);
+                });
+                this.editor_changed(editor, window, cx);
+            });
+        });
+        let plan_b = visual.debug_bounds("workspace-tree-row:plan-b.md").unwrap();
+        visual.simulate_mouse_move(point(px(600.), px(300.)), None, Modifiers::default());
+        settle(visual, &workspace, |_| true);
+        visual.simulate_mouse_move(plan_b.center(), None, Modifiers::default());
+        visual
+            .executor()
+            .advance_clock(hover_delay + Duration::from_millis(32));
+        settle(visual, &workspace, |_| true);
+        assert!(
+            visual
+                .debug_bounds("hover-info-title:Live Draft Heading")
+                .is_some()
+        );
+
+        // Switch to Docs view and verify toggle button, fallback, horizontal scroll width, and persistence.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.switch_view(WorkspaceView::Docs, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.view == WorkspaceView::Docs && this.docs_tree_complete
+        });
+        let toggle = visual
+            .debug_bounds("toggle-docs-tree-titles")
+            .expect("docs tree title toggle button");
+        let max_x_filenames = visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(!this.session.panels.docs_tree_titles);
+            this.tree_horizontal.handle.max_offset().x
+        });
+
+        visual.simulate_click(toggle.center(), Modifiers::default());
+        settle(visual, &workspace, |this| {
+            this.session.panels.docs_tree_titles
+                && this
+                    .markdown_titles
+                    .cache
+                    .contains_key(Path::new("plan-a.md"))
+                && this
+                    .markdown_titles
+                    .cache
+                    .contains_key(Path::new("plan-b.md"))
+                && this
+                    .markdown_titles
+                    .cache
+                    .contains_key(Path::new("untitled.md"))
+        });
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(this.session.panels.docs_tree_titles);
+            assert_eq!(
+                this.markdown_titles.get(Path::new("plan-a.md")),
+                Some(Some(&"认证架构方案".into()))
+            );
+            assert_eq!(
+                this.markdown_titles.get(Path::new("untitled.md")),
+                Some(None)
+            );
+            assert!(this.tree_horizontal.handle.max_offset().x > max_x_filenames);
+        });
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-row:untitled.md")
+                .is_some()
+        );
+
+        let docs_plan_a = visual.debug_bounds("workspace-tree-row:plan-a.md").unwrap();
+        visual.simulate_mouse_move(docs_plan_a.center(), None, Modifiers::default());
+        visual
+            .executor()
+            .advance_clock(hover_delay + Duration::from_millis(32));
+        settle(visual, &workspace, |_| true);
+        assert!(
+            visual
+                .debug_bounds("hover-info-title:认证架构方案")
+                .is_some()
+        );
+
+        // Verify persistence of docs_tree_titles across reopen.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.flush_session(cx).unwrap();
+            });
+        });
+        let repo = Repository::open(&root)?;
+        assert!(store.session(&repo)?.panels.docs_tree_titles);
+        let mut reopened = None;
+        let (_, reopened_visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Workspace::with_config(
+                    store.clone(),
+                    config.clone(),
+                    WorkspaceView::Docs,
+                    window,
+                    cx,
+                )
+            });
+            reopened = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let reopened = reopened.unwrap();
+        reopened_visual.simulate_resize(size(px(900.), px(560.)));
+        reopened_visual.update(|window, cx| {
+            reopened.update(cx, |this, cx| {
+                this.open_repository(Location { root, file: None }, window, cx);
+            });
+        });
+        settle(reopened_visual, &reopened, |this| this.docs_tree_complete);
+        reopened_visual.update(|_, cx| {
+            assert!(reopened.read(cx).session.panels.docs_tree_titles);
+        });
         Ok(())
     }
 }

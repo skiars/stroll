@@ -1,10 +1,10 @@
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -14,7 +14,9 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::repository::{Document, Repository};
+use crate::repository::{
+    Document, Repository, is_markdown, markdown_title::probe_markdown_title_with_meta_at,
+};
 
 pub(crate) const WORD_CHARACTERS: &str = r"[\p{L}\p{N}\p{M}_$]";
 
@@ -324,6 +326,262 @@ pub(crate) struct FileQuery {
     pub file_type: FileType,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FileHit {
+    pub path: PathBuf,
+    pub title: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FileSearchPage {
+    pub results: Results<FileHit>,
+    pub indexing: bool,
+}
+
+#[derive(Clone)]
+struct CachedTitle {
+    revision: u64,
+    modified: Option<SystemTime>,
+    len: u64,
+    title: Option<String>,
+    lower: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct TitleCache(Mutex<HashMap<PathBuf, CachedTitle>>);
+
+impl TitleCache {
+    pub(crate) fn invalidate(&self, changed: impl Fn(&Path) -> bool) {
+        self.0.lock().unwrap().retain(|path, _| !changed(path));
+    }
+
+    fn refresh_file(&self, repo: &Repository, path: &Path, revision: u64) {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .get(path)
+            .is_some_and(|entry| entry.revision == revision)
+        {
+            return;
+        }
+        let Ok(resolved) = repo.resolve(path) else {
+            self.0.lock().unwrap().insert(
+                path.to_owned(),
+                CachedTitle {
+                    revision,
+                    modified: None,
+                    len: 0,
+                    title: None,
+                    lower: None,
+                },
+            );
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(&resolved) else {
+            self.0.lock().unwrap().remove(path);
+            return;
+        };
+        if !metadata.is_file() {
+            self.0.lock().unwrap().insert(
+                path.to_owned(),
+                CachedTitle {
+                    revision,
+                    modified: None,
+                    len: 0,
+                    title: None,
+                    lower: None,
+                },
+            );
+            return;
+        }
+        let modified = metadata.modified().ok();
+        let len = metadata.len();
+        {
+            let mut cache = self.0.lock().unwrap();
+            if let Some(entry) = cache.get_mut(path)
+                && entry.modified == modified
+                && entry.len == len
+            {
+                entry.revision = revision;
+                return;
+            }
+        }
+        let entry = match probe_markdown_title_with_meta_at(&resolved) {
+            Ok((modified, len, title)) => {
+                let lower = title.as_deref().map(str::to_lowercase);
+                CachedTitle {
+                    revision,
+                    modified,
+                    len,
+                    title,
+                    lower,
+                }
+            }
+            Err(_) => CachedTitle {
+                revision,
+                modified,
+                len,
+                title: None,
+                lower: None,
+            },
+        };
+        self.0.lock().unwrap().insert(path.to_owned(), entry);
+    }
+}
+
+pub(crate) struct FileSearch {
+    paths: Catalog,
+    accepted: Vec<usize>,
+    pending: VecDeque<usize>,
+    titles: Arc<TitleCache>,
+    revision: u64,
+    needle: String,
+    recent: HashMap<PathBuf, usize>,
+}
+
+impl FileSearch {
+    pub(crate) fn new(
+        paths: Catalog,
+        query: FileQuery,
+        titles: Arc<TitleCache>,
+        revision: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self> {
+        let filter = PathFilter::new(&query.scope, query.file_type)?;
+        let needle = query
+            .query
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .to_lowercase();
+        let recent: HashMap<_, _> = query
+            .recent
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (p, i))
+            .collect();
+        let mut accepted = Vec::new();
+        let mut pending = VecDeque::new();
+        let cache = titles.0.lock().unwrap();
+        for (index, Candidate { priority, path }) in paths.iter().enumerate() {
+            if cancelled() {
+                accepted.clear();
+                pending.clear();
+                break;
+            }
+            if filter.accepts(path) {
+                accepted.push(index);
+                if *priority != Priority::Other
+                    && is_markdown(path)
+                    && cache
+                        .get(path)
+                        .is_none_or(|entry| entry.revision != revision)
+                {
+                    pending.push_back(index);
+                }
+            }
+        }
+        drop(cache);
+        Ok(Self {
+            paths,
+            accepted,
+            pending,
+            titles,
+            revision,
+            needle,
+            recent,
+        })
+    }
+
+    pub(crate) fn next_page(
+        &mut self,
+        repo: &Repository,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<FileSearchPage> {
+        self.page_with_limit(repo, cancelled, 256, Duration::from_millis(120))
+    }
+
+    fn page_with_limit(
+        &mut self,
+        repo: &Repository,
+        cancelled: impl Fn() -> bool,
+        batch_limit: usize,
+        time_budget: Duration,
+    ) -> Result<FileSearchPage> {
+        const LIMIT: usize = 200;
+        let started = Instant::now();
+        let mut processed = 0usize;
+        while let Some(index) = self.pending.pop_front() {
+            if cancelled() {
+                self.pending.push_front(index);
+                return Ok(FileSearchPage {
+                    results: Results::default(),
+                    indexing: false,
+                });
+            }
+            self.titles
+                .refresh_file(repo, &self.paths[index].path, self.revision);
+            processed += 1;
+            if processed >= batch_limit || started.elapsed() >= time_budget {
+                break;
+            }
+        }
+        if cancelled() {
+            return Ok(FileSearchPage {
+                results: Results::default(),
+                indexing: false,
+            });
+        }
+        let cache = self.titles.0.lock().unwrap();
+        let mut ranked = Vec::new();
+        for &index in &self.accepted {
+            if cancelled() {
+                return Ok(FileSearchPage {
+                    results: Results::default(),
+                    indexing: false,
+                });
+            }
+            let Candidate { priority, path } = &self.paths[index];
+            let cached = (*priority != Priority::Other && is_markdown(path))
+                .then(|| cache.get(path))
+                .flatten();
+            let title_lower = cached.and_then(|entry| entry.lower.as_deref());
+            if let Some((quality, score)) = score_file(path, title_lower, &self.needle) {
+                let visit = self.recent.get(path).copied().unwrap_or(usize::MAX);
+                let title = cached.and_then(|entry| entry.title.as_deref());
+                ranked.push((
+                    Reverse(quality),
+                    *priority,
+                    Reverse(score),
+                    visit,
+                    path,
+                    title,
+                ));
+            }
+        }
+        let truncated = ranked.len() > LIMIT;
+        if truncated {
+            ranked.select_nth_unstable(LIMIT);
+            ranked.truncate(LIMIT);
+        }
+        ranked.sort_unstable();
+        let items = ranked
+            .into_iter()
+            .map(|(_, _, _, _, path, title)| FileHit {
+                path: path.clone(),
+                title: title.map(str::to_owned),
+            })
+            .collect();
+        Ok(FileSearchPage {
+            results: Results {
+                items,
+                truncated,
+                skipped: 0,
+            },
+            indexing: !self.pending.is_empty(),
+        })
+    }
+}
+
 pub(crate) fn search_files(
     paths: &[Candidate],
     query: &FileQuery,
@@ -369,14 +627,21 @@ pub(crate) fn search_files(
     })
 }
 
-fn file_score(path: &Path, query: &str) -> Option<(u8, isize)> {
+fn subsequence_gaps(haystack: &str, query: &str) -> Option<usize> {
+    let mut start = 0;
+    let mut gaps = 0;
+    for needle in query.chars() {
+        let next = haystack[start..].find(needle)?;
+        gaps += next;
+        start += next + needle.len_utf8();
+    }
+    Some(gaps)
+}
+
+fn file_score_lower(path: &str, query: &str) -> Option<(u8, isize)> {
     if query.is_empty() {
         return Some((0, 0));
     }
-    let path = path
-        .to_str()?
-        .replace(std::path::MAIN_SEPARATOR, "/")
-        .to_lowercase();
     let name = path.rsplit('/').next()?;
     if path == query {
         return Some((6, 0));
@@ -393,14 +658,60 @@ fn file_score(path: &Path, query: &str) -> Option<(u8, isize)> {
     if path.contains(query) {
         return Some((2, -(path.len() as isize)));
     }
-    let mut start = 0;
-    let mut gaps = 0;
-    for needle in query.chars() {
-        let next = path[start..].find(needle)?;
-        gaps += next;
-        start += next + needle.len_utf8();
-    }
+    let gaps = subsequence_gaps(path, query)?;
     Some((1, -((path.len() + gaps) as isize)))
+}
+
+fn file_score(path: &Path, query: &str) -> Option<(u8, isize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    let path = path
+        .to_str()?
+        .replace(std::path::MAIN_SEPARATOR, "/")
+        .to_lowercase();
+    file_score_lower(&path, query)
+}
+
+fn title_score(title: &str, query: &str) -> Option<(u8, isize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    if title == query {
+        return Some((5, 0));
+    }
+    if title.starts_with(query) {
+        return Some((4, -(title.len() as isize)));
+    }
+    if title.contains(query) {
+        return Some((3, -(title.len() as isize)));
+    }
+    let gaps = subsequence_gaps(title, query)?;
+    Some((1, -((title.len() + gaps) as isize)))
+}
+
+fn score_file(path: &Path, title_lower: Option<&str>, query: &str) -> Option<(u8, isize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    let path_lower = path
+        .to_str()?
+        .replace(std::path::MAIN_SEPARATOR, "/")
+        .to_lowercase();
+    let mut best = file_score_lower(&path_lower, query);
+    let Some(title) = title_lower else {
+        return best;
+    };
+    if let Some(title_match) = title_score(title, query) {
+        best = best.max(Some(title_match));
+    }
+    if best.is_none_or(|(quality, _)| quality <= 1) {
+        let combined = format!("{path_lower} {title}");
+        if let Some(gaps) = subsequence_gaps(&combined, query) {
+            best = best.max(Some((1, -((combined.len() + gaps) as isize))));
+        }
+    }
+    best
 }
 
 #[derive(Serialize, Deserialize)]
@@ -859,6 +1170,134 @@ mod tests {
             ..query
         };
         assert!(invalid.compile_pattern(usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn file_search_indexes_non_ignored_markdown_titles_and_fuzzy_matches() -> Result<()> {
+        use std::fs;
+
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        init(root, &["init", "-q"])?;
+        fs::write(root.join(".gitignore"), "ignored/\n")?;
+        fs::create_dir_all(root.join("plans"))?;
+        fs::create_dir_all(root.join("ignored"))?;
+        fs::write(
+            root.join("plans/2026-11-30-a1b2.md"),
+            "# 用户鉴权与会话设计方案\n",
+        )?;
+        fs::write(
+            root.join("plans/2026-11-30-c3d4.md"),
+            "---\ntitle: Architecture Overview\n---\n# Details\n",
+        )?;
+        fs::write(root.join("ignored/secret.md"), "# 用户鉴权与会话设计方案\n")?;
+        fs::write(root.join("notes.txt"), "用户鉴权与会话设计方案")?;
+        init(root, &["add", "plans/2026-11-30-a1b2.md"])?;
+
+        let repo = Repository::open(root)?;
+        let paths = collect_paths(&repo.root, &|| false)?;
+        let titles = Arc::new(TitleCache::default());
+
+        // Progressive batching: batch_limit = 1 loads one file per page.
+        let mut search = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: "鉴权方案".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::All,
+            },
+            titles.clone(),
+            1,
+            || false,
+        )?;
+        let first = search.page_with_limit(&repo, || false, 1, Duration::from_secs(5))?;
+        assert!(first.indexing);
+        assert_eq!(first.results.items.len(), 1);
+        assert_eq!(
+            first.results.items[0],
+            FileHit {
+                path: PathBuf::from("plans/2026-11-30-a1b2.md"),
+                title: Some("用户鉴权与会话设计方案".into()),
+            }
+        );
+
+        let second = search.page_with_limit(&repo, || false, 10, Duration::from_secs(5))?;
+        assert!(!second.indexing);
+        // Ignored files must not be scanned for titles.
+        assert_eq!(second.results.items.len(), 1);
+
+        // Combined path + title subsequence match.
+        let combined = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: "plans/arch".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::Markdown,
+            },
+            titles.clone(),
+            1,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert!(!combined.indexing);
+        assert_eq!(
+            combined.results.items,
+            vec![FileHit {
+                path: PathBuf::from("plans/2026-11-30-c3d4.md"),
+                title: Some("Architecture Overview".into()),
+            }]
+        );
+
+        // Ignored file is still searchable by path.
+        let ignored_by_path = FileSearch::new(
+            paths.clone(),
+            FileQuery {
+                query: "ignored/secret".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::Markdown,
+            },
+            titles.clone(),
+            1,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert_eq!(
+            ignored_by_path.results.items,
+            vec![FileHit {
+                path: PathBuf::from("ignored/secret.md"),
+                title: None,
+            }]
+        );
+
+        // Editing the file on disk updates the title when revision advances.
+        fs::write(
+            root.join("plans/2026-11-30-a1b2.md"),
+            "# Updated Auth Design\n",
+        )?;
+        let updated = FileSearch::new(
+            paths,
+            FileQuery {
+                query: "updated auth".into(),
+                scope: Scope::default(),
+                recent: Vec::new(),
+                file_type: FileType::Markdown,
+            },
+            titles,
+            2,
+            || false,
+        )?
+        .next_page(&repo, || false)?;
+        assert_eq!(
+            updated.results.items,
+            vec![FileHit {
+                path: PathBuf::from("plans/2026-11-30-a1b2.md"),
+                title: Some("Updated Auth Design".into()),
+            }]
+        );
         Ok(())
     }
 }

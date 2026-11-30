@@ -64,6 +64,7 @@ pub(crate) const SOURCE_HISTORY_VERSION: u32 = 39;
 pub(crate) const FILE_DETAILS_VERSION: u32 = 40;
 pub(crate) const READ_EDITOR_VERSION: u32 = 41;
 pub(crate) const FILE_KIND_VERSION: u32 = 42;
+pub(crate) const MARKDOWN_TITLES_VERSION: u32 = 43;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -245,6 +246,7 @@ pub(crate) enum Request {
     FileDetails(RepoPath),
     ReadEditor(RepoPath),
     FileKinds(Vec<RepoPath>),
+    MarkdownTitles(Vec<RepoPath>),
     Openable(Vec<Option<String>>),
     Read(RepoPath, bool),
     ReadResource {
@@ -266,6 +268,12 @@ pub(crate) enum Request {
         revision: u64,
         query: crate::locator::FileQuery,
     },
+    SearchWorkspaceFilesWithTitles {
+        id: u64,
+        revision: u64,
+        query: crate::locator::FileQuery,
+    },
+    ContinueWorkspaceFileSearch(u64),
     SearchWorkspaceText {
         id: u64,
         revision: u64,

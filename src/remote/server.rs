@@ -23,7 +23,7 @@ use crate::{
         tools::Tools,
         worktree::{WorktreeLsp, WorktreeServer},
     },
-    locator::{self, PathCache, Results, TextHit, TextSearch},
+    locator::{self, FileSearch, PathCache, Results, TextHit, TextSearch, TitleCache},
     pty,
     repository::{
         Repository, RepositoryInfo, files::WorkspaceImport, recreate_document, write_checked,
@@ -38,6 +38,7 @@ struct Server {
     next_import: AtomicU64,
     documents: Mutex<Option<(u64, crate::repository::files::DocumentScan)>>,
     locator_paths: PathCache,
+    locator_titles: Arc<TitleCache>,
     locator: Mutex<ActiveSearch>,
     watch: Mutex<Option<git::watch::RepoWatcher>>,
     watch_replies: Option<mpsc::SyncSender<Reply>>,
@@ -55,7 +56,12 @@ struct Server {
 struct ActiveSearch {
     id: u64,
     cancelled: bool,
-    continuation: Option<TextSearch>,
+    continuation: Option<SearchContinuation>,
+}
+
+enum SearchContinuation {
+    Text(TextSearch),
+    Files(FileSearch),
 }
 
 #[cfg(target_os = "linux")]
@@ -211,9 +217,23 @@ impl Server {
         let result = search.next_page(repo, || self.search_cancelled(id))?;
         let mut current = self.locator.lock().unwrap();
         if result.truncated && current.id == id && !current.cancelled {
-            current.continuation = Some(search);
+            current.continuation = Some(SearchContinuation::Text(search));
         }
         Ok(result)
+    }
+
+    fn file_page(
+        &self,
+        repo: &Repository,
+        id: u64,
+        mut search: FileSearch,
+    ) -> Result<locator::FileSearchPage> {
+        let page = search.next_page(repo, || self.search_cancelled(id))?;
+        let mut current = self.locator.lock().unwrap();
+        if page.indexing && current.id == id && !current.cancelled {
+            current.continuation = Some(SearchContinuation::Files(search));
+        }
+        Ok(page)
     }
 
     fn request(&self, request: Request) -> Result<Value> {
@@ -264,6 +284,7 @@ impl Server {
                             | super::FILE_DETAILS_VERSION
                             | super::READ_EDITOR_VERSION
                             | super::FILE_KIND_VERSION
+                            | super::MARKDOWN_TITLES_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -453,6 +474,8 @@ impl Server {
             Request::FileOperation(path, operation) => {
                 let _guard = self.mutations.lock().unwrap();
                 repo.operate(path.as_path(), operation)?;
+                self.locator_titles
+                    .invalidate(|candidate| candidate.starts_with(path.as_path()));
                 session.invalidate();
                 value(())
             }
@@ -512,6 +535,37 @@ impl Server {
                 let paths = self.locator_paths.load(&repo, revision, &cancelled)?;
                 value(locator::search_files(&paths, &query, cancelled)?)
             }
+            Request::SearchWorkspaceFilesWithTitles {
+                id,
+                revision,
+                query,
+            } => {
+                self.begin_search(id)?;
+                let cancelled = || self.search_cancelled(id);
+                let paths = self.locator_paths.load(&repo, revision, &cancelled)?;
+                let search = FileSearch::new(
+                    paths,
+                    query,
+                    self.locator_titles.clone(),
+                    revision,
+                    cancelled,
+                )?;
+                value(self.file_page(&repo, id, search)?)
+            }
+            Request::ContinueWorkspaceFileSearch(id) => {
+                let search = {
+                    let mut current = self.locator.lock().unwrap();
+                    ensure!(
+                        current.id == id && !current.cancelled,
+                        "The workspace search was superseded"
+                    );
+                    match current.continuation.take() {
+                        Some(SearchContinuation::Files(search)) => search,
+                        _ => anyhow::bail!("The workspace search has finished"),
+                    }
+                };
+                value(self.file_page(&repo, id, search)?)
+            }
             Request::SearchWorkspaceText {
                 id,
                 revision,
@@ -531,10 +585,10 @@ impl Server {
                         current.id == id && !current.cancelled,
                         "The workspace search was superseded"
                     );
-                    current
-                        .continuation
-                        .take()
-                        .context("The workspace search has finished")?
+                    match current.continuation.take() {
+                        Some(SearchContinuation::Text(search)) => search,
+                        _ => anyhow::bail!("The workspace search has finished"),
+                    }
                 };
                 value(self.text_page(&repo, id, search)?)
             }
@@ -568,6 +622,18 @@ impl Server {
                         .collect::<Vec<_>>(),
                 )
             }
+            Request::MarkdownTitles(paths) => {
+                ensure!(
+                    paths.len() <= crate::repository::markdown_title::MARKDOWN_TITLE_BATCH,
+                    "Too many markdown titles requested"
+                );
+                value(
+                    paths
+                        .iter()
+                        .map(|path| repo.probe_markdown_title_local(path.as_path()))
+                        .collect::<Vec<_>>(),
+                )
+            }
             Request::ReadForSync(path) => value(repo.bytes_if_present(path.as_path())?.map(Bytes)),
             Request::Read(path, asset) => value(Bytes(repo.bytes(path.as_path(), asset)?)),
             Request::ReadResource {
@@ -590,11 +656,17 @@ impl Server {
                 bytes,
             } => {
                 let _guard = self.mutations.lock().unwrap();
-                value(write_checked(root, path.as_path(), baseline, &bytes.0)?)
+                let saved = write_checked(root, path.as_path(), baseline, &bytes.0)?;
+                self.locator_titles
+                    .invalidate(|candidate| candidate == path.as_path());
+                value(saved)
             }
             Request::RecreateDocument { path, bytes } => {
                 let _guard = self.mutations.lock().unwrap();
-                value(recreate_document(root, path.as_path(), &bytes.0)?)
+                let recreated = recreate_document(root, path.as_path(), &bytes.0)?;
+                self.locator_titles
+                    .invalidate(|candidate| candidate == path.as_path());
+                value(recreated)
             }
             Request::History => value(git::history(root)?),
             Request::Commits(oid, query, offset) => {

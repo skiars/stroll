@@ -174,6 +174,7 @@ impl Workspace {
         self.tree_status = Rc::default();
         self.tree_edit = None;
         self.tree_busy = false;
+        self.markdown_titles.clear();
     }
 
     pub(super) fn load_expanded_tree_directories(
@@ -1175,6 +1176,8 @@ impl Workspace {
             || changes.rescan
         {
             self.file_probes.invalidate(changed);
+            self.markdown_titles.invalidate(changed);
+            self.invalidate_locator_titles(changed);
             cx.notify();
             Rc::make_mut(&mut self.file_formats).retain(|path, _| !changed(path));
             if self.loading_file.is_none()

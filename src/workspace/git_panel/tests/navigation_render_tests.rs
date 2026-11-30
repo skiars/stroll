@@ -684,6 +684,7 @@ fn worktree_panel_preferences_survive_compact_layout_switching_and_reopen() {
             git_tree: false,
             editor_tree_width: 310.,
             docs_tree_width: 295.,
+            docs_tree_titles: false,
             doc_outline_width: 250.,
             doc_outline_visible: Some(false),
             git_history_width: 340.,

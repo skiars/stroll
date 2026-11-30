@@ -496,3 +496,133 @@ fn vim_locator_symbols_and_text_jump_in_normal_mode() -> Result<()> {
 fn find_references_over_ssh() -> Result<()> {
     workflow(Some(std::env::var("STROLL_TEST_LSP_SSH_AUTHORITY")?), false)
 }
+
+#[::core::prelude::v1::test]
+fn locator_matches_markdown_titles_in_docs_and_editor() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?.join("repository");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    fs::write(
+        root.join("docs/2026-11-30-x9z.md"),
+        "# 用户鉴权与会话设计方案\n\n详细设计。\n",
+    )?;
+    fs::write(
+        root.join("docs/2026-11-30-y2w.md"),
+        "---\ntitle: Deployment Runbook\n---\n\n# Steps\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                crate::workspace::Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for(visual, "editor repository ready", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .rows
+                .iter()
+                .any(|row| row.entry.path == Path::new("docs"))
+        })
+    })?;
+
+    // Search by Chinese markdown title in Editor view.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "editor locator open", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("鉴权方案");
+    wait_for(visual, "editor locator title match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator.items.iter().any(|item| {
+                    item.path == Path::new("docs/2026-11-30-x9z.md")
+                        && item.title.as_deref() == Some("用户鉴权与会话设计方案")
+                })
+        })
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait_for(visual, "editor locator closed", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).locator.open)
+    })?;
+
+    // Switch to Docs view, search by frontmatter title, and open with Enter.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+        });
+    });
+    wait_for(visual, "docs tree ready", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.view == WorkspaceView::Docs && this.docs_tree_complete
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "docs locator open", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("runbook");
+    wait_for(visual, "docs locator frontmatter match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator.items.first().is_some_and(|item| {
+                    item.path == Path::new("docs/2026-11-30-y2w.md")
+                        && item.title.as_deref() == Some("Deployment Runbook")
+                })
+        })
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "docs locator opens matched document", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open
+                && this.session.document.as_deref() == Some(Path::new("docs/2026-11-30-y2w.md"))
+        })
+    })?;
+    Ok(())
+}

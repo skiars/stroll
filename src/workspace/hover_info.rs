@@ -249,21 +249,56 @@ impl FileInfo {
     }
 
     pub(super) fn build(&self, arrow: Option<ArrowHover>, cx: &mut App) -> Entity<Card> {
-        let Ok((info, repo)) = self.workspace.read_with(cx, |workspace, _| {
-            (
-                workspace.file_hover_info(&self.path),
-                workspace.repository.clone(),
-            )
-        }) else {
+        let Ok(((info, needs_title_probe), repo)) =
+            self.workspace.read_with(cx, |workspace, cx| {
+                (
+                    workspace.file_hover_info(&self.path, cx),
+                    workspace.repository.clone(),
+                )
+            })
+        else {
             return Card::new(Info::new(file_name(&self.path).to_owned()), None, arrow, cx);
         };
-        Card::new(info, Some((repo, self.path.clone())), arrow, cx)
+        Card::new(
+            info,
+            Some(FileProbe {
+                repo,
+                path: self.path.clone(),
+                needs_title_probe,
+                workspace: self.workspace.clone(),
+            }),
+            arrow,
+            cx,
+        )
     }
 }
 
+struct FileProbe {
+    repo: Option<Arc<Repository>>,
+    path: PathBuf,
+    needs_title_probe: bool,
+    workspace: WeakEntity<Workspace>,
+}
+
 impl Workspace {
-    fn file_hover_info(&self, path: &Path) -> Info {
+    fn file_hover_info(&self, path: &Path, cx: &App) -> (Info, bool) {
         let mut info = Info::new(file_name(path).to_owned());
+        let mut needs_title_probe = false;
+        if crate::docs::is_markdown(path) {
+            let title = if let Some(file) = self.files.get(path) {
+                markdown_titles::extract_rope_markdown_title(file.editor.read(cx).text())
+            } else if let Some(doc) = self.doc.as_ref().filter(|doc| doc.read(cx).path == path) {
+                doc.read(cx).document_title().map(str::to_owned)
+            } else if let Some(cached) = self.markdown_titles.get(path) {
+                cached.map(ToString::to_string)
+            } else {
+                needs_title_probe = true;
+                None
+            };
+            if let Some(title) = title {
+                info.row(t!("hover.title"), title);
+            }
+        }
         info.row(t!("hover.path"), paths::display(path));
         let kind: SharedString = if let Some(kind) = self
             .file_formats
@@ -317,7 +352,7 @@ impl Workspace {
                 },
             );
         }
-        info
+        (info, needs_title_probe)
     }
 }
 
@@ -336,27 +371,72 @@ pub(super) struct Card {
 impl Card {
     fn new(
         info: Info,
-        file: Option<(Option<Arc<Repository>>, PathBuf)>,
+        file: Option<FileProbe>,
         arrow: Option<ArrowHover>,
         cx: &mut App,
     ) -> Entity<Self> {
         let width = arrow.map_or(px(320.), |arrow| arrow.width);
         cx.new(|cx| {
-            let metadata = file.map(|(repo, path)| {
+            let metadata = file.map(|probe| {
+                let repo = probe.repo.clone();
+                let path = probe.path.clone();
+                let needs_title = probe.needs_title_probe;
                 let load = cx.background_spawn(async move {
-                    crate::repository::file_details(repo.as_deref(), &path)
+                    let details = crate::repository::file_details(repo.as_deref(), &path);
+                    let title = if needs_title {
+                        crate::repository::markdown_title::probe_markdown_titles(
+                            repo.as_deref(),
+                            std::slice::from_ref(&path),
+                        )
+                        .ok()
+                        .and_then(|mut titles| titles.pop())
+                    } else {
+                        None
+                    };
+                    (details, title)
                 });
                 cx.spawn(async move |this, cx| {
-                    if let Ok(details) = load.await {
-                        _ = this.update(cx, |this: &mut Self, cx| {
+                    let (details, title) = load.await;
+                    let mut changed = false;
+                    if let Some(known) = title {
+                        _ = probe.workspace.update(cx, |workspace, cx| {
+                            if !probe.path.is_absolute()
+                                && workspace
+                                    .repository
+                                    .as_ref()
+                                    .zip(probe.repo.as_ref())
+                                    .is_some_and(|(current, origin)| Arc::ptr_eq(current, origin))
+                            {
+                                let updated = workspace
+                                    .markdown_titles
+                                    .set_known(probe.path.clone(), known.clone());
+                                if updated && workspace.session.panels.docs_tree_titles {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                        if let Some(title) = known {
+                            _ = this.update(cx, |this: &mut Self, _| {
+                                this.info
+                                    .rows
+                                    .insert(0, (t!("hover.title").into(), title.into()));
+                            });
+                            changed = true;
+                        }
+                    }
+                    if let Ok(details) = details {
+                        _ = this.update(cx, |this: &mut Self, _| {
                             this.info
                                 .row(t!("hover.size"), t!("hover.bytes", count = details.size));
                             if let Some(modified) = details.modified {
                                 this.info
                                     .row(t!("hover.modified"), modified_label(modified));
                             }
-                            cx.notify();
                         });
+                        changed = true;
+                    }
+                    if changed {
+                        _ = this.update(cx, |_, cx| cx.notify());
                     }
                 })
             });
@@ -509,6 +589,9 @@ impl Render for Card {
                     .map(|badge| div().text_color(muted).child(badge)),
             )
             .children(self.info.rows.iter().map(|(label, value)| {
+                let title_label = t!("hover.title");
+                let is_title = label.as_ref() == title_label.as_ref();
+                let title_value = value.clone();
                 h_flex()
                     .items_start()
                     .gap_2()
@@ -519,7 +602,17 @@ impl Render for Card {
                             .text_color(muted)
                             .child(label.clone()),
                     )
-                    .child(div().min_w_0().flex_1().child(value.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .when(is_title, |cell| {
+                                cell.debug_selector(move || {
+                                    format!("hover-info-title:{title_value}")
+                                })
+                            })
+                            .child(value.clone()),
+                    )
             }))
     }
 }

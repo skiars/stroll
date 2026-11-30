@@ -32,6 +32,7 @@ mod line_alignment;
 mod locator;
 mod markdown_editing;
 mod markdown_links;
+mod markdown_titles;
 mod project_gradient;
 mod repo_sync;
 mod repository_ui;
@@ -919,6 +920,7 @@ pub struct Workspace {
     file_information: HashMap<PathBuf, FileInformation>,
     file_formats: Rc<HashMap<PathBuf, file_icons::KnownFormat>>,
     file_probes: file_probe::FileProbes,
+    markdown_titles: markdown_titles::MarkdownTitles,
     tab_scroll: ScrollHandle,
     tab_viewport_width: Pixels,
     tabs_overflow: bool,
@@ -1160,6 +1162,7 @@ impl Workspace {
             file_information: HashMap::new(),
             file_formats: Rc::default(),
             file_probes: Default::default(),
+            markdown_titles: Default::default(),
             tab_scroll: ScrollHandle::new(),
             tab_viewport_width: px(0.),
             tabs_overflow: false,
@@ -1705,6 +1708,7 @@ impl Workspace {
         self.doc_reload_warning = None;
         self.open_documents_list = false;
         self.reset_workspace_tree(cx);
+        self.seed_markdown_titles_from_session();
         if !self.session.worktree_lsp_trusted {
             *repo.worktree_lsp.write().unwrap() = Arc::default();
         }
@@ -1927,6 +1931,7 @@ impl Workspace {
         };
         window.set_window_title(&title);
         self.reset_workspace_tree(cx);
+        self.seed_markdown_titles_from_session();
         if let Some(cached) = cached_docs {
             self.docs_tree = cached.tree;
             self.docs_tree_seeded = true;
@@ -2426,6 +2431,10 @@ impl Workspace {
     }
 
     fn update_document_title(&mut self, path: &Path, title: Option<&str>) {
+        if !path.is_absolute() {
+            self.markdown_titles
+                .set_known(path.to_owned(), title.map(str::to_owned));
+        }
         if let Some(entry) = self
             .session
             .open_documents
@@ -4541,6 +4550,20 @@ impl Workspace {
                                 this.sync_standalone_watcher(window, cx);
                             }
                             if wrote && !path.is_absolute() {
+                                if docs::is_markdown(&path) {
+                                    if let Some(file) = this.files.get(&path) {
+                                        let title = markdown_titles::extract_rope_markdown_title(
+                                            &file.saved,
+                                        );
+                                        this.markdown_titles.set_known(path.clone(), title);
+                                    } else {
+                                        this.markdown_titles
+                                            .invalidate(|candidate| candidate == path.as_path());
+                                    }
+                                    this.invalidate_locator_titles(|candidate| {
+                                        candidate == path.as_path()
+                                    });
+                                }
                                 this.refresh_git_after_save(&path, window, cx);
                             }
                             if this.session.document.as_ref() == Some(&path) {
@@ -5457,10 +5480,20 @@ impl Workspace {
                 )
             });
         let rows = frame.as_ref().map_or(rows, |frame| frame.rows.clone());
+        let show_doc_titles =
+            self.view == WorkspaceView::Docs && self.session.panels.docs_tree_titles;
         let horizontal =
             self.config.current().appearance.file_tree_horizontal_scroll && inline.is_none();
         let content_width = if horizontal {
-            width.max(self.tree_horizontal.content_width(&rows, window, cx))
+            width.max(self.tree_horizontal.content_width(
+                &rows,
+                show_doc_titles.then_some((
+                    self.markdown_titles.cache.as_ref(),
+                    self.markdown_titles.version,
+                )),
+                window,
+                cx,
+            ))
         } else {
             width
         };
@@ -5470,10 +5503,12 @@ impl Workspace {
             px(0.)
         };
         let formats = self.file_formats.clone();
+        let doc_titles = self.markdown_titles.cache.clone();
         let tree_hover_edge = Rc::new(Cell::new(None));
         let hover_edge = tree_hover_edge.clone();
         let probe_paths = Rc::new(RefCell::new(Vec::new()));
         let probed = self.file_probes.checked.clone();
+        let title_probe_paths = Rc::new(RefCell::new(Vec::new()));
         let font_size = px(file_name_font_size(cx));
         let list = tree_motion::tree_list(
             cx.entity(),
@@ -5547,12 +5582,49 @@ impl Workspace {
                     }
                     paths.push(entry.path.clone());
                 }
+                if show_doc_titles
+                    && !editing
+                    && !directory
+                    && !entry.symlink
+                    && !visual.exiting
+                    && docs::is_markdown(&entry.path)
+                    && !doc_titles.contains_key(&entry.path)
+                    && let Some(repo) = &repository
+                {
+                    let mut paths = title_probe_paths.borrow_mut();
+                    if paths.is_empty() {
+                        let pending = title_probe_paths.clone();
+                        let repo = repo.clone();
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let paths = std::mem::take(&mut *pending.borrow_mut());
+                            _ = weak.update(cx, |this, cx| {
+                                if this
+                                    .repository
+                                    .as_ref()
+                                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                                {
+                                    this.probe_visible_markdown_titles(paths, cx);
+                                }
+                            });
+                        });
+                    }
+                    paths.push(entry.path.clone());
+                }
                 let selected = active.as_ref() == Some(&entry.path);
                 let dimmed = row.dimmed && !selected;
                 let view = weak.clone();
                 let clicked = entry.clone();
                 let row_id = format!("workspace-tree-row:{}", paths::display(&entry.path));
-                let name = file_name(&entry.path).to_owned();
+                let name = if show_doc_titles && !directory && !entry.symlink {
+                    doc_titles
+                        .get(&entry.path)
+                        .and_then(|title| title.as_ref())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| file_name(&entry.path).to_owned())
+                } else {
+                    file_name(&entry.path).to_owned()
+                };
                 let status_color = in_workspace
                     .then(|| status.decoration_color(&entry, colors, cx))
                     .flatten();
@@ -5760,6 +5832,32 @@ impl Workspace {
                             )
                         },
                     )
+                    .when(self.view == WorkspaceView::Docs, |header| {
+                        header.child(
+                            icon_button(
+                                "toggle-docs-tree-titles",
+                                IconName::Type,
+                                if show_doc_titles {
+                                    t!("docs.show_file_names")
+                                } else {
+                                    t!("docs.show_titles")
+                                },
+                            )
+                            .debug_selector(|| "toggle-docs-tree-titles".into())
+                            .selected(show_doc_titles)
+                            .when(show_doc_titles, |button| {
+                                button
+                                    .text_color(colors.accent)
+                                    .bg(colors.accent.alpha(0.15))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session.panels.docs_tree_titles =
+                                    !this.session.panels.docs_tree_titles;
+                                this.session_revision += 1;
+                                cx.notify();
+                            })),
+                        )
+                    })
                     .child(
                         icon_button(
                             "collapse",

@@ -191,6 +191,7 @@ impl Heading {
 pub struct PreparedDocument {
     source: SharedString,
     prepared_markdown: Option<PreparedMarkdown>,
+    frontmatter_title: Option<SharedString>,
     headings: Vec<Heading>,
     editor_scroll_spans: Vec<Range<usize>>,
     prose_keys: Arc<HashMap<usize, String>>,
@@ -228,10 +229,12 @@ impl PreparedDocument {
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
-        self.headings
-            .first()
-            .map(|heading| heading.title.trim())
-            .filter(|title| !title.is_empty())
+        self.frontmatter_title.as_deref().or_else(|| {
+            self.headings
+                .first()
+                .map(|heading| heading.title.trim())
+                .filter(|title| !title.is_empty())
+        })
     }
 
     pub fn new(source: String) -> Result<Self> {
@@ -239,6 +242,8 @@ impl PreparedDocument {
     }
 
     fn prepare(source: String, editor_preview: bool) -> Result<Self> {
+        let frontmatter_title =
+            crate::repository::markdown_title::extract_frontmatter_title(&source).map(Into::into);
         let ast = parse_markdown(&source)?;
         let mut headings = headings(&ast);
         heading_numbers::assign(&ast, &mut headings);
@@ -280,6 +285,7 @@ impl PreparedDocument {
         Ok(Self {
             source,
             prepared_markdown: Some(prepared_markdown),
+            frontmatter_title,
             headings,
             prose_keys,
             editor_scroll_spans,

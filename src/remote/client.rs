@@ -94,6 +94,8 @@ struct Connection {
     #[cfg(feature = "desktop")]
     file_kind: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
+    markdown_titles: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
     worktree_lsp: std::sync::OnceLock<bool>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
@@ -351,6 +353,14 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_markdown_titles(&self) -> bool {
+        *self.0.markdown_titles.get_or_init(|| {
+            let version = super::MARKDOWN_TITLES_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub fn supports_revision_comparison(&self) -> bool {
         self.0.supports_revision_comparison()
     }
@@ -507,6 +517,8 @@ impl Connection {
             editor_read: Default::default(),
             #[cfg(feature = "desktop")]
             file_kind: Default::default(),
+            #[cfg(feature = "desktop")]
+            markdown_titles: Default::default(),
             #[cfg(feature = "desktop")]
             worktree_lsp: Default::default(),
             repository_events: Default::default(),

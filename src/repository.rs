@@ -2,6 +2,7 @@ use rust_i18n::t;
 
 mod edit_history;
 pub(crate) mod files;
+pub(crate) mod markdown_title;
 pub(crate) mod resources;
 mod selection;
 pub(crate) use selection::{Worktree, local_worktrees};
@@ -484,7 +485,7 @@ impl From<Repository> for RepositoryInfo {
 
 pub(crate) const FILE_KIND_BATCH: usize = 64;
 
-fn unicode_encoding(bytes: &[u8]) -> Option<FileReadIssue> {
+pub(super) fn unicode_encoding(bytes: &[u8]) -> Option<FileReadIssue> {
     for (prefix, issue) in [
         (&b"\xff\xfe\0\0"[..], FileReadIssue::Utf32),
         (b"\0\0\xfe\xff", FileReadIssue::Utf32),
@@ -498,7 +499,7 @@ fn unicode_encoding(bytes: &[u8]) -> Option<FileReadIssue> {
     None
 }
 
-fn has_binary_prefix(bytes: &[u8]) -> bool {
+pub(super) fn has_binary_prefix(bytes: &[u8]) -> bool {
     [
         b"\x7fELF".as_slice(),
         b"\0asm",
