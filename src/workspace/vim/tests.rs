@@ -924,6 +924,103 @@ fn image_preview_has_tab_navigation_and_the_close_leader() -> anyhow::Result<()>
 }
 
 #[::core::prelude::v1::test]
+fn file_information_uses_preview_vim_commands_and_keeps_the_status_bar() -> anyhow::Result<()> {
+    use std::path::Path;
+
+    with_vim_repository(
+        "program",
+        "\0binary",
+        &[("other.txt", "Other")],
+        |visual, workspace| {
+            let binary = Path::new("program");
+            let other = Path::new("other.txt");
+            let wait_for_binary = |visual: &mut VisualTestContext| {
+                wait_for_preview_key_state(visual, |window, cx| {
+                    let this = workspace.read(cx);
+                    this.active_file_information()
+                        .is_some_and(|(path, _)| path == binary)
+                        && this.file_information_focus.is_focused(window)
+                });
+            };
+            wait_for_binary(visual);
+            visual.simulate_resize(size(px(300.), px(220.)));
+            draw(visual);
+            let status = visual.debug_bounds("workspace-status").unwrap();
+            let information = visual.debug_bounds("editor-file-information").unwrap();
+            assert_eq!(status.size.height, px(STATUS_HEIGHT));
+            assert_eq!(status.top(), information.bottom());
+            assert!(visual.debug_bounds("status-file-path").is_some());
+            assert!(visual.debug_bounds("status-file-read-only").is_some());
+            assert!(visual.debug_bounds("status-file-encoding").is_none());
+            assert!(visual.debug_bounds("status-editor-wrap").is_none());
+            click_preview_control(visual, "status-vim-toggle");
+            assert!(visual.debug_bounds("status-vim-icon-off").is_some());
+            click_preview_control(visual, "status-vim-toggle");
+            assert!(visual.debug_bounds("status-vim-icon-on").is_some());
+
+            visual.simulate_resize(size(px(850.), px(420.)));
+            draw(visual);
+            visual.simulate_keystrokes("ctrl-h");
+            draw(visual);
+            visual.update(|window, cx| assert!(workspace.read(cx).tree_focus.is_focused(window)));
+            visual.simulate_keystrokes("ctrl-l");
+            wait_for_binary(visual);
+            visual.simulate_keystrokes("ctrl-h");
+            draw(visual);
+            click_preview_control(visual, "editor-file-information");
+            visual.update(|window, cx| {
+                assert!(workspace.read(cx).file_information_focus.is_focused(window))
+            });
+            visual.simulate_keystrokes("space");
+            visual.executor().advance_clock(HINT_DELAY);
+            draw(visual);
+            let status = visual.debug_bounds("workspace-status").unwrap();
+            let leader = visual.debug_bounds("vim-leader").unwrap();
+            assert_eq!(status.top() - leader.bottom(), px(8.));
+            assert!(visual.debug_bounds("status-vim-pending: ␣").is_some());
+            visual.simulate_keystrokes("escape");
+
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.keep_tab(binary, cx);
+                    this.open_file(other.to_owned(), false, window, cx);
+                });
+            });
+            wait_for_preview_key_state(visual, |_, cx| {
+                workspace.read(cx).tabs.active() == Some(other)
+            });
+            visual.simulate_resize(size(px(300.), px(220.)));
+            draw(visual);
+            click_preview_control(visual, "status-vim-toggle");
+            assert!(visual.debug_bounds("status-vim-icon-off").is_some());
+            click_preview_control(visual, "status-vim-toggle");
+            assert!(visual.debug_bounds("status-vim-icon-on").is_some());
+
+            visual.simulate_keystrokes("shift-h");
+            wait_for_binary(visual);
+            visual.simulate_keystrokes("g t");
+            wait_for_preview_key_state(visual, |_, cx| {
+                workspace.read(cx).tabs.active() == Some(other)
+            });
+            visual.simulate_keystrokes("shift-h");
+            wait_for_binary(visual);
+            visual.simulate_keystrokes(": w q enter");
+            wait_for_binary(visual);
+            visual.simulate_keystrokes(": q enter");
+            wait_for_preview_key_state(visual, |_, cx| {
+                let this = workspace.read(cx);
+                this.tabs.index(binary).is_none() && this.tabs.active() == Some(other)
+            });
+            visual.simulate_keystrokes("space b d");
+            wait_for_preview_key_state(visual, |_, cx| workspace.read(cx).tabs.active().is_none());
+            assert!(visual.debug_bounds("workspace-status").is_some());
+            assert!(visual.debug_bounds("status-vim-toggle").is_some());
+            assert!(visual.debug_bounds("status-file-path").is_none());
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
 fn vim_go_from_docs_opens_source_at_the_reading_position() -> anyhow::Result<()> {
     use gpui_component::input::RopeExt as _;
 

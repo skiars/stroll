@@ -3,6 +3,7 @@ pub(super) mod source;
 
 use std::{path::PathBuf, time::Duration};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex,
@@ -53,7 +54,7 @@ enum HintKind {
 enum GoScope {
     Source,
     Reader,
-    Image,
+    Preview,
     Diff,
     ChangedFiles,
 }
@@ -562,11 +563,19 @@ impl Workspace {
         self.view == WorkspaceView::Editor && self.image_viewer_focus.is_focused(window)
     }
 
+    fn vim_non_text_preview_focused(&self, window: &Window) -> bool {
+        self.view == WorkspaceView::Editor
+            && !self.terminal_maximized()
+            && (self.vim_image_focused(window)
+                || (self.active_file_information().is_some()
+                    && self.file_information_focus.is_focused(window)))
+    }
+
     fn vim_eligible(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || (self.tree_focus.is_focused(window) && self.tree_edit.is_none())
             || self.vim_reader(window, cx).is_some()
-            || self.vim_image_focused(window)
+            || self.vim_non_text_preview_focused(window)
             || self.vim_source(window, cx).is_some_and(|file| {
                 file.vim.accepts_leader() && !file.editor.read(cx).is_composing()
             })
@@ -717,7 +726,7 @@ impl Workspace {
         }
         let reader = self.vim_reader(window, cx);
         if self.view == WorkspaceView::Editor
-            && (reader.is_some() || self.vim_image_focused(window))
+            && (reader.is_some() || self.vim_non_text_preview_focused(window))
             && self.vim_preview_key(plain, window, cx)
         {
             consume(window, cx);
@@ -1123,7 +1132,7 @@ impl Workspace {
                     .child(div().w(px(52.)).child(key))
                     .child(t!(label).into_owned())
             }));
-        let bottom = if self.status_file().is_some() {
+        let bottom = if self.view == WorkspaceView::Editor {
             8. + STATUS_HEIGHT
         } else {
             8.
@@ -1189,10 +1198,14 @@ impl Workspace {
             && self.tabs.active().is_some_and(|path| {
                 self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
             });
-        let in_image = self.vim_image_focused(window);
-        let in_content = in_source || reader.is_some() || in_image || self.focus.is_focused(window);
+        let in_content = in_source
+            || reader.is_some()
+            || self.vim_non_text_preview_focused(window)
+            || self.focus.is_focused(window);
         match key {
-            "h" if preview && (reader.is_some() || svg_preview && in_image) => {
+            "h" if preview
+                && (reader.is_some() || svg_preview && self.vim_image_focused(window)) =>
+            {
                 self.focus_workspace_content(None, window, cx);
             }
             "h" if in_content && !in_tree && !self.standalone && self.repository.is_some() => {
@@ -1264,7 +1277,7 @@ impl Workspace {
             "j" if self.view == WorkspaceView::Editor
                 && (source.is_some()
                     || self.vim_reader(window, cx).is_some()
-                    || self.vim_image_focused(window)) =>
+                    || self.vim_non_text_preview_focused(window)) =>
             {
                 self.focus_open_terminal(window, cx)
             }
@@ -1315,31 +1328,32 @@ impl Workspace {
 
     pub(super) fn vim_status(
         &self,
-        file: &OpenFile,
+        file: Option<&OpenFile>,
         window: &Window,
         cx: &Context<Self>,
         colors: Palette,
         size: f32,
-    ) -> Div {
+    ) -> (Div, Pixels) {
         let button = self.status_vim_button(colors, cx);
         let group = h_flex().h_full().gap(STATUS_ITEM_GAP).flex_shrink_0();
+        let toggle_width = STATUS_ITEM_GAP + STATUS_BUTTON_SIZE;
         if !self.config.current().keyboard.vim_mode {
-            return group.pl(STATUS_ITEM_GAP).child(button);
+            return (group.pl(STATUS_ITEM_GAP).child(button), toggle_width);
         }
 
-        let mode = file.vim.mode();
-        let label = mode.label();
-        let (background, foreground) = mode_colors(mode, cx.theme().mode.is_dark());
         let pending = if let Some(hint) = &self.vim.hint {
             hint.kind.display(&hint.prefix, SPACE)
-        } else if self.vim_source(window, cx).is_some() {
+        } else if let Some(file) = self.vim_source(window, cx) {
             file.vim.pending().to_owned()
         } else {
             String::new()
         };
         let mono = cx.theme().mono_font_family.clone();
-        let mode_width = mode_label_width(window, &mono, size, label);
-        let mode_slot = max_mode_width(window, &mono, size);
+        let mode = file.map(|file| file.vim.mode());
+        let mode_width = mode.map_or(px(0.), |mode| {
+            mode_label_width(window, &mono, size, mode.label())
+        });
+        let mode_slot = mode.map_or(px(0.), |_| max_mode_width(window, &mono, size));
         let capacity = if self.vim.wide_status { 9 } else { 5 };
         let pending_width = status_text_width(
             window,
@@ -1349,20 +1363,25 @@ impl Workspace {
             FontWeight::NORMAL,
         );
         let pending_display = visible_suffix(&pending, capacity);
-        group
+        let group = group
             .font_family(mono)
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .w(mode_width)
-                    .h(MODE_HEIGHT)
-                    .justify_center()
-                    .font_semibold()
-                    .bg(background)
-                    .text_color(foreground)
-                    .child(label)
-                    .debug_selector(|| format!("status-vim-mode: {label}")),
-            )
+            .when(mode.is_none(), |group| group.pl(STATUS_ITEM_GAP))
+            .when_some(mode, |group, mode| {
+                let label = mode.label();
+                let (background, foreground) = mode_colors(mode, cx.theme().mode.is_dark());
+                group.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w(mode_width)
+                        .h(MODE_HEIGHT)
+                        .justify_center()
+                        .font_semibold()
+                        .bg(background)
+                        .text_color(foreground)
+                        .child(label)
+                        .debug_selector(|| format!("status-vim-mode: {label}")),
+                )
+            })
             .child(button)
             .child(
                 baseline_aligned(cx, size, size, pending_display.clone())
@@ -1371,7 +1390,8 @@ impl Workspace {
                     .overflow_hidden()
                     .aria_label(pending)
                     .debug_selector(|| format!("status-vim-pending: {pending_display}")),
-            )
+            );
+        (group, toggle_width + mode_slot)
     }
 
     pub(super) fn measure_vim_status(

@@ -454,7 +454,7 @@ impl Workspace {
                         }
                     });
                 }
-                if self.view == WorkspaceView::Editor {
+                if self.view == WorkspaceView::Editor && !self.terminal_maximized() {
                     self.focus_workspace_content(None, window, cx);
                 }
             }

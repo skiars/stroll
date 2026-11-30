@@ -3134,6 +3134,11 @@ mod tests {
         let controls = visual.debug_bounds("workspace-image-controls").unwrap();
         assert_eq!(viewport.top(), controls.top());
         assert!(viewport.contains(&controls.center()));
+        let status = visual.debug_bounds("workspace-status").unwrap();
+        assert!(viewport.bottom() <= status.top());
+        assert!(visual.debug_bounds("status-file-path").is_some());
+        assert!(visual.debug_bounds("status-vim-toggle").is_some());
+        assert!(visual.debug_bounds("status-file-encoding").is_none());
         visual.update(|_, cx| {
             let this = workspace.read(cx);
             assert!(this.tabs.is_preview(picture));

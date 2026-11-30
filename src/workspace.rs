@@ -917,6 +917,7 @@ pub struct Workspace {
     source_caret: Option<(u64, crate::session::SourceLocation)>,
     source_click: Option<(u64, crate::session::SourceLocation)>,
     files: HashMap<PathBuf, OpenFile>,
+    file_information_focus: FocusHandle,
     file_information: HashMap<PathBuf, FileInformation>,
     file_formats: Rc<HashMap<PathBuf, file_icons::KnownFormat>>,
     file_probes: file_probe::FileProbes,
@@ -1159,6 +1160,7 @@ impl Workspace {
             source_caret: None,
             source_click: None,
             files: HashMap::new(),
+            file_information_focus: cx.focus_handle(),
             file_information: HashMap::new(),
             file_formats: Rc::default(),
             file_probes: Default::default(),
@@ -4912,7 +4914,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let reading = self.active_editor_preview_mode() == EditorPreviewMode::Full;
-        if let Some(file) = self.active_file().filter(|_| !reading) {
+        if self.active_file_information().is_some() {
+            self.file_information_focus.focus(window, cx);
+        } else if let Some(file) = self.active_file().filter(|_| !reading) {
             file.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
         } else if self.tabs.active().is_some_and(|path| {
@@ -6251,89 +6255,84 @@ impl Workspace {
         )
     }
 
-    fn status_file(&self) -> Option<&OpenFile> {
-        if self.view == WorkspaceView::Editor && !self.terminal_maximized() {
-            self.active_file()
-        } else {
-            None
-        }
-    }
-
-    fn status_bar(
-        &self,
-        file: &OpenFile,
-        window: &Window,
-        cx: &Context<Self>,
-        colors: Palette,
-    ) -> impl IntoElement {
+    fn status_bar(&self, window: &Window, cx: &Context<Self>, colors: Palette) -> impl IntoElement {
         let radii = window_corner_radii(window, cx);
         let status_size = text_base_size(cx) - 0.5;
-        let controls = h_flex()
-            .debug_selector(|| "status-file-controls".into())
-            .gap_3();
+        let file = self.active_file().filter(|_| !self.terminal_maximized());
+        let path = self
+            .tabs
+            .active()
+            .or_else(|| self.loading_file.as_ref().map(|(path, _)| path.as_path()));
+        let locked = file.is_some_and(|file| self.file_editor_locked(file))
+            || self.active_file_information().is_some();
+        let (vim_status, vim_min_width) = self.vim_status(file, window, cx, colors, status_size);
         let left = h_flex()
             .h_full()
             .flex_1()
-            .min_w_0()
+            .min_w(vim_min_width)
             .relative()
             .overflow_hidden()
             .gap_3()
             .children(self.measure_vim_status(cx, status_size))
-            .child(self.vim_status(file, window, cx, colors, status_size));
-        let right = h_flex().flex_shrink_0().gap_3();
-        let path = &file.path;
-        let locked = self.file_editor_locked(file);
-        let caret = file.editor.read(cx).cursor_position();
-        let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
-        let line_ending = file.document.line_ending_label();
-        let progress = self.language_service_progress(file, status_size, colors, cx);
-
-        let left = left
-            .child(
-                baseline_aligned(
-                    cx,
-                    status_size,
-                    status_size,
-                    div().truncate().child(self.display_file_path(path)),
-                )
-                .min_w_0()
-                .debug_selector(|| "status-file-path".into()),
-            )
-            .children(progress);
-        let right = right
-            .when(self.is_effective_markdown(path), |bar| {
+            .child(vim_status)
+            .when_some(path, |bar, path| {
                 bar.child(
-                    h_flex()
-                        .id("status-file-actions")
-                        .debug_selector(|| "status-file-actions".into())
-                        .flex_shrink_0()
-                        .gap_1()
-                        .mr_1()
-                        .child(self.document_translation_button(
-                            cx.entity(),
-                            TranslationView::Editor,
-                            path,
-                            colors,
-                        )),
+                    baseline_aligned(
+                        cx,
+                        status_size,
+                        status_size,
+                        div().truncate().child(self.display_file_path(path)),
+                    )
+                    .min_w_0()
+                    .debug_selector(|| "status-file-path".into()),
                 )
             })
-            .child(
-                baseline_aligned(
-                    cx,
-                    status_size,
-                    status_size,
-                    div()
-                        .min_w(px(status_size * 5.5))
-                        .text_right()
-                        .child(position.clone()),
+            .children(
+                file.and_then(|file| self.language_service_progress(file, status_size, colors, cx)),
+            );
+        let right = h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .justify_end()
+            .gap_3()
+            .when_some(file, |bar, file| {
+                let path = &file.path;
+                let caret = file.editor.read(cx).cursor_position();
+                let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
+                bar.when(self.is_effective_markdown(path), |bar| {
+                    bar.child(
+                        h_flex()
+                            .id("status-file-actions")
+                            .debug_selector(|| "status-file-actions".into())
+                            .flex_shrink_0()
+                            .gap_1()
+                            .mr_1()
+                            .child(self.document_translation_button(
+                                cx.entity(),
+                                TranslationView::Editor,
+                                path,
+                                colors,
+                            )),
+                    )
+                })
+                .child(
+                    baseline_aligned(
+                        cx,
+                        status_size,
+                        status_size,
+                        div()
+                            .min_w(px(status_size * 5.5))
+                            .text_right()
+                            .child(position.clone()),
+                    )
+                    .debug_selector(|| format!("status-file-position: {position}")),
                 )
-                .debug_selector(|| format!("status-file-position: {position}")),
-            )
-            .child(self.status_language_button(file, status_size, cx, colors))
-            .child(
-                baseline_aligned(cx, status_size, status_size, "UTF-8")
-                    .debug_selector(|| "status-file-encoding".into()),
-            )
+                .child(self.status_language_button(file, status_size, cx, colors))
+                .child(
+                    baseline_aligned(cx, status_size, status_size, "UTF-8")
+                        .debug_selector(|| "status-file-encoding".into()),
+                )
+            })
             .when(self.loading_file.is_some(), |bar| {
                 bar.child(baseline_aligned(
                     cx,
@@ -6349,35 +6348,42 @@ impl Workspace {
                     status_size,
                     div()
                         .text_color(colors.warning)
+                        .debug_selector(|| "status-file-read-only".into())
                         .child(t!("workspace.read_only")),
                 ))
             })
-            .child(
-                controls
-                    .child(
-                        h_flex()
-                            .gap(px(4.))
-                            .child(
-                                baseline_aligned(cx, status_size, status_size, line_ending)
-                                    .debug_selector(|| {
-                                        format!("status-file-line-ending: {line_ending}")
-                                    }),
-                            )
-                            .child(self.status_wrap_button(file, colors, cx)),
-                    )
-                    .when(!self.standalone || file.server_project.is_some(), |bar| {
-                        bar.child(
-                            baseline_aligned(
-                                cx,
-                                status_size,
-                                status_size,
-                                self.language_service_status(file, px(status_size), colors, cx),
-                            )
-                            .debug_selector(|| "status-language-service".into())
-                            .flex_shrink_0(),
+            .when_some(file, |bar, file| {
+                let line_ending = file.document.line_ending_label();
+                bar.child(
+                    h_flex()
+                        .debug_selector(|| "status-file-controls".into())
+                        .flex_shrink_0()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .child(
+                                    baseline_aligned(cx, status_size, status_size, line_ending)
+                                        .debug_selector(|| {
+                                            format!("status-file-line-ending: {line_ending}")
+                                        }),
+                                )
+                                .child(self.status_wrap_button(file, colors, cx)),
                         )
-                    }),
-            );
+                        .when(!self.standalone || file.server_project.is_some(), |bar| {
+                            bar.child(
+                                baseline_aligned(
+                                    cx,
+                                    status_size,
+                                    status_size,
+                                    self.language_service_status(file, px(status_size), colors, cx),
+                                )
+                                .debug_selector(|| "status-language-service".into())
+                                .flex_shrink_0(),
+                            )
+                        }),
+                )
+            });
         h_flex()
             .h(px(vim::STATUS_HEIGHT))
             .debug_selector(|| "workspace-status".into())
@@ -6909,8 +6915,8 @@ impl Render for Workspace {
                 self.workspace_body(window, cx, colors, gradient)
                     .into_any_element()
             })
-            .when_some(self.status_file(), |view, file| {
-                view.child(self.status_bar(file, window, cx, colors))
+            .when(self.view == WorkspaceView::Editor, |view| {
+                view.child(self.status_bar(window, cx, colors))
             })
             .when_some(locator_overlay, |view, overlay| view.child(overlay))
             .when_some(vim_overlay, |view, overlay| view.child(overlay))

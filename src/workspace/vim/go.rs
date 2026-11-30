@@ -16,8 +16,8 @@ impl Workspace {
         if self.vim_reader(window, cx).is_some() {
             return Some(GoScope::Reader);
         }
-        if self.vim_image_focused(window) && self.tabs.paths().len() > 1 {
-            return Some(GoScope::Image);
+        if self.vim_non_text_preview_focused(window) && self.tabs.paths().len() > 1 {
+            return Some(GoScope::Preview);
         }
         if self.view == WorkspaceView::Git
             && let Some(panel) = &self.git
@@ -45,7 +45,7 @@ impl Workspace {
             | (GoScope::Reader, GoCommand::Top | GoCommand::File)
             | (GoScope::Diff, GoCommand::Top)
             | (GoScope::ChangedFiles, GoCommand::File) => true,
-            (GoScope::Source | GoScope::Reader | GoScope::Image, GoCommand::Tab(_)) => {
+            (GoScope::Source | GoScope::Reader | GoScope::Preview, GoCommand::Tab(_)) => {
                 self.view == WorkspaceView::Editor && self.tabs.paths().len() > 1
             }
             (GoScope::Source, command) => self.vim_source(window, cx).is_some_and(|file| {
@@ -95,7 +95,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match (scope, command) {
-            (GoScope::Source | GoScope::Reader | GoScope::Image, GoCommand::Tab(forward)) => {
+            (GoScope::Source | GoScope::Reader | GoScope::Preview, GoCommand::Tab(forward)) => {
                 self.cycle_tabs(forward, window, cx);
             }
             (GoScope::Reader, GoCommand::Top) => {

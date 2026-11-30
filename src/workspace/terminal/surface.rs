@@ -2517,6 +2517,16 @@ mod tests {
         });
         visual.simulate_click(first, Modifiers::none());
         assert!(visual.update(|_, cx| workspace.read(cx).terminal_maximized()));
+        let status = visual.debug_bounds("workspace-status").unwrap();
+        assert!(first.y < status.top());
+        let toggle = visual.debug_bounds("status-vim-toggle").unwrap();
+        assert!(status.contains(&toggle.center()));
+        visual.simulate_click(toggle.center(), Modifiers::none());
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.config.current().keyboard.vim_mode);
+            assert!(view.terminal_focused(window, cx));
+        });
 
         // Change directories after the links are painted. The click should use the live cwd.
         #[cfg(any(target_os = "linux", target_os = "macos"))]

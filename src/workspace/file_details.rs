@@ -164,6 +164,7 @@ impl Workspace {
         div()
             .id("editor-file-information")
             .debug_selector(|| "editor-file-information".into())
+            .track_focus(&self.file_information_focus)
             .flex_1()
             .min_h_0()
             .w_full()
