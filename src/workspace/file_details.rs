@@ -27,10 +27,7 @@ pub(super) struct FileInformation {
 
 impl EditorLoad {
     pub(super) fn read(repo: Option<&Repository>, path: &Path, store: &Store) -> Result<Self> {
-        let document = match repo {
-            Some(repo) => Document::open(repo, path, store),
-            None => Document::open_local(path, store),
-        };
+        let document = Document::open_editor(repo, path, store);
         let document = match document {
             Ok(document) => document,
             Err(error) => {

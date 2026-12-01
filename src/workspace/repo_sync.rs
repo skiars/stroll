@@ -182,6 +182,10 @@ impl OpenFile {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.document.lossy_utf8 != disk.lossy_utf8 {
+            self.editor
+                .update(cx, |editor, cx| editor.set_readonly(disk.lossy_utf8, cx));
+        }
         self.saved = if disk.large_file {
             Rope::new()
         } else {
@@ -1633,7 +1637,7 @@ impl Workspace {
                 .into_iter()
                 .map(
                     |(path, editor, baseline, edit_baseline, revision, before, clean, is_large)| {
-                        let disk = Document::read_for_sync(repo.as_deref(), &path);
+                        let disk = Document::read_for_editor_sync(repo.as_deref(), &path);
                         let recovered = (!is_large
                             && !clean
                             && baseline != edit_baseline
@@ -1706,6 +1710,17 @@ impl Workspace {
                         retry.push((path, editor_id, revision));
                         continue;
                     }
+                    let clean = if file.large_file {
+                        !file.is_dirty()
+                    } else {
+                        editor.text() == &file.saved || recovered.as_ref() == Some(editor.text())
+                    };
+                    let disk = match disk {
+                        Ok(Some(disk)) if disk.lossy_utf8 && !clean => {
+                            Err(crate::repository::FileReadIssue::UnsupportedEncoding.into())
+                        }
+                        disk => disk,
+                    };
                     if let Err(error) = &disk
                         && let Some(&issue) =
                             error.downcast_ref::<crate::repository::FileReadIssue>()
@@ -1755,11 +1770,6 @@ impl Workspace {
                     {
                         continue;
                     }
-                    let clean = if file.large_file {
-                        !file.is_dirty()
-                    } else {
-                        editor.text() == &file.saved || recovered.as_ref() == Some(editor.text())
-                    };
                     let matches_disk = disk.matches_rope(editor.text());
                     let disk_matches_baseline =
                         disk.draft_baseline() == file.document.edit_baseline();

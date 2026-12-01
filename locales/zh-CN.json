@@ -630,6 +630,7 @@
   "git.worktree_unreferenced_head": "请先为分离 HEAD 的提交创建分支或标签，再移除此工作树。",
   "file_details.binary": "这是二进制文件，无法在文本编辑器中编辑。",
   "file_details.unsupported": "无法按 UTF-8 读取此文件，文件编码或格式未知。",
+  "file_details.lossy_utf8": "只读预览。无法解码的 UTF-8 字节显示为 �。",
   "file_details.encoding": "此文件使用 %{encoding}，编辑器仅支持 UTF-8。",
   "file_details.too_large": "此文件超过 %{limit} MiB 的文本编辑上限。",
   "file_details.permission": "没有读取此文件的权限。",

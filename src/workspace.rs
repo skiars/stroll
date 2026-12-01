@@ -3474,8 +3474,13 @@ impl Workspace {
         cx: &mut Context<Self>,
         complete: impl FnOnce(&mut Self, Result<()>, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.files.contains_key(&path) {
-            complete(self, Ok(()), window, cx);
+        if let Some(file) = self.files.get(&path) {
+            let result = if file.document.lossy_utf8 {
+                Err(anyhow::anyhow!(t!("file_details.lossy_utf8")))
+            } else {
+                Ok(())
+            };
+            complete(self, result, window, cx);
             return;
         }
         let Some(repo) = self.repository.clone() else {
@@ -3687,6 +3692,7 @@ impl Workspace {
         let restore_position = self.session.files.get(path).copied();
         let history = (!large_file).then(|| self.history_handler(path, cx));
         editor.update(cx, |editor, cx| {
+            editor.set_readonly(document.lossy_utf8, cx);
             editor.set_modal_editing(vim_mode, cx);
             if !large_file
                 && docs::is_markdown(path)
@@ -4133,7 +4139,11 @@ impl Workspace {
         {
             return;
         }
-        if !self.files.contains_key(&source_path) {
+        if self
+            .files
+            .get(&source_path)
+            .is_none_or(|file| file.document.lossy_utf8)
+        {
             return;
         }
         if untitled::is_untitled(&source_path) {
@@ -4186,6 +4196,9 @@ impl Workspace {
         let Some(file) = self.files.get(&source_path) else {
             return;
         };
+        if file.document.lossy_utf8 {
+            return;
+        }
         let text = file.editor.read(cx).text().to_string();
         let encoded = file.document.encode_text(&text);
         let write_dest = dest.clone();
@@ -4520,6 +4533,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.tree_busy || self.saving.contains(&path) || self.git_edit.contains(&path) {
+            return;
+        }
+        if self
+            .files
+            .get(&path)
+            .is_some_and(|file| file.document.lossy_utf8)
+        {
+            toast::info(window, cx, t!("file_details.lossy_utf8"));
             return;
         }
         if let Some(issue) = self
@@ -4938,11 +4959,8 @@ impl Workspace {
             let read_path = target.clone();
             let result = cx
                 .background_spawn(async move {
-                    let disk = if let Some(repo) = repo {
-                        Document::read(&repo, &read_path)?
-                    } else {
-                        Document::read_local(&read_path)?
-                    };
+                    let disk = Document::read_for_editor_sync(repo.as_deref(), &read_path)?
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
                     let reload = (!disk.large_file && !disk.matches_rope(&before))
                         .then(|| repo_sync::ReloadEdits::new(before, &disk.saved_text));
                     let reload_large = disk.large_file;
@@ -5077,7 +5095,7 @@ impl Workspace {
     }
 
     fn file_editor_locked(&self, file: &OpenFile) -> bool {
-        self.git_edit.contains(&file.path)
+        file.document.lossy_utf8 || self.git_edit.contains(&file.path)
     }
 
     fn tab_is_dirty(&self, path: &Path) -> bool {
@@ -6575,6 +6593,16 @@ impl Workspace {
                             .text_color(colors.warning)
                             .child(t!("file_details.disk_changed"))
                             .child(file_details::reason(issue)),
+                    )
+                })
+                .when(file.document.lossy_utf8, |main| {
+                    main.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .text_color(colors.warning)
+                            .child(t!("file_details.lossy_utf8")),
                     )
                 })
                 .child(self.editor_tab_body(path, source, cx, colors))

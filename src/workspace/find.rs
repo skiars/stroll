@@ -467,7 +467,7 @@ mod tests {
     use crate::{
         config::ConfigFile,
         repository::{Location, Store},
-        workspace::{Workspace, WorkspaceView},
+        workspace::{SaveFile, Workspace, WorkspaceView},
     };
 
     fn frame(visual: &mut VisualTestContext) {
@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn with_file(
-        text: &str,
+        text: impl AsRef<[u8]>,
         test: impl FnOnce(&mut VisualTestContext, &Entity<Workspace>, &Entity<EditorState>),
     ) -> Result<()> {
         let fixture = tempfile::tempdir()?;
@@ -550,6 +550,60 @@ mod tests {
         frame(visual);
         test(visual, &workspace, &editor);
         Ok(())
+    }
+
+    #[test]
+    fn malformed_utf8_opens_read_only_and_unlocks_after_repair() -> Result<()> {
+        let bytes = b"[INFO] Request completed. Response: a\xffb\n";
+        let display = "[INFO] Request completed. Response: a�b\n";
+        with_file(bytes, |visual, workspace, editor| {
+            let path = visual.update(|_, cx| {
+                let workspace = workspace.read(cx);
+                assert!(workspace.active_file().unwrap().document.lossy_utf8);
+                assert!(!editor.read(cx).is_editable());
+                assert_eq!(editor.read(cx).text().to_string(), display);
+                workspace
+                    .repository
+                    .as_ref()
+                    .unwrap()
+                    .root
+                    .join("plain.txt")
+            });
+            visual.simulate_input("attempted edit");
+            visual.update(|window, cx| window.dispatch_action(Box::new(SaveFile), cx));
+            frame(visual);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            visual.update(|_, cx| assert_eq!(editor.read(cx).text().to_string(), display));
+
+            let repaired = "[INFO] Request completed. Response: a\0b\n";
+            fs::write(&path, repaired).unwrap();
+            visual.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.sync_document_paths(vec!["plain.txt".into()], window, cx);
+                });
+            });
+            wait(visual, |visual| {
+                visual.update(|_, cx| editor.read(cx).is_editable())
+            });
+            visual.update(|_, cx| assert_eq!(editor.read(cx).text().to_string(), repaired));
+            visual.update(|window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+            visual.simulate_input("Edited");
+            visual.update(|window, cx| window.dispatch_action(Box::new(SaveFile), cx));
+            wait(visual, |_| {
+                fs::read(&path)
+                    .unwrap()
+                    .windows(6)
+                    .any(|bytes| bytes == b"Edited")
+            });
+            assert_eq!(
+                fs::read(&path)
+                    .unwrap()
+                    .iter()
+                    .filter(|&&byte| byte == 0)
+                    .count(),
+                1
+            );
+        })
     }
 
     #[test]

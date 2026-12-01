@@ -509,7 +509,7 @@ pub(super) fn unicode_encoding(bytes: &[u8]) -> Option<FileReadIssue> {
     None
 }
 
-pub(super) fn has_binary_prefix(bytes: &[u8]) -> bool {
+pub(super) fn has_binary_signature(bytes: &[u8]) -> bool {
     [
         b"\x7fELF".as_slice(),
         b"\0asm",
@@ -520,7 +520,39 @@ pub(super) fn has_binary_prefix(bytes: &[u8]) -> bool {
     ]
     .iter()
     .any(|magic| bytes.starts_with(magic))
-        || bytes.contains(&0)
+}
+
+fn has_dense_nuls(nul_count: u64, byte_count: u64) -> bool {
+    // An occasional NUL can occur in UTF-8 logs. Dense NULs still indicate
+    // binary data or an encoding such as UTF-16 without a BOM.
+    nul_count > byte_count / 16
+}
+
+fn count_nuls(bytes: &[u8]) -> u64 {
+    memchr::memchr_iter(0, bytes).count() as u64
+}
+
+fn count_invalid_utf8(bytes: &[u8]) -> u64 {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.invalid().len() as u64)
+        .sum()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Utf8Mode {
+    Strict,
+    #[cfg(feature = "desktop")]
+    Preview,
+}
+
+impl Utf8Mode {
+    fn check_invalid_bytes(self, invalid: u64, total: u64) -> Result<()> {
+        if invalid != 0 && (self == Self::Strict || invalid > total / 32) {
+            return Err(FileReadIssue::UnsupportedEncoding.into());
+        }
+        Ok(())
+    }
 }
 
 fn probe_binary_at(path: &Path) -> Result<bool> {
@@ -532,10 +564,13 @@ fn probe_binary_at(path: &Path) -> Result<bool> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    ensure!(file.metadata()?.is_file(), t!("storage.regular_file"));
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), t!("storage.regular_file"));
     let mut bytes = Vec::new();
     file.take(4096).read_to_end(&mut bytes)?;
-    Ok(unicode_encoding(&bytes).is_none() && has_binary_prefix(&bytes))
+    Ok(unicode_encoding(&bytes).is_none()
+        && (has_binary_signature(&bytes)
+            || has_dense_nuls(count_nuls(&bytes), metadata.len().max(bytes.len() as u64))))
 }
 
 impl Repository {
@@ -735,6 +770,7 @@ pub struct Document {
     pub(crate) missing: bool,
     #[cfg(feature = "desktop")]
     pub(crate) disk_issue: Option<FileReadIssue>,
+    pub(crate) lossy_utf8: bool,
     pub(crate) identity: Option<LocalFileIdentity>,
     #[cfg(feature = "desktop")]
     pub(crate) large_file: bool,
@@ -763,6 +799,7 @@ impl Document {
             mixed_newlines: false,
             missing: false,
             disk_issue: None,
+            lossy_utf8: false,
             identity: None,
             large_file: false,
             max_line_bytes: 0,
@@ -776,26 +813,45 @@ impl Document {
     }
 
     pub fn open(repo: &Repository, path: &Path, store: &Store) -> Result<Self> {
-        let disk = Self::read_for_sync(Some(repo), path)?;
-        #[cfg(feature = "desktop")]
-        let draft = if disk.as_ref().is_some_and(|doc| doc.large_file) {
-            None
-        } else {
-            store.draft(repo, path)?
-        };
-        #[cfg(not(feature = "desktop"))]
-        let draft = store.draft(repo, path)?;
-        Self::open_with_draft(disk, draft)
+        Self::open_with_mode(Some(repo), path, store, Utf8Mode::Strict)
     }
 
     #[cfg(feature = "desktop")]
     pub(crate) fn open_local(path: &Path, store: &Store) -> Result<Self> {
-        let disk = Self::read_for_sync(None, path)?;
-        let draft = if disk.as_ref().is_some_and(|doc| doc.large_file) {
+        Self::open_with_mode(None, path, store, Utf8Mode::Strict)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn open_editor(
+        repo: Option<&Repository>,
+        path: &Path,
+        store: &Store,
+    ) -> Result<Self> {
+        Self::open_with_mode(repo, path, store, Utf8Mode::Preview)
+    }
+
+    fn open_with_mode(
+        repo: Option<&Repository>,
+        path: &Path,
+        store: &Store,
+        mode: Utf8Mode,
+    ) -> Result<Self> {
+        let disk = Self::read_for_sync_with_mode(repo, path, mode)?;
+        #[cfg(feature = "desktop")]
+        let skip_draft = disk
+            .as_ref()
+            .is_some_and(|doc| doc.large_file && !doc.lossy_utf8);
+        #[cfg(not(feature = "desktop"))]
+        let skip_draft = false;
+        let draft = if skip_draft {
             None
         } else {
-            store.editor_draft(None, path)?
+            store.editor_draft(repo, path)?
         };
+        if draft.is_some() && disk.as_ref().is_some_and(|doc| doc.lossy_utf8) {
+            // Recover the user's draft through the existing uneditable-file path.
+            return Err(FileReadIssue::UnsupportedEncoding.into());
+        }
         Self::open_with_draft(disk, draft)
     }
 
@@ -830,6 +886,7 @@ impl Document {
             missing: true,
             #[cfg(feature = "desktop")]
             disk_issue: None,
+            lossy_utf8: false,
             identity: None,
             #[cfg(feature = "desktop")]
             large_file: false,
@@ -872,12 +929,29 @@ impl Document {
             return Self::read_local(path);
         }
         if repo.ssh.is_none() {
-            return Self::read_resolved(&repo.resolve(path)?);
+            return Self::read_resolved(&repo.resolve(path)?, Utf8Mode::Strict);
         }
         Self::decode(repo.bytes(path, false)?)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn read_for_sync(repo: Option<&Repository>, path: &Path) -> Result<Option<Self>> {
+        Self::read_for_sync_with_mode(repo, path, Utf8Mode::Strict)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn read_for_editor_sync(
+        repo: Option<&Repository>,
+        path: &Path,
+    ) -> Result<Option<Self>> {
+        Self::read_for_sync_with_mode(repo, path, Utf8Mode::Preview)
+    }
+
+    fn read_for_sync_with_mode(
+        repo: Option<&Repository>,
+        path: &Path,
+        mode: Utf8Mode,
+    ) -> Result<Option<Self>> {
         if let Some(repo) = repo.filter(|repo| !path.is_absolute() && repo.ssh.is_some()) {
             #[cfg(feature = "desktop")]
             if let Some(ssh) = &repo.ssh
@@ -887,12 +961,14 @@ impl Document {
                     crate::remote::RepoPath::from_local(path)?,
                 ))? {
                     EditorRead::Missing => Ok(None),
-                    EditorRead::Bytes(bytes) => Self::decode(bytes.0).map(Some),
+                    EditorRead::Bytes(bytes) => Self::decode_with_mode(bytes.0, mode).map(Some),
                     EditorRead::Unavailable(issue) => Err(issue.into()),
                 };
             }
             return match repo.bytes_if_present(path) {
-                Ok(bytes) => bytes.map(Self::decode).transpose(),
+                Ok(bytes) => bytes
+                    .map(|bytes| Self::decode_with_mode(bytes, mode))
+                    .transpose(),
                 Err(error) => {
                     #[cfg(feature = "desktop")]
                     if let Ok(details) = file_details(Some(repo), path)
@@ -904,7 +980,12 @@ impl Document {
                 }
             };
         }
-        match repo.map_or_else(|| Self::read_local(path), |repo| Self::read(repo, path)) {
+        let resolved = if let Some(repo) = repo.filter(|_| !path.is_absolute()) {
+            repo.resolve(path)
+        } else {
+            resolve_local_file(path)
+        };
+        match resolved.and_then(|resolved| Self::read_resolved(&resolved, mode)) {
             Ok(document) => Ok(Some(document)),
             Err(error)
                 if error
@@ -919,36 +1000,43 @@ impl Document {
 
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn read_local(path: &Path) -> Result<Self> {
-        Self::read_resolved(&resolve_local_file(path)?)
+        Self::read_resolved(&resolve_local_file(path)?, Utf8Mode::Strict)
     }
 
-    fn read_resolved(path: &Path) -> Result<Self> {
+    fn read_resolved(path: &Path, mode: Utf8Mode) -> Result<Self> {
         #[cfg(feature = "desktop")]
         {
-            read_resolved_streaming(path)
+            read_resolved_streaming(path, mode)
         }
         #[cfg(not(feature = "desktop"))]
         {
             let file = open_document_file(path)?;
             let identity = file_identity(&file.metadata()?);
-            let mut document = Self::decode(read_document_bytes(file)?)?;
+            let mut document = Self::decode_with_mode(read_document_bytes(file)?, mode)?;
             document.identity = identity;
             Ok(document)
         }
     }
 
     pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self> {
+        Self::decode_with_mode(bytes, Utf8Mode::Strict)
+    }
+
+    fn decode_with_mode(bytes: Vec<u8>, mode: Utf8Mode) -> Result<Self> {
         if let Some(issue) = unicode_encoding(&bytes) {
             return Err(issue.into());
         }
-        if has_binary_prefix(&bytes) {
+        if has_binary_signature(&bytes) || has_dense_nuls(count_nuls(&bytes), bytes.len() as u64) {
             return Err(FileReadIssue::Binary.into());
         }
         let bom = bytes.starts_with(b"\xef\xbb\xbf");
-        let disk = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes });
-        let disk = match disk {
-            Ok(disk) => disk,
-            _ => return Err(FileReadIssue::UnsupportedEncoding.into()),
+        let body = if bom { &bytes[3..] } else { &bytes };
+        let (disk, lossy_utf8) = match std::str::from_utf8(body) {
+            Ok(text) => (std::borrow::Cow::Borrowed(text), false),
+            Err(_) => {
+                mode.check_invalid_bytes(count_invalid_utf8(body), bytes.len() as u64)?;
+                (String::from_utf8_lossy(body), true)
+            }
         };
         let baseline = digest(&bytes);
         let mut endings = disk
@@ -989,6 +1077,7 @@ impl Document {
             missing: false,
             #[cfg(feature = "desktop")]
             disk_issue: None,
+            lossy_utf8,
             identity: None,
             #[cfg(feature = "desktop")]
             large_file,
@@ -1162,6 +1251,7 @@ impl Document {
         path: &Path,
         text: &str,
     ) -> Result<()> {
+        self.check_editable_encoding()?;
         ensure!(!self.conflict, t!("storage.draft_conflict"));
         let encoded = self.encode_text(text);
         let new_baseline = digest(&encoded);
@@ -1188,6 +1278,7 @@ impl Document {
         path: &Path,
         text: &str,
     ) -> Result<()> {
+        self.check_editable_encoding()?;
         let encoded = self.encode_text(text);
         let new_baseline = digest(&encoded);
         let written = if path.is_absolute() {
@@ -1219,6 +1310,7 @@ impl Document {
         path: &Path,
         rope: &Rope,
     ) -> Result<()> {
+        self.check_editable_encoding()?;
         ensure!(!self.conflict, t!("storage.draft_conflict"));
         let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
         let written = if path.is_absolute() {
@@ -1261,6 +1353,7 @@ impl Document {
         path: &Path,
         rope: &Rope,
     ) -> Result<()> {
+        self.check_editable_encoding()?;
         let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
         let written = if path.is_absolute() {
             create_document_at_rope(path, rope, self.bom, self.crlf)
@@ -1283,6 +1376,11 @@ impl Document {
             }
         };
         self.finish_save_rope(written, new_baseline, rope, repo, path)
+    }
+
+    fn check_editable_encoding(&self) -> Result<()> {
+        ensure!(!self.lossy_utf8, t!("file_details.lossy_utf8"));
+        Ok(())
     }
 
     #[cfg(feature = "desktop")]
@@ -1380,23 +1478,33 @@ fn measure_longest_line_str(text: &str) -> (usize, usize) {
 }
 
 #[cfg(feature = "desktop")]
-fn probe_local_header_prefix(prefix: &[u8]) -> Result<()> {
+fn probe_local_header_prefix(prefix: &[u8], size: u64, mode: Utf8Mode) -> Result<()> {
     if let Some(issue) = unicode_encoding(prefix) {
         return Err(issue.into());
     }
-    if has_binary_prefix(prefix) {
+    let paged = size > MAX_EDITABLE_LOCAL_FILE_BYTES;
+    let prefix_len = prefix.len() as u64;
+    let nul_sample_len = if paged {
+        prefix_len
+    } else {
+        size.max(prefix_len)
+    };
+    if has_binary_signature(prefix) || has_dense_nuls(count_nuls(prefix), nul_sample_len) {
         return Err(FileReadIssue::Binary.into());
     }
-    let body = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
-    match std::str::from_utf8(body) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error_len().is_none() => Ok(()),
-        Err(_) => Err(FileReadIssue::UnsupportedEncoding.into()),
+    if paged {
+        let body = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+        if let Err(error) = std::str::from_utf8(body)
+            && error.error_len().is_some()
+        {
+            mode.check_invalid_bytes(count_invalid_utf8(body), prefix_len)?;
+        }
     }
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
-fn read_resolved_streaming(path: &Path) -> Result<Document> {
+fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
     let mut file = open_document_file(path)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
@@ -1404,7 +1512,7 @@ fn read_resolved_streaming(path: &Path) -> Result<Document> {
 
     let mut head_buf = Vec::with_capacity(8192);
     (&file).take(8192).read_to_end(&mut head_buf)?;
-    probe_local_header_prefix(&head_buf)?;
+    probe_local_header_prefix(&head_buf, size, mode)?;
     if size > MAX_EDITABLE_LOCAL_FILE_BYTES {
         return Err(FileReadIssue::TooLarge(size).into());
     }
@@ -1412,37 +1520,37 @@ fn read_resolved_streaming(path: &Path) -> Result<Document> {
     struct StreamDecoder {
         hasher: Sha256,
         builder: RopeBuilder,
+        mode: Utf8Mode,
         bom: bool,
-        first_chunk: bool,
         pending_cr: bool,
         first_ending_crlf: Option<bool>,
         mixed_newlines: bool,
-        carry: [u8; 4],
-        carry_len: usize,
         cur_line_bytes: usize,
         max_line_bytes: usize,
         longest_row: usize,
         cur_row: usize,
         total_bytes: u64,
+        nul_count: u64,
+        invalid_bytes: u64,
     }
 
     impl StreamDecoder {
-        fn new() -> Self {
+        fn new(mode: Utf8Mode) -> Self {
             Self {
                 hasher: Sha256::new(),
                 builder: RopeBuilder::new(),
+                mode,
                 bom: false,
-                first_chunk: true,
                 pending_cr: false,
                 first_ending_crlf: None,
                 mixed_newlines: false,
-                carry: [0; 4],
-                carry_len: 0,
                 cur_line_bytes: 0,
                 max_line_bytes: 0,
                 longest_row: 0,
                 cur_row: 0,
                 total_bytes: 0,
+                nul_count: 0,
+                invalid_bytes: 0,
             }
         }
 
@@ -1518,73 +1626,63 @@ fn read_resolved_streaming(path: &Path) -> Result<Document> {
             }
         }
 
-        fn feed(&mut self, chunk: &[u8], size_hint: u64) -> Result<()> {
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            self.total_bytes += chunk.len() as u64;
-            if self.total_bytes > MAX_EDITABLE_LOCAL_FILE_BYTES {
-                return Err(FileReadIssue::TooLarge(self.total_bytes.max(size_hint)).into());
-            }
-            if memchr::memchr(0, chunk).is_some() {
-                return Err(FileReadIssue::Binary.into());
-            }
-            self.hasher.update(chunk);
-
-            let mut slice = chunk;
-            if self.first_chunk {
-                self.first_chunk = false;
-                if slice.starts_with(b"\xef\xbb\xbf") {
-                    self.bom = true;
-                    slice = &slice[3..];
-                }
-            }
-
-            if self.carry_len > 0 {
-                let first_width = match self.carry[0] {
-                    0..=0x7f => 1,
-                    0xc2..=0xdf => 2,
-                    0xe0..=0xef => 3,
-                    0xf0..=0xf4 => 4,
-                    _ => return Err(FileReadIssue::UnsupportedEncoding.into()),
-                };
-                let needed = first_width - self.carry_len;
-                if slice.len() < needed {
-                    self.carry[self.carry_len..self.carry_len + slice.len()].copy_from_slice(slice);
-                    self.carry_len += slice.len();
-                    return Ok(());
-                }
-                self.carry[self.carry_len..first_width].copy_from_slice(&slice[..needed]);
-                let completed = std::str::from_utf8(&self.carry[..first_width])
-                    .map_err(|_| anyhow::Error::from(FileReadIssue::UnsupportedEncoding))?;
-                let mut completed_buf = [0u8; 4];
-                completed_buf[..first_width].copy_from_slice(completed.as_bytes());
-                let completed_str = std::str::from_utf8(&completed_buf[..first_width]).unwrap();
-                self.push_normalized(completed_str);
-                self.carry_len = 0;
-                slice = &slice[needed..];
-            }
-
-            if !slice.is_empty() {
-                let valid = match std::str::from_utf8(slice) {
-                    Ok(s) => s,
-                    Err(err) if err.error_len().is_none() => {
-                        let v = err.valid_up_to();
-                        let rem = &slice[v..];
-                        self.carry[..rem.len()].copy_from_slice(rem);
-                        self.carry_len = rem.len();
-                        std::str::from_utf8(&slice[..v]).unwrap()
-                    }
-                    Err(_) => return Err(FileReadIssue::UnsupportedEncoding.into()),
-                };
-                self.push_normalized(valid);
-            }
-            Ok(())
+        fn record_bytes(&mut self, bytes: &[u8]) {
+            self.total_bytes += bytes.len() as u64;
+            self.hasher.update(bytes);
         }
 
-        fn finish(mut self) -> Result<(Rope, [u8; 32], bool, bool, bool, usize, usize, u64)> {
-            if self.carry_len > 0 {
-                return Err(FileReadIssue::UnsupportedEncoding.into());
+        fn feed(&mut self, bytes: &[u8], size_hint: u64) -> Result<usize> {
+            let total = self.total_bytes + bytes.len() as u64;
+            if total > MAX_EDITABLE_LOCAL_FILE_BYTES {
+                return Err(FileReadIssue::TooLarge(total.max(size_hint)).into());
+            }
+            self.nul_count += count_nuls(bytes);
+            if has_dense_nuls(self.nul_count, total.max(size_hint)) {
+                return Err(FileReadIssue::Binary.into());
+            }
+            let mut remaining = bytes;
+            if self.total_bytes == 0 && remaining.starts_with(b"\xef\xbb\xbf") {
+                self.bom = true;
+                remaining = &remaining[3..];
+            }
+            while !remaining.is_empty() {
+                match std::str::from_utf8(remaining) {
+                    Ok(text) => {
+                        self.push_normalized(text);
+                        remaining = &[];
+                    }
+                    Err(error) => {
+                        let (valid, rest) = remaining.split_at(error.valid_up_to());
+                        if !valid.is_empty() {
+                            self.push_normalized(std::str::from_utf8(valid).unwrap());
+                        }
+                        remaining = rest;
+                        let Some(invalid_len) = error.error_len() else {
+                            // A code point split across reads is validated with the next chunk.
+                            break;
+                        };
+                        self.invalid_bytes += invalid_len as u64;
+                        self.mode
+                            .check_invalid_bytes(self.invalid_bytes, total.max(size_hint))?;
+                        self.push_normalized("\u{fffd}");
+                        remaining = &rest[invalid_len..];
+                    }
+                }
+            }
+            self.record_bytes(&bytes[..bytes.len() - remaining.len()]);
+            Ok(remaining.len())
+        }
+
+        fn finish(mut self, tail: &[u8], identity: Option<LocalFileIdentity>) -> Result<Document> {
+            self.record_bytes(tail);
+            if has_dense_nuls(self.nul_count, self.total_bytes) {
+                return Err(FileReadIssue::Binary.into());
+            }
+            self.invalid_bytes += tail.len() as u64;
+            self.mode
+                .check_invalid_bytes(self.invalid_bytes, self.total_bytes)?;
+            if !tail.is_empty() {
+                self.push_normalized("\u{fffd}");
             }
             if self.pending_cr {
                 self.pending_cr = false;
@@ -1597,60 +1695,51 @@ fn read_resolved_streaming(path: &Path) -> Result<Document> {
                 self.longest_row = self.cur_row;
             }
             let rope = self.builder.finish();
-            let baseline: [u8; 32] = self.hasher.finalize().into();
-            let crlf = self.first_ending_crlf.unwrap_or(false);
-            Ok((
-                rope,
-                baseline,
-                self.bom,
-                crlf,
-                self.mixed_newlines,
-                self.max_line_bytes,
-                self.longest_row,
-                self.total_bytes,
-            ))
+            let large_file = self.total_bytes > LARGE_FILE_MODE_BYTES
+                || self.max_line_bytes > LONG_LINE_THRESHOLD_BYTES;
+            let (text, saved_text) = if large_file {
+                (String::new(), String::new())
+            } else {
+                let text = rope.to_string();
+                (text.clone(), text)
+            };
+            Ok(Document {
+                text,
+                saved_text,
+                restored: false,
+                conflict: false,
+                mixed_newlines: self.mixed_newlines,
+                missing: false,
+                disk_issue: None,
+                lossy_utf8: self.invalid_bytes != 0,
+                identity,
+                large_file,
+                max_line_bytes: self.max_line_bytes,
+                longest_row: self.longest_row,
+                initial_rope: Some(rope),
+                bom: self.bom,
+                crlf: self.first_ending_crlf.unwrap_or(false),
+                baseline: self.hasher.finalize().into(),
+                recovered_baseline: None,
+            })
         }
     }
 
-    let mut decoder = StreamDecoder::new();
-    decoder.feed(&head_buf, size)?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut decoder = StreamDecoder::new(mode);
+    let mut carry = decoder.feed(&head_buf, size)?;
+    let mut buf = vec![0u8; 64 * 1024 + 3];
+    buf[..carry].copy_from_slice(&head_buf[head_buf.len() - carry..]);
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(&mut buf[carry..])?;
         if n == 0 {
             break;
         }
-        decoder.feed(&buf[..n], size)?;
+        let end = carry + n;
+        carry = decoder.feed(&buf[..end], size)?;
+        buf.copy_within(end - carry..end, 0);
     }
 
-    let (rope, baseline, bom, crlf, mixed_newlines, max_line_bytes, longest_row, total_bytes) =
-        decoder.finish()?;
-    let large_file =
-        total_bytes > LARGE_FILE_MODE_BYTES || max_line_bytes > LONG_LINE_THRESHOLD_BYTES;
-    let (text, saved_text) = if large_file {
-        (String::new(), String::new())
-    } else {
-        let s = rope.to_string();
-        (s.clone(), s)
-    };
-    Ok(Document {
-        text,
-        saved_text,
-        restored: false,
-        conflict: false,
-        mixed_newlines,
-        missing: false,
-        disk_issue: None,
-        identity,
-        large_file,
-        max_line_bytes,
-        longest_row,
-        initial_rope: Some(rope),
-        bom,
-        crlf,
-        baseline,
-        recovered_baseline: None,
-    })
+    decoder.finish(&buf[..carry], identity)
 }
 
 #[cfg(feature = "desktop")]
@@ -2252,6 +2341,36 @@ fn document_newlines_normalize_without_losing_the_disk_baseline() -> Result<()> 
             encoded.as_bytes(),
             "{raw:?}"
         );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+fn streaming_and_buffered_editors_agree_on_utf8_with_invalid_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("log.txt");
+    let mut bytes = b"Log line\r\n".repeat(819);
+    // Split both a valid code point and a malformed sequence at the header boundary.
+    for continuation in [b"\xb8\xad".as_slice(), b"!"] {
+        bytes.truncate(8190);
+        bytes.extend_from_slice(b"\0\xe4");
+        bytes.extend_from_slice(continuation);
+        bytes.extend_from_slice(b"\r\nSecond line\xff\r\nLast line\xe4\xb8");
+        fs::write(&path, &bytes)?;
+
+        let buffered = Document::decode_with_mode(bytes.clone(), Utf8Mode::Preview)?;
+        let mut streamed = read_resolved_streaming(&path, Utf8Mode::Preview)?;
+        assert!(streamed.lossy_utf8 && buffered.lossy_utf8);
+        assert_eq!(
+            streamed.text,
+            String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
+        );
+        assert_eq!(streamed.text, buffered.text);
+        assert_eq!(streamed.draft_baseline(), buffered.draft_baseline());
+        assert!(!streamed.mixed_newlines);
+        assert!(streamed.save_target(None, &path, "edited").is_err());
+        assert_eq!(fs::read(&path)?, bytes);
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use rust_i18n::t;
 
 #[cfg(feature = "desktop")]
 use super::resolve_local_file;
-use super::{Repository, has_binary_prefix, unicode_encoding};
+use super::{Repository, has_binary_signature, unicode_encoding};
 
 pub(crate) const MARKDOWN_TITLE_PROBE_BYTES: u64 = 8 * 1024;
 pub(crate) const MARKDOWN_TITLE_BATCH: usize = 64;
@@ -539,7 +539,7 @@ fn open_probe_file(path: &Path) -> Result<File> {
 }
 
 fn decode_probe_prefix(bytes: &[u8]) -> Option<&str> {
-    if unicode_encoding(bytes).is_some() || has_binary_prefix(bytes) {
+    if unicode_encoding(bytes).is_some() || has_binary_signature(bytes) || bytes.contains(&0) {
         return None;
     }
     match std::str::from_utf8(bytes) {
