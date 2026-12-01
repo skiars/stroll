@@ -576,10 +576,7 @@ impl ActionSource {
                         if let Some((_, text)) = snapshot {
                             ensure!(text == &editor.text, actions::stale());
                         } else {
-                            ensure!(
-                                editor.text == document.saved_text.as_str(),
-                                actions::stale()
-                            );
+                            ensure!(document.matches_rope(&editor.text), actions::stale());
                         }
                         (editor.text.clone(), Some(editor.clone()), None)
                     } else {

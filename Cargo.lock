@@ -7482,6 +7482,7 @@ dependencies = [
  "libc",
  "lsp-types",
  "markdown",
+ "memchr",
  "merman",
  "notify",
  "objc2 0.6.5",

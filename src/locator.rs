@@ -1012,12 +1012,9 @@ impl TextSearch {
                     result.skipped += 1;
                     continue;
                 };
-                bytes += document.text.len();
-                self.current = Some((
-                    index,
-                    SearchFile::open(self.pattern.clone(), document.text),
-                    None,
-                ));
+                let text = document.into_text();
+                bytes += text.len();
+                self.current = Some((index, SearchFile::open(self.pattern.clone(), text), None));
             }
         }
         Ok(result)

@@ -60,7 +60,7 @@ impl Workspace {
         document: &Document,
         editor: &mut EditorState,
     ) -> Result<()> {
-        if super::untitled::is_untitled(path) {
+        if super::untitled::is_untitled(path) || document.large_file {
             return Ok(());
         }
         if let Some(saved) = self
@@ -84,6 +84,7 @@ impl Workspace {
             .values()
             .filter(|file| {
                 !super::untitled::is_untitled(&file.path)
+                    && !file.large_file
                     && file.pending_draft
                     && (include_queued || file.queued_revision != Some(file.revision))
             })

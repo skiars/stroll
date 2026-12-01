@@ -64,6 +64,10 @@ impl Workspace {
         let Some(file) = self.files.values_mut().find(|file| file.editor == *editor) else {
             return;
         };
+        if file.large_file {
+            file.selection_highlight.clear(cx);
+            return;
+        }
         let highlight = &mut file.selection_highlight;
         if highlight.selection == range {
             return;

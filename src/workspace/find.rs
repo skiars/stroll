@@ -1,26 +1,31 @@
 use std::{
     borrow::Cow,
     ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use fancy_regex::{Captures, Regex};
-use gpui_base::input::{CompiledSearch, SearchOptions};
+use gpui_base::input::{CompiledSearch, LineType, Rope, SearchOptions};
 use rust_i18n::t;
 
 use crate::locator::TextQuery;
 
 const MAX_MATCHES: usize = 100_000;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REPLACE_BYTES: usize = 128 * 1024 * 1024;
 const SEARCH_BUDGET: Duration = Duration::from_millis(250);
+const BACKGROUND_SEARCH_BUDGET: Duration = Duration::from_secs(10);
+const LONG_LINE_SCAN_CHUNK_BYTES: usize = 512 * 1024;
+const LONG_LINE_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 
 pub(super) fn compile(
     query: &str,
     case_insensitive: bool,
     options: SearchOptions,
 ) -> Result<CompiledSearch, String> {
+    let normalized_query = query.replace("\r\n", "\n");
     let pattern = TextQuery {
-        query: query.replace("\r\n", "\n"),
+        query: normalized_query.clone(),
         case_sensitive: !case_insensitive,
         whole_word: options.whole_word,
         regex: options.regex,
@@ -29,8 +34,18 @@ pub(super) fn compile(
     .pattern()
     .map_err(|error| format!("{error:#}"))?;
     let replacement_pattern = pattern.clone();
+    let scan_pattern = pattern.clone();
+    let literal_needle = (!options.regex && !options.whole_word && !case_insensitive)
+        .then(|| normalized_query.clone());
+    let is_multiline_pattern = options.regex
+        && (normalized_query.contains('\n')
+            || normalized_query.contains("\\n")
+            || normalized_query.contains("\\r")
+            || normalized_query.contains("(?s)"));
+
+    let scan_pattern_rope = scan_pattern.clone();
     Ok(CompiledSearch::new(
-        move |text, scope| scan(&pattern, text, scope),
+        move |text, scope| scan(&scan_pattern, text, scope),
         move |text, ranges, replacement| {
             let replacement = if replacement.contains("\r\n") {
                 Cow::Owned(replacement.replace("\r\n", "\n"))
@@ -38,7 +53,7 @@ pub(super) fn compile(
                 Cow::Borrowed(replacement)
             };
             if !options.regex {
-                if replacement.len().saturating_mul(ranges.len()) > MAX_BYTES {
+                if replacement.len().saturating_mul(ranges.len()) > MAX_REPLACE_BYTES {
                     return Err(t!("editor.find_limit").to_string());
                 }
                 return Ok(vec![replacement.into_owned(); ranges.len()]);
@@ -56,7 +71,58 @@ pub(super) fn compile(
                     .map_err(|_| t!("locator.search_timeout").to_string())?
                     .filter(|captures| captures.get(0).is_some_and(|hit| hit.range() == *range))
                     .ok_or_else(|| t!("locator.stale").to_string())?;
-                let replacement = template.expand(&captures, MAX_BYTES - bytes)?;
+                let replacement = template.expand(&captures, MAX_REPLACE_BYTES - bytes)?;
+                bytes += replacement.len();
+                expanded.push(replacement);
+            }
+            Ok(expanded)
+        },
+    )
+    .with_rope_scanner(
+        move |rope, scope, cancel| {
+            if let Some(needle) = literal_needle.as_deref() {
+                return scan_literal_rope(needle, rope, scope, cancel);
+            }
+            scan_regex_rope(
+                &scan_pattern_rope,
+                &normalized_query,
+                is_multiline_pattern,
+                rope,
+                scope,
+                cancel,
+            )
+        },
+        move |rope, ranges, replacement| {
+            let replacement = if replacement.contains("\r\n") {
+                Cow::Owned(replacement.replace("\r\n", "\n"))
+            } else {
+                Cow::Borrowed(replacement)
+            };
+            if !options.regex {
+                if replacement.len().saturating_mul(ranges.len()) > MAX_REPLACE_BYTES {
+                    return Err(t!("editor.find_limit").to_string());
+                }
+                return Ok(vec![replacement.into_owned(); ranges.len()]);
+            }
+            let template = Replacement::parse(&pattern, &replacement)?;
+            let mut expanded = Vec::with_capacity(ranges.len());
+            let mut bytes = 0;
+            let started = Instant::now();
+            for range in ranges {
+                if started.elapsed() > BACKGROUND_SEARCH_BUDGET {
+                    return Err(t!("locator.search_timeout").to_string());
+                }
+                let slice = rope.slice(range.clone()).to_string();
+                let captures = pattern
+                    .captures_from_pos(&slice, 0)
+                    .map_err(|_| t!("locator.search_timeout").to_string())?
+                    .filter(|captures| {
+                        captures
+                            .get(0)
+                            .is_some_and(|hit| hit.start() == 0 && hit.end() == slice.len())
+                    })
+                    .ok_or_else(|| t!("locator.stale").to_string())?;
+                let replacement = template.expand(&captures, MAX_REPLACE_BYTES - bytes)?;
                 bytes += replacement.len();
                 expanded.push(replacement);
             }
@@ -65,14 +131,223 @@ pub(super) fn compile(
     ))
 }
 
+fn scan_literal_rope(
+    needle: &str,
+    rope: &Rope,
+    scope: Option<&Range<usize>>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Range<usize>>, String> {
+    if needle.is_empty() {
+        return Err(t!("editor.find_empty_matches").to_string());
+    }
+    let len = rope.len();
+    let base = scope.map_or(0, |r| rope.floor_char_boundary(r.start.min(len)));
+    let end = scope
+        .map_or(len, |r| rope.ceil_char_boundary(r.end.min(len)))
+        .max(base);
+    if base >= end {
+        return Ok(Vec::new());
+    }
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let needle_len = needle.len();
+    let overlap_len = needle_len.saturating_sub(1);
+    let mut ranges = Vec::new();
+    let mut overlap = Vec::<u8>::with_capacity(overlap_len);
+    let mut chunk_offset = base;
+    let mut next_min_start = base;
+
+    for chunk in rope.slice(base..end).chunks() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let chunk_bytes = chunk.as_bytes();
+        if !overlap.is_empty() {
+            let take = chunk_bytes.len().min(overlap_len);
+            let combined_len = overlap.len() + take;
+            let mut bridge = Vec::with_capacity(combined_len);
+            bridge.extend_from_slice(&overlap);
+            bridge.extend_from_slice(&chunk_bytes[..take]);
+            let bridge_base = chunk_offset - overlap.len();
+            let mut pos = 0;
+            while let Some(found) = finder.find(&bridge[pos..]) {
+                let start = bridge_base + pos + found;
+                let stop = start + needle_len;
+                if start >= next_min_start && stop <= end {
+                    if ranges.len() == MAX_MATCHES {
+                        return Err(t!("editor.find_limit").to_string());
+                    }
+                    ranges.push(start..stop);
+                    next_min_start = stop;
+                }
+                pos += found + 1;
+            }
+        }
+        let mut pos = next_min_start.saturating_sub(chunk_offset);
+        while pos + needle_len <= chunk_bytes.len() {
+            let Some(found) = finder.find(&chunk_bytes[pos..]) else {
+                break;
+            };
+            let start = chunk_offset + pos + found;
+            let stop = start + needle_len;
+            if start >= next_min_start {
+                if ranges.len() == MAX_MATCHES {
+                    return Err(t!("editor.find_limit").to_string());
+                }
+                ranges.push(start..stop);
+                next_min_start = stop;
+            }
+            pos += found + needle_len.max(1);
+        }
+        chunk_offset += chunk_bytes.len();
+        overlap.clear();
+        if overlap_len > 0 {
+            let start_tail = chunk_bytes.len().saturating_sub(overlap_len);
+            overlap.extend_from_slice(&chunk_bytes[start_tail..]);
+        }
+    }
+    Ok(ranges)
+}
+
+fn scan_regex_rope(
+    pattern: &Regex,
+    raw_query: &str,
+    is_multiline_pattern: bool,
+    rope: &Rope,
+    scope: Option<&Range<usize>>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Range<usize>>, String> {
+    let len = rope.len();
+    let base = scope.map_or(0, |r| rope.floor_char_boundary(r.start.min(len)));
+    let end = scope
+        .map_or(len, |r| rope.ceil_char_boundary(r.end.min(len)))
+        .max(base);
+    if base >= end {
+        return Ok(Vec::new());
+    }
+    let scoped = rope.slice(base..end);
+    if scoped.len() <= 64 * 1024 || (is_multiline_pattern && scoped.len() <= 32 * 1024 * 1024) {
+        let text = scoped.to_string();
+        return scan_with_budget(pattern, &text, base, None, BACKGROUND_SEARCH_BUDGET, cancel);
+    }
+    if is_multiline_pattern {
+        return Err(t!("editor.find_limit").to_string());
+    }
+
+    let started = Instant::now();
+    let mut ranges = Vec::new();
+    let mut had_empty = false;
+    let overlap = (raw_query.len() * 4).max(LONG_LINE_SCAN_OVERLAP_BYTES);
+    let mut line_offset = 0usize;
+
+    for (row, line) in scoped.lines(LineType::LF).enumerate() {
+        if (row & 127) == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(ranges);
+            }
+            if started.elapsed() > BACKGROUND_SEARCH_BUDGET {
+                return Err(t!("locator.search_timeout").to_string());
+            }
+        }
+        let line_len = line.len();
+        if line_len <= LONG_LINE_SCAN_CHUNK_BYTES {
+            let line_str = line.to_string();
+            match scan_with_budget(
+                pattern,
+                &line_str,
+                base + line_offset,
+                None,
+                BACKGROUND_SEARCH_BUDGET.saturating_sub(started.elapsed()),
+                cancel,
+            ) {
+                Ok(hits) => {
+                    if ranges.len() + hits.len() > MAX_MATCHES {
+                        return Err(t!("editor.find_limit").to_string());
+                    }
+                    ranges.extend(hits);
+                }
+                Err(err) if err == t!("editor.find_empty_matches").to_string() => {
+                    had_empty = true;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut win_start = 0usize;
+            let mut next_min_start = 0usize;
+            while win_start < line_len {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(ranges);
+                }
+                if started.elapsed() > BACKGROUND_SEARCH_BUDGET {
+                    return Err(t!("locator.search_timeout").to_string());
+                }
+                let win_end =
+                    line.ceil_char_boundary((win_start + LONG_LINE_SCAN_CHUNK_BYTES).min(line_len));
+                let chunk_str = line.slice(win_start..win_end).to_string();
+                let chunk_hits = match scan_with_budget(
+                    pattern,
+                    &chunk_str,
+                    0,
+                    None,
+                    BACKGROUND_SEARCH_BUDGET.saturating_sub(started.elapsed()),
+                    cancel,
+                ) {
+                    Ok(hits) => hits,
+                    Err(err) if err == t!("editor.find_empty_matches").to_string() => {
+                        had_empty = true;
+                        Vec::new()
+                    }
+                    Err(err) => return Err(err),
+                };
+                for hit in chunk_hits {
+                    let abs_start = win_start + hit.start;
+                    let abs_end = win_start + hit.end;
+                    if abs_start >= next_min_start {
+                        if ranges.len() == MAX_MATCHES {
+                            return Err(t!("editor.find_limit").to_string());
+                        }
+                        ranges.push(base + line_offset + abs_start..base + line_offset + abs_end);
+                        next_min_start = abs_end;
+                    }
+                }
+                if win_end >= line_len {
+                    break;
+                }
+                let next_start = line.floor_char_boundary(win_end.saturating_sub(overlap));
+                win_start = next_start.max(win_start + 1);
+            }
+        }
+        line_offset += line_len;
+    }
+
+    if ranges.is_empty() && had_empty {
+        return Err(t!("editor.find_empty_matches").to_string());
+    }
+    Ok(ranges)
+}
+
 pub(super) fn scan(
     pattern: &Regex,
     text: &str,
     scope: Option<&Range<usize>>,
 ) -> Result<Vec<Range<usize>>, String> {
-    if text.len() > MAX_BYTES {
-        return Err(t!("editor.find_limit").to_string());
-    }
+    scan_with_budget(
+        pattern,
+        text,
+        0,
+        scope,
+        SEARCH_BUDGET,
+        &AtomicBool::new(false),
+    )
+}
+
+fn scan_with_budget(
+    pattern: &Regex,
+    text: &str,
+    base_offset: usize,
+    scope: Option<&Range<usize>>,
+    budget: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<Range<usize>>, String> {
     let mut ranges = Vec::new();
     let mut empty = false;
     let mut next = scope.map_or(0, |range| range.start);
@@ -84,7 +359,10 @@ pub(super) fn scan(
         .find_from_pos(text, next)
         .map_err(|_| t!("locator.search_timeout").to_string())?
     {
-        if started.elapsed() > SEARCH_BUDGET {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(ranges);
+        }
+        if started.elapsed() > budget {
             return Err(t!("locator.search_timeout").to_string());
         }
         let range = hit.range();
@@ -106,7 +384,7 @@ pub(super) fn scan(
         if ranges.len() == MAX_MATCHES {
             return Err(t!("editor.find_limit").to_string());
         }
-        ranges.push(range);
+        ranges.push(base_offset + range.start..base_offset + range.end);
     }
     if ranges.is_empty() && empty {
         return Err(t!("editor.find_empty_matches").to_string());

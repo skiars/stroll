@@ -1,10 +1,165 @@
 use crate::input::InputModeKind;
 use aho_corasick::AhoCorasick;
 use gpui::{Context, Window};
-use ropey::Rope;
-use std::{ops::Range, rc::Rc};
+use ropey::{LineType, Rope, RopeSlice};
+use std::{
+    io::{self, Read},
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use super::{InputBaseState, Replace, Search, movement::MoveDirection, state::ScrollPadding};
+
+pub(super) const ASYNC_SEARCH_THRESHOLD: usize = 64 * 1024;
+const MAX_SEARCH_MATCHES: usize = 1_000_000;
+const LONG_LINE_REGEX_CHUNK_BYTES: usize = 512 * 1024;
+const LONG_LINE_REGEX_OVERLAP_BYTES: usize = 4 * 1024;
+
+struct RopeSliceReader<'a> {
+    chunks: ropey::iter::Chunks<'a>,
+    current: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RopeSliceReader<'a> {
+    fn new(slice: RopeSlice<'a>) -> Self {
+        Self {
+            chunks: slice.chunks(),
+            current: &[],
+            pos: 0,
+        }
+    }
+}
+
+impl Read for RopeSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.current.len() {
+            match self.chunks.next() {
+                Some(chunk) => {
+                    self.current = chunk.as_bytes();
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let avail = self.current.len() - self.pos;
+        let to_copy = avail.min(buf.len());
+        buf[..to_copy].copy_from_slice(&self.current[self.pos..self.pos + to_copy]);
+        self.pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
+fn scan_aho_corasick_rope(
+    query: &AhoCorasick,
+    text: &Rope,
+    scope: Option<&Range<usize>>,
+    cancel: &AtomicBool,
+) -> Vec<Range<usize>> {
+    let len = text.len();
+    let base = scope.map_or(0, |r| r.start.min(len));
+    let end = scope.map_or(len, |r| r.end.min(len)).max(base);
+    if base >= end {
+        return Vec::new();
+    }
+    let slice = text.slice(base..end);
+    let mut ranges = Vec::new();
+    for (idx, result) in query
+        .stream_find_iter(RopeSliceReader::new(slice))
+        .enumerate()
+    {
+        if (idx & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(mat) = result {
+            let start = base + mat.start();
+            let stop = base + mat.end();
+            ranges.push(start..stop);
+            if ranges.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
+        }
+    }
+    ranges
+}
+
+fn scan_unicode_regex_rope(
+    regex: &regex::Regex,
+    raw_query: &str,
+    text: &Rope,
+    scope: Option<&Range<usize>>,
+    cancel: &AtomicBool,
+) -> Vec<Range<usize>> {
+    let len = text.len();
+    let base = scope.map_or(0, |r| text.floor_char_boundary(r.start.min(len)));
+    let end = scope.map_or(len, |r| text.ceil_char_boundary(r.end.min(len))).max(base);
+    if base >= end {
+        return Vec::new();
+    }
+    let scoped = text.slice(base..end);
+    if scoped.len() <= ASYNC_SEARCH_THRESHOLD || raw_query.contains('\n') {
+        let s = scoped.to_string();
+        return regex
+            .find_iter(&s)
+            .take(MAX_SEARCH_MATCHES)
+            .map(|m| base + m.start()..base + m.end())
+            .collect();
+    }
+
+    let mut ranges = Vec::new();
+    let overlap = (raw_query.len() * 4).max(LONG_LINE_REGEX_OVERLAP_BYTES);
+    let mut line_offset = 0usize;
+    for (row, line) in scoped.lines(LineType::LF).enumerate() {
+        if (row & 255) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let line_len = line.len();
+        if line_len <= LONG_LINE_REGEX_CHUNK_BYTES {
+            let line_str = line.to_string();
+            for m in regex.find_iter(&line_str) {
+                ranges.push(base + line_offset + m.start()..base + line_offset + m.end());
+                if ranges.len() >= MAX_SEARCH_MATCHES {
+                    return ranges;
+                }
+            }
+        } else {
+            let mut win_start = 0usize;
+            let mut next_min_match_start = 0usize;
+            while win_start < line_len {
+                if cancel.load(Ordering::Relaxed) {
+                    return ranges;
+                }
+                let win_end = line.ceil_char_boundary((win_start + LONG_LINE_REGEX_CHUNK_BYTES).min(line_len));
+                let chunk_str = line.slice(win_start..win_end).to_string();
+                for m in regex.find_iter(&chunk_str) {
+                    let abs_in_line_start = win_start + m.start();
+                    let abs_in_line_end = win_start + m.end();
+                    if abs_in_line_start >= next_min_match_start {
+                        ranges.push(base + line_offset + abs_in_line_start..base + line_offset + abs_in_line_end);
+                        next_min_match_start = abs_in_line_end;
+                        if ranges.len() >= MAX_SEARCH_MATCHES {
+                            return ranges;
+                        }
+                    }
+                }
+                if win_end >= line_len {
+                    break;
+                }
+                let next_start = line.floor_char_boundary(win_end.saturating_sub(overlap));
+                win_start = next_start.max(win_start + 1);
+            }
+        }
+        line_offset += line_len;
+    }
+    ranges
+}
 
 /// Options shared by the Find controls and the application's pattern compiler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -13,25 +168,54 @@ pub struct SearchOptions {
     pub regex: bool,
 }
 
-type Scan = dyn Fn(&str, Option<&Range<usize>>) -> Result<Vec<Range<usize>>, String>;
-type Expand = dyn Fn(&str, &[Range<usize>], &str) -> Result<Vec<String>, String>;
+type Scan = dyn Fn(&str, Option<&Range<usize>>) -> Result<Vec<Range<usize>>, String> + Send + Sync;
+type ScanRope =
+    dyn Fn(&Rope, Option<&Range<usize>>, &AtomicBool) -> Result<Vec<Range<usize>>, String> + Send + Sync;
+type Expand = dyn Fn(&str, &[Range<usize>], &str) -> Result<Vec<String>, String> + Send + Sync;
+type ExpandRope = dyn Fn(&Rope, &[Range<usize>], &str) -> Result<Vec<String>, String> + Send + Sync;
 
 /// A compiled pattern and its replacement expander.
 #[derive(Clone)]
 pub struct CompiledSearch {
-    scan: Rc<Scan>,
-    expand: Rc<Expand>,
+    scan: Arc<Scan>,
+    scan_rope: Option<Arc<ScanRope>>,
+    expand: Arc<Expand>,
+    expand_rope: Option<Arc<ExpandRope>>,
 }
 
 impl CompiledSearch {
     pub fn new(
-        scan: impl Fn(&str, Option<&Range<usize>>) -> Result<Vec<Range<usize>>, String> + 'static,
-        expand: impl Fn(&str, &[Range<usize>], &str) -> Result<Vec<String>, String> + 'static,
+        scan: impl Fn(&str, Option<&Range<usize>>) -> Result<Vec<Range<usize>>, String>
+        + Send
+        + Sync
+        + 'static,
+        expand: impl Fn(&str, &[Range<usize>], &str) -> Result<Vec<String>, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
-            scan: Rc::new(scan),
-            expand: Rc::new(expand),
+            scan: Arc::new(scan),
+            scan_rope: None,
+            expand: Arc::new(expand),
+            expand_rope: None,
         }
+    }
+
+    pub fn with_rope_scanner(
+        mut self,
+        scan_rope: impl Fn(&Rope, Option<&Range<usize>>, &AtomicBool) -> Result<Vec<Range<usize>>, String>
+        + Send
+        + Sync
+        + 'static,
+        expand_rope: impl Fn(&Rope, &[Range<usize>], &str) -> Result<Vec<String>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.scan_rope = Some(Arc::new(scan_rope));
+        self.expand_rope = Some(Arc::new(expand_rope));
+        self
     }
 }
 
@@ -58,6 +242,7 @@ impl std::fmt::Debug for SearchPattern {
 #[derive(Debug, Clone)]
 pub struct SearchMatcher {
     text: Rope,
+    raw_query: String,
     pub query: Option<AhoCorasick>,
     unicode_query: Option<regex::Regex>,
     pattern: Option<SearchPattern>,
@@ -68,6 +253,11 @@ pub struct SearchMatcher {
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
+    dirty_query: bool,
+    scanned_revision: Option<u64>,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    searching: bool,
 }
 
 /// One search over an input: the query, how the built-in panel shows it, and
@@ -114,6 +304,10 @@ impl Default for SearchSession {
 }
 
 impl SearchSession {
+    pub fn is_searching(&self) -> bool {
+        self.matcher.searching
+    }
+
     pub(crate) fn open(&mut self, replace_mode: bool, replaceable: bool) {
         self.open = true;
         self.active = true;
@@ -147,7 +341,11 @@ impl SearchSession {
             .map(|(_, error)| error.as_str())
     }
 
-    pub(crate) fn update_query(&mut self, query: impl Into<String>, case_insensitive: bool) {
+    pub(crate) fn set_query_pending(
+        &mut self,
+        query: impl Into<String>,
+        case_insensitive: bool,
+    ) {
         let query = query.into();
         if self.query == query && self.case_insensitive == case_insensitive {
             return;
@@ -155,7 +353,7 @@ impl SearchSession {
 
         self.query = query;
         self.case_insensitive = case_insensitive;
-        self.matcher.update_query(&self.query, case_insensitive);
+        self.matcher.set_query_pending(&self.query, case_insensitive);
     }
 }
 
@@ -203,8 +401,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         let case_insensitive = self.search_session.case_insensitive;
         self.update_find_query(query, case_insensitive, self.search_session.options);
-        self.sync_search_matcher();
-        if query_changed && let Some(anchor) = self.search_session.anchor_offset {
+        self.sync_search_matcher(cx);
+        if query_changed
+            && !self.search_session.matcher.searching
+            && let Some(anchor) = self.search_session.anchor_offset.take()
+        {
             self.search_session.matcher.update_cursor_by_offset(anchor);
         }
         cx.notify();
@@ -296,7 +497,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.search_session.in_selection = enabled;
         self.search_session.replacement_failure = None;
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         cx.notify();
     }
 
@@ -345,8 +546,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         self.search_session.activate();
         self.update_find_query(query, case_insensitive, options);
-        self.sync_search_matcher();
-        if query_changed && let Some(anchor) = self.search_session.anchor_offset {
+        self.sync_search_matcher(cx);
+        if query_changed
+            && !self.search_session.matcher.searching
+            && let Some(anchor) = self.search_session.anchor_offset.take()
+        {
             self.search_session.matcher.update_cursor_by_offset(anchor);
         }
         cx.notify();
@@ -370,9 +574,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             } else {
                 compiler(&session.query, case_insensitive, options).map(Some)
             };
-            session.matcher.update_compiled(&self.text, compiled);
+            session.matcher.set_compiled_pending(&self.text, compiled);
         } else {
-            session.update_query(query, case_insensitive);
+            session.set_query_pending(query, case_insensitive);
         }
     }
 
@@ -399,20 +603,21 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// End the search: hide the built-in panel and the match highlights. The
     /// query is kept so the next [`InputBaseState::open_search`] resumes it.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search_session.matcher.cancel_async();
         self.search_session.close();
         self.take_search_focus_request();
         cx.notify();
     }
 
     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let range = self.search_session.matcher.next()?;
         self.select_search_match(&range, false, cx);
         Some(range)
     }
 
     pub fn previous_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let range = self.search_session.matcher.next_back()?;
         self.select_search_match(&range, true, cx);
         Some(range)
@@ -425,7 +630,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.searchable || self.search_session.query.is_empty() {
             return false;
         }
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let ranges = self.search_session.matcher.matched_ranges();
         if ranges.is_empty() {
             return false;
@@ -461,7 +666,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return None;
         }
         self.search_session.activate();
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let matcher = &mut self.search_session.matcher;
         let ranges = matcher.matched_ranges();
         let len = ranges.len();
@@ -506,7 +711,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_replaceable() {
             return false;
         }
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let matcher = &self.search_session.matcher;
         let Some(range) = matcher
             .matched_ranges()
@@ -528,7 +733,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         let range_utf16 = self.range_to_utf16(&range);
         self.replace_text_in_range_silent(Some(range_utf16), &replacement, window, cx);
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         // Start after the inserted text, even if that text still matches.
         let end = self.cursor();
         let matcher = &mut self.search_session.matcher;
@@ -556,7 +761,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_replaceable() {
             return 0;
         }
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
         let ranges: Vec<_> = self
             .search_session
             .matcher
@@ -600,23 +805,113 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Keep the matches in step with an edit. A closed search skips the scan:
     /// it copies and searches the whole document, and nothing reads the
     /// matches until the search is resumed or navigated, which sync first.
-    pub(super) fn update_search(&mut self, _cx: &mut gpui::App) {
+    pub(super) fn update_search(&mut self, cx: &mut Context<Self>) {
         if !self.search_session.is_active() {
+            self.search_session.matcher.dirty_query = true;
             return;
         }
         self.search_session.replacement_failure = None;
-        self.sync_search_matcher();
+        self.sync_search_matcher(cx);
     }
 
     /// Recompute the matches if the text changed since the last scan.
-    fn sync_search_matcher(&mut self) {
-        let session = &mut self.search_session;
-        let scope = if session.in_selection {
-            Some(session.selection_scope.clone().unwrap_or(0..0))
+    fn sync_search_matcher(&mut self, cx: &mut Context<Self>) {
+        let scope = if self.search_session.in_selection {
+            Some(self.search_session.selection_scope.clone().unwrap_or(0..0))
         } else {
             None
         };
-        session.matcher.update_scoped(&self.text, scope);
+        let revision = self.document_revision;
+        let matcher = &mut self.search_session.matcher;
+        if matcher.scanned_revision == Some(revision)
+            && !matcher.dirty_query
+            && matcher.scope == scope
+        {
+            matcher.replacing = false;
+            return;
+        }
+        matcher.text = self.text.clone();
+        matcher.scope = scope.clone();
+        matcher.dirty_query = false;
+        matcher.scanned_revision = Some(revision);
+        matcher.cancel_async();
+        matcher.generation = matcher.generation.wrapping_add(1);
+        let generation = matcher.generation;
+
+        if matcher.pattern.is_some() || self.text.len() <= ASYNC_SEARCH_THRESHOLD {
+            matcher.update_matches();
+            return;
+        }
+
+        let has_work = !matcher.scope.as_ref().is_some_and(Range::is_empty)
+            && (matcher.advanced.is_some()
+                || matcher.unicode_query.is_some()
+                || matcher.query.is_some());
+        if !has_work {
+            matcher.scan_error = None;
+            matcher.matched_ranges = Rc::new(Vec::new());
+            matcher.current_match_ix = 0;
+            matcher.replacing = false;
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        matcher.cancel = cancel.clone();
+        matcher.searching = true;
+        matcher.scan_error = None;
+        matcher.matched_ranges = Rc::new(Vec::new());
+        matcher.current_match_ix = 0;
+
+        let text = self.text.clone();
+        let raw_query = matcher.raw_query.clone();
+        let advanced = matcher.advanced.clone();
+        let unicode_query = matcher.unicode_query.clone();
+        let query = matcher.query.clone();
+
+        let scan_task = cx.background_executor().spawn(async move {
+            let mut ranges = Vec::new();
+            let mut scan_error = None;
+            if let Some(pattern) = &advanced {
+                let res = if let Some(scan_rope) = &pattern.scan_rope {
+                    scan_rope(&text, scope.as_ref(), &cancel)
+                } else {
+                    (pattern.scan)(&text.to_string(), scope.as_ref())
+                };
+                match res {
+                    Ok(matches) => ranges = matches,
+                    Err(error) => scan_error = Some(error),
+                }
+            } else if let Some(regex) = &unicode_query {
+                ranges = scan_unicode_regex_rope(regex, &raw_query, &text, scope.as_ref(), &cancel);
+            } else if let Some(ac) = &query {
+                ranges = scan_aho_corasick_rope(ac, &text, scope.as_ref(), &cancel);
+            }
+            (ranges, scan_error)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (ranges, scan_error) = scan_task.await;
+            _ = this.update(cx, |state, cx| {
+                if state.search_session.matcher.generation != generation {
+                    return;
+                }
+                let anchor = state.search_session.anchor_offset.take();
+                let matcher = &mut state.search_session.matcher;
+                matcher.searching = false;
+                matcher.scan_error = scan_error;
+                matcher.matched_ranges = Rc::new(ranges);
+                if let Some(anchor) = anchor {
+                    matcher.update_cursor_by_offset(anchor);
+                } else if !matcher.replacing || matcher.is_empty() {
+                    matcher.current_match_ix = 0;
+                } else {
+                    matcher.current_match_ix = matcher.current_match_ix.min(matcher.len() - 1);
+                }
+                matcher.replacing = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// An input that is not `searchable` leaves the shortcut to its
@@ -653,6 +948,7 @@ impl SearchMatcher {
     pub fn new() -> Self {
         Self {
             text: "".into(),
+            raw_query: String::new(),
             query: None,
             unicode_query: None,
             pattern: None,
@@ -663,7 +959,17 @@ impl SearchMatcher {
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
+            dirty_query: false,
+            scanned_revision: None,
+            generation: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            searching: false,
         }
+    }
+
+    fn cancel_async(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.searching = false;
     }
 
     /// Update the source text and recompute matches.
@@ -672,16 +978,21 @@ impl SearchMatcher {
     }
 
     fn update_scoped(&mut self, text: &Rope, scope: Option<Range<usize>>) {
-        if self.text.eq(text) && self.scope == scope {
+        if self.text.len() == text.len() && self.text.eq(text) && self.scope == scope {
             self.replacing = false;
             return;
         }
         self.text = text.clone();
         self.scope = scope;
+        self.dirty_query = false;
+        self.scanned_revision = None;
+        self.cancel_async();
+        self.generation = self.generation.wrapping_add(1);
         self.update_matches();
     }
 
-    pub fn update_query(&mut self, query: &str, case_insensitive: bool) {
+    fn set_query_pending(&mut self, query: &str, case_insensitive: bool) {
+        self.raw_query = query.to_owned();
         self.pattern = None;
         self.advanced = None;
         self.compile_error = None;
@@ -701,11 +1012,19 @@ impl SearchMatcher {
                 .build([query])
                 .expect("failed to build input search query")
         });
+        self.dirty_query = true;
+    }
+
+    pub fn update_query(&mut self, query: &str, case_insensitive: bool) {
+        self.set_query_pending(query, case_insensitive);
+        self.dirty_query = false;
+        self.scanned_revision = None;
         self.update_matches();
     }
 
-    fn update_compiled(&mut self, text: &Rope, compiled: Result<Option<CompiledSearch>, String>) {
+    fn set_compiled_pending(&mut self, text: &Rope, compiled: Result<Option<CompiledSearch>, String>) {
         self.text = text.clone();
+        self.raw_query.clear();
         self.pattern = None;
         self.query = None;
         self.unicode_query = None;
@@ -713,7 +1032,7 @@ impl SearchMatcher {
             Ok(pattern) => (pattern, None),
             Err(error) => (None, Some(error)),
         };
-        self.update_matches();
+        self.dirty_query = true;
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -733,6 +1052,9 @@ impl SearchMatcher {
             return Err(error.to_owned());
         }
         if let Some(pattern) = &self.advanced {
+            if let Some(expand_rope) = &pattern.expand_rope {
+                return expand_rope(&self.text, ranges, replacement);
+            }
             let text = if ranges.is_empty() {
                 String::new()
             } else {
@@ -784,12 +1106,12 @@ impl SearchMatcher {
     }
 
     pub fn update_cursor_by_offset(&mut self, offset: usize) {
-        for (ix, range) in self.matched_ranges.iter().enumerate() {
-            self.current_match_ix = ix;
-            if range.contains(&offset) || range.end >= offset {
-                return;
-            }
+        if self.matched_ranges.is_empty() {
+            self.current_match_ix = 0;
+            return;
         }
+        let ix = self.matched_ranges.partition_point(|r| r.end < offset);
+        self.current_match_ix = ix.min(self.matched_ranges.len() - 1);
     }
 
     /// Preserve the current logical match while a replacement mutates text.
@@ -815,9 +1137,15 @@ impl SearchMatcher {
     fn update_matches(&mut self) {
         let mut ranges = Vec::new();
         self.scan_error = None;
+        let never_cancel = AtomicBool::new(false);
         if let Some(pattern) = &self.advanced {
             if !self.scope.as_ref().is_some_and(Range::is_empty) {
-                match (pattern.scan)(&self.text.to_string(), self.scope.as_ref()) {
+                let res = if let Some(scan_rope) = &pattern.scan_rope {
+                    scan_rope(&self.text, self.scope.as_ref(), &never_cancel)
+                } else {
+                    (pattern.scan)(&self.text.to_string(), self.scope.as_ref())
+                };
+                match res {
                     Ok(matches) => ranges = matches,
                     Err(error) => self.scan_error = Some(error),
                 }
@@ -825,15 +1153,15 @@ impl SearchMatcher {
         } else if let Some(pattern) = &self.pattern {
             ranges = (pattern.0)(&self.text.to_string());
         } else if let Some(query) = &self.unicode_query {
-            let text = self.text.to_string();
-            ranges.extend(query.find_iter(&text).map(|result| result.range()));
-        } else if let Some(query) = &self.query {
-            let text = self.text.to_string();
-            ranges.extend(
-                query
-                    .stream_find_iter(text.as_bytes())
-                    .map(|result| result.expect("input search match").range()),
+            ranges = scan_unicode_regex_rope(
+                query,
+                &self.raw_query,
+                &self.text,
+                self.scope.as_ref(),
+                &never_cancel,
             );
+        } else if let Some(query) = &self.query {
+            ranges = scan_aho_corasick_rope(query, &self.text, self.scope.as_ref(), &never_cancel);
         }
         self.matched_ranges = Rc::new(ranges);
         if !self.replacing || self.is_empty() {

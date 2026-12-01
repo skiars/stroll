@@ -1601,6 +1601,7 @@ impl Workspace {
         Rc::make_mut(&mut self.file_formats).retain(|path, _| !path.starts_with(target));
         for path in paths {
             self.file_information.remove(&path);
+            self.large_files.remove(&path);
             if let Some(file) = self.files.remove(&path) {
                 let mut pending = file.draft_write.lock().unwrap();
                 pending.revision = file.revision;
@@ -2893,10 +2894,12 @@ mod tests {
                 .success()
         );
         let binary = Path::new("program");
+        let encoded = Path::new("utf16.txt");
         let large = Path::new("large.txt");
         let elf = Path::new("large-program");
         let script = Path::new("script");
         fs::write(root.join(binary), b"\0binary")?;
+        fs::write(root.join(encoded), b"\xff\xfeA\0")?;
         fs::write(root.join(elf), b"\x7fELF\x02\x01")?;
         fs::OpenOptions::new()
             .write(true)
@@ -2954,14 +2957,14 @@ mod tests {
         for (selector, path, expected) in [
             ("workspace-tree-row:program", binary, FileReadIssue::Binary),
             (
-                "workspace-tree-row:large.txt",
-                large,
-                FileReadIssue::TooLarge(MAX_FILE_BYTES + 1),
+                "workspace-tree-row:utf16.txt",
+                encoded,
+                FileReadIssue::Utf16,
             ),
             (
                 "workspace-tree-row:large-program",
                 elf,
-                FileReadIssue::TooLarge(MAX_FILE_BYTES + 1),
+                FileReadIssue::Binary,
             ),
         ] {
             let position = visual.debug_bounds(selector).unwrap().center();
@@ -2994,6 +2997,19 @@ mod tests {
                 Some(&file_icons::KnownFormat::Binary)
             );
             assert!(!this.file_formats.contains_key(large));
+        });
+        // > 8 MiB local text opens in Tier 2 large-file mode without drafting to SQLite.
+        let large_pos = visual
+            .debug_bounds("workspace-tree-row:large.txt")
+            .unwrap()
+            .center();
+        visual.simulate_click(large_pos, Modifiers::default());
+        settle(visual, &workspace, |this| this.files.contains_key(large));
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(this.files[large].large_file);
+            assert!(!this.files[large].wrap);
+            assert_eq!(this.tabs.paths().len(), 4);
         });
         Ok(())
     }

@@ -1480,14 +1480,14 @@ impl Workspace {
                     let (text, draft, saved) = match live {
                         Some((text, draft)) => (text, draft, None),
                         None => {
-                            let document = if let Some(repo) = &repo {
+                            let mut document = if let Some(repo) = &repo {
                                 Document::open(repo, &entry.path, &store)?
                             } else {
                                 Document::open_local(&entry.path, &store)?
                             };
                             let saved = (document.restored && entry.reference.is_some())
                                 .then(|| Rope::from(document.saved_text.as_str()));
-                            (Rope::from(document.text.as_str()), document.restored, saved)
+                            (document.into_rope(), document.restored, saved)
                         }
                     };
                     let stale = entry.hit.as_ref().is_some_and(|hit| {

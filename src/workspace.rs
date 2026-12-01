@@ -28,6 +28,7 @@ mod inlay_hints;
 mod language_actions;
 mod language_picker;
 mod language_service;
+mod large_file;
 mod line_alignment;
 mod locator;
 mod markdown_editing;
@@ -49,6 +50,7 @@ mod tree_sticky_scroll;
 mod tree_transfer;
 mod ui_scale;
 mod untitled;
+mod viewport_highlight;
 mod vim;
 mod window_bounds;
 #[cfg(test)]
@@ -94,6 +96,7 @@ use gpui_component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     resizable::HandleEdge,
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode, thin_scrollbar},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex, window_corner_radii, window_paddings,
 };
 use gpui_kit_assets::IconName;
@@ -731,9 +734,11 @@ struct FileBuffer {
 }
 
 impl FileBuffer {
-    fn new(document: Document) -> Self {
-        let text = Rope::from(document.text.as_str());
-        let saved = if document.restored {
+    fn new(mut document: Document) -> Self {
+        let text = document.into_rope();
+        let saved = if document.large_file {
+            Rope::new()
+        } else if document.restored {
             Rope::from(document.saved_text.as_str())
         } else {
             text.clone()
@@ -783,6 +788,9 @@ struct OpenFile {
     caret_hints: caret_hints::CaretHints,
     selection_highlight: selection_highlight::SelectionHighlight,
     dirty: bool,
+    large_file: bool,
+    wrap_may_lag: bool,
+    saved_revision: u64,
     pending_draft: bool,
     unconfirmed_save: Option<Rope>,
     external: Option<([u8; 32], Rope)>,
@@ -796,10 +804,18 @@ struct OpenFile {
 
 impl OpenFile {
     fn is_dirty(&self) -> bool {
-        self.dirty || (self.pending_draft && self.committed != self.saved)
+        if self.large_file {
+            self.dirty || self.revision != self.saved_revision
+        } else {
+            self.dirty || (self.pending_draft && self.committed != self.saved)
+        }
     }
 
     fn flush_draft(&mut self, repo: Option<&Repository>, store: &Store) -> Result<()> {
+        if self.large_file {
+            self.pending_draft = false;
+            return Ok(());
+        }
         if !self.pending_draft || untitled::is_untitled(&self.path) {
             return Ok(());
         }
@@ -842,6 +858,41 @@ impl OpenFile {
                 .update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
         }
     }
+}
+
+const WRAP_SLOW_FILE_BYTES: usize = 16 * 1024 * 1024;
+const WRAP_SLOW_ASCII_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(in crate::workspace) fn compute_wrap_may_lag(
+    large_file: bool,
+    document: &Document,
+    rope: &Rope,
+) -> bool {
+    if !large_file {
+        return false;
+    }
+    if rope.len() > WRAP_SLOW_FILE_BYTES || document.max_line_bytes > WRAP_SLOW_ASCII_LINE_BYTES {
+        return true;
+    }
+    if document.max_line_bytes > crate::repository::LONG_LINE_THRESHOLD_BYTES {
+        let row = document.longest_row.min(
+            rope.len_lines(gpui_base::input::LineType::LF)
+                .saturating_sub(1),
+        );
+        if !rope
+            .line(row, gpui_base::input::LineType::LF)
+            .chunks()
+            .all(|chunk| chunk.is_ascii())
+        {
+            return true;
+        }
+    }
+    if rope.len() > crate::repository::LARGE_FILE_MODE_BYTES as usize
+        && !rope.chunks().take(256).all(|chunk| chunk.is_ascii())
+    {
+        return true;
+    }
+    false
 }
 
 pub use crate::session::WorkspaceView;
@@ -921,6 +972,7 @@ pub struct Workspace {
     source_caret: Option<(u64, crate::session::SourceLocation)>,
     source_click: Option<(u64, crate::session::SourceLocation)>,
     files: HashMap<PathBuf, OpenFile>,
+    large_files: HashMap<PathBuf, Entity<large_file::LargeFileView>>,
     file_information_focus: FocusHandle,
     file_information: HashMap<PathBuf, FileInformation>,
     file_formats: Rc<HashMap<PathBuf, file_icons::KnownFormat>>,
@@ -1176,6 +1228,7 @@ impl Workspace {
             source_caret: None,
             source_click: None,
             files: HashMap::new(),
+            large_files: HashMap::new(),
             file_information_focus: cx.focus_handle(),
             file_information: HashMap::new(),
             file_formats: Rc::default(),
@@ -1970,6 +2023,7 @@ impl Workspace {
         self.restore_panel_preferences();
         self.session_revision += 1;
         self.files.clear();
+        self.large_files.clear();
         self.untitled_titles.clear();
         self.file_information.clear();
         self.file_formats = Rc::default();
@@ -2968,7 +3022,7 @@ impl Workspace {
             return;
         }
         self.cancel_file_open();
-        if self.files.contains_key(&path) {
+        if self.files.contains_key(&path) || self.large_files.contains_key(&path) {
             self.select_loaded_file(path, request, window, cx);
             return;
         }
@@ -3386,6 +3440,7 @@ impl Workspace {
         let preview = preview && !path.is_absolute() && !self.tab_is_dirty(path);
         if let Some(replaced) = self.tabs.open(path.to_owned(), preview) {
             self.files.remove(&replaced);
+            self.large_files.remove(&replaced);
             self.file_information.remove(&replaced);
             self.remove_image_tab(&replaced, window);
             self.forget_editor_preview(&replaced);
@@ -3493,6 +3548,48 @@ impl Workspace {
             .or_else(|| self.source_resources(path).for_path(path))
     }
 
+    fn install_large_file(
+        &mut self,
+        path: &Path,
+        target: file_details::LargeFileTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_information.remove(path);
+        self.files.remove(path);
+        Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), file_icons::KnownFormat::Text);
+        let font_family = self.editor_font_family(cx);
+        let font_size = self.config.current().editor.font_size as f32;
+        let line_height = self.config.current().editor.line_height as f32;
+        match large_file::PagedFileEngine::open(&target.resolved_path) {
+            Ok(engine) => {
+                let entity = cx.new(|cx| {
+                    large_file::LargeFileView::from_engine(
+                        path.to_owned(),
+                        target.resolved_path,
+                        engine,
+                        target.size,
+                        target.readonly,
+                        font_family,
+                        font_size,
+                        line_height,
+                        window,
+                        cx,
+                    )
+                });
+                self.large_files.insert(path.to_owned(), entity);
+            }
+            Err(error) => {
+                self.show_error(error.into(), window, cx);
+            }
+        }
+    }
+
+    fn active_large_file(&self) -> Option<(&Path, &Entity<large_file::LargeFileView>)> {
+        let path = self.tabs.active()?;
+        Some((path, self.large_files.get(path)?))
+    }
+
     fn install_file(
         &mut self,
         path: &Path,
@@ -3502,6 +3599,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.file_information.remove(path);
+        self.large_files.remove(path);
         let format = if buffer.document.disk_issue == Some(crate::repository::FileReadIssue::Binary)
         {
             file_icons::KnownFormat::Binary
@@ -3509,17 +3607,28 @@ impl Workspace {
             file_icons::KnownFormat::Text
         };
         Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), format);
+        let large_file = buffer.document.large_file;
+        let longest_row = buffer.document.longest_row;
+        let max_line_bytes = buffer.document.max_line_bytes;
         let language = if untitled::is_untitled(path) {
             SharedString::from("text")
+        } else if large_file {
+            SharedString::from(
+                viewport_highlight::LexicalKind::for_path(path)
+                    .map_or("text", viewport_highlight::LexicalKind::language_id),
+            )
         } else {
             self.source_language(path, &buffer.text)
         };
-        let syntax = if untitled::is_untitled(path) {
+        let lexical_kind = large_file
+            .then(|| viewport_highlight::LexicalKind::for_path(path))
+            .flatten();
+        let syntax = if untitled::is_untitled(path) || large_file {
             None
         } else {
             self.associated_highlight(path).map(|(_, syntax)| syntax)
         };
-        if !untitled::is_untitled(path) {
+        if !untitled::is_untitled(path) && !large_file {
             self.source_resources(path).configure_editor(path, cx);
         }
         if self.standalone && !untitled::is_untitled(path) {
@@ -3538,19 +3647,24 @@ impl Workspace {
             .file_wraps
             .get(path)
             .copied()
-            .unwrap_or(self.config.current().editor.soft_wrap);
+            .unwrap_or(if large_file {
+                false
+            } else {
+                self.config.current().editor.soft_wrap
+            });
         let line_numbers = self.config.current().editor.line_numbers;
         let vim_mode = self.config.current().keyboard.vim_mode;
-        let stale_project = self.repository.as_ref().is_some_and(|repo| {
-            if path.is_absolute() || untitled::is_untitled(path) {
-                return false;
-            }
-            let current = repo.worktree_lsp.read().unwrap();
-            buffer
-                .lsp_config
-                .as_ref()
-                .map_or(!current.is_empty(), |loaded| !Arc::ptr_eq(loaded, &current))
-        });
+        let stale_project = large_file
+            || self.repository.as_ref().is_some_and(|repo| {
+                if path.is_absolute() || untitled::is_untitled(path) {
+                    return false;
+                }
+                let current = repo.worktree_lsp.read().unwrap();
+                buffer
+                    .lsp_config
+                    .as_ref()
+                    .map_or(!current.is_empty(), |loaded| !Arc::ptr_eq(loaded, &current))
+            });
         let project = if stale_project { None } else { project };
         let FileBuffer {
             document,
@@ -3565,35 +3679,52 @@ impl Workspace {
                 .line_commands()
                 .navigable_overview_ruler()
                 .language(language)
+                .folding(!large_file)
                 .soft_wrap(wrap)
                 .line_number(line_numbers)
-                .default_file_text(text)
+                .default_file_text_with_longest(text, longest_row, max_line_bytes)
         });
         let restore_position = self.session.files.get(path).copied();
-        let history = self.history_handler(path, cx);
+        let history = (!large_file).then(|| self.history_handler(path, cx));
         editor.update(cx, |editor, cx| {
             editor.set_modal_editing(vim_mode, cx);
-            if docs::is_markdown(path)
+            if !large_file
+                && docs::is_markdown(path)
                 && let Some(handler) = markdown_editing::newline_edit_handler()
             {
                 editor.set_newline_edit_handler(handler);
             }
-            editor.set_grouped_history_handler(history);
-            if let Err(error) = self.restore_editor_history(path, &document, editor) {
-                eprintln!("Could not load editor history: {error:#}");
+            if let Some(history) = history {
+                editor.set_grouped_history_handler(history);
+                if let Err(error) = self.restore_editor_history(path, &document, editor) {
+                    eprintln!("Could not load editor history: {error:#}");
+                }
             }
             if let Some(position) = restore_position {
                 session::restore_file_selection(editor, position, cx);
             }
-            editor.ensure_highlighter_factory(source_highlighter_factory(syntax));
+            if large_file {
+                if let Some(kind) = lexical_kind {
+                    let factory: gpui_base::input::InputHighlighterFactory = Rc::new(move |_| {
+                        Some(Box::new(
+                            viewport_highlight::ViewportLexicalHighlighter::new(kind),
+                        ))
+                    });
+                    editor.ensure_highlighter_factory(factory);
+                }
+            } else {
+                editor.ensure_highlighter_factory(source_highlighter_factory(syntax));
+            }
             editor.set_search_compiler(find::compile);
-            editor.prepare_language(window, cx);
+            if !large_file || lexical_kind.is_some() {
+                editor.prepare_language(window, cx);
+            }
         });
         let caret_hints = editor.update(cx, |editor, cx| caret_hints::CaretHints::new(editor, cx));
         let selection_highlight = editor.update(cx, selection_highlight::SelectionHighlight::new);
         let git = editor_git::EditorGit::new(&editor, cx);
         let inlay_hints = inlay_hints::InlayHints::new(&editor, cx);
-        inlay_hints.set_enabled(self.config.current().editor.inlay_hints, cx);
+        inlay_hints.set_enabled(!large_file && self.config.current().editor.inlay_hints, cx);
         let changes = cx.subscribe_in(
             &editor,
             window,
@@ -3626,6 +3757,7 @@ impl Workspace {
         let editor_observer = self.observe_source_editor(&editor, window, cx);
         let input_edits = self.track_editor_edits(&editor, window, cx);
         let committed = editor.read(cx).text().clone();
+        let wrap_may_lag = compute_wrap_may_lag(large_file, &document, &committed);
         let dirty = document.restored;
         let missing = document.missing;
         self.files.insert(
@@ -3653,6 +3785,9 @@ impl Workspace {
                 caret_hints,
                 selection_highlight,
                 dirty,
+                large_file,
+                wrap_may_lag,
+                saved_revision: 1,
                 pending_draft: false,
                 unconfirmed_save: None,
                 external: None,
@@ -3664,9 +3799,11 @@ impl Workspace {
                 vim: Default::default(),
             },
         );
-        self.refresh_file_language_service(path, cx);
-        if stale_project {
-            self.resolve_worktree_language_file(path, cx);
+        if !large_file {
+            self.refresh_file_language_service(path, cx);
+            if stale_project {
+                self.resolve_worktree_language_file(path, cx);
+            }
         }
         if self.standalone && !untitled::is_untitled(path) {
             self.sync_standalone_watcher(window, cx);
@@ -3825,6 +3962,18 @@ impl Workspace {
             return;
         }
         file.committed = text.clone();
+        if file.large_file {
+            file.revision += 1;
+            file.dirty = true;
+            let active = self.tabs.active() == Some(path);
+            let path = path.clone();
+            self.tabs.keep(&path);
+            if active {
+                self.reveal_active_tab();
+            }
+            cx.notify();
+            return;
+        }
         let resync = (file.document.conflict
             && (text == &file.saved
                 || file.external.as_ref().is_some_and(|(_, disk)| disk == text)))
@@ -4426,10 +4575,10 @@ impl Workspace {
                     let repo = repo
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("Missing editor buffer"))?;
-                    let document = Document::open(repo, &target, &store)?;
-                    let text = Rope::from(document.text.as_str());
-                    let dirty = document.text != document.saved_text;
+                    let mut document = Document::open(repo, &target, &store)?;
+                    let dirty = !document.large_file && document.text != document.saved_text;
                     let missing = document.missing;
+                    let text = document.into_rope();
                     (document, text, dirty, missing)
                 }
             };
@@ -4449,20 +4598,20 @@ impl Workspace {
                     return Ok(SaveOutcome::Renamed(to));
                 }
                 wrote = true;
-                document.recreate_target(repo.as_deref(), &target, &text.to_string())
+                document.recreate_rope_target(repo.as_deref(), &target, &text)
             } else if let Some(Some(mut disk)) = inspected
                 && (overwrite.is_some()
                     || missing
-                    || disk.mixed_newlines && text == disk.saved_text.as_str())
+                    || disk.mixed_newlines && disk.matches_rope(&text))
             {
                 if disk.draft_baseline() == overwrite.unwrap_or_else(|| document.draft_baseline())
-                    || (overwrite.is_none() && text == disk.saved_text.as_str())
+                    || (overwrite.is_none() && disk.matches_rope(&text))
                 {
                     if overwrite.is_some() {
                         disk.retain_buffer_line_ending(&document);
                     }
                     wrote = true;
-                    let result = disk.save_target(repo.as_deref(), &target, &text.to_string());
+                    let result = disk.save_rope_target(repo.as_deref(), &target, &text);
                     if result.is_ok() {
                         document = disk;
                     } else if disk.conflict {
@@ -4474,7 +4623,7 @@ impl Workspace {
                     Err(anyhow::anyhow!(t!("storage.changed_on_disk")))
                 }
             } else if dirty {
-                document.save_target(repo.as_deref(), &target, &text.to_string())
+                document.save_rope_target(repo.as_deref(), &target, &text)
             } else {
                 Ok(())
             };
@@ -4489,8 +4638,7 @@ impl Workspace {
                             return Ok(SaveOutcome::Renamed(to));
                         }
                         recreate = true;
-                        result =
-                            document.recreate_target(repo.as_deref(), &target, &text.to_string());
+                        result = document.recreate_rope_target(repo.as_deref(), &target, &text);
                         wrote = true;
                         if result.is_err() && document.conflict {
                             read_disk().ok().flatten()
@@ -4585,8 +4733,13 @@ impl Workspace {
                             file.pending_draft = true;
                             file.revision += 1;
                         }
-                        file.external = external.map(|disk| {
-                            (disk.draft_baseline(), Rope::from(disk.saved_text.as_str()))
+                        file.external = external.map(|mut disk| {
+                            let ext = if disk.large_file {
+                                Rope::new()
+                            } else {
+                                disk.into_rope()
+                            };
+                            (disk.draft_baseline(), ext)
                         });
                         if let Err(error) = result {
                             if !path.is_absolute()
@@ -4598,11 +4751,18 @@ impl Workspace {
                             return Err(error);
                         }
                         file.unconfirmed_save = None;
-                        file.saved = text.clone();
-                        file.dirty = file.committed != file.saved;
-                        if wrote {
-                            file.pending_draft = true;
-                            file.revision += 1;
+                        if file.large_file {
+                            file.saved = Rope::new();
+                            file.dirty = false;
+                            file.saved_revision = file.revision;
+                            file.pending_draft = false;
+                        } else {
+                            file.saved = text.clone();
+                            file.dirty = file.committed != file.saved;
+                            if wrote {
+                                file.pending_draft = true;
+                                file.revision += 1;
+                            }
                         }
                         if let Some(server) = &file.language_server {
                             server.document.saved(text);
@@ -4783,9 +4943,10 @@ impl Workspace {
                     } else {
                         Document::read_local(&read_path)?
                     };
-                    let reload = (before != disk.saved_text.as_str())
+                    let reload = (!disk.large_file && !disk.matches_rope(&before))
                         .then(|| repo_sync::ReloadEdits::new(before, &disk.saved_text));
-                    Ok::<_, anyhow::Error>((disk, reload))
+                    let reload_large = disk.large_file;
+                    Ok::<_, anyhow::Error>((disk, reload, reload_large))
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
@@ -4802,14 +4963,14 @@ impl Workspace {
                     this.sync_document_paths(vec![target], window, cx);
                     return;
                 }
-                let (disk, reload) = match result {
+                let (disk, reload, reload_large) = match result {
                     Ok(document) => document,
                     Err(error) => {
                         toast::error(window, cx, format!("{error:#}"));
                         return;
                     }
                 };
-                file.apply_synced_document(disk, reload, window, cx);
+                file.apply_synced_document(disk, reload, reload_large, window, cx);
                 this.queue_drafts(window, cx);
                 if this.standalone
                     && this
@@ -4893,12 +5054,20 @@ impl Workspace {
             self.show_error(error, window, cx);
             return;
         }
+        let mut warn_slow_wrap = false;
         if let Some(file) = self.files.get_mut(path) {
-            file.apply_wrap(
-                wrap.unwrap_or(self.config.current().editor.soft_wrap),
-                window,
-                cx,
-            );
+            let was_wrapped = file.wrap;
+            let default_wrap = if file.large_file {
+                false
+            } else {
+                self.config.current().editor.soft_wrap
+            };
+            let next_wrap = wrap.unwrap_or(default_wrap);
+            file.apply_wrap(next_wrap, window, cx);
+            warn_slow_wrap = !was_wrapped && next_wrap && file.wrap_may_lag;
+        }
+        if warn_slow_wrap {
+            toast::warning(window, cx, t!("workspace.wrap_slow_warning"));
         }
         cx.notify();
     }
@@ -5048,6 +5217,8 @@ impl Workspace {
         let reading = self.active_editor_preview_mode() == EditorPreviewMode::Full;
         if self.active_file_information().is_some() {
             self.file_information_focus.focus(window, cx);
+        } else if let Some((_, large)) = self.active_large_file() {
+            large.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(file) = self.active_file().filter(|_| !reading) {
             file.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
@@ -5213,6 +5384,7 @@ impl Workspace {
             self.tabs.open(preferred, true);
         }
         self.files.remove(path);
+        self.large_files.remove(path);
         self.untitled_titles.remove(path);
         self.file_information.remove(path);
         self.remove_image_tab(path, window);
@@ -6256,6 +6428,13 @@ impl Workspace {
                 })
                 .child(self.file_information_content(path, details, cx, colors))
                 .children(if maximized { None } else { terminal.take() });
+        } else if let Some((_, large)) = self.active_large_file() {
+            main = main
+                .when(!self.standalone, |main| {
+                    main.child(self.tab_bar(cx, colors, corner))
+                })
+                .child(div().flex_1().min_h_0().w_full().child(large.clone()))
+                .children(if maximized { None } else { terminal.take() });
         } else if let Some(file) = self.active_file() {
             let path = &file.path;
             let name = file_name(path).to_owned();
@@ -6479,12 +6658,17 @@ impl Workspace {
         let radii = window_corner_radii(window, cx);
         let status_size = text_base_size(cx) - 0.5;
         let file = self.active_file().filter(|_| !self.terminal_maximized());
+        let large_view = self
+            .active_large_file()
+            .filter(|_| !self.terminal_maximized())
+            .map(|(_, view)| view.read(cx).status_summary());
         let path = self
             .tabs
             .active()
             .or_else(|| self.loading_file.as_ref().map(|(path, _)| path.as_path()));
         let locked = file.is_some_and(|file| self.file_editor_locked(file))
-            || self.active_file_information().is_some();
+            || self.active_file_information().is_some()
+            || large_view.is_some();
         let (vim_status, vim_min_width) = self.vim_status(file, window, cx, colors, status_size);
         let left = h_flex()
             .h_full()
@@ -6552,6 +6736,56 @@ impl Workspace {
                     baseline_aligned(cx, status_size, status_size, "UTF-8")
                         .debug_selector(|| "status-file-encoding".into()),
                 )
+                .when(file.large_file, |bar| {
+                    bar.child(baseline_aligned(
+                        cx,
+                        status_size,
+                        status_size,
+                        div()
+                            .id("status-file-large")
+                            .debug_selector(|| "status-file-large".into())
+                            .text_color(colors.warning)
+                            .managed_tooltip(|window, cx| {
+                                Tooltip::new(t!("workspace.large_file_hint").into_owned())
+                                    .build(window, cx)
+                            })
+                            .child(t!("workspace.large_file")),
+                    ))
+                })
+            })
+            .when_some(large_view, |bar, (line, col, size, _, _)| {
+                let position = format!("Ln {line}:{col}");
+                let size_text = format_binary_size(size);
+                bar.child(
+                    baseline_aligned(
+                        cx,
+                        status_size,
+                        status_size,
+                        div()
+                            .min_w(px(status_size * 5.5))
+                            .text_right()
+                            .child(position.clone()),
+                    )
+                    .debug_selector(|| format!("status-file-position: {position}")),
+                )
+                .child(baseline_aligned(cx, status_size, status_size, size_text))
+                .child(
+                    baseline_aligned(cx, status_size, status_size, "UTF-8")
+                        .debug_selector(|| "status-file-encoding".into()),
+                )
+                .child(baseline_aligned(
+                    cx,
+                    status_size,
+                    status_size,
+                    div()
+                        .id("status-file-read-only-paged")
+                        .debug_selector(|| "status-file-read-only".into())
+                        .text_color(colors.warning)
+                        .managed_tooltip(|window, cx| {
+                            Tooltip::new(t!("large_file.banner").into_owned()).build(window, cx)
+                        })
+                        .child(t!("large_file.read_only_paged")),
+                ))
             })
             .when(self.loading_file.is_some(), |bar| {
                 bar.child(baseline_aligned(
@@ -6561,7 +6795,7 @@ impl Workspace {
                     t!("workspace.opening_file"),
                 ))
             })
-            .when(locked, |bar| {
+            .when(locked && large_view.is_none(), |bar| {
                 bar.child(baseline_aligned(
                     cx,
                     status_size,
@@ -6628,13 +6862,25 @@ impl Workspace {
         let (icon, label, color) = if file.wrap {
             (
                 include_bytes!("workspace/icons/wrap-on.svg").as_slice(),
-                t!("workspace.wrap_status_on"),
-                colors.accent,
+                if file.wrap_may_lag {
+                    t!("workspace.wrap_status_on_slow")
+                } else {
+                    t!("workspace.wrap_status_on")
+                },
+                if file.wrap_may_lag {
+                    colors.warning
+                } else {
+                    colors.accent
+                },
             )
         } else {
             (
                 include_bytes!("workspace/icons/wrap-off.svg").as_slice(),
-                t!("workspace.wrap_status_off"),
+                if file.wrap_may_lag {
+                    t!("workspace.wrap_status_off_slow")
+                } else {
+                    t!("workspace.wrap_status_off")
+                },
                 colors.muted,
             )
         };

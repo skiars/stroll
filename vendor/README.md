@@ -617,3 +617,16 @@ unit test covers the counter at its upper bound.
   notifying windows of appearance or button-layout changes, and
   `WaylandConnection::active_window` borrows the client state immutably so
   re-entrant platform queries during callbacks do not panic.
+
+### Large-file & ultra-long-line editor optimizations (`gpui-pre-0.3.12`, `gpui-base-0.9.1`)
+
+- **`gpui-pre-0.3.12` (`text_system/line.rs`)**: `paint_line` adds an early horizontal right-clip break for unwrapped, left-aligned monotonic LTR glyph runs once a glyph origin crosses `clip.right()` past the first glyph, preserving zero-advance glyph behavior while cutting paint cost on wide lines.
+- **`gpui-base-0.9.1` (`input/editor/display_map/fold_map.rs`)**: `set_folded`, `is_folded_at`, and `is_fold_candidate` use `binary_search_by_key` instead of linear scans over fold ranges.
+- **`gpui-base-0.9.1` (`input/editor/display_map/text_wrapper.rs`, `wrap_map.rs`, `display_map.rs`)**:
+  - `TextWrapper` adds an `unwrapped_identity` fast path when `wrap_width` is `None` and lines are clean/unwrapped, skipping `SumTree<LineItem>` construction on initial load, returning `Cow<'_, LineItem>` from `line()` / `iter_lines()`, and accepting a precomputed `(longest_row, len)` hint (`default_file_text_with_longest`).
+  - Wrapped layout adds `fast_monospace_ascii_wrap` (zero HarfBuzz calls per wrap boundary for long monospace ASCII lines above 512 bytes), `measured_wrap_chunked` for long non-ASCII lines above 8 KiB, and `IndentAdjustment::NoIndent` / single-pass wrapping when `WrappingIndent::None`.
+  - `LineLayout` supports `first_subrow` / `total_subrows` visual-row slicing and `window_byte_range` / `window_x_offset` / `estimated_cell_width` / `full_line_width` horizontal viewport windowing across hit-testing, caret positioning, selection quads, and painting.
+- **`gpui-base-0.9.1` (`input/base/element.rs`, `state.rs`, `editor/highlighting.rs`)**:
+  - `element.rs` windows unwrapped lines longer than 4,096 bytes around the horizontal viewport (with cursor-follow preview so frame 1 wraps the caret without flashing blank), slices huge wrapped lines (> 64 subrows) to visible visual rows, bounds highlighting and decoration composition to active slices, skips redundant `LongestLineKey` full-line shaping on long lines, and uses a compact `Vec<(ShapedLine, usize)>` for line numbers.
+  - `InputHighlighter` exposes `supports_long_lines()` (default `false`); `InputBaseState` adds `default_file_text_with_longest` and `replace_file_rope` and re-exports `ropey::{LineType, RopeBuilder}`.
+- **`gpui-base-0.9.1` (`input/editor/search.rs`)**: `SearchMatcher::update_cursor_by_offset` uses `partition_point`, `AhoCorasick` streams over `Rope` via `RopeSliceReader` without `to_string()`, `CompiledSearch` is `Arc + Send + Sync` with optional `scan_rope`/`expand_rope` hooks, and buffers larger than 64 KiB run search on `cx.background_executor()` with generation cancellation while smaller buffers stay synchronous.

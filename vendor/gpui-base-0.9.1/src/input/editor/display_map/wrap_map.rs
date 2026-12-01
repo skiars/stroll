@@ -4,7 +4,7 @@
 /// - BufferPoint ↔ WrapPoint mapping
 /// - Efficient buffer_line → wrap_row queries via prefix sum cache
 /// - Incremental updates when text or layout changes
-use std::{collections::BTreeMap, ops::Range, rc::Rc};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, rc::Rc};
 
 use gpui::{App, Font, Pixels};
 use ropey::Rope;
@@ -32,6 +32,10 @@ impl WrapMap {
             inlays: BTreeMap::new(),
             source: None,
         }
+    }
+
+    pub(super) fn set_longest_row_hint(&self, row: usize, len: usize) {
+        self.wrapper.set_longest_row_hint(row, len);
     }
 
     pub(super) fn enable_progressive_wrap(&mut self) {
@@ -320,7 +324,7 @@ impl WrapMap {
 
     /// Get the line item by buffer row index.
     #[inline]
-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
+    pub(crate) fn line(&self, row: usize) -> Option<Cow<'_, LineItem>> {
         self.wrapper.line(row)
     }
 

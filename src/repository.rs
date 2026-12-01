@@ -22,6 +22,8 @@ pub(crate) use session_state::{AppSession, SavedWindow};
 #[cfg(feature = "desktop")]
 pub(crate) use worktree_state::WorktreeState;
 
+#[cfg(feature = "desktop")]
+use std::io::BufWriter;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -31,6 +33,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "desktop")]
+use gpui_base::input::{Rope, RopeBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -53,6 +57,12 @@ pub(crate) fn is_markdown(path: &Path) -> bool {
 }
 
 pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(feature = "desktop")]
+pub(crate) const LARGE_FILE_MODE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(feature = "desktop")]
+pub(crate) const LONG_LINE_THRESHOLD_BYTES: usize = 20_000;
+#[cfg(feature = "desktop")]
+pub(crate) const MAX_EDITABLE_LOCAL_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -677,7 +687,7 @@ pub(crate) fn canonical_local_file(path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn resolve_local_file(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_local_file(path: &Path) -> Result<PathBuf> {
     let target = canonical_local_file(path)?;
     ensure!(target == path, t!("storage.local_regular_file"));
     Ok(target)
@@ -726,6 +736,14 @@ pub struct Document {
     #[cfg(feature = "desktop")]
     pub(crate) disk_issue: Option<FileReadIssue>,
     pub(crate) identity: Option<LocalFileIdentity>,
+    #[cfg(feature = "desktop")]
+    pub(crate) large_file: bool,
+    #[cfg(feature = "desktop")]
+    pub(crate) max_line_bytes: usize,
+    #[cfg(feature = "desktop")]
+    pub(crate) longest_row: usize,
+    #[cfg(feature = "desktop")]
+    pub(crate) initial_rope: Option<Rope>,
     bom: bool,
     crlf: bool,
     baseline: [u8; 32],
@@ -746,6 +764,10 @@ impl Document {
             missing: false,
             disk_issue: None,
             identity: None,
+            large_file: false,
+            max_line_bytes: 0,
+            longest_row: 0,
+            initial_rope: None,
             bom: false,
             crlf: false,
             baseline: digest(b""),
@@ -754,18 +776,27 @@ impl Document {
     }
 
     pub fn open(repo: &Repository, path: &Path, store: &Store) -> Result<Self> {
-        Self::open_with_draft(
-            Self::read_for_sync(Some(repo), path)?,
-            store.draft(repo, path)?,
-        )
+        let disk = Self::read_for_sync(Some(repo), path)?;
+        #[cfg(feature = "desktop")]
+        let draft = if disk.as_ref().is_some_and(|doc| doc.large_file) {
+            None
+        } else {
+            store.draft(repo, path)?
+        };
+        #[cfg(not(feature = "desktop"))]
+        let draft = store.draft(repo, path)?;
+        Self::open_with_draft(disk, draft)
     }
 
     #[cfg(feature = "desktop")]
     pub(crate) fn open_local(path: &Path, store: &Store) -> Result<Self> {
-        Self::open_with_draft(
-            Self::read_for_sync(None, path)?,
-            store.editor_draft(None, path)?,
-        )
+        let disk = Self::read_for_sync(None, path)?;
+        let draft = if disk.as_ref().is_some_and(|doc| doc.large_file) {
+            None
+        } else {
+            store.editor_draft(None, path)?
+        };
+        Self::open_with_draft(disk, draft)
     }
 
     #[cfg(feature = "desktop")]
@@ -800,6 +831,14 @@ impl Document {
             #[cfg(feature = "desktop")]
             disk_issue: None,
             identity: None,
+            #[cfg(feature = "desktop")]
+            large_file: false,
+            #[cfg(feature = "desktop")]
+            max_line_bytes: 0,
+            #[cfg(feature = "desktop")]
+            longest_row: 0,
+            #[cfg(feature = "desktop")]
+            initial_rope: None,
             bom: draft.format & 1 != 0,
             crlf: draft.format & 2 != 0,
             baseline: draft.baseline,
@@ -808,6 +847,10 @@ impl Document {
     }
 
     fn apply_draft(&mut self, draft: Option<Draft>) {
+        #[cfg(feature = "desktop")]
+        if self.large_file {
+            return;
+        }
         if let Some(draft) = draft.filter(|draft| draft.text != self.saved_text) {
             self.restored = true;
             self.conflict = draft.baseline != self.baseline;
@@ -816,6 +859,10 @@ impl Document {
                 self.crlf = draft.format & 2 != 0;
             }
             self.text = draft.text;
+            #[cfg(feature = "desktop")]
+            {
+                self.initial_rope = None;
+            }
         }
     }
 
@@ -876,11 +923,18 @@ impl Document {
     }
 
     fn read_resolved(path: &Path) -> Result<Self> {
-        let file = open_document_file(path)?;
-        let identity = file_identity(&file.metadata()?);
-        let mut document = Self::decode(read_document_bytes(file)?)?;
-        document.identity = identity;
-        Ok(document)
+        #[cfg(feature = "desktop")]
+        {
+            read_resolved_streaming(path)
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let file = open_document_file(path)?;
+            let identity = file_identity(&file.metadata()?);
+            let mut document = Self::decode(read_document_bytes(file)?)?;
+            document.identity = identity;
+            Ok(document)
+        }
     }
 
     pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self> {
@@ -908,9 +962,27 @@ impl Document {
         if has_lone_cr {
             normalized = normalized.replace('\r', "\n");
         }
+        #[cfg(feature = "desktop")]
+        let (max_line_bytes, longest_row) = measure_longest_line_str(&normalized);
+        #[cfg(feature = "desktop")]
+        let large_file = bytes.len() as u64 > LARGE_FILE_MODE_BYTES
+            || max_line_bytes > LONG_LINE_THRESHOLD_BYTES;
+        #[cfg(feature = "desktop")]
+        let (text, saved_text, initial_rope) = if large_file {
+            (
+                String::new(),
+                String::new(),
+                Some(Rope::from_str(&normalized)),
+            )
+        } else {
+            let rope = Rope::from_str(&normalized);
+            (normalized.clone(), normalized, Some(rope))
+        };
+        #[cfg(not(feature = "desktop"))]
+        let (text, saved_text) = (normalized.clone(), normalized);
         Ok(Self {
-            text: normalized.clone(),
-            saved_text: normalized,
+            text,
+            saved_text,
             restored: false,
             conflict: false,
             mixed_newlines,
@@ -918,11 +990,49 @@ impl Document {
             #[cfg(feature = "desktop")]
             disk_issue: None,
             identity: None,
+            #[cfg(feature = "desktop")]
+            large_file,
+            #[cfg(feature = "desktop")]
+            max_line_bytes,
+            #[cfg(feature = "desktop")]
+            longest_row,
+            #[cfg(feature = "desktop")]
+            initial_rope,
             bom,
             crlf,
             baseline,
             recovered_baseline: None,
         })
+    }
+
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code, unused_mut))]
+    pub(crate) fn into_text(mut self) -> String {
+        if !self.text.is_empty() {
+            return self.text;
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(rope) = self.initial_rope.take() {
+            return rope.to_string();
+        }
+        self.text
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn into_rope(&mut self) -> Rope {
+        if let Some(rope) = self.initial_rope.take() {
+            rope
+        } else {
+            Rope::from(self.text.as_str())
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn matches_rope(&self, rope: &Rope) -> bool {
+        if !self.large_file {
+            rope == self.saved_text.as_str()
+        } else {
+            rope_encoded_digest(rope, self.bom, self.crlf) == self.baseline
+        }
     }
 
     pub fn persist_draft(
@@ -1102,6 +1212,116 @@ impl Document {
         self.finish_save(written, new_baseline, text, repo, path)
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_rope_target(
+        &mut self,
+        repo: Option<&Repository>,
+        path: &Path,
+        rope: &Rope,
+    ) -> Result<()> {
+        ensure!(!self.conflict, t!("storage.draft_conflict"));
+        let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
+        let written = if path.is_absolute() {
+            write_resolved_rope(
+                || resolve_local_file(path),
+                self.baseline,
+                new_baseline,
+                rope,
+                self.bom,
+                self.crlf,
+            )
+        } else {
+            let repo = repo.context("A relative file path requires a repository")?;
+            match &repo.ssh {
+                Some(ssh) => {
+                    let encoded = self.encode_text(&rope.to_string());
+                    ssh.call(Request::Save {
+                        path: RepoPath::from_local(path)?,
+                        baseline: self.baseline,
+                        bytes: Bytes(encoded),
+                    })
+                }
+                None => write_resolved_rope(
+                    || resolve_file(&repo.root, path),
+                    self.baseline,
+                    new_baseline,
+                    rope,
+                    self.bom,
+                    self.crlf,
+                ),
+            }
+        };
+        self.finish_save_rope(written, new_baseline, rope, repo, path)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn recreate_rope_target(
+        &mut self,
+        repo: Option<&Repository>,
+        path: &Path,
+        rope: &Rope,
+    ) -> Result<()> {
+        let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
+        let written = if path.is_absolute() {
+            create_document_at_rope(path, rope, self.bom, self.crlf)
+        } else {
+            let repo = repo.context("A relative file path requires a repository")?;
+            if let Some(ssh) = &repo.ssh {
+                let encoded = self.encode_text(&rope.to_string());
+                let version = crate::remote::RECREATE_DOCUMENT_VERSION;
+                ensure!(
+                    ssh.call::<u32>(Request::Hello(version))
+                        .is_ok_and(|reply| reply == version),
+                    t!("workspace.tree_requires_helper")
+                );
+                ssh.call(Request::RecreateDocument {
+                    path: RepoPath::from_local(path)?,
+                    bytes: Bytes(encoded),
+                })
+            } else {
+                recreate_document_rope(&repo.root, path, rope, self.bom, self.crlf)
+            }
+        };
+        self.finish_save_rope(written, new_baseline, rope, repo, path)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn finish_save_rope(
+        &mut self,
+        written: Result<bool>,
+        baseline: [u8; 32],
+        rope: &Rope,
+        repo: Option<&Repository>,
+        path: &Path,
+    ) -> Result<()> {
+        match written {
+            Ok(true) => {}
+            Ok(false) => {
+                self.conflict = true;
+                bail!(t!("storage.changed_on_disk"));
+            }
+            Err(error) => return Err(error),
+        }
+        if self.large_file {
+            self.saved_text.clear();
+        } else {
+            self.saved_text = rope.to_string();
+        }
+        self.baseline = baseline;
+        self.conflict = false;
+        self.mixed_newlines = false;
+        self.missing = false;
+        self.identity = if path.is_absolute() {
+            local_file_identity(path)
+        } else {
+            repo.filter(|repo| repo.ssh.is_none())
+                .and_then(|repo| local_file_identity(&repo.root.join(path)))
+        };
+        self.restored = false;
+        self.recovered_baseline = None;
+        Ok(())
+    }
+
     fn finish_save(
         &mut self,
         written: Result<bool>,
@@ -1133,6 +1353,486 @@ impl Document {
         self.recovered_baseline = None;
         Ok(())
     }
+}
+
+#[cfg(feature = "desktop")]
+fn measure_longest_line_str(text: &str) -> (usize, usize) {
+    let mut max_len = 0usize;
+    let mut longest_row = 0usize;
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut row = 0usize;
+    for pos in memchr::memchr_iter(b'\n', bytes) {
+        let len = pos - start;
+        if len > max_len {
+            max_len = len;
+            longest_row = row;
+        }
+        start = pos + 1;
+        row += 1;
+    }
+    let tail_len = bytes.len().saturating_sub(start);
+    if tail_len > max_len {
+        max_len = tail_len;
+        longest_row = row;
+    }
+    (max_len, longest_row)
+}
+
+#[cfg(feature = "desktop")]
+fn probe_local_header_prefix(prefix: &[u8]) -> Result<()> {
+    if let Some(issue) = unicode_encoding(prefix) {
+        return Err(issue.into());
+    }
+    if has_binary_prefix(prefix) {
+        return Err(FileReadIssue::Binary.into());
+    }
+    let body = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+    match std::str::from_utf8(body) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error_len().is_none() => Ok(()),
+        Err(_) => Err(FileReadIssue::UnsupportedEncoding.into()),
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn read_resolved_streaming(path: &Path) -> Result<Document> {
+    let mut file = open_document_file(path)?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    let identity = file_identity(&metadata);
+
+    let mut head_buf = Vec::with_capacity(8192);
+    (&file).take(8192).read_to_end(&mut head_buf)?;
+    probe_local_header_prefix(&head_buf)?;
+    if size > MAX_EDITABLE_LOCAL_FILE_BYTES {
+        return Err(FileReadIssue::TooLarge(size).into());
+    }
+
+    struct StreamDecoder {
+        hasher: Sha256,
+        builder: RopeBuilder,
+        bom: bool,
+        first_chunk: bool,
+        pending_cr: bool,
+        first_ending_crlf: Option<bool>,
+        mixed_newlines: bool,
+        carry: [u8; 4],
+        carry_len: usize,
+        cur_line_bytes: usize,
+        max_line_bytes: usize,
+        longest_row: usize,
+        cur_row: usize,
+        total_bytes: u64,
+    }
+
+    impl StreamDecoder {
+        fn new() -> Self {
+            Self {
+                hasher: Sha256::new(),
+                builder: RopeBuilder::new(),
+                bom: false,
+                first_chunk: true,
+                pending_cr: false,
+                first_ending_crlf: None,
+                mixed_newlines: false,
+                carry: [0; 4],
+                carry_len: 0,
+                cur_line_bytes: 0,
+                max_line_bytes: 0,
+                longest_row: 0,
+                cur_row: 0,
+                total_bytes: 0,
+            }
+        }
+
+        fn record_ending(&mut self, is_crlf: bool) {
+            match self.first_ending_crlf {
+                None => self.first_ending_crlf = Some(is_crlf),
+                Some(first) if first != is_crlf => self.mixed_newlines = true,
+                _ => {}
+            }
+        }
+
+        fn close_line(&mut self) {
+            if self.cur_line_bytes > self.max_line_bytes {
+                self.max_line_bytes = self.cur_line_bytes;
+                self.longest_row = self.cur_row;
+            }
+            self.cur_line_bytes = 0;
+            self.cur_row += 1;
+        }
+
+        fn push_normalized(&mut self, mut s: &str) {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if let Some(rest) = s.strip_prefix('\n') {
+                    self.record_ending(true);
+                    self.builder.append("\n");
+                    self.close_line();
+                    s = rest;
+                } else {
+                    self.mixed_newlines = true;
+                    self.builder.append("\n");
+                    self.close_line();
+                }
+            }
+            let bytes = s.as_bytes();
+            let mut cursor = 0usize;
+            while cursor < bytes.len() {
+                let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[cursor..]) else {
+                    break;
+                };
+                let pos = cursor + rel;
+                if pos > cursor {
+                    let seg = &s[cursor..pos];
+                    self.builder.append(seg);
+                    self.cur_line_bytes += seg.len();
+                }
+                if bytes[pos] == b'\n' {
+                    self.record_ending(false);
+                    self.builder.append("\n");
+                    self.close_line();
+                    cursor = pos + 1;
+                } else if pos + 1 < bytes.len() {
+                    if bytes[pos + 1] == b'\n' {
+                        self.record_ending(true);
+                        self.builder.append("\n");
+                        self.close_line();
+                        cursor = pos + 2;
+                    } else {
+                        self.mixed_newlines = true;
+                        self.builder.append("\n");
+                        self.close_line();
+                        cursor = pos + 1;
+                    }
+                } else {
+                    self.pending_cr = true;
+                    cursor = pos + 1;
+                }
+            }
+            if cursor < s.len() {
+                let tail = &s[cursor..];
+                self.builder.append(tail);
+                self.cur_line_bytes += tail.len();
+            }
+        }
+
+        fn feed(&mut self, chunk: &[u8], size_hint: u64) -> Result<()> {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            self.total_bytes += chunk.len() as u64;
+            if self.total_bytes > MAX_EDITABLE_LOCAL_FILE_BYTES {
+                return Err(FileReadIssue::TooLarge(self.total_bytes.max(size_hint)).into());
+            }
+            if memchr::memchr(0, chunk).is_some() {
+                return Err(FileReadIssue::Binary.into());
+            }
+            self.hasher.update(chunk);
+
+            let mut slice = chunk;
+            if self.first_chunk {
+                self.first_chunk = false;
+                if slice.starts_with(b"\xef\xbb\xbf") {
+                    self.bom = true;
+                    slice = &slice[3..];
+                }
+            }
+
+            if self.carry_len > 0 {
+                let first_width = match self.carry[0] {
+                    0..=0x7f => 1,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => return Err(FileReadIssue::UnsupportedEncoding.into()),
+                };
+                let needed = first_width - self.carry_len;
+                if slice.len() < needed {
+                    self.carry[self.carry_len..self.carry_len + slice.len()].copy_from_slice(slice);
+                    self.carry_len += slice.len();
+                    return Ok(());
+                }
+                self.carry[self.carry_len..first_width].copy_from_slice(&slice[..needed]);
+                let completed = std::str::from_utf8(&self.carry[..first_width])
+                    .map_err(|_| anyhow::Error::from(FileReadIssue::UnsupportedEncoding))?;
+                let mut completed_buf = [0u8; 4];
+                completed_buf[..first_width].copy_from_slice(completed.as_bytes());
+                let completed_str = std::str::from_utf8(&completed_buf[..first_width]).unwrap();
+                self.push_normalized(completed_str);
+                self.carry_len = 0;
+                slice = &slice[needed..];
+            }
+
+            if !slice.is_empty() {
+                let valid = match std::str::from_utf8(slice) {
+                    Ok(s) => s,
+                    Err(err) if err.error_len().is_none() => {
+                        let v = err.valid_up_to();
+                        let rem = &slice[v..];
+                        self.carry[..rem.len()].copy_from_slice(rem);
+                        self.carry_len = rem.len();
+                        std::str::from_utf8(&slice[..v]).unwrap()
+                    }
+                    Err(_) => return Err(FileReadIssue::UnsupportedEncoding.into()),
+                };
+                self.push_normalized(valid);
+            }
+            Ok(())
+        }
+
+        fn finish(mut self) -> Result<(Rope, [u8; 32], bool, bool, bool, usize, usize, u64)> {
+            if self.carry_len > 0 {
+                return Err(FileReadIssue::UnsupportedEncoding.into());
+            }
+            if self.pending_cr {
+                self.pending_cr = false;
+                self.mixed_newlines = true;
+                self.builder.append("\n");
+                self.close_line();
+            }
+            if self.cur_line_bytes > self.max_line_bytes {
+                self.max_line_bytes = self.cur_line_bytes;
+                self.longest_row = self.cur_row;
+            }
+            let rope = self.builder.finish();
+            let baseline: [u8; 32] = self.hasher.finalize().into();
+            let crlf = self.first_ending_crlf.unwrap_or(false);
+            Ok((
+                rope,
+                baseline,
+                self.bom,
+                crlf,
+                self.mixed_newlines,
+                self.max_line_bytes,
+                self.longest_row,
+                self.total_bytes,
+            ))
+        }
+    }
+
+    let mut decoder = StreamDecoder::new();
+    decoder.feed(&head_buf, size)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        decoder.feed(&buf[..n], size)?;
+    }
+
+    let (rope, baseline, bom, crlf, mixed_newlines, max_line_bytes, longest_row, total_bytes) =
+        decoder.finish()?;
+    let large_file =
+        total_bytes > LARGE_FILE_MODE_BYTES || max_line_bytes > LONG_LINE_THRESHOLD_BYTES;
+    let (text, saved_text) = if large_file {
+        (String::new(), String::new())
+    } else {
+        let s = rope.to_string();
+        (s.clone(), s)
+    };
+    Ok(Document {
+        text,
+        saved_text,
+        restored: false,
+        conflict: false,
+        mixed_newlines,
+        missing: false,
+        disk_issue: None,
+        identity,
+        large_file,
+        max_line_bytes,
+        longest_row,
+        initial_rope: Some(rope),
+        bom,
+        crlf,
+        baseline,
+        recovered_baseline: None,
+    })
+}
+
+#[cfg(feature = "desktop")]
+fn rope_encoded_digest(rope: &Rope, bom: bool, crlf: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    if bom {
+        hasher.update(b"\xef\xbb\xbf");
+    }
+    for chunk in rope.chunks() {
+        if !crlf {
+            hasher.update(chunk.as_bytes());
+        } else {
+            let bytes = chunk.as_bytes();
+            let mut cursor = 0usize;
+            for pos in memchr::memchr_iter(b'\n', bytes) {
+                if pos > cursor {
+                    hasher.update(&bytes[cursor..pos]);
+                }
+                hasher.update(b"\r\n");
+                cursor = pos + 1;
+            }
+            if cursor < bytes.len() {
+                hasher.update(&bytes[cursor..]);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(feature = "desktop")]
+fn write_rope_to_writer<W: Write>(
+    rope: &Rope,
+    bom: bool,
+    crlf: bool,
+    writer: &mut W,
+) -> std::io::Result<u64> {
+    let mut written = 0u64;
+    if bom {
+        writer.write_all(b"\xef\xbb\xbf")?;
+        written += 3;
+    }
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        if !crlf {
+            writer.write_all(bytes)?;
+            written += bytes.len() as u64;
+        } else {
+            let mut cursor = 0usize;
+            for pos in memchr::memchr_iter(b'\n', bytes) {
+                if pos > cursor {
+                    writer.write_all(&bytes[cursor..pos])?;
+                    written += (pos - cursor) as u64;
+                }
+                writer.write_all(b"\r\n")?;
+                written += 2;
+                cursor = pos + 1;
+            }
+            if cursor < bytes.len() {
+                writer.write_all(&bytes[cursor..])?;
+                written += (bytes.len() - cursor) as u64;
+            }
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(feature = "desktop")]
+fn stream_file_digest(path: &Path) -> Result<[u8; 32]> {
+    let mut file = open_document_file(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_EDITABLE_LOCAL_FILE_BYTES {
+        return Err(FileReadIssue::TooLarge(size).into());
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_EDITABLE_LOCAL_FILE_BYTES {
+            return Err(FileReadIssue::TooLarge(total.max(size)).into());
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(feature = "desktop")]
+fn recreate_document_rope(
+    root: &Path,
+    path: &Path,
+    rope: &Rope,
+    bom: bool,
+    crlf: bool,
+) -> Result<bool> {
+    ensure!(
+        root.canonicalize()? == root
+            && !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(name) if name != ".git")),
+        t!("common.path_outside_repo")
+    );
+    create_document_at_rope(&root.join(path), rope, bom, crlf)
+}
+
+#[cfg(feature = "desktop")]
+fn create_document_at_rope(target: &Path, rope: &Rope, bom: bool, crlf: bool) -> Result<bool> {
+    ensure!(
+        rope.len() as u64 <= MAX_EDITABLE_LOCAL_FILE_BYTES,
+        t!("storage.file_limit")
+    );
+    ensure!(
+        target.is_absolute() && target.components().all(|part| part.as_os_str() != ".git"),
+        t!("storage.local_regular_file")
+    );
+    let parent = target.parent().context(t!("storage.no_parent"))?;
+    ensure_document_parent(parent)?;
+    let mut staged = NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        let written = write_rope_to_writer(rope, bom, crlf, &mut writer)?;
+        writer.flush()?;
+        ensure!(
+            written <= MAX_EDITABLE_LOCAL_FILE_BYTES,
+            t!("storage.file_limit")
+        );
+    }
+    staged.as_file().sync_all()?;
+    ensure!(
+        parent.canonicalize()? == parent,
+        t!("storage.local_regular_file")
+    );
+    match staged.persist_noclobber(target) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn write_resolved_rope(
+    resolve: impl Fn() -> Result<PathBuf>,
+    expected: [u8; 32],
+    new_baseline: [u8; 32],
+    rope: &Rope,
+    bom: bool,
+    crlf: bool,
+) -> Result<bool> {
+    ensure!(
+        rope.len() as u64 <= MAX_EDITABLE_LOCAL_FILE_BYTES,
+        t!("storage.file_limit")
+    );
+    let target = resolve()?;
+    let current = stream_file_digest(&target)?;
+    if current == new_baseline {
+        return Ok(true);
+    }
+    if current != expected {
+        return Ok(false);
+    }
+    let mut temp = NamedTempFile::new_in(target.parent().context(t!("storage.no_parent"))?)?;
+    temp.as_file()
+        .set_permissions(fs::metadata(&target)?.permissions())?;
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        let written = write_rope_to_writer(rope, bom, crlf, &mut writer)?;
+        writer.flush()?;
+        ensure!(
+            written <= MAX_EDITABLE_LOCAL_FILE_BYTES,
+            t!("storage.file_limit")
+        );
+    }
+    temp.as_file().sync_all()?;
+    if stream_file_digest(&resolve()?)? != expected {
+        return Ok(false);
+    }
+    temp.persist(&target)?;
+    Ok(true)
 }
 
 pub(crate) fn recreate_document(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {

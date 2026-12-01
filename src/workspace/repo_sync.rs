@@ -176,23 +176,63 @@ impl ReloadEdits {
 impl OpenFile {
     pub(super) fn apply_synced_document(
         &mut self,
-        disk: Document,
+        mut disk: Document,
         reload: Option<ReloadEdits>,
+        reload_large: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.saved = Rope::from(disk.saved_text.as_str());
+        self.saved = if disk.large_file {
+            Rope::new()
+        } else {
+            Rope::from(disk.saved_text.as_str())
+        };
+        let large_rope = if disk.large_file && reload_large {
+            Some((disk.into_rope(), disk.longest_row, disk.max_line_bytes))
+        } else {
+            None
+        };
+        if let Some((rope, longest_row, longest_len)) = large_rope {
+            self.document = disk;
+            self.large_file = self.document.large_file;
+            self.committed = rope.clone();
+            self.wrap_may_lag =
+                super::compute_wrap_may_lag(self.large_file, &self.document, &self.committed);
+            self.unconfirmed_save = None;
+            self.external = None;
+            self.missing = false;
+            self.dirty = false;
+            self.pending_draft = false;
+            self.revision += 1;
+            self.saved_revision = self.revision;
+            self.editor.update(cx, |editor, cx| {
+                editor.replace_file_rope(rope, longest_row, longest_len, cx);
+            });
+            return;
+        }
         self.committed = if reload.is_some() {
             self.saved.clone()
         } else {
             self.editor.read(cx).text().clone()
         };
         self.document = disk;
+        self.large_file = self.document.large_file;
+        self.wrap_may_lag =
+            super::compute_wrap_may_lag(self.large_file, &self.document, &self.committed);
         self.unconfirmed_save = None;
         self.external = None;
         self.missing = false;
-        self.dirty = self.committed != self.saved;
-        self.pending_draft = true;
+        self.dirty = if self.large_file {
+            false
+        } else {
+            self.committed != self.saved
+        };
+        if self.large_file {
+            self.saved_revision = self.revision;
+            self.pending_draft = false;
+        } else {
+            self.pending_draft = true;
+        }
         self.revision += 1;
         if let Some(reload) = reload {
             self.editor
@@ -1552,6 +1592,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        for path in &paths {
+            if let Some(view) = self.large_files.get(path) {
+                view.update(cx, |view, cx| view.mark_stale(cx));
+            }
+        }
         let paths = paths
             .into_iter()
             .filter_map(|path| {
@@ -1560,7 +1605,11 @@ impl Workspace {
                 }
                 let file = self.files.get_mut(&path)?;
                 let before = file.editor.read(cx).text().clone();
-                let clean = before == file.saved;
+                let clean = if file.large_file {
+                    !file.is_dirty()
+                } else {
+                    before == file.saved
+                };
                 file.sync_revision += 1;
                 Some((
                     path,
@@ -1570,6 +1619,7 @@ impl Workspace {
                     file.sync_revision,
                     before,
                     clean,
+                    file.large_file,
                 ))
             })
             .collect::<Vec<_>>();
@@ -1582,24 +1632,46 @@ impl Workspace {
             paths
                 .into_iter()
                 .map(
-                    |(path, editor, baseline, edit_baseline, revision, before, clean)| {
+                    |(path, editor, baseline, edit_baseline, revision, before, clean, is_large)| {
                         let disk = Document::read_for_sync(repo.as_deref(), &path);
-                        let recovered = (!clean
+                        let recovered = (!is_large
+                            && !clean
                             && baseline != edit_baseline
                             && Document::matches_recovered_baseline(
                                 edit_baseline,
                                 &before.to_string(),
                             ))
                         .then(|| before.clone());
+                        let matches_before = disk
+                            .as_ref()
+                            .ok()
+                            .and_then(Option::as_ref)
+                            .is_some_and(|disk| disk.matches_rope(&before));
                         let reload = disk
                             .as_ref()
                             .ok()
                             .and_then(Option::as_ref)
                             .filter(|disk| {
-                                (clean || recovered.is_some()) && before != disk.saved_text.as_str()
+                                !disk.large_file
+                                    && (clean || recovered.is_some())
+                                    && !matches_before
                             })
                             .map(|disk| ReloadEdits::new(before, &disk.saved_text));
-                        (path, editor, baseline, revision, disk, reload, recovered)
+                        let reload_large = disk
+                            .as_ref()
+                            .ok()
+                            .and_then(Option::as_ref)
+                            .is_some_and(|disk| disk.large_file && clean && !matches_before);
+                        (
+                            path,
+                            editor,
+                            baseline,
+                            revision,
+                            disk,
+                            reload,
+                            reload_large,
+                            recovered,
+                        )
                     },
                 )
                 .collect::<Vec<_>>()
@@ -1617,7 +1689,9 @@ impl Workspace {
                 }
                 let mut changed = false;
                 let mut retry = Vec::new();
-                for (path, editor_id, baseline, revision, disk, reload, recovered) in documents {
+                for (path, editor_id, baseline, revision, disk, reload, reload_large, recovered) in
+                    documents
+                {
                     let Some(file) = this.files.get_mut(&path).filter(|file| {
                         file.editor.entity_id() == editor_id && file.sync_revision == revision
                     }) else {
@@ -1648,7 +1722,7 @@ impl Workspace {
                     }
                     let was_uneditable = disk.is_ok() && file.document.disk_issue.take().is_some();
                     changed |= was_uneditable;
-                    let disk = match disk {
+                    let mut disk = match disk {
                         Ok(Some(disk)) => {
                             Rc::make_mut(&mut this.file_formats)
                                 .insert(path.clone(), file_icons::KnownFormat::Text);
@@ -1681,15 +1755,18 @@ impl Workspace {
                     {
                         continue;
                     }
-                    let clean =
-                        editor.text() == &file.saved || recovered.as_ref() == Some(editor.text());
-                    let matches_disk = editor.text() == disk.saved_text.as_str();
+                    let clean = if file.large_file {
+                        !file.is_dirty()
+                    } else {
+                        editor.text() == &file.saved || recovered.as_ref() == Some(editor.text())
+                    };
+                    let matches_disk = disk.matches_rope(editor.text());
                     let disk_matches_baseline =
                         disk.draft_baseline() == file.document.edit_baseline();
                     let confirmed = file
                         .unconfirmed_save
                         .as_ref()
-                        .is_some_and(|text| text == disk.saved_text.as_str());
+                        .is_some_and(|text| disk.matches_rope(text));
                     if !clean && !matches_disk && !disk_matches_baseline && !confirmed {
                         let new_conflict = !file.document.conflict;
                         file.missing = false;
@@ -1701,14 +1778,18 @@ impl Workspace {
                             .as_ref()
                             .is_none_or(|(baseline, _)| *baseline != disk_baseline)
                         {
-                            file.external =
-                                Some((disk_baseline, Rope::from(disk.saved_text.as_str())));
+                            let ext_rope = if disk.large_file {
+                                Rope::new()
+                            } else {
+                                disk.into_rope()
+                            };
+                            file.external = Some((disk_baseline, ext_rope));
                         }
                         if !new_conflict && !was_missing {
                             continue;
                         }
                     } else {
-                        let reload = if clean && !matches_disk && !confirmed {
+                        let reload = if clean && !matches_disk && !confirmed && !reload_large {
                             let Some(reload) =
                                 reload.filter(|reload| &reload.before == editor.text())
                             else {
@@ -1719,7 +1800,13 @@ impl Workspace {
                         } else {
                             None
                         };
-                        file.apply_synced_document(disk, reload, window, cx);
+                        file.apply_synced_document(
+                            disk,
+                            reload,
+                            clean && !matches_disk && reload_large,
+                            window,
+                            cx,
+                        );
                     }
                     changed = true;
                     if let Some(panel) = &this.git {

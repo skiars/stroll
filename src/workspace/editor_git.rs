@@ -315,6 +315,9 @@ impl Workspace {
         let (Some(repo), Some(file)) = (&self.repository, self.files.get_mut(path)) else {
             return;
         };
+        if file.large_file {
+            return;
+        }
         file.git.draft_marks = Task::ready(());
         let Some(changes) = file.git.changes.as_ref().filter(|_| !file.git.stale) else {
             return;
@@ -443,6 +446,12 @@ impl Workspace {
 
     pub(super) fn watch_editor_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_watch = Task::ready(());
+        let Some(active) = self.active_file() else {
+            return;
+        };
+        if active.large_file {
+            return;
+        }
         self.refresh_active_commit_markers(window, cx);
         let (Some(repo), Some(file)) = (self.repository.as_ref(), self.active_file()) else {
             return;

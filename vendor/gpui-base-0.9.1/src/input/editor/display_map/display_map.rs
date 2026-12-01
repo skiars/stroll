@@ -4,7 +4,7 @@
 /// - BufferPoint ↔ DisplayPoint conversion
 /// - Fold management (candidates, toggle, query)
 /// - Automatic projection updates on text/layout changes
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use gpui::{App, Font, Pixels};
 use ropey::Rope;
@@ -44,6 +44,11 @@ impl DisplayMap {
             blocks: Vec::new(),
             row_height_adjustments: Vec::new(),
         }
+    }
+
+    pub(crate) fn wrapper_mut_init_text(&mut self, text: &Rope, longest_row: usize, longest_len: usize) {
+        self.wrap_map.wrapper_mut().set_default_text(text);
+        self.wrap_map.set_longest_row_hint(longest_row, longest_len);
     }
 
     pub(crate) fn enable_progressive_wrap(&mut self) {
@@ -546,7 +551,7 @@ impl DisplayMap {
 
     /// Get the line item by buffer row index.
     #[inline]
-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
+    pub(crate) fn line(&self, row: usize) -> Option<Cow<'_, LineItem>> {
         self.wrap_map.line(row)
     }
 

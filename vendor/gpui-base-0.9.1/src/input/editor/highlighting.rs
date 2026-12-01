@@ -71,6 +71,12 @@ pub trait InputHighlighter {
         let _ = range;
         self.fold_ranges(text)
     }
+
+    /// Whether this highlighter can style arbitrary byte windows inside lines
+    /// longer than `MAX_HIGHLIGHT_LINE_LENGTH`.
+    fn supports_long_lines(&self) -> bool {
+        false
+    }
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;

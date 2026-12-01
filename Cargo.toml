@@ -60,6 +60,7 @@ jsonc-parser = { version = "0.32", features = ["serde"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "crypto-rust", "sync-secret-service", "vendored", "windows-native"], optional = true }
 lsp-types = "0.97"
 markdown = { version = "1", optional = true }
+memchr = "2.8.3"
 merman = { version = "0.9.3", default-features = false, features = ["diagram-class", "diagram-er", "diagram-flowchart", "diagram-gantt", "diagram-pie", "diagram-sequence", "diagram-state", "layout-elk", "svg"], optional = true }
 notify = "=8.2.2"
 percent-encoding = { version = "2", optional = true }

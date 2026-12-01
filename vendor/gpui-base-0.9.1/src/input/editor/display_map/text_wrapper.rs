@@ -4,6 +4,7 @@ mod wrap_width;
 use gpui::Half;
 use measurements::WidthMeasurements;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{
@@ -121,6 +122,148 @@ fn measured_wrap(
     measure: impl FnMut(&str) -> Pixels,
 ) -> MeasuredWrap {
     measured_wrap_with_hint(text, width, wrapping_indent, measure, |_, _, _| None)
+}
+
+/// Fast O(N) wrap for monospace ASCII lines without invoking HarfBuzz/Swash per prefix.
+fn fast_monospace_ascii_wrap(
+    text: &str,
+    width: Pixels,
+    wrapping_indent: WrappingIndent,
+    advance: f32,
+) -> MeasuredWrap {
+    let bytes = text.as_bytes();
+    let indent = if wrapping_indent == WrappingIndent::Same {
+        bytes
+            .iter()
+            .take_while(|&&b| b == b' ')
+            .count()
+            .min(gpui::LineWrapper::MAX_INDENT as usize)
+    } else {
+        0
+    };
+    let indent_width = px(indent as f32 * advance);
+    let mut boundaries = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let available = if start == 0 {
+            width
+        } else {
+            width - indent_width
+        };
+        let max_cols = ((available.as_f32() / advance).floor() as usize).max(1);
+        if bytes.len() - start <= max_cols {
+            break;
+        }
+        let hard_end = start + max_cols;
+        let min_break = if start == 0 {
+            (indent + 1).min(hard_end)
+        } else {
+            start + 1
+        };
+        let search_from = hard_end.saturating_sub(64).max(min_break);
+        let mut chosen = None;
+        for pos in (search_from..hard_end).rev() {
+            if matches!(bytes[pos], b' ' | b',' | b';' | b'-' | b'/') {
+                chosen = Some(pos + 1);
+                break;
+            }
+        }
+        let end = chosen.filter(|&ix| ix > start && ix <= hard_end).unwrap_or(hard_end);
+        if end >= bytes.len() {
+            break;
+        }
+        boundaries.push(gpui::Boundary {
+            ix: end,
+            next_indent: indent as u32,
+        });
+        start = end;
+    }
+    MeasuredWrap::uncached(boundaries)
+}
+
+/// Chunked fallback for ultra-long non-ASCII lines so we never allocate multi-megabyte
+/// grapheme/linebreak tables in a single vector.
+fn measured_wrap_chunked(
+    text: &str,
+    width: Pixels,
+    wrapping_indent: WrappingIndent,
+    mut measure: impl FnMut(&str) -> Pixels,
+    mut hint: impl FnMut(&str, &[usize], Pixels) -> Option<usize>,
+) -> MeasuredWrap {
+    let mut boundaries = Vec::new();
+    let indent = if wrapping_indent == WrappingIndent::Same {
+        text.chars()
+            .take_while(|&c| c == ' ')
+            .count()
+            .min(gpui::LineWrapper::MAX_INDENT as usize)
+    } else {
+        0
+    };
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let chunk_limit = (offset + 4096).min(text.len());
+        let chunk_end = if chunk_limit == text.len() {
+            text.len()
+        } else {
+            let mut end = chunk_limit;
+            while end < text.len() && !text.is_char_boundary(end) {
+                end += 1;
+            }
+            end
+        };
+        let slice = &text[offset..chunk_end];
+        let local_indent = if offset == 0 {
+            wrapping_indent
+        } else {
+            WrappingIndent::None
+        };
+        let available = if offset == 0 {
+            width
+        } else {
+            width - measure(&text[..indent])
+        };
+        let part = measured_wrap_with_hint(slice, available, local_indent, &mut measure, &mut hint);
+        if chunk_end == text.len() {
+            for b in part.boundaries {
+                boundaries.push(gpui::Boundary {
+                    ix: offset + b.ix,
+                    next_indent: indent as u32,
+                });
+            }
+            break;
+        }
+        // Keep all complete rows except the trailing partial slice, which merges into the next chunk.
+        if let Some((last, prefix)) = part.boundaries.split_last() {
+            for b in prefix {
+                boundaries.push(gpui::Boundary {
+                    ix: offset + b.ix,
+                    next_indent: indent as u32,
+                });
+            }
+            let advance = last.ix;
+            if advance > 0 {
+                boundaries.push(gpui::Boundary {
+                    ix: offset + advance,
+                    next_indent: indent as u32,
+                });
+                offset += advance;
+                continue;
+            }
+        }
+        // Single line wider than chunk: emit a boundary at chunk_end or wrap within full single row.
+        let mut next = (offset + 4096).min(text.len());
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        if next < text.len() {
+            boundaries.push(gpui::Boundary {
+                ix: next,
+                next_indent: indent as u32,
+            });
+        }
+        offset = next;
+    }
+    MeasuredWrap::uncached(boundaries)
 }
 
 /// Preserve the measured comparisons that make these breaks valid at nearby widths.
@@ -408,6 +551,8 @@ pub(crate) struct TextWrapper {
     width_measurements: Rc<std::cell::RefCell<WidthMeasurements>>,
     _initialized: bool,
     progressive: bool,
+    unwrapped_identity: bool,
+    unwrapped_longest: Cell<Option<(usize, usize)>>,
     next_wrap_row: Option<usize>,
     wrap_job: Option<Arc<AtomicBool>>,
 }
@@ -440,6 +585,36 @@ impl WrapMeasurement {
         let mut line_wrapper = text_system.line_wrapper(font.clone(), font_size);
         let text_system = gpui::WindowTextSystem::new(text_system);
         let tab_stop = tab_stop_width(&text_system, &font, font_size, tab_size);
+        let mono_advance = {
+            let measure_unit = |sample: &str| {
+                text_system
+                    .layout_line(
+                        sample,
+                        font_size,
+                        &[gpui::TextRun {
+                            len: sample.len(),
+                            font: font.clone(),
+                            color: gpui::black(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width
+                    .as_f32()
+                    / sample.len() as f32
+            };
+            let w_m = measure_unit("mmmm");
+            let w_i = measure_unit("iiii");
+            let w_0 = measure_unit("0000");
+            let w_sp = measure_unit("    ");
+            (w_m > 0.0
+                && (w_m - w_i).abs() < 0.02
+                && (w_m - w_0).abs() < 0.02
+                && (w_m - w_sp).abs() < 0.02)
+                .then_some(w_m)
+        };
         move |line_str, wrap_width, line_start| {
             let mut fragments = Vec::new();
             let mut offset = 0;
@@ -463,6 +638,18 @@ impl WrapMeasurement {
                 offset = range.end;
             }
             if fragments.is_empty() {
+                if line_str.len() > 512
+                    && line_str.is_ascii()
+                    && !line_str.contains('\t')
+                    && let Some(advance) = mono_advance
+                {
+                    return fast_monospace_ascii_wrap(
+                        line_str,
+                        wrap_width,
+                        wrapping_indent,
+                        advance,
+                    );
+                }
                 let shape = |text: &str| {
                     text_system.layout_line(
                         text,
@@ -492,45 +679,60 @@ impl WrapMeasurement {
                         };
                     }
                 }
+                let hint_fn = |text: &str, candidates: &[usize], available: Pixels| {
+                    if !use_hint || text.contains('\t') {
+                        return None;
+                    }
+                    let layout = shape(text);
+                    let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+                    let mut index = 0;
+                    let mut fitting = 0;
+                    for glyph in &mut glyphs {
+                        if glyph.index < index {
+                            return None;
+                        }
+                        if glyph.position.x > available {
+                            break;
+                        }
+                        index = glyph.index;
+                        if let Ok(position) = candidates.binary_search(&index) {
+                            fitting = position + 1;
+                        }
+                    }
+                    if layout.width <= available {
+                        fitting = candidates.len();
+                    }
+                    Some(fitting)
+                };
+                if line_str.len() > 8_192 {
+                    return measured_wrap_chunked(
+                        line_str,
+                        wrap_width,
+                        wrapping_indent,
+                        exact,
+                        hint_fn,
+                    );
+                }
                 return measured_wrap_with_hint(
                     line_str,
                     wrap_width,
                     wrapping_indent,
                     exact,
-                    |text, candidates, available| {
-                        if !use_hint || text.contains('\t') {
-                            return None;
-                        }
-                        let layout = shape(text);
-                        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
-                        let mut index = 0;
-                        let mut fitting = 0;
-                        for glyph in &mut glyphs {
-                            if glyph.index < index {
-                                return None;
-                            }
-                            if glyph.position.x > available {
-                                break;
-                            }
-                            index = glyph.index;
-                            if let Ok(position) = candidates.binary_search(&index) {
-                                fitting = position + 1;
-                            }
-                        }
-                        if layout.width <= available {
-                            fitting = candidates.len();
-                        }
-                        Some(fitting)
-                    },
+                    hint_fn,
                 );
             }
             if offset < line_str.len() {
                 fragments.push(LineFragment::text(&line_str[offset..]));
             }
             // Inline element widths retain the original wrapper; no safe interval is inferred.
+            let adjustment = if wrapping_indent == WrappingIndent::Same {
+                gpui::IndentAdjustment::SameIndent
+            } else {
+                gpui::IndentAdjustment::NoIndent
+            };
             MeasuredWrap::uncached(
                 line_wrapper
-                    .wrap_line(&fragments, wrap_width, gpui::IndentAdjustment::SameIndent)
+                    .wrap_line(&fragments, wrap_width, adjustment)
                     .collect(),
             )
         }
@@ -558,9 +760,15 @@ impl TextWrapper {
             width_measurements: Rc::default(),
             _initialized: false,
             progressive: false,
+            unwrapped_identity: false,
+            unwrapped_longest: Cell::new(None),
             next_wrap_row: None,
             wrap_job: None,
         }
+    }
+
+    pub(crate) fn set_longest_row_hint(&self, row: usize, len: usize) {
+        self.unwrapped_longest.set(Some((row, len)));
     }
 
     pub(crate) fn enable_progressive_wrap(&mut self) {
@@ -568,7 +776,7 @@ impl TextWrapper {
     }
 
     pub(crate) fn wrap_pending(&self) -> bool {
-        self.next_wrap_row.is_some()
+        !self.unwrapped_identity && self.next_wrap_row.is_some()
     }
 
     /// Measure only the requested buffer rows. Untouched rows remain available
@@ -579,7 +787,9 @@ impl TextWrapper {
         }
         let rows = rows.start..rows.end.min(self.lines_count());
         let text = self.text.clone();
-        let width = self.wrap_width.unwrap();
+        let Some(width) = self.wrap_width else {
+            return false;
+        };
         if rows.is_empty() {
             return false;
         }
@@ -617,11 +827,15 @@ impl TextWrapper {
     }
 
     pub(crate) fn wrap_batch(&mut self, cx: &App) -> Option<WrapBatch> {
+        if self.unwrapped_identity {
+            self.next_wrap_row = None;
+            return None;
+        }
         let start = self.next_wrap_row?;
         if self.wrap_job.is_some() {
             return None;
         }
-        let width = self.wrap_width.unwrap();
+        let width = self.wrap_width?;
         let mut cursor = self.lines.cursor::<BufferRows>(&());
         cursor.seek(&BufferRows(start), Bias::Right);
         if cursor.item().is_none_or(|line| line.fits_width(width)) {
@@ -709,6 +923,9 @@ impl TextWrapper {
 
     #[inline]
     pub(crate) fn set_default_text(&mut self, text: &Rope) {
+        if self.text != *text {
+            self.unwrapped_longest.set(None);
+        }
         self.text = text.clone();
     }
 
@@ -721,38 +938,86 @@ impl TextWrapper {
     /// Get the total number of lines including wrapped lines.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.lines.summary().wrap_rows
+        if self.unwrapped_identity {
+            self.text.lines_len()
+        } else {
+            self.lines.summary().wrap_rows
+        }
     }
 
     /// Get the total number of buffer lines.
     #[inline]
     pub(crate) fn lines_count(&self) -> usize {
-        self.lines.summary().buffer_rows
+        if self.unwrapped_identity {
+            self.text.lines_len()
+        } else {
+            self.lines.summary().buffer_rows
+        }
     }
 
     /// Get the 0-based row index of the longest line (by byte length).
     #[inline]
     pub(crate) fn longest_row(&self) -> usize {
+        if self.unwrapped_identity {
+            if let Some((row, _)) = self.unwrapped_longest.get() {
+                return row.min(self.text.lines_len().saturating_sub(1));
+            }
+            let mut best = (0usize, 0usize);
+            for (row, line) in self.text.iter_lines().enumerate() {
+                let len = line.len();
+                if len > best.1 {
+                    best = (row, len);
+                }
+            }
+            self.unwrapped_longest.set(Some(best));
+            return best.0;
+        }
         self.lines.summary().longest_row
+    }
+
+    #[inline]
+    pub(crate) fn line_len(&self, row: usize) -> usize {
+        if self.unwrapped_identity {
+            self.text.line_len(row)
+        } else {
+            self.line(row).map_or(0, |line| line.len())
+        }
     }
 
     /// Get the line item by buffer row index.
     #[inline]
-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
+    pub(crate) fn line(&self, row: usize) -> Option<Cow<'_, LineItem>> {
+        if self.unwrapped_identity {
+            if row >= self.text.lines_len() {
+                return None;
+            }
+            return Some(Cow::Owned(LineItem::unwrapped(self.text.line_len(row))));
+        }
         let mut cursor = self.lines.cursor::<BufferRows>(&());
         cursor.seek(&BufferRows(row), Bias::Right);
-        cursor.item()
+        cursor.item().map(Cow::Borrowed)
     }
 
     /// Iterate buffer lines in order.
     #[inline]
-    pub(crate) fn iter_lines(&self) -> impl Iterator<Item = &LineItem> {
-        self.lines.iter()
+    pub(crate) fn iter_lines(&self) -> Box<dyn Iterator<Item = Cow<'_, LineItem>> + '_> {
+        if self.unwrapped_identity {
+            Box::new(
+                self.text
+                    .iter_lines()
+                    .map(|line| Cow::Owned(LineItem::unwrapped(line.len()))),
+            )
+        } else {
+            Box::new(self.lines.iter().map(Cow::Borrowed))
+        }
     }
 
     /// First wrap row of buffer line `row`. Returns the total wrap row count if `row` is
     /// out of range.
     pub(crate) fn buffer_line_to_first_wrap_row(&self, row: usize) -> usize {
+        if self.unwrapped_identity {
+            return row.min(self.text.lines_len());
+        }
         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
         cursor.seek(&BufferRows(row), Bias::Right);
         cursor.start().1.0
@@ -760,6 +1025,13 @@ impl TextWrapper {
 
     /// Wrap row range of buffer line `row`.
     pub(crate) fn buffer_line_to_wrap_row_range(&self, row: usize) -> Range<usize> {
+        if self.unwrapped_identity {
+            let total = self.text.lines_len();
+            if row >= total {
+                return total..total;
+            }
+            return row..row + 1;
+        }
         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
         cursor.seek(&BufferRows(row), Bias::Right);
         let start = cursor.start().1.0;
@@ -769,6 +1041,9 @@ impl TextWrapper {
 
     /// Buffer line containing wrap row `wrap_row`, clamped to the last line.
     pub(crate) fn wrap_row_to_buffer_line(&self, wrap_row: usize) -> usize {
+        if self.unwrapped_identity {
+            return wrap_row.min(self.text.lines_len().saturating_sub(1));
+        }
         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
         cursor.seek(&WrapRows(wrap_row), Bias::Right);
         match cursor.item() {
@@ -783,19 +1058,38 @@ impl TextWrapper {
         }
 
         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
+        if wrap_width.is_none() && self.inline_metrics.is_empty() {
+            self.cancel_wrap_job();
+            if !self.unwrapped_identity && self.lines.summary().buffer_rows > 0 {
+                let summary = self.lines.summary();
+                self.unwrapped_longest
+                    .set(Some((summary.longest_row, summary.max_line_len)));
+            }
+            self.wrap_width = None;
+            self.next_wrap_row = None;
+            self.lines = SumTree::new(&());
+            self.unwrapped_identity = true;
+            return;
+        }
         if self.progressive {
             self.cancel_wrap_job();
             self.wrap_width = wrap_width;
             if let Some(width) = wrap_width {
-                self.next_wrap_row =
-                    (!self.lines.summary().valid_widths.contains(width)).then_some(0);
+                if self.unwrapped_identity {
+                    self.reset_progressive_wrap(&self.text.clone());
+                } else {
+                    self.next_wrap_row =
+                        (!self.lines.summary().valid_widths.contains(width)).then_some(0);
+                }
             } else {
                 self.reset_progressive_wrap(&self.text.clone());
             }
             return;
         }
+        let was_unwrapped_identity = self.unwrapped_identity;
         self.wrap_width = wrap_width;
         if width_only
+            && !was_unwrapped_identity
             && self
                 .lines
                 .summary()
@@ -805,7 +1099,13 @@ impl TextWrapper {
             return;
         }
         let text = self.text.clone();
-        self.update_wrapped(&text, &(0..text.len()), &text, width_only, cx);
+        self.update_wrapped(
+            &text,
+            &(0..text.len()),
+            &text,
+            width_only && !was_unwrapped_identity,
+            cx,
+        );
     }
 
     pub(crate) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
@@ -1017,6 +1317,43 @@ impl TextWrapper {
             .offset_to_point(range.start + new_text.len())
             .row;
 
+        if self.wrap_width.is_none()
+            && self.inline_metrics.is_empty()
+            && (self.unwrapped_identity
+                || self.lines.summary().buffer_rows == 0
+                || (!reuse_widths && new_start_row == 0 && range == &(0..self.text.len())))
+        {
+            if new_start_row == 0 && range == &(0..self.text.len()) {
+                if self.text != *changed_text {
+                    self.unwrapped_longest.set(None);
+                }
+            } else if let Some((longest_row, longest_len)) = self.unwrapped_longest.get() {
+                let mut best_edit = (new_start_row, 0usize);
+                for row in new_start_row..=new_end_row {
+                    let len = changed_text.line_len(row);
+                    if len > best_edit.1 {
+                        best_edit = (row, len);
+                    }
+                }
+                if best_edit.1 > longest_len {
+                    self.unwrapped_longest.set(Some(best_edit));
+                } else if longest_row < start_row {
+                    self.unwrapped_longest.set(Some((longest_row, longest_len)));
+                } else if longest_row > end_row {
+                    let shifted = (longest_row + new_end_row).saturating_sub(end_row);
+                    self.unwrapped_longest.set(Some((shifted, longest_len)));
+                } else {
+                    self.unwrapped_longest.set(None);
+                }
+            }
+            self.unwrapped_identity = true;
+            self.lines = SumTree::new(&());
+            self.next_wrap_row = None;
+            self.text = changed_text.clone();
+            return;
+        }
+        self.unwrapped_identity = false;
+
         let width = self.wrap_width;
         let defer =
             self.progressive && width.is_some() && new_end_row.saturating_sub(new_start_row) >= 32;
@@ -1075,6 +1412,7 @@ impl TextWrapper {
 
         if indent == WrappingIndent::None
             && let Some(first) = measured.boundaries.first()
+            && first.next_indent > 0
         {
             start = first.ix;
             wrapped_lines.push(0..start);
@@ -1117,13 +1455,23 @@ impl TextWrapper {
 
     fn reset_progressive_wrap(&mut self, text: &Rope) {
         self.cancel_wrap_job();
+        if self.text != *text {
+            self.unwrapped_longest.set(None);
+        }
         self.text = text.clone();
-        self.lines = SumTree::from_iter(
-            text.iter_lines()
-                .map(|line| LineItem::unwrapped(line.len())),
-            &(),
-        );
-        self.next_wrap_row = self.wrap_width.map(|_| 0);
+        if self.wrap_width.is_none() && self.inline_metrics.is_empty() {
+            self.lines = SumTree::new(&());
+            self.unwrapped_identity = true;
+            self.next_wrap_row = None;
+        } else {
+            self.unwrapped_identity = false;
+            self.lines = SumTree::from_iter(
+                text.iter_lines()
+                    .map(|line| LineItem::unwrapped(line.len())),
+                &(),
+            );
+            self.next_wrap_row = self.wrap_width.map(|_| 0);
+        }
         self.width_measurements.borrow_mut().clear();
     }
 
@@ -1153,6 +1501,10 @@ impl TextWrapper {
         offset: usize,
         line_end_affinity: bool,
     ) -> WrapDisplayPoint {
+        if self.unwrapped_identity {
+            let point = self.text.offset_to_point(offset);
+            return WrapDisplayPoint::new(point.row, 0, point.column);
+        }
         let row = self.text.offset_to_point(offset).row;
         let start = self.text.line_start_offset(row);
 
@@ -1189,6 +1541,15 @@ impl TextWrapper {
     ///
     /// Panics if the `point.row` is out of bounds.
     pub(crate) fn display_point_to_offset(&self, point: WrapDisplayPoint) -> usize {
+        if self.unwrapped_identity {
+            let total = self.text.lines_len();
+            if point.row >= total {
+                return self.text.len();
+            }
+            let line_start = self.text.line_start_offset(point.row);
+            let line_len = self.text.line_len(point.row);
+            return line_start + point.column.min(line_len);
+        }
         // Seek to wrap row `point.row`
         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
         cursor.seek(&WrapRows(point.row), Bias::Right);
@@ -1263,6 +1624,14 @@ pub(crate) struct LineLayout {
     /// Whether any run of this line carries a background color, so [`Self::paint_background`]
     /// can skip the glyph walk for the common case of a line without highlights.
     has_background: bool,
+    pub(crate) first_subrow: usize,
+    pub(crate) first_subrow_byte_offset: usize,
+    pub(crate) total_subrows: usize,
+    total_display_len: usize,
+    pub(crate) window_byte_range: Option<Range<usize>>,
+    pub(crate) window_x_offset: Pixels,
+    pub(crate) estimated_cell_width: Pixels,
+    pub(crate) full_line_width: Pixels,
 }
 
 impl LineLayout {
@@ -1276,7 +1645,46 @@ impl LineLayout {
             whitespace_chars: Vec::new(),
             whitespace_indicators: None,
             has_background: false,
+            first_subrow: 0,
+            first_subrow_byte_offset: 0,
+            total_subrows: 0,
+            total_display_len: 0,
+            window_byte_range: None,
+            window_x_offset: px(0.),
+            estimated_cell_width: px(0.),
+            full_line_width: px(0.),
         }
+    }
+
+    pub(crate) fn with_subrow_slice(
+        mut self,
+        first_subrow: usize,
+        first_subrow_byte_offset: usize,
+        total_subrows: usize,
+        total_display_len: usize,
+    ) -> Self {
+        self.first_subrow = first_subrow;
+        self.first_subrow_byte_offset = first_subrow_byte_offset;
+        self.total_subrows = total_subrows;
+        self.total_display_len = total_display_len;
+        self
+    }
+
+    pub(crate) fn with_horizontal_window(
+        mut self,
+        byte_range: Range<usize>,
+        x_offset: Pixels,
+        estimated_cell_width: Pixels,
+        full_line_width: Pixels,
+        total_display_len: usize,
+    ) -> Self {
+        self.window_byte_range = Some(byte_range);
+        self.window_x_offset = x_offset;
+        self.estimated_cell_width = estimated_cell_width;
+        self.full_line_width = full_line_width;
+        self.total_display_len = total_display_len;
+        self.longest_width = self.longest_width.max(full_line_width);
+        self
     }
 
     /// Record whether any run of this line carries a background color.
@@ -1332,6 +1740,8 @@ impl LineLayout {
             .max()
             .unwrap_or_default();
         self.longest_width = width;
+        self.total_subrows = wrapped_lines.len();
+        self.total_display_len = self.len;
         self.wrapped_lines = wrapped_lines.into_iter().map(InputLine::from).collect();
     }
 
@@ -1342,6 +1752,8 @@ impl LineLayout {
             .map(|line| line.width)
             .max()
             .unwrap_or_default();
+        self.total_subrows = lines.len();
+        self.total_display_len = self.len;
         self.wrapped_lines = lines;
         self
     }
@@ -1354,7 +1766,10 @@ impl LineLayout {
 
         let space_indicator_offset = indicators.space.width.half();
 
-        let mut offset = 0;
+        let mut offset = self
+            .window_byte_range
+            .as_ref()
+            .map_or(self.first_subrow_byte_offset, |win| win.start);
         for (line_index, wrapped_line) in self.wrapped_lines.iter().enumerate() {
             for (relative_offset, c) in wrapped_line.text.char_indices() {
                 if matches!(c, ' ' | '\t')
@@ -1383,7 +1798,7 @@ impl LineLayout {
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.source_offset(self.len)
+        self.source_offset(self.total_display_len)
     }
 
     /// Resolve both ends of a block glyph on the same shaped row, including at wraps.
@@ -1398,13 +1813,22 @@ impl LineLayout {
         }
         let start = self.display_offset(start, true);
         let end = self.display_offset(end, false);
-        let mut offset = 0;
+        if let Some(win) = &self.window_byte_range {
+            let line = self.wrapped_lines.first()?;
+            if start < win.start || end > win.end {
+                return None;
+            }
+            let range = start - win.start..end - win.start;
+            let width = line.x_for_index(range.end) - line.x_for_index(range.start);
+            return (width > px(0.)).then_some((0, range, width));
+        }
+        let mut offset = self.first_subrow_byte_offset;
         for (index, line) in self.wrapped_lines.iter().enumerate() {
             let limit = offset + line.len;
             if start == limit && affinity {
                 return None;
             }
-            if start < limit {
+            if start >= offset && start < limit {
                 if end > limit || end <= start {
                     return None;
                 }
@@ -1430,13 +1854,28 @@ impl LineLayout {
         line_end_affinity: bool,
     ) -> Option<Point<Pixels>> {
         let offset = self.display_offset(offset, true);
-        let mut acc_len = 0;
-        let mut offset_y = px(0.);
-
         let x_offset = last_layout.alignment_offset(self.longest_width);
+        if let Some(win) = &self.window_byte_range {
+            let line = self.wrapped_lines.first()?;
+            let x = if offset >= win.start && offset <= win.end {
+                self.window_x_offset + line.x_for_index(offset - win.start)
+            } else if offset < win.start {
+                (self.window_x_offset - (win.start - offset) as f32 * self.estimated_cell_width)
+                    .max(px(0.))
+            } else {
+                let tail = (offset - win.end) as f32 * self.estimated_cell_width;
+                (self.window_x_offset + line.width + tail)
+                    .min(self.full_line_width.max(self.window_x_offset + line.width))
+            };
+            return Some(point(x_offset + x, px(0.)));
+        }
+
+        let mut acc_len = self.first_subrow_byte_offset;
+        let mut offset_y = self.first_subrow as f32 * last_layout.line_height;
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
-            let is_last = i + 1 == self.wrapped_lines.len();
+            let subrow = self.first_subrow + i;
+            let is_last = subrow + 1 == self.total_subrows;
 
             let matches = if line.len == 0 {
                 // Empty visual lines still own their boundary offset.
@@ -1452,7 +1891,7 @@ impl LineLayout {
             if matches {
                 let x = line.x_for_index(offset.saturating_sub(acc_len))
                     + x_offset
-                    + self.line_indent(i);
+                    + self.line_indent(subrow);
                 return Some(point(x, offset_y));
             }
 
@@ -1471,12 +1910,19 @@ impl LineLayout {
     /// visual line. Wrapped layouts must use [`Self::closest_index_for_position`], which also
     /// reports the caret affinity that a wrap boundary needs.
     pub(crate) fn closest_index_for_x(&self, x: Pixels, last_layout: &LastLayout) -> usize {
-        let mut acc_len = 0;
         let x_offset = last_layout.alignment_offset(self.longest_width);
         let x = x - x_offset;
+        if let Some(win) = &self.window_byte_range {
+            if let Some(line) = self.wrapped_lines.first() {
+                let local = (x - self.window_x_offset).max(px(0.));
+                return self.source_offset(win.start + line.closest_index_for_x(local));
+            }
+            return self.source_offset(win.start);
+        }
 
+        let mut acc_len = self.first_subrow_byte_offset;
         for (i, line) in self.wrapped_lines.iter().enumerate() {
-            let line_indent = self.line_indent(i);
+            let line_indent = self.line_indent(self.first_subrow + i);
             if x <= line_indent + line.width {
                 return self.source_offset(acc_len + line.closest_index_for_x(x - line_indent));
             }
@@ -1495,14 +1941,21 @@ impl LineLayout {
         pos: Point<Pixels>,
         last_layout: &LastLayout,
     ) -> Option<(usize, usize, Pixels)> {
-        let mut offset = 0;
-        let mut line_top = px(0.);
         let x_offset = last_layout.alignment_offset(self.longest_width);
+        if let Some(win) = &self.window_byte_range {
+            if pos.y >= px(0.) && pos.y < last_layout.line_height {
+                return Some((0, win.start, pos.x - x_offset - self.window_x_offset));
+            }
+            return None;
+        }
+        let mut offset = self.first_subrow_byte_offset;
+        let mut line_top = self.first_subrow as f32 * last_layout.line_height;
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
+            let subrow = self.first_subrow + i;
             let line_bottom = line_top + last_layout.line_height;
             if pos.y >= line_top && pos.y < line_bottom {
-                return Some((i, offset, pos.x - x_offset - self.line_indent(i)));
+                return Some((i, offset, pos.x - x_offset - self.line_indent(subrow)));
             }
 
             offset += line.len;
@@ -1530,7 +1983,8 @@ impl LineLayout {
         let (i, offset, x) = self.wrapped_line_at(pos, last_layout)?;
         let line = &self.wrapped_lines[i];
         let ix = line.closest_index_for_x(x);
-        let line_end_affinity = i + 1 < self.wrapped_lines.len() && ix == line.len;
+        let line_end_affinity =
+            self.window_byte_range.is_none() && self.first_subrow + i + 1 < self.total_subrows && ix == line.len;
 
         let display = offset + ix;
         let source = self.source_offset(display);
@@ -1580,7 +2034,14 @@ impl LineLayout {
             return 0;
         };
 
-        if i + 1 < self.wrapped_lines.len() || last_layout.space_width <= px(0.) {
+        if self
+            .window_byte_range
+            .as_ref()
+            .is_some_and(|win| win.end < self.total_display_len)
+        {
+            return 0;
+        }
+        if self.first_subrow + i + 1 < self.total_subrows || last_layout.space_width <= px(0.) {
             return 0;
         }
 
@@ -1614,14 +2075,17 @@ impl LineLayout {
     }
 
     pub(crate) fn size(&self, line_height: Pixels) -> Size<Pixels> {
+        if self.window_byte_range.is_some() {
+            return size(self.full_line_width.max(self.longest_width), line_height);
+        }
         let width = self
             .wrapped_lines
             .iter()
             .enumerate()
-            .map(|(ix, line)| line.width + self.line_indent(ix))
+            .map(|(ix, line)| line.width + self.line_indent(self.first_subrow + ix))
             .max()
             .unwrap_or(self.longest_width);
-        size(width, self.wrapped_lines.len() * line_height)
+        size(width, self.total_subrows * line_height)
     }
 
     /// Paint only the glyph background quads of this line.
@@ -1643,9 +2107,24 @@ impl LineLayout {
             return;
         }
 
+        if self.window_byte_range.is_some() {
+            if let Some(line) = self.wrapped_lines.first() {
+                _ = line.paint_background(
+                    pos + point(self.window_x_offset, px(0.)),
+                    line_height,
+                    text_align,
+                    align_width,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
+            let subrow = self.first_subrow + ix;
             _ = line.paint_background(
-                pos + point(self.line_indent(ix), ix * line_height),
+                pos + point(self.line_indent(subrow), subrow * line_height),
                 line_height,
                 text_align,
                 align_width,
@@ -1664,20 +2143,35 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for (ix, line) in self.wrapped_lines.iter().enumerate() {
-            _ = line.paint(
-                pos + point(self.line_indent(ix), ix * line_height),
-                line_height,
-                text_align,
-                align_width,
-                window,
-                cx,
-            );
+        if self.window_byte_range.is_some() {
+            if let Some(line) = self.wrapped_lines.first() {
+                _ = line.paint(
+                    pos + point(self.window_x_offset, px(0.)),
+                    line_height,
+                    text_align,
+                    align_width,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            for (ix, line) in self.wrapped_lines.iter().enumerate() {
+                let subrow = self.first_subrow + ix;
+                _ = line.paint(
+                    pos + point(self.line_indent(subrow), subrow * line_height),
+                    line_height,
+                    text_align,
+                    align_width,
+                    window,
+                    cx,
+                );
+            }
         }
 
         // Paint whitespace indicators
         if let Some(indicators) = self.whitespace_indicators.as_ref() {
             for (line_index, x_position, is_tab) in &self.whitespace_chars {
+                let subrow = self.first_subrow + *line_index;
                 let invisible = if *is_tab {
                     indicators.tab.clone()
                 } else {
@@ -1685,8 +2179,8 @@ impl LineLayout {
                 };
 
                 let origin = point(
-                    pos.x + *x_position + self.line_indent(*line_index),
-                    pos.y + *line_index as f32 * line_height,
+                    pos.x + self.window_x_offset + *x_position + self.line_indent(subrow),
+                    pos.y + subrow as f32 * line_height,
                 );
 
                 _ = invisible.paint(origin, line_height, text_align, align_width, window, cx);
@@ -2553,5 +3047,106 @@ mod tests {
             line_layout.position_for_index(6, &last_layout, false),
             Some(point(px(20.), px(20.))),
         )
+    }
+
+    #[test]
+    fn test_unwrapped_identity_skips_sumtree_and_uses_longest_hint() {
+        let mut wrapper = TextWrapper::new(test_font(), px(14.0), None);
+        let rope = Rope::from("short\nlonger line here\nx");
+        wrapper.set_default_text(&rope);
+
+        assert!(wrapper.unwrapped_identity);
+        assert!(wrapper.lines.is_empty());
+        assert_eq!(wrapper.line(0).unwrap().wrapped_lines.as_slice(), [0..5]);
+        assert_eq!(wrapper.line(1).unwrap().wrapped_lines.as_slice(), [0..16]);
+        assert_eq!(wrapper.line(2).unwrap().wrapped_lines.as_slice(), [0..1]);
+
+        let collected: Vec<_> = wrapper.iter_lines().map(|l| l.len()).collect();
+        assert_eq!(collected, vec![5, 16, 1]);
+
+        wrapper.set_longest_row_hint(1, 16);
+        assert_eq!(wrapper.longest_row(), 1);
+    }
+
+    #[test]
+    fn test_line_layout_subrow_slice_and_horizontal_window_coords() {
+        let last_layout = LastLayout {
+            visible_range: 0..1,
+            visible_buffer_lines: vec![0],
+            visible_line_byte_offsets: vec![0],
+            visible_top: px(0.),
+            visible_line_tops: vec![px(0.)],
+            visible_range_offset: 0..0,
+            lines: Rc::new(vec![]),
+            line_height: px(20.0),
+            wrap_width: Some(px(100.)),
+            wrapping_indent: WrappingIndent::Same,
+            line_number_width: px(0.),
+            space_width: px(8.),
+            cursor_bounds: None,
+            text_align: TextAlign::Left,
+            content_width: px(400.),
+        };
+
+        let sliced = LineLayout::new()
+            .lines(smallvec::smallvec![
+                ShapedLine::default().with_len(10),
+                ShapedLine::default().with_len(10),
+            ])
+            .with_subrow_slice(3, 30, 6, 60)
+            .wrap_indent(px(16.0));
+        assert_eq!(sliced.len(), 60);
+        assert_eq!(sliced.size(px(20.0)).height, px(120.0));
+        assert_eq!(
+            sliced.position_for_index(30, &last_layout, false),
+            Some(point(px(16.0), px(60.0))),
+        );
+        assert_eq!(
+            sliced.position_for_index(40, &last_layout, false),
+            Some(point(px(16.0), px(80.0))),
+        );
+        assert_eq!(sliced.position_for_index(5, &last_layout, false), None);
+
+        let windowed = LineLayout::new()
+            .lines(smallvec::smallvec![ShapedLine::default().with_len(20)])
+            .with_horizontal_window(500..520, px(4000.0), px(8.0), px(8000.0), 1000);
+        assert_eq!(windowed.len(), 1000);
+        assert_eq!(windowed.size(px(20.0)), size(px(8000.0), px(20.0)));
+        assert_eq!(
+            windowed.position_for_index(500, &last_layout, false),
+            Some(point(px(4000.0), px(0.0))),
+        );
+        assert_eq!(
+            windowed.position_for_index(400, &last_layout, false),
+            Some(point(px(3200.0), px(0.0))),
+        );
+        assert_eq!(
+            windowed.closest_index_for_position(point(px(4000.0), px(5.0)), &last_layout),
+            Some((500, false)),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn test_fast_monospace_ascii_wrap_covers_entire_line_on_boundaries(cx: &mut TestAppContext) {
+        let font = gpui::font("monospace");
+        let font_size = px(14.0);
+        let wrap_width = px(180.0);
+        let line: String = "abcd1234 ".repeat(120);
+        cx.update(|cx| {
+            let mut lw = gpui::WindowTextSystem::new(cx.text_system().clone())
+                .line_wrapper(font.clone(), font_size);
+            let fast = fast_monospace_ascii_wrap(line.as_str(), wrap_width, IndentAdjustment::NoIndent, &mut lw)
+                .expect("monospace font should trigger fast ASCII wrap");
+            assert!(!fast.is_empty());
+            let mut prev = 0;
+            for b in &fast {
+                assert!(b.ix > prev && b.ix <= line.len());
+                assert!(line.is_char_boundary(b.ix));
+                assert_eq!(b.next_indent, 0);
+                prev = b.ix;
+            }
+            assert!(line.len() - prev <= 40);
+        });
     }
 }

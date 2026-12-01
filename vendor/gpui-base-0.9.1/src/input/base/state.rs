@@ -14257,6 +14257,44 @@ impl InputBaseState<crate::input::EditorMode> {
         self
     }
 
+    /// Set a prepared file buffer along with its precomputed `(longest_row, longest_byte_len)`.
+    pub fn default_file_text_with_longest(
+        mut self,
+        text: Rope,
+        longest_row: usize,
+        longest_len: usize,
+    ) -> Self {
+        self.display_map.wrapper_mut_init_text(&text, longest_row, longest_len);
+        self.default_file_text(text)
+    }
+
+    /// Replace the full editor buffer from a streaming `Rope` without converting to `String`.
+    pub fn replace_file_rope(
+        &mut self,
+        text: Rope,
+        longest_row: usize,
+        longest_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_tokens = None;
+        self.text = text;
+        self.document_revision = self.document_revision.wrapping_add(1);
+        self.longest_line_width.set(None);
+        self.shaped_rows.borrow_mut().clear();
+        self.display_map
+            .wrapper_mut_init_text(&self.text, longest_row, longest_len);
+        if let Some(diagnostics) = self.mode.diagnostics_mut() {
+            diagnostics.reset(&self.text);
+        }
+        self.reset_highlighter(cx);
+        self.reset_selection();
+        self.reset_lsp_state();
+        self.undo_manager.clear();
+        self.update_search(cx);
+        self._pending_update = true;
+        cx.notify();
+    }
+
     /// Enable whole-line copy, cut, and paste when the editable editor has no selection.
     pub fn line_clipboard(mut self) -> Self {
         self.line_clipboard = true;

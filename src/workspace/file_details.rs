@@ -1,11 +1,20 @@
 use crate::repository::{
     FileDetails, FileReadIssue, MAX_FILE_BYTES, file_details, probe_binary_files,
+    resolve_local_file,
 };
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct LargeFileTarget {
+    pub(super) resolved_path: PathBuf,
+    pub(super) size: u64,
+    pub(super) readonly: bool,
+}
+
 pub(super) enum EditorLoad {
     Text(FileBuffer, Option<ServerProject>),
+    LargePaged(LargeFileTarget),
     Details(FileInformation),
 }
 
@@ -28,6 +37,20 @@ impl EditorLoad {
                 let Some(&issue) = error.downcast_ref::<FileReadIssue>() else {
                     return Err(error);
                 };
+                let is_local = path.is_absolute() || repo.is_some_and(|r| r.ssh.is_none());
+                if is_local && matches!(issue, FileReadIssue::TooLarge(_)) {
+                    let resolved = if path.is_absolute() {
+                        resolve_local_file(path)?
+                    } else {
+                        repo.unwrap().resolve(path)?
+                    };
+                    let meta = fs::metadata(&resolved)?;
+                    return Ok(Self::LargePaged(LargeFileTarget {
+                        resolved_path: resolved,
+                        size: meta.len(),
+                        readonly: meta.permissions().readonly(),
+                    }));
+                }
                 match Document::recover_uneditable(repo, path, store, issue)? {
                     Some(draft) => draft,
                     None => {
@@ -53,9 +76,13 @@ impl EditorLoad {
             }
         };
         let buffer = FileBuffer::new(document);
-        let (buffer, project) = match repo {
-            Some(repo) => buffer.with_project(repo, path),
-            None => (buffer, ServerProject::for_local_file(path)),
+        let (buffer, project) = if buffer.document.large_file {
+            (buffer, None)
+        } else {
+            match repo {
+                Some(repo) => buffer.with_project(repo, path),
+                None => (buffer, ServerProject::for_local_file(path)),
+            }
         };
         Ok(Self::Text(buffer, project))
     }
@@ -94,11 +121,18 @@ impl Workspace {
     ) {
         match load {
             EditorLoad::Text(buffer, project) => {
-                if !self.files.contains_key(path) {
+                if !self.files.contains_key(path) && !self.large_files.contains_key(path) {
                     self.install_file(path, buffer, project, window, cx);
                 }
             }
-            EditorLoad::Details(details) if !self.files.contains_key(path) => {
+            EditorLoad::LargePaged(target) => {
+                if !self.files.contains_key(path) && !self.large_files.contains_key(path) {
+                    self.install_large_file(path, target, window, cx);
+                }
+            }
+            EditorLoad::Details(details)
+                if !self.files.contains_key(path) && !self.large_files.contains_key(path) =>
+            {
                 let formats = Rc::make_mut(&mut self.file_formats);
                 if let Some(format) = details.format {
                     formats.insert(path.to_owned(), format);
@@ -284,22 +318,34 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn editor_load_keeps_drafts_and_distinguishes_content_failures() -> Result<()> {
+        use std::io::Write as _;
+
         let temp = tempfile::tempdir()?;
         let store = Store::new(temp.path().join("state"))?;
         let root = temp.path().canonicalize()?;
         let binary = root.join("program");
         let encoded = root.join("encoded.txt");
         let unknown = root.join("unknown");
-        let oversized = root.join("oversized.txt");
+        let large_binary = root.join("large-binary.bin");
+        let huge_paged = root.join("huge-paged.log");
         fs::write(&binary, b"\x7fELF\0sample")?;
         fs::write(&encoded, b"\xff\xfeA\0")?;
         fs::write(&unknown, b"\xffABC")?;
-        fs::File::create(&oversized)?.set_len(MAX_FILE_BYTES + 1)?;
+        {
+            let mut f = fs::File::create(&large_binary)?;
+            f.write_all(b"\x7fELF\0binary")?;
+            f.set_len(crate::repository::MAX_EDITABLE_LOCAL_FILE_BYTES + 1)?;
+        }
+        {
+            let mut f = fs::File::create(&huge_paged)?;
+            f.write_all(&b"log line\n".repeat(1024))?;
+            f.set_len(crate::repository::MAX_EDITABLE_LOCAL_FILE_BYTES + 1)?;
+        }
         for (path, expected) in [
             (&binary, Binary),
             (&encoded, Utf16),
             (&unknown, UnsupportedEncoding),
-            (&oversized, TooLarge(MAX_FILE_BYTES + 1)),
+            (&large_binary, Binary),
         ] {
             let EditorLoad::Details(details) = EditorLoad::read(None, path, &store)? else {
                 panic!("expected file details for {}", path.display());
@@ -307,6 +353,13 @@ mod tests {
             assert_eq!(details.issue, expected);
             assert_eq!(details.metadata.unwrap().size, path.metadata()?.len());
         }
+        let EditorLoad::LargePaged(paged) = EditorLoad::read(None, &huge_paged, &store)? else {
+            panic!("expected Tier 3 paged viewer for >128 MiB local text");
+        };
+        assert_eq!(
+            paged.size,
+            crate::repository::MAX_EDITABLE_LOCAL_FILE_BYTES + 1
+        );
         assert!(EditorLoad::read(None, &root.join("missing"), &store).is_err());
         store.update_editor_draft(None, &binary, Some([1; 32]), Some("unsaved draft"))?;
         let EditorLoad::Text(buffer, _) = EditorLoad::read(None, &binary, &store)? else {
@@ -315,6 +368,7 @@ mod tests {
         assert_eq!(buffer.document.text, "unsaved draft");
         assert_eq!(buffer.document.disk_issue, Some(Binary));
         assert!(!buffer.document.missing);
+        assert!(reason(TooLarge(MAX_FILE_BYTES + 1)).contains("MiB"));
         Ok(())
     }
 

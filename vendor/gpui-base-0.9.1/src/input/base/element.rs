@@ -50,8 +50,16 @@ pub(super) struct ShapedRows {
     rows: BTreeMap<usize, ShapedRow>,
 }
 
+impl ShapedRows {
+    pub(super) fn clear(&mut self) {
+        self.rows.clear();
+    }
+}
+
 struct ShapedRow {
     text: String,
+    window_start: usize,
+    first_subrow: usize,
     wraps: SmallVec<[Range<usize>; 1]>,
     indent: u32,
     inlays: Option<Rc<InlayLine>>,
@@ -98,9 +106,198 @@ const GUTTER_HOVER_DURATION: Duration = Duration::from_millis(150);
 const GUTTER_BOUNDARY_MARK_HEIGHT: Pixels = px(8.);
 const MIN_OVERVIEW_RULER_MARK_HEIGHT: Pixels = px(6.);
 const MAX_HIGHLIGHT_LINE_LENGTH: usize = 10_000;
+const HORIZONTAL_WINDOW_THRESHOLD: usize = 4_096;
+const HORIZONTAL_WINDOW_OVERSCAN_CHARS: usize = 128;
+const VERTICAL_SUBROW_SLICE_THRESHOLD: usize = 64;
 const MIN_LINE_NUMBER_DIGITS: usize = 3;
 const MAX_LINE_NUMBER_DIGITS: usize = 7;
 const MAX_DISPLAYED_LINE_NUMBER: usize = 9_999_999;
+
+#[derive(Clone, Debug)]
+enum LineSliceSpec {
+    Full,
+    HorizontalWindow {
+        byte_range: Range<usize>,
+        x_offset: Pixels,
+        estimated_cell_width: Pixels,
+        full_line_width: Pixels,
+    },
+    SubrowSlice {
+        first_subrow: usize,
+        subrow_end: usize,
+        first_byte_offset: usize,
+        source_byte_range: Range<usize>,
+    },
+}
+
+fn measure_font_cells(
+    text_system: &gpui::WindowTextSystem,
+    font: &Font,
+    font_size: Pixels,
+) -> (Option<Pixels>, Pixels, Pixels) {
+    let measure = |sample: &str| {
+        text_system
+            .shape_line(
+                sample.to_owned().into(),
+                font_size,
+                &[TextRun {
+                    len: sample.len(),
+                    font: font.clone(),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width
+    };
+    let w_m = measure("M");
+    let w_i = measure("i");
+    let w_space = measure(" ");
+    let avg = ((w_m + w_i + w_space) / 3.0).max(px(1.));
+    let mono = ((w_m - w_i).abs() <= px(0.05) && (w_m - w_space).abs() <= px(0.05) && w_m > px(0.))
+        .then_some(w_m);
+    let cell = mono.unwrap_or(avg);
+    let cjk = measure("中").max(cell * 2.0);
+    (mono, cell, cjk)
+}
+
+fn fast_unwrapped_line_width(
+    line: ropey::RopeSlice<'_>,
+    mono_cell: Option<Pixels>,
+    avg_cell: Pixels,
+    cjk_cell: Pixels,
+    tab_size: usize,
+) -> Pixels {
+    let cell = mono_cell.unwrap_or(avg_cell).max(px(1.));
+    let tab_size = tab_size.max(1);
+    let len_bytes = line.len();
+    let len_chars = line.len_chars();
+    if len_bytes == 0 {
+        return px(0.);
+    }
+    if len_bytes == len_chars {
+        let check_tabs = if len_bytes <= 64 * 1024 {
+            true
+        } else {
+            line.slice(0..4096)
+                .chunks()
+                .any(|c| c.as_bytes().contains(&b'\t'))
+        };
+        if !check_tabs {
+            return cell * len_bytes as f32;
+        }
+        if len_bytes <= 1024 * 1024 {
+            let mut col = 0usize;
+            for chunk in line.chunks() {
+                for b in chunk.bytes() {
+                    if b == b'\t' {
+                        col += tab_size - (col % tab_size);
+                    } else {
+                        col += 1;
+                    }
+                }
+            }
+            return cell * col as f32;
+        }
+        return cell * len_bytes as f32;
+    }
+
+    if len_bytes <= 256 * 1024 {
+        let mut width = px(0.);
+        let mut col = 0usize;
+        for chunk in line.chunks() {
+            for ch in chunk.chars() {
+                if ch == '\t' {
+                    let advance = tab_size - (col % tab_size);
+                    col += advance;
+                    width += cell * advance as f32;
+                } else if ch.is_ascii() {
+                    col += 1;
+                    width += cell;
+                } else if ch as u32 >= 0x2E80 {
+                    col += 2;
+                    width += cjk_cell;
+                } else {
+                    col += 1;
+                    width += avg_cell;
+                }
+            }
+        }
+        return width;
+    }
+    let extra_bytes = len_bytes.saturating_sub(len_chars);
+    let est_wide = (extra_bytes / 2).min(len_chars);
+    let est_narrow = len_chars.saturating_sub(est_wide);
+    cell * est_narrow as f32 + cjk_cell * est_wide as f32
+}
+
+fn compute_horizontal_window(
+    line: ropey::RopeSlice<'_>,
+    scroll_x: Pixels,
+    viewport_width: Pixels,
+    mono_cell: Option<Pixels>,
+    avg_cell: Pixels,
+    cjk_cell: Pixels,
+    tab_size: usize,
+) -> (Range<usize>, Pixels, Pixels, Pixels) {
+    let cell = mono_cell.unwrap_or(avg_cell).max(px(1.));
+    let full_line_width = fast_unwrapped_line_width(line, mono_cell, avg_cell, cjk_cell, tab_size);
+    let left_px = (-scroll_x).max(px(0.));
+    let right_px = (left_px + viewport_width.max(px(200.))).max(left_px + px(200.));
+    let len_bytes = line.len();
+    let len_chars = line.len_chars();
+
+    if len_bytes == len_chars {
+        let has_leading_tab = line
+            .slice(0..len_bytes.min(4096))
+            .chunks()
+            .any(|c| c.as_bytes().contains(&b'\t'));
+        if !has_leading_tab {
+            let start_col = ((f32::from(left_px) / f32::from(cell)).floor().max(0.) as usize)
+                .saturating_sub(HORIZONTAL_WINDOW_OVERSCAN_CHARS)
+                .min(len_bytes);
+            let end_col = (((f32::from(right_px) / f32::from(cell)).ceil().max(0.) as usize)
+                + HORIZONTAL_WINDOW_OVERSCAN_CHARS)
+                .min(len_bytes)
+                .max(start_col);
+            let x_offset = cell * start_col as f32;
+            return (start_col..end_col, x_offset, cell, full_line_width);
+        }
+    }
+
+    let avg_char_px = if len_chars > 0 {
+        (full_line_width / len_chars as f32).max(px(1.))
+    } else {
+        cell
+    };
+    let start_char = ((f32::from(left_px) / f32::from(avg_char_px))
+        .floor()
+        .max(0.) as usize)
+        .saturating_sub(HORIZONTAL_WINDOW_OVERSCAN_CHARS)
+        .min(len_chars);
+    let end_char = (((f32::from(right_px) / f32::from(avg_char_px))
+        .ceil()
+        .max(0.) as usize)
+        + HORIZONTAL_WINDOW_OVERSCAN_CHARS)
+        .min(len_chars)
+        .max(start_char);
+    let start_byte = line.char_to_byte_idx(start_char);
+    let end_byte = line.char_to_byte_idx(end_char);
+    let x_offset = if start_byte <= 64 * 1024 {
+        fast_unwrapped_line_width(
+            line.slice(0..start_byte),
+            mono_cell,
+            avg_cell,
+            cjk_cell,
+            tab_size,
+        )
+    } else {
+        avg_char_px * start_char as f32
+    };
+    (start_byte..end_byte, x_offset, avg_char_px, full_line_width)
+}
 
 fn line_number_len(total_lines: usize) -> usize {
     (total_lines.max(1).ilog10() as usize + 1).clamp(MIN_LINE_NUMBER_DIGITS, MAX_LINE_NUMBER_DIGITS)
@@ -162,17 +359,30 @@ fn compose_decorations(
     mut styles: Vec<(Range<usize>, HighlightStyle)>,
     decorations: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     visible_byte_range: Range<usize>,
+    active_ranges: Option<&[Range<usize>]>,
 ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
-    let mut visible_decorations = decorations
-        .into_iter()
-        .filter_map(|(range, style)| {
-            let range =
-                range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
-            (!range.is_empty()).then_some((range, style))
-        })
-        .peekable();
+    let mut clipped_decorations = Vec::new();
+    for (range, style) in decorations {
+        let range = range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(windows) = active_ranges {
+            let mut idx = windows.partition_point(|w| w.end <= range.start);
+            while idx < windows.len() && windows[idx].start < range.end {
+                let lo = range.start.max(windows[idx].start);
+                let hi = range.end.min(windows[idx].end);
+                if lo < hi {
+                    clipped_decorations.push((lo..hi, style));
+                }
+                idx += 1;
+            }
+        } else {
+            clipped_decorations.push((range, style));
+        }
+    }
 
-    if visible_decorations.peek().is_none() {
+    if clipped_decorations.is_empty() {
         return (!styles.is_empty()).then_some(styles);
     }
     if styles.is_empty() {
@@ -181,13 +391,14 @@ fn compose_decorations(
 
     // Decorations are application-authored overrides and must win over syntax
     // and semantic highlighting when both set the same style property.
-    Some(combine_highlights(styles, visible_decorations))
+    Some(combine_highlights(styles, clipped_decorations))
 }
 
 fn compose_decoration_collections<'a>(
     mut styles: Vec<(Range<usize>, HighlightStyle)>,
     collections: impl IntoIterator<Item = &'a [TextDecoration]>,
     visible_byte_range: Range<usize>,
+    active_ranges: Option<&[Range<usize>]>,
 ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
     // Apply collections in reverse creation order so the first collection is
     // composed last and retains its documented precedence.
@@ -199,6 +410,7 @@ fn compose_decoration_collections<'a>(
                 .iter()
                 .map(|decoration| (decoration.range.clone(), decoration.style)),
             visible_byte_range.clone(),
+            active_ranges,
         )
         .unwrap_or_default();
     }
@@ -1767,23 +1979,69 @@ impl<M: InputModeKind> TextElement<M> {
             .zip(last_layout.lines.iter())
             .enumerate()
         {
-            let mut y = last_layout.line_top(ix);
-            let mut offset = 0;
             let source_start = range.start.saturating_sub(line_offset);
             let source_end = range.end.saturating_sub(line_offset);
             let display_start = line.display_offset(source_start, true);
             let display_end = line.display_offset(source_end, false);
             let alignment = last_layout.alignment_offset(line.longest_width);
+            if let Some(win) = &line.window_byte_range {
+                let y = last_layout.line_top(ix);
+                let Some(shaped) = line.wrapped_lines.first() else {
+                    continue;
+                };
+                let line_len = line.len();
+                let newline = source_start <= line_len && source_end > line_len;
+                let clamped_start = display_start.max(win.start).min(win.end);
+                let clamped_end = display_end.max(win.start).min(win.end);
+                if clamped_start < clamped_end
+                    || (display_start < win.start && display_end > win.start)
+                    || newline
+                {
+                    let left = if display_start < win.start {
+                        alignment
+                    } else {
+                        alignment
+                            + line.window_x_offset
+                            + shaped.x_for_index(clamped_start - win.start)
+                    };
+                    let right = if newline || display_end > line_len {
+                        alignment + line.full_line_width + last_layout.space_width
+                    } else if display_end > win.end {
+                        alignment + line.full_line_width
+                    } else {
+                        alignment
+                            + line.window_x_offset
+                            + shaped.x_for_index(clamped_end - win.start)
+                    };
+                    if right > left {
+                        corners.push(Corners {
+                            top_left: point(left, y),
+                            top_right: point(right, y),
+                            bottom_left: point(left, y + last_layout.line_height),
+                            bottom_right: point(right, y + last_layout.line_height),
+                        });
+                    }
+                }
+                continue;
+            }
+            let mut y =
+                last_layout.line_top(ix) + line.first_subrow as f32 * last_layout.line_height;
+            let mut offset = line.first_subrow_byte_offset;
             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
+                let subrow = line.first_subrow + row;
                 let end = offset + shaped.len;
                 let start_ix = display_start.max(offset);
                 let end_ix = display_end.min(end);
-                let is_last = row + 1 == line.wrapped_lines.len();
+                let is_last = subrow + 1 == line.total_subrows;
                 // A selected newline has a one-space cell, including empty lines.
                 // A wrap boundary is not a newline and must not get such a cell.
                 let newline = is_last && source_start <= line.len() && source_end > line.len();
                 if start_ix < end_ix || newline {
-                    let indent = if row == 0 { px(0.) } else { line.wrap_indent };
+                    let indent = if subrow == 0 {
+                        px(0.)
+                    } else {
+                        line.wrap_indent
+                    };
                     let left = alignment + indent + shaped.x_for_index(start_ix.min(end) - offset);
                     let right = alignment
                         + indent
@@ -3053,13 +3311,15 @@ impl<M: InputModeKind> TextElement<M> {
                 .enumerate()
             {
                 let offset_y = last_layout.line_top(ix) + ghost_offset;
-                let rows = line.wrapped_lines.len();
+                let rows = line.total_subrows;
                 if state.display_map.is_folded_at(buffer_line)
                     && let Some(last) = line.wrapped_lines.last()
                 {
                     let indent = if rows > 1 { line.wrap_indent } else { px(0.) };
-                    let end =
-                        last_layout.alignment_offset(line.longest_width) + indent + last.width;
+                    let end = last_layout.alignment_offset(line.longest_width)
+                        + line.window_x_offset
+                        + indent
+                        + last.width;
                     folded.push((buffer_line, offset_y, rows, end));
                 }
                 if let Some((row, height)) = ghost_rows
@@ -3764,6 +4024,7 @@ impl<M: InputModeKind> TextElement<M> {
         state: &InputBaseState<M>,
         display_text: &Rope,
         last_layout: &LastLayout,
+        line_slices: &[LineSliceSpec],
         font_size: Pixels,
         runs: &[TextRun],
         bg_segments: &[(Range<usize>, Hsla)],
@@ -3856,110 +4117,338 @@ impl<M: InputModeKind> TextElement<M> {
                 inlays.map_or_else(|| text.len(), |line| line.text.len())
             );
 
-            let styled_runs = line
-                .wrapped_lines
-                .iter()
-                .map(|range| {
-                    let source = inlays.map_or_else(
-                        || range.clone(),
-                        |line| line.source_offset(range.start)..line.source_offset(range.end),
-                    );
-                    let line_runs =
-                        runs.take_range(run_offset + source.start..run_offset + source.end);
+            let slice_spec = line_slices.get(vi).unwrap_or(&LineSliceSpec::Full);
+            let hint_run = TextRun {
+                len: 0,
+                font: Font {
+                    weight: FontWeight::LIGHT,
+                    ..window.text_style().font()
+                },
+                color: state.editor_style.muted_foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+
+            match slice_spec {
+                LineSliceSpec::HorizontalWindow {
+                    byte_range,
+                    x_offset,
+                    estimated_cell_width,
+                    full_line_width,
+                } => {
+                    let win = byte_range.start.min(text.len())..byte_range.end.min(text.len());
+                    let line_runs = runs.take_range(run_offset + win.start..run_offset + win.end);
                     let line_runs = if bg_segments.is_empty() {
                         line_runs
                     } else {
                         split_runs_by_bg_segments(
-                            last_layout.visible_line_byte_offsets[vi] + source.start,
+                            last_layout.visible_line_byte_offsets[vi] + win.start,
                             &line_runs,
                             bg_segments,
                         )
                     };
-                    if let Some(inlays) = inlays {
-                        inlay_text_runs(
-                            inlays,
-                            range,
-                            &line_runs,
-                            &TextRun {
-                                len: 0,
-                                font: Font {
-                                    weight: FontWeight::LIGHT,
-                                    ..window.text_style().font()
-                                },
-                                color: state.editor_style.muted_foreground,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            },
-                        )
-                    } else {
-                        line_runs
+                    let styled_runs = vec![line_runs];
+                    run_offset += text.len() + 1;
+
+                    let cache_row = whitespace_indicators.is_none() && win.len() <= 64 * 1024;
+                    if cache_row
+                        && let Some(row) = previous.remove(&buffer_line)
+                        && row.window_start == win.start
+                        && row.first_subrow == 0
+                        && row.inlays.is_none()
+                        && row.layout.window_x_offset == *x_offset
+                        && row.layout.full_line_width == *full_line_width
+                        && row.runs == styled_runs
+                        && text
+                            .slice(win.clone())
+                            .chunks()
+                            .flat_map(str::bytes)
+                            .eq(row.text.bytes())
+                    {
+                        lines.push(row.layout.clone());
+                        cache.rows.insert(buffer_line, row);
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>();
-            run_offset += text.len() + 1;
 
-            let cache_row = whitespace_indicators.is_none() && text.len() <= 64 * 1024;
-            if cache_row
-                && let Some(row) = previous.remove(&buffer_line)
-                && row.indent == line.indent
-                && row.inlays.as_ref() == inlays
-                && row.wraps.as_slice() == line.wrapped_lines.as_slice()
-                && row.runs == styled_runs
-                && (inlays.is_some() || text.chunks().flat_map(str::bytes).eq(row.text.bytes()))
-            {
-                lines.push(row.layout.clone());
-                cache.rows.insert(buffer_line, row);
-                continue;
+                    let sub_text: SharedString = text.slice(win.clone()).to_string().into();
+                    let line_runs = &styled_runs[0];
+                    let aligned = align_runs_to_char_boundaries(&sub_text, line_runs);
+                    let shaped_runs = aligned.as_deref().unwrap_or(line_runs);
+                    let mut shaped =
+                        window
+                            .text_system()
+                            .shape_line(sub_text.clone(), font_size, shaped_runs, None);
+                    expand_tabs(&mut shaped, tab_stop);
+                    let line_has_background = has_background(shaped_runs);
+
+                    let layout = Rc::new(
+                        LineLayout::new()
+                            .lines(smallvec::smallvec![shaped])
+                            .with_horizontal_window(
+                                win.clone(),
+                                *x_offset,
+                                *estimated_cell_width,
+                                *full_line_width,
+                                text.len(),
+                            )
+                            .with_background(line_has_background)
+                            .with_whitespaces(whitespace_indicators.clone()),
+                    );
+                    if cache_row {
+                        cache.rows.insert(
+                            buffer_line,
+                            ShapedRow {
+                                text: sub_text.to_string(),
+                                window_start: win.start,
+                                first_subrow: 0,
+                                wraps: smallvec::smallvec![win],
+                                indent: 0,
+                                inlays: None,
+                                runs: styled_runs,
+                                layout: layout.clone(),
+                            },
+                        );
+                    }
+                    lines.push(layout);
+                }
+                LineSliceSpec::SubrowSlice {
+                    first_subrow,
+                    subrow_end,
+                    first_byte_offset,
+                    ..
+                } => {
+                    let first = (*first_subrow).min(line.wrapped_lines.len());
+                    let end = (*subrow_end).min(line.wrapped_lines.len()).max(first);
+                    let sub_wraps = &line.wrapped_lines[first..end];
+                    let total_subrows = line.wrapped_lines.len();
+                    let total_display_len = line.len();
+
+                    let styled_runs = sub_wraps
+                        .iter()
+                        .map(|range| {
+                            let source = inlays.map_or_else(
+                                || range.clone(),
+                                |inlay| {
+                                    inlay.source_offset(range.start)..inlay.source_offset(range.end)
+                                },
+                            );
+                            let line_runs =
+                                runs.take_range(run_offset + source.start..run_offset + source.end);
+                            let line_runs = if bg_segments.is_empty() {
+                                line_runs
+                            } else {
+                                split_runs_by_bg_segments(
+                                    last_layout.visible_line_byte_offsets[vi] + source.start,
+                                    &line_runs,
+                                    bg_segments,
+                                )
+                            };
+                            if let Some(inlays) = inlays {
+                                inlay_text_runs(inlays, range, &line_runs, &hint_run)
+                            } else {
+                                line_runs
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    run_offset += text.len() + 1;
+
+                    let slice_start = sub_wraps.first().map_or(*first_byte_offset, |r| r.start);
+                    let slice_end = sub_wraps.last().map_or(slice_start, |r| r.end);
+                    let sub_bytes = slice_end.saturating_sub(slice_start);
+                    let cache_row =
+                        whitespace_indicators.is_none() && inlays.is_none() && sub_bytes <= 64 * 1024;
+                    if cache_row
+                        && let Some(row) = previous.remove(&buffer_line)
+                        && row.window_start == 0
+                        && row.first_subrow == first
+                        && row.indent == line.indent
+                        && row.inlays.is_none()
+                        && row.wraps.as_slice() == sub_wraps
+                        && row.runs == styled_runs
+                        && row.layout.total_subrows == total_subrows
+                        && text
+                            .slice(slice_start..slice_end)
+                            .chunks()
+                            .flat_map(str::bytes)
+                            .eq(row.text.bytes())
+                    {
+                        lines.push(row.layout.clone());
+                        cache.rows.insert(buffer_line, row);
+                        continue;
+                    }
+
+                    let mut wrapped_lines = SmallVec::<[ShapedLine; 1]>::with_capacity(sub_wraps.len());
+                    let mut line_has_background = false;
+                    let mut cached_slice_text = String::with_capacity(if cache_row { sub_bytes } else { 0 });
+                    for (range, line_runs) in sub_wraps.iter().zip(&styled_runs) {
+                        let sub_str = match inlays {
+                            Some(inlay) => inlay.text[range.clone()].to_string(),
+                            None => text.slice(range.clone()).to_string(),
+                        };
+                        if cache_row {
+                            cached_slice_text.push_str(&sub_str);
+                        }
+                        let sub_line: SharedString = sub_str.into();
+                        let aligned = align_runs_to_char_boundaries(&sub_line, line_runs);
+                        let line_runs = aligned.as_deref().unwrap_or(line_runs);
+                        let mut shaped =
+                            window
+                                .text_system()
+                                .shape_line(sub_line, font_size, line_runs, None);
+                        expand_tabs(&mut shaped, tab_stop);
+                        line_has_background |= has_background(line_runs);
+                        wrapped_lines.push(shaped);
+                    }
+
+                    let wrap_indent = if line.indent > 0 && total_subrows > 1 {
+                        let prefix = match inlays {
+                            Some(inlay) => inlay.text.chars().take(line.indent as usize).collect::<String>(),
+                            None => text.chars().take(line.indent as usize).collect::<String>(),
+                        };
+                        let prefix_len = prefix.len();
+                        let indent_shaped = window.text_system().shape_line(
+                            prefix.into(),
+                            font_size,
+                            &[TextRun {
+                                len: prefix_len,
+                                ..hint_run.clone()
+                            }],
+                            None,
+                        );
+                        indent_shaped.x_for_index(prefix_len)
+                    } else {
+                        px(0.)
+                    };
+
+                    let layout = Rc::new(
+                        LineLayout::new()
+                            .lines(wrapped_lines)
+                            .with_subrow_slice(
+                                first,
+                                slice_start,
+                                total_subrows,
+                                total_display_len,
+                            )
+                            .wrap_indent(wrap_indent)
+                            .with_background(line_has_background)
+                            .with_inlays(inlays.cloned())
+                            .with_whitespaces(whitespace_indicators.clone()),
+                    );
+                    if cache_row {
+                        cache.rows.insert(
+                            buffer_line,
+                            ShapedRow {
+                                text: cached_slice_text,
+                                window_start: 0,
+                                first_subrow: first,
+                                wraps: sub_wraps.iter().cloned().collect(),
+                                indent: line.indent,
+                                inlays: None,
+                                runs: styled_runs,
+                                layout: layout.clone(),
+                            },
+                        );
+                    }
+                    lines.push(layout);
+                }
+                LineSliceSpec::Full => {
+                    let styled_runs = line
+                        .wrapped_lines
+                        .iter()
+                        .map(|range| {
+                            let source = inlays.map_or_else(
+                                || range.clone(),
+                                |line| line.source_offset(range.start)..line.source_offset(range.end),
+                            );
+                            let line_runs =
+                                runs.take_range(run_offset + source.start..run_offset + source.end);
+                            let line_runs = if bg_segments.is_empty() {
+                                line_runs
+                            } else {
+                                split_runs_by_bg_segments(
+                                    last_layout.visible_line_byte_offsets[vi] + source.start,
+                                    &line_runs,
+                                    bg_segments,
+                                )
+                            };
+                            if let Some(inlays) = inlays {
+                                inlay_text_runs(inlays, range, &line_runs, &hint_run)
+                            } else {
+                                line_runs
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    run_offset += text.len() + 1;
+
+                    let cache_row = whitespace_indicators.is_none() && text.len() <= 64 * 1024;
+                    if cache_row
+                        && let Some(row) = previous.remove(&buffer_line)
+                        && row.window_start == 0
+                        && row.first_subrow == 0
+                        && row.indent == line.indent
+                        && row.inlays.as_ref() == inlays
+                        && row.wraps.as_slice() == line.wrapped_lines.as_slice()
+                        && row.runs == styled_runs
+                        && (inlays.is_some()
+                            || text.chunks().flat_map(str::bytes).eq(row.text.bytes()))
+                    {
+                        lines.push(row.layout.clone());
+                        cache.rows.insert(buffer_line, row);
+                        continue;
+                    }
+
+                    let line_text = inlays.map_or_else(|| text.into(), |line| line.text.clone());
+                    let mut wrapped_lines = SmallVec::<[ShapedLine; 1]>::new();
+                    let mut line_has_background = false;
+                    for (range, line_runs) in line.wrapped_lines.iter().zip(&styled_runs) {
+                        let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                        let aligned = align_runs_to_char_boundaries(&sub_line, line_runs);
+                        let line_runs = aligned.as_deref().unwrap_or(line_runs);
+                        let mut shaped = window
+                            .text_system()
+                            .shape_line(sub_line, font_size, line_runs, None);
+                        expand_tabs(&mut shaped, tab_stop);
+                        line_has_background |= has_background(line_runs);
+                        wrapped_lines.push(shaped);
+                    }
+
+                    let wrap_indent = if line.indent > 0 && wrapped_lines.len() > 1 {
+                        let indent_byte_len = line_text
+                            .char_indices()
+                            .nth(line.indent as usize)
+                            .map_or(line_text.len(), |(ix, _)| ix);
+                        wrapped_lines[0].x_for_index(indent_byte_len)
+                    } else {
+                        px(0.)
+                    };
+
+                    let layout = Rc::new(
+                        LineLayout::new()
+                            .lines(wrapped_lines)
+                            .wrap_indent(wrap_indent)
+                            .with_background(line_has_background)
+                            .with_inlays(inlays.cloned())
+                            .with_whitespaces(whitespace_indicators.clone()),
+                    );
+                    if cache_row {
+                        cache.rows.insert(
+                            buffer_line,
+                            ShapedRow {
+                                text: line_text,
+                                window_start: 0,
+                                first_subrow: 0,
+                                wraps: line.wrapped_lines.iter().cloned().collect(),
+                                indent: line.indent,
+                                inlays: inlays.cloned(),
+                                runs: styled_runs,
+                                layout: layout.clone(),
+                            },
+                        );
+                    }
+                    lines.push(layout);
+                }
             }
-
-            let line_text = inlays.map_or_else(|| text.into(), |line| line.text.clone());
-            let mut wrapped_lines = SmallVec::<[ShapedLine; 1]>::new();
-            let mut line_has_background = false;
-            for (range, line_runs) in line.wrapped_lines.iter().zip(&styled_runs) {
-                let sub_line: SharedString = line_text[range.clone()].to_string().into();
-                let aligned = align_runs_to_char_boundaries(&sub_line, line_runs);
-                let line_runs = aligned.as_deref().unwrap_or(line_runs);
-                let mut shaped = window
-                    .text_system()
-                    .shape_line(sub_line, font_size, line_runs, None);
-                expand_tabs(&mut shaped, tab_stop);
-                line_has_background |= has_background(line_runs);
-                wrapped_lines.push(shaped);
-            }
-
-            let wrap_indent = if line.indent > 0 && wrapped_lines.len() > 1 {
-                let indent_byte_len = line_text
-                    .char_indices()
-                    .nth(line.indent as usize)
-                    .map_or(line_text.len(), |(ix, _)| ix);
-                wrapped_lines[0].x_for_index(indent_byte_len)
-            } else {
-                px(0.)
-            };
-
-            let layout = Rc::new(
-                LineLayout::new()
-                    .lines(wrapped_lines)
-                    .wrap_indent(wrap_indent)
-                    .with_background(line_has_background)
-                    .with_inlays(inlays.cloned())
-                    .with_whitespaces(whitespace_indicators.clone()),
-            );
-            if cache_row {
-                cache.rows.insert(
-                    buffer_line,
-                    ShapedRow {
-                        text: line_text,
-                        wraps: line.wrapped_lines.iter().cloned().collect(),
-                        indent: line.indent,
-                        inlays: inlays.cloned(),
-                        runs: styled_runs,
-                        layout: layout.clone(),
-                    },
-                );
-            }
-            lines.push(layout);
         }
         lines
     }
@@ -3968,6 +4457,7 @@ impl<M: InputModeKind> TextElement<M> {
     fn highlight_lines(
         &mut self,
         visible_buffer_lines: &[usize],
+        line_slices: &[LineSliceSpec],
         _visible_top: Pixels,
         visible_byte_range: Range<usize>,
         cx: &mut App,
@@ -3975,6 +4465,45 @@ impl<M: InputModeKind> TextElement<M> {
         let state = self.state.read(cx);
         let text = &state.text;
         let is_multi_line = state.is_multi_line();
+
+        let has_sliced = line_slices
+            .iter()
+            .any(|spec| !matches!(spec, LineSliceSpec::Full));
+        let active_ranges = has_sliced.then(|| {
+            let mut ranges = Vec::with_capacity(visible_buffer_lines.len());
+            for (vi, &line) in visible_buffer_lines.iter().enumerate() {
+                let byte_start = text.line_start_offset(line);
+                let byte_end = if is_multi_line {
+                    text.line_start_offset(line + 1)
+                } else {
+                    text.line_end_offset(line)
+                };
+                match line_slices.get(vi).unwrap_or(&LineSliceSpec::Full) {
+                    LineSliceSpec::Full => {
+                        if byte_start < byte_end {
+                            ranges.push(byte_start..byte_end);
+                        }
+                    }
+                    LineSliceSpec::HorizontalWindow { byte_range, .. } => {
+                        let lo = (byte_start + byte_range.start).min(byte_end);
+                        let hi = (byte_start + byte_range.end).min(byte_end);
+                        if lo < hi {
+                            ranges.push(lo..hi);
+                        }
+                    }
+                    LineSliceSpec::SubrowSlice {
+                        source_byte_range, ..
+                    } => {
+                        let lo = (byte_start + source_byte_range.start).min(byte_end);
+                        let hi = (byte_start + source_byte_range.end).min(byte_end);
+                        if lo < hi {
+                            ranges.push(lo..hi);
+                        }
+                    }
+                }
+            }
+            ranges
+        });
 
         if state.has_projected_source() {
             let resolver = state.editor_style.highlight_styles.as_ref();
@@ -4019,6 +4548,7 @@ impl<M: InputModeKind> TextElement<M> {
                 styles,
                 state.extras.decoration_layers().into_iter(),
                 visible_byte_range,
+                active_ranges.as_deref(),
             );
         }
 
@@ -4035,6 +4565,7 @@ impl<M: InputModeKind> TextElement<M> {
                             Vec::new(),
                             state.extras.decoration_layers().into_iter(),
                             visible_byte_range,
+                            active_ranges.as_deref(),
                         )
                     })
                     .flatten();
@@ -4047,11 +4578,13 @@ impl<M: InputModeKind> TextElement<M> {
                         Vec::new(),
                         state.extras.decoration_layers().into_iter(),
                         visible_byte_range,
+                        active_ranges.as_deref(),
                     )
                 })
                 .flatten();
         };
 
+        let supports_long = highlighter.supports_long_lines();
         let mut styles = Vec::with_capacity(visible_buffer_lines.len());
         // Byte ranges of the flushed line groups; the composed styles are
         // clipped to these at the end so the resulting runs cover exactly the
@@ -4060,63 +4593,152 @@ impl<M: InputModeKind> TextElement<M> {
 
         // Helper to flush a contiguous range of lines. These ranges are disjoint,
         // so appending avoids repeatedly cloning and recombining prior styles.
-        let mut flush_range =
-            |start_line: usize, end_line: usize, skip: bool, styles: &mut Vec<_>| {
-                let byte_start = text.line_start_offset(start_line);
-                let byte_end = if is_multi_line {
-                    // +1 for `\n`
-                    text.line_start_offset(end_line + 1)
-                } else {
-                    text.line_end_offset(end_line)
-                };
-                let range_styles = if skip {
-                    vec![(byte_start..byte_end, HighlightStyle::default())]
-                } else {
-                    highlighter.styles(
-                        &(byte_start..byte_end),
-                        state.editor_style.highlight_styles.as_ref(),
-                    )
-                };
-
-                group_ranges.push(byte_start..byte_end);
-                styles.extend(range_styles);
+        let flush_range = |start_line: usize,
+                           end_line: usize,
+                           skip: bool,
+                           styles: &mut Vec<_>,
+                           group_ranges: &mut Vec<Range<usize>>| {
+            let byte_start = text.line_start_offset(start_line);
+            let byte_end = if is_multi_line {
+                // +1 for `\n`
+                text.line_start_offset(end_line + 1)
+            } else {
+                text.line_end_offset(end_line)
+            };
+            let range_styles = if skip {
+                vec![(byte_start..byte_end, HighlightStyle::default())]
+            } else {
+                highlighter.styles(
+                    &(byte_start..byte_end),
+                    state.editor_style.highlight_styles.as_ref(),
+                )
             };
 
+            group_ranges.push(byte_start..byte_end);
+            styles.extend(range_styles);
+        };
+
+        let flush_window = |line: usize,
+                            win_local: Range<usize>,
+                            allow_highlight: bool,
+                            styles: &mut Vec<_>,
+                            group_ranges: &mut Vec<Range<usize>>| {
+            let byte_start = text.line_start_offset(line);
+            let byte_end = if is_multi_line {
+                text.line_start_offset(line + 1)
+            } else {
+                text.line_end_offset(line)
+            };
+            let lo = (byte_start + win_local.start).min(byte_end);
+            let hi = (byte_start + win_local.end).min(byte_end);
+            group_ranges.push(byte_start..byte_end);
+            if byte_start < lo {
+                styles.push((byte_start..lo, HighlightStyle::default()));
+            }
+            if lo < hi {
+                if allow_highlight {
+                    styles.extend(highlighter.styles(
+                        &(lo..hi),
+                        state.editor_style.highlight_styles.as_ref(),
+                    ));
+                } else {
+                    styles.push((lo..hi, HighlightStyle::default()));
+                }
+            }
+            if hi < byte_end {
+                styles.push((hi..byte_end, HighlightStyle::default()));
+            }
+        };
+
         // Group contiguous visible lines into ranges and call styles() once per range
-        let mut visible_iter = visible_buffer_lines.iter().peekable();
         let mut range_start: Option<usize> = None;
 
-        while let Some(&line) = visible_iter.next() {
-            // Check if this line is too long for highlighting
+        for (vi, &line) in visible_buffer_lines.iter().enumerate() {
             let line_len = text.slice_line(line).len();
-            if line_len > MAX_HIGHLIGHT_LINE_LENGTH {
+            match line_slices.get(vi).unwrap_or(&LineSliceSpec::Full) {
+                LineSliceSpec::HorizontalWindow { byte_range, .. } => {
+                    if let Some(start) = range_start.take() {
+                        flush_range(
+                            start,
+                            visible_buffer_lines[vi - 1],
+                            false,
+                            &mut styles,
+                            &mut group_ranges,
+                        );
+                    }
+                    let allow = supports_long || line_len <= MAX_HIGHLIGHT_LINE_LENGTH;
+                    flush_window(
+                        line,
+                        byte_range.clone(),
+                        allow,
+                        &mut styles,
+                        &mut group_ranges,
+                    );
+                    continue;
+                }
+                LineSliceSpec::SubrowSlice {
+                    source_byte_range, ..
+                } => {
+                    if let Some(start) = range_start.take() {
+                        flush_range(
+                            start,
+                            visible_buffer_lines[vi - 1],
+                            false,
+                            &mut styles,
+                            &mut group_ranges,
+                        );
+                    }
+                    let allow = supports_long || line_len <= MAX_HIGHLIGHT_LINE_LENGTH;
+                    flush_window(
+                        line,
+                        source_byte_range.clone(),
+                        allow,
+                        &mut styles,
+                        &mut group_ranges,
+                    );
+                    continue;
+                }
+                LineSliceSpec::Full => {}
+            }
+
+            if !supports_long && line_len > MAX_HIGHLIGHT_LINE_LENGTH {
                 // Flush any accumulated range first
                 if let Some(start) = range_start.take() {
-                    flush_range(start, line - 1, false, &mut styles);
+                    flush_range(start, line - 1, false, &mut styles, &mut group_ranges);
                 }
 
-                flush_range(line, line, true, &mut styles);
+                flush_range(line, line, true, &mut styles, &mut group_ranges);
                 continue;
             }
 
             range_start.get_or_insert(line);
 
-            // Check if next line is contiguous, if so keep accumulating
-            if visible_iter
-                .peek()
-                .map(|&&next| next == line + 1)
-                .unwrap_or(false)
-            {
+            // Check if next line is contiguous AND Full, if so keep accumulating
+            let next_is_contiguous_full = visible_buffer_lines
+                .get(vi + 1)
+                .is_some_and(|&next| {
+                    next == line + 1
+                        && matches!(
+                            line_slices.get(vi + 1).unwrap_or(&LineSliceSpec::Full),
+                            LineSliceSpec::Full
+                        )
+                });
+            if next_is_contiguous_full {
                 continue;
             }
 
             // Flush the contiguous range
             let start_line = range_start.take().unwrap();
-            flush_range(start_line, line, false, &mut styles);
+            flush_range(start_line, line, false, &mut styles, &mut group_ranges);
         }
 
-        let mut visible_diagnostics: Vec<_> =
-            diagnostics.range(visible_byte_range.clone()).collect();
+        let mut visible_diagnostics: Vec<_> = match active_ranges.as_deref() {
+            Some(windows) => windows
+                .iter()
+                .flat_map(|w| diagnostics.range(w.clone()))
+                .collect(),
+            None => diagnostics.range(visible_byte_range.clone()).collect(),
+        };
         visible_diagnostics.sort_by_key(|entry| match entry.severity {
             crate::input::DiagnosticSeverity::Hint => 0,
             crate::input::DiagnosticSeverity::Info => 1,
@@ -4134,12 +4756,28 @@ impl<M: InputModeKind> TextElement<M> {
         // result through the active highlight theme so it shares the same
         // colour vocabulary as the tree-sitter path. Empty Vec when no
         // provider is set, so composition leaves the syntax styles unchanged.
-        let custom_styles = state.extras.semantic_token_styles(
-            text,
-            state.document_revision,
-            &visible_byte_range,
-            state.editor_style.highlight_styles.as_ref(),
-        );
+        let custom_styles = if active_ranges.is_some() {
+            active_ranges
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|w| {
+                    state.extras.semantic_token_styles(
+                        text,
+                        state.document_revision,
+                        w,
+                        state.editor_style.highlight_styles.as_ref(),
+                    )
+                })
+                .collect()
+        } else {
+            state.extras.semantic_token_styles(
+                text,
+                state.document_revision,
+                &visible_byte_range,
+                state.editor_style.highlight_styles.as_ref(),
+            )
+        };
 
         // Compose tree-sitter, semantic, active links, application, then diagnostic styles.
         let hover = M::hover_definition_style(self.state.read(cx), cx);
@@ -4149,6 +4787,7 @@ impl<M: InputModeKind> TextElement<M> {
                 styles,
                 state.extras.decoration_layers().into_iter(),
                 visible_byte_range.clone(),
+                active_ranges.as_deref(),
             )
             .unwrap_or_default();
         }
@@ -4179,8 +4818,8 @@ pub(super) struct PrepaintState {
     token_elements: Vec<AnyElement>,
     /// The lines only contains the visible lines in the viewport, based on `visible_range`.
     ///
-    /// The child is the soft lines.
-    line_numbers: Option<Vec<SmallVec<[ShapedLine; 1]>>>,
+    /// The child is `(first_row_shaped_line, total_subrows)`.
+    line_numbers: Option<Vec<(ShapedLine, usize)>>,
     /// Size of the scrollable area by entire lines.
     scroll_size: Size<Pixels>,
     /// Caret bounds for every selection, active flagged.
@@ -4637,8 +5276,144 @@ impl<M: InputModeKind> Element for TextElement<M> {
             .text
             .line_end_offset(visible_range.end.saturating_sub(1));
 
+        let tab_size = state.mode.tab_size().tab_size;
+        let visible_text_width = (bounds.size.width - line_number_width).max(px(1.));
+        let needs_cell_metrics = !is_empty
+            && !state.masked
+            && ((multi_line && !state.soft_wrap && state.text_align == TextAlign::Left)
+                || state.is_single_line()
+                || !state.soft_wrap);
+        let font_cells = needs_cell_metrics
+            .then(|| measure_font_cells(window.text_system(), &style.font(), text_size));
+
+        let mut preview_scroll_x = state
+            .deferred_scroll_offset
+            .map_or(state.scroll_handle.offset().x, |offset| offset.x);
+        if multi_line && !state.soft_wrap && state.text_align == TextAlign::Left && !is_empty {
+            let active_selection = Self::active_caret_selection(&state);
+            let selection_changed = state.last_selected_range != Some(active_selection);
+            let jump = matches!(
+                projected_scroll,
+                Some(ProjectedScroll::Caret { .. })
+            );
+            if let Some((mono_cell, avg_cell, cjk_cell)) = font_cells
+                && (selection_changed || state.pending_edit_reveal || jump)
+            {
+                let cursor = state.cursor();
+                let cursor_row = state.text.offset_to_point(cursor).row;
+                let cursor_line = display_text.slice_line(cursor_row);
+                if cursor_line.len() > HORIZONTAL_WINDOW_THRESHOLD {
+                    let line_start = state.text.line_start_offset(cursor_row);
+                    let col_bytes = cursor.saturating_sub(line_start).min(cursor_line.len());
+                    let cursor_x = fast_unwrapped_line_width(
+                        cursor_line.slice(0..col_bytes),
+                        mono_cell,
+                        avg_cell,
+                        cjk_cell,
+                        tab_size,
+                    );
+                    let safety_margin = if state.pending_edit_reveal {
+                        CURSOR_WIDTH
+                    } else {
+                        RIGHT_MARGIN
+                    };
+                    if preview_scroll_x + cursor_x > visible_text_width - safety_margin {
+                        preview_scroll_x = visible_text_width - safety_margin - cursor_x;
+                    } else if preview_scroll_x + cursor_x < px(0.) {
+                        preview_scroll_x = -cursor_x;
+                    }
+                }
+            }
+        }
+
+        let (scroll_y_for_subrows, viewport_top_y, viewport_bottom_y) = {
+            let scroll_top = state
+                .deferred_scroll_offset
+                .map_or(state.scroll_handle.offset().y, |offset| offset.y);
+            let top =
+                (-scroll_top - state.editor_paddings.top - px(state.overscroll.offset())).max(px(0.));
+            let bottom = (-scroll_top + bounds.size.height + state.editor_paddings.bottom
+                - px(state.overscroll.offset()))
+            .max(top);
+            (scroll_top, top, bottom)
+        };
+        let _ = scroll_y_for_subrows;
+
+        let line_slices: Vec<LineSliceSpec> = visible_buffer_lines
+            .iter()
+            .map(|&buffer_line| {
+                if is_empty || state.masked || !multi_line {
+                    return LineSliceSpec::Full;
+                }
+                let line_text = display_text.slice_line(buffer_line);
+                let inlays = state.display_map.inlay_line(buffer_line);
+                if !state.soft_wrap
+                    && state.text_align == TextAlign::Left
+                    && inlays.is_none()
+                    && line_text.len() > HORIZONTAL_WINDOW_THRESHOLD
+                    && let Some((mono_cell, avg_cell, cjk_cell)) = font_cells
+                {
+                    let (byte_range, x_offset, estimated_cell_width, full_line_width) =
+                        compute_horizontal_window(
+                            line_text,
+                            preview_scroll_x,
+                            visible_text_width,
+                            mono_cell,
+                            avg_cell,
+                            cjk_cell,
+                            tab_size,
+                        );
+                    return LineSliceSpec::HorizontalWindow {
+                        byte_range,
+                        x_offset,
+                        estimated_cell_width,
+                        full_line_width,
+                    };
+                }
+                if state.soft_wrap
+                    && line_height > px(0.)
+                    && let Some(line) = state.display_map.line(buffer_line)
+                    && line.wrapped_lines.len() > VERTICAL_SUBROW_SLICE_THRESHOLD
+                {
+                    let line_top = state.display_map.display_row_top(
+                        state.display_map.buffer_line_to_display_row(buffer_line),
+                        line_height,
+                    );
+                    let total = line.wrapped_lines.len();
+                    let first_subrow = ((f32::from(viewport_top_y - line_top) / f32::from(line_height))
+                        .floor()
+                        .max(0.) as usize)
+                        .saturating_sub(2)
+                        .min(total.saturating_sub(1));
+                    let subrow_end = (((f32::from(viewport_bottom_y - line_top)
+                        / f32::from(line_height))
+                        .ceil()
+                        .max(0.) as usize)
+                        + 3)
+                        .min(total)
+                        .max(first_subrow + 1);
+                    let first_byte_offset = line.wrapped_lines[first_subrow].start;
+                    let end_display = line.wrapped_lines[subrow_end - 1].end;
+                    let source_byte_range = inlays.map_or_else(
+                        || first_byte_offset..end_display,
+                        |inlay| {
+                            inlay.source_offset(first_byte_offset)..inlay.source_offset(end_display)
+                        },
+                    );
+                    return LineSliceSpec::SubrowSlice {
+                        first_subrow,
+                        subrow_end,
+                        first_byte_offset,
+                        source_byte_range,
+                    };
+                }
+                LineSliceSpec::Full
+            })
+            .collect();
+
         let highlight_styles = self.highlight_lines(
             &visible_buffer_lines,
+            &line_slices,
             visible_top,
             visible_start_offset..visible_end_offset,
             cx,
@@ -4760,6 +5535,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             &state,
             &display_text,
             &last_layout,
+            &line_slices,
             text_size,
             &runs,
             &document_colors,
@@ -4804,6 +5580,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .filter(|(cached_key, _)| *cached_key == key);
             longest_line_width = match cached {
                 Some((_, width)) => width.max(widest_laid_out_line),
+                None if longest_line.len() > HORIZONTAL_WINDOW_THRESHOLD => {
+                    let (mono_cell, avg_cell, cjk_cell) = font_cells
+                        .unwrap_or_else(|| measure_font_cells(window.text_system(), &key.font, text_size));
+                    fast_unwrapped_line_width(
+                        longest_line,
+                        mono_cell,
+                        avg_cell,
+                        cjk_cell,
+                        key.tab_size,
+                    )
+                    .max(widest_laid_out_line)
+                }
                 None => {
                     let longest_line: SharedString = longest_line.to_string().into();
                     let tab_stop =
@@ -5031,16 +5819,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     &other_line_runs
                 };
 
-                let mut sub_lines: SmallVec<[ShapedLine; 1]> = SmallVec::new();
-                sub_lines.push(
-                    window
-                        .text_system()
-                        .shape_line(line_no, text_size, &runs, None),
-                );
-                for _ in 0..line.wrapped_lines.len().saturating_sub(1) {
-                    sub_lines.push(ShapedLine::default());
-                }
-                line_numbers.push(sub_lines);
+                let mut sub_lines = window
+                    .text_system()
+                    .shape_line(line_no, text_size, &runs, None);
+                let _ = &mut sub_lines;
+                line_numbers.push((sub_lines, line.total_subrows.max(1)));
             }
             Some(line_numbers)
         } else {
@@ -5370,23 +6153,21 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
         // Paint active line
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            // Each item is the normal lines.
-            for (ix, (lines, &buffer_line)) in line_numbers
-                .iter()
-                .zip(prepaint.last_layout.visible_buffer_lines.iter())
-                .enumerate()
-            {
+            // Each item is `(shaped_line, total_subrows)`.
+            for (ix, &(_, subrows)) in line_numbers.iter().enumerate() {
+                let buffer_line = prepaint.last_layout.visible_buffer_lines[ix];
                 let offset_y = prepaint.last_layout.line_top(ix);
                 let is_active = prepaint.current_row == Some(buffer_line);
                 let p = point(input_bounds.origin.x, origin.y + offset_y);
-                let height = line_height * lines.len() as f32;
+                let height = line_height * subrows as f32;
                 // Paint the current line background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
-                        window.paint_quad(fill(
-                            Bounds::new(p, size(bounds.size.width, height)),
-                            bg_color,
-                        ));
+                        let visible_bounds = Bounds::new(p, size(bounds.size.width, height))
+                            .intersect(&input_bounds);
+                        if visible_bounds.size.height > px(0.) {
+                            window.paint_quad(fill(visible_bounds, bg_color));
+                        }
                     }
                 }
             }
@@ -5645,42 +6426,40 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 });
             }
 
-            // Each item is the normal lines.
-            for (ix, (lines, &buffer_line)) in line_numbers
+            // Each item is `(shaped_line, total_subrows)`.
+            for (ix, ((line, subrows), &buffer_line)) in line_numbers
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
                 .enumerate()
             {
-                let mut offset_y = prepaint.last_layout.line_top(ix) + ghost_offset;
+                let offset_y = prepaint.last_layout.line_top(ix) + ghost_offset;
                 let p = point(input_bounds.origin.x, origin.y + offset_y);
                 let is_active = prepaint.current_row == Some(buffer_line);
 
-                let height = line_height * lines.len() as f32;
+                let height = line_height * *subrows as f32;
                 // paint active line number background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(gutter_bounds.origin.x, p.y),
-                                size(gutter_bounds.size.width, height),
-                            ),
-                            bg_color,
-                        ));
+                        let visible_bounds = Bounds::new(
+                            point(gutter_bounds.origin.x, p.y),
+                            size(gutter_bounds.size.width, height),
+                        )
+                        .intersect(&gutter_bounds);
+                        if visible_bounds.size.height > px(0.) {
+                            window.paint_quad(fill(visible_bounds, bg_color));
+                        }
                     }
                 }
 
                 let x = p.x + prepaint.line_number_offset;
-                for line in lines {
-                    _ = line.paint(
-                        point(x, origin.y + offset_y),
-                        line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    offset_y += line_height;
-                }
+                _ = line.paint(
+                    point(x, origin.y + offset_y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
 
                 // Add ghost line height after cursor row for line numbers alignment
                 if !prepaint.ghost_lines.is_empty() && prepaint.current_row == Some(buffer_line) {

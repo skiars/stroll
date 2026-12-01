@@ -570,13 +570,38 @@ fn paint_line(
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
         let clip = window.content_mask().bounds;
-        for (run_ix, run) in layout.runs.iter().enumerate() {
+        let can_cull_right = wrap_boundaries.is_empty() && align == TextAlign::Left;
+        'runs: for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            let run_monotonic_ltr = can_cull_right
+                && run
+                    .glyphs
+                    .first()
+                    .zip(run.glyphs.last())
+                    .is_some_and(|(first, last)| last.position.x >= first.position.x);
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
                 if glyph_ix == 0 && run_ix == 0 {
                     first_glyph_x = glyph_origin.x;
+                }
+                if run_monotonic_ltr
+                    && glyph_origin.x > clip.right()
+                    && (glyph_ix > 0 || run_ix > 0)
+                {
+                    if let Some(last) = run.glyphs.last() {
+                        prev_glyph_position = last.position;
+                        glyph_origin.x = origin.x + prev_glyph_position.x;
+                    }
+                    if layout.runs[run_ix + 1..].iter().all(|next_run| {
+                        next_run
+                            .glyphs
+                            .first()
+                            .is_none_or(|g| origin.x + g.position.x > clip.right())
+                    }) {
+                        break 'runs;
+                    }
+                    break;
                 }
 
                 if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
