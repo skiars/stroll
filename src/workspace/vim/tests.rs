@@ -474,6 +474,85 @@ fn assert_source(
 }
 
 #[::core::prelude::v1::test]
+fn vim_cold_end_jump_with_held_k() -> anyhow::Result<()> {
+    let wide_line = format!("    int wide_line = {}b;\n", "a + ".repeat(60));
+    let mut text = wide_line.repeat(8_000);
+    text.push_str(&"    int short_line = a + b;\n    int another_line = b;\n".repeat(100));
+    with_vim_repository("source.c", &text, &[], |visual, workspace| {
+        visual.simulate_resize(size(px(920.), px(660.)));
+        draw(visual);
+        let editor = visual.update(|_, cx| {
+            cx.set_smooth_scrolling(true);
+            cx.set_reduce_motion(false);
+            workspace.read(cx).active_file().unwrap().editor.clone()
+        });
+        let executor = visual.executor();
+        let clock = executor.dispatcher().as_test().unwrap().scheduler().clock();
+        let mut previous = visual.update(|window, cx| {
+            // Reset the wrap map immediately before the jump, without draining
+            // background work between the reset and the key event.
+            editor.update(cx, |state, cx| {
+                state.set_soft_wrap(false, window, cx);
+                state.set_soft_wrap(true, window, cx);
+            });
+            window.dispatch_keystroke(Keystroke::parse("shift-g").unwrap(), cx);
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx);
+            assert_eq!(state.cursor(), text.len());
+            assert!(state.is_scroll_navigating());
+            (state.viewport_anchor().unwrap(), state.scroll_offset().y)
+        });
+        let held_key = Keystroke::parse("k").unwrap();
+        let mut reflowed_while_scrolling = false;
+        for frame in 0..155 {
+            // Let a few wrap tasks run per frame without completing the entire
+            // file before the held key crosses the viewport edge.
+            clock.advance(Duration::from_millis(16));
+            for _ in 0..4 {
+                executor.tick();
+            }
+            previous = visual.update(|window, cx| {
+                if frame <= 140 && frame % 2 == 1 {
+                    window.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: held_key.clone(),
+                            is_held: frame > 1,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                }
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                let state = editor.read(cx);
+                let (position, inset) = state.viewport_anchor().unwrap();
+                let y = state.scroll_offset().y;
+                if (86..139).contains(&frame) {
+                    let ((last_position, last_inset), last_y) = previous;
+                    assert_eq!(position.character, 0);
+                    let rows = i64::from(last_position.line) - i64::from(position.line);
+                    let height = state.line_height().unwrap();
+                    let movement = height * rows as f32 + last_inset - inset;
+                    // One row per two frames, even as earlier lines acquire wraps.
+                    assert!(
+                        (movement - height / 2.).abs() <= px(1.),
+                        "frame {frame}: {movement:?}"
+                    );
+                    reflowed_while_scrolling |= y < last_y;
+                }
+                ((position, inset), y)
+            });
+        }
+        assert!(reflowed_while_scrolling);
+        visual.update(|_, cx| {
+            let state = editor.read(cx);
+            assert_eq!(state.cursor_position().line, 8_130);
+            assert!(!state.is_scroll_navigating());
+        });
+    })
+}
+
+#[::core::prelude::v1::test]
 fn vim_go_hint_uses_the_leader_layout_and_preserves_modal_commands() -> anyhow::Result<()> {
     let text = "one\n two\nthree\nfour\n";
     with_vim_repository(

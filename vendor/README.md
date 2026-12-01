@@ -51,6 +51,10 @@ example and benchmark targets. The application tests live in `tests/`.
   ranges, including rectangular spans through tabs and short lines. Modal
   vertical navigation reaches the empty row after a final line break. It uses
   the shared scroll animation and honors reduced motion.
+  Keyboard reveals resolve against the current viewport after wrapping. Scroll
+  retargets preserve the active animation's speed as background wrap batches
+  change the pixel offset of the same source rows. Run
+  `cargo test --release --locked --lib vim_cold_end_jump_with_held_k`.
   Edit transactions group modal changes in the shared undo history. Draft
   snapshots can checkpoint committed edits inside an open atomic transaction
   while leaving live undo grouping intact. Marked IME text stays out of these

@@ -1402,57 +1402,60 @@ impl<M: InputModeKind> TextElement<M> {
         line_height: Pixels,
         update: impl FnOnce(&mut InputBaseState<M>) -> bool,
     ) -> bool {
-        let mut scroll = state
-            .deferred_scroll_offset
-            .unwrap_or_else(|| state.scroll_handle.offset());
-        let top = (-scroll.y - state.editor_paddings.top).max(px(0.));
-        let map = &state.display_map;
-        let row = map.display_row_at_y(top, line_height);
+        let current = state.scroll_handle.offset();
+        let deferred = state.deferred_scroll_offset;
+        let padding = state.editor_paddings.top;
         let projected = state.projected_rows.is_some();
-        // For an inline hunk, preserve the position of the following source
-        // row even if the viewport starts partway through the deleted lines.
-        let row = if !projected && map.block_row_count() != 0 {
-            map.display_row_to_wrap_row(row)
-                .and_then(|wrap_row| map.wrap_row_to_display_row(wrap_row))
-                .unwrap_or_else(|| {
-                    map.nearest_visible_display_row(map.wrap_row_count().saturating_sub(1))
-                })
-        } else {
-            row
+        let capture = |map: &DisplayMap, scroll: Point<Pixels>| {
+            let top = (-scroll.y - padding).max(px(0.));
+            let row = map.display_row_at_y(top, line_height);
+            // Inside an inline hunk, anchor to the following source row.
+            let row = if !projected && map.block_row_count() != 0 {
+                map.display_row_to_wrap_row(row)
+                    .and_then(|wrap_row| map.wrap_row_to_display_row(wrap_row))
+                    .unwrap_or_else(|| {
+                        map.nearest_visible_display_row(map.wrap_row_count().saturating_sub(1))
+                    })
+            } else {
+                row
+            };
+            let old_top = map.display_row_top(row, line_height);
+            let old_height = map.display_row_top(row + 1, line_height) - old_top;
+            let line = map.projected_buffer_line(row);
+            let line_offset = row.saturating_sub(map.buffer_line_to_display_row(line));
+            let anchor = map.display_pos_to_buffer_pos(crate::input::DisplayPoint::new(row, 0));
+            move |map: &DisplayMap| {
+                let row = if projected {
+                    let top = map.buffer_line_to_display_row(line);
+                    let height = map.buffer_line_to_display_row(line + 1).saturating_sub(top);
+                    top + line_offset.min(height.saturating_sub(1))
+                } else {
+                    map.buffer_pos_to_display_pos(anchor).row
+                };
+                let new_top = map.display_row_top(row, line_height);
+                let new_height = map.display_row_top(row + 1, line_height) - new_top;
+                let inset = top - old_top;
+                let new_inset = if projected && new_height <= inset && inset < old_height {
+                    (new_height - px(0.01)).max(px(0.))
+                } else {
+                    inset
+                };
+                point(scroll.x, scroll.y - ((new_top - old_top) + (new_inset - inset)))
+            }
         };
-        let old_top = map.display_row_top(row, line_height);
-        let old_height = map.display_row_top(row + 1, line_height) - old_top;
-        let buffer_line = map.projected_buffer_line(row);
-        let line_offset = row.saturating_sub(map.buffer_line_to_display_row(buffer_line));
-        let anchor = map.display_pos_to_buffer_pos(crate::input::DisplayPoint::new(row, 0));
+        let target_anchor = deferred.map(|offset| capture(&state.display_map, offset));
+        // An incoming keyboard target and the currently displayed viewport
+        // can reference different rows during an animated reveal.
+        let viewport_anchor = (deferred.is_none() || state.pending_scroll_navigation)
+            .then(|| capture(&state.display_map, current));
         if !update(state) {
             return false;
         }
-        let map = &state.display_map;
-        let new_row = if projected {
-            let top = map.buffer_line_to_display_row(buffer_line);
-            let height = map
-                .buffer_line_to_display_row(buffer_line + 1)
-                .saturating_sub(top);
-            top + line_offset.min(height.saturating_sub(1))
-        } else {
-            map.buffer_pos_to_display_pos(anchor).row
-        };
-        let new_top = map.display_row_top(new_row, line_height);
-        let new_height = map.display_row_top(new_row + 1, line_height) - new_top;
-        let inset = top - old_top;
-        let new_inset = if projected && new_height <= inset && inset < old_height {
-            (new_height - px(0.01)).max(px(0.))
-        } else {
-            inset
-        };
-        if old_top != new_top || inset != new_inset {
-            scroll.y -= new_top + new_inset - old_top - inset;
-            if let Some(offset) = state.deferred_scroll_offset.as_mut() {
-                *offset = scroll;
-            } else {
-                state.scroll_handle.set_offset(scroll);
-            }
+        if let Some(anchor) = viewport_anchor {
+            state.scroll_handle.set_offset(anchor(&state.display_map));
+        }
+        if let Some(anchor) = target_anchor {
+            state.deferred_scroll_offset = Some(anchor(&state.display_map));
         }
         true
     }
@@ -1561,15 +1564,15 @@ impl<M: InputModeKind> TextElement<M> {
         };
         let projected = state.pending_projected_scroll;
         let caret = state.cursor();
-        let caret_affinity = state.cursor_line_end_affinity;
+        let reveal = state.pending_caret_reveal;
+        let (offset, affinity) = reveal.map_or((caret, state.cursor_line_end_affinity), |reveal| {
+            (reveal.offset, reveal.line_end_affinity)
+        });
         let revision = state.document_revision;
-        let caret_top = move |state: &InputBaseState<M>, height| {
-            let row = state
-                .display_map
-                .offset_to_display_row(caret, caret_affinity);
+        let row_top = move |state: &InputBaseState<M>, height| {
+            let row = state.display_map.offset_to_display_row(offset, affinity);
             state.display_map.display_row_top(row, height)
         };
-        let inset = target.y + caret_top(state, line_height);
         let clamp_y = |state: &InputBaseState<M>, y, height, viewport| {
             let map = &state.display_map;
             let rows = map.wrap_row_count() + map.block_row_count();
@@ -1583,22 +1586,45 @@ impl<M: InputModeKind> TextElement<M> {
             clamp_vertical_scroll_offset(y, content, viewport)
         };
         let current = state.scroll_offset();
+        let top = row_top(state, line_height);
+        // A frame of the previous animation may have run after the key was
+        // dispatched. Reveal from the current viewport in the updated wrap map.
+        let y = match (projected, reveal) {
+            (None, Some(reveal)) => {
+                reveal.scroll_y(state, current.y, top, line_height, viewport_height)
+            }
+            _ => target.y,
+        };
         let target = point(
             target.x,
-            clamp_y(state, target.y, line_height, viewport_height),
+            clamp_y(state, y, line_height, viewport_height),
         );
         let scroll = state.scroll_handle.smooth_scroll();
         if current == target {
             scroll.cancel_navigation();
+            self.state.update(cx, |state, _| {
+                state.deferred_scroll_offset = Some(target);
+            });
             return;
         }
+        let inset = target.y + top;
+        // Reflow adjusts the physical offset to keep the same source row in
+        // view. Retarget in the existing curve's coordinates to keep its speed.
+        let start_y = if scroll.is_navigating() {
+            state.navigation_y
+        } else {
+            current.y
+        };
+        let start = point(current.x, start_y);
+        let target = point(target.x, start_y + (target.y - current.y));
         self.state.update(cx, |state, _| {
             state.deferred_scroll_offset = None;
             state.overscroll.reset();
+            state.navigation_y = start_y;
         });
         let editor = self.state.downgrade();
         scroll.navigate(
-            current,
+            start,
             target,
             viewport_height,
             window,
@@ -1619,7 +1645,7 @@ impl<M: InputModeKind> TextElement<M> {
                         let height = state.line_height().unwrap_or(line_height);
                         let viewport = state.input_bounds.size.height;
                         let y = projected.map_or_else(
-                            || inset - caret_top(state, height),
+                            || inset - row_top(state, height),
                             |request| {
                                 Self::projected_scroll_offset(state, request, height, viewport).y
                             },
@@ -1633,6 +1659,7 @@ impl<M: InputModeKind> TextElement<M> {
                             current.y + (y - current.y) * ((next.y - last.y) / (target.y - last.y))
                         };
                         state.scroll_handle.set_offset(point(next.x, y));
+                        state.navigation_y = next.y;
                         cx.notify();
                         Some(next)
                     })
@@ -6033,6 +6060,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.deferred_scroll_offset = None;
             state.pending_projected_scroll = None;
             state.pending_scroll_navigation = false;
+            state.pending_caret_reveal = None;
             M::validate_hover_anchor(state, cx);
 
             // Layout consumers need changed geometry, not another notification

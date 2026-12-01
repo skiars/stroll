@@ -57,6 +57,7 @@ pub(super) struct ModalBlock {
 }
 
 /// Vertical clearance to retain when revealing a text position.
+#[derive(Clone, Copy)]
 pub(crate) enum ScrollPadding {
     Minimal,
     SurroundingLines,
@@ -68,6 +69,43 @@ impl ScrollPadding {
             Self::SurroundingLines
         } else {
             Self::Minimal
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CaretReveal {
+    pub(super) offset: usize,
+    pub(super) line_end_affinity: bool,
+    padding: ScrollPadding,
+    direction: Option<MoveDirection>,
+}
+
+impl CaretReveal {
+    pub(super) fn scroll_y<M: InputModeKind>(
+        self,
+        state: &InputBaseState<M>,
+        y: Pixels,
+        row_top: Pixels,
+        line_height: Pixels,
+        viewport_height: Pixels,
+    ) -> Pixels {
+        let padding =
+            if matches!(self.padding, ScrollPadding::SurroundingLines) && state.is_code_editor() {
+                super::element::cursor_surrounding_padding(
+                    state.mode.is_auto_grow(),
+                    state.cursor_surrounding_lines,
+                    super::element::viewport_visible_lines(viewport_height, line_height),
+                    line_height,
+                )
+            } else {
+                px(0.)
+            };
+        let reveal = super::element::reveal_row(y, row_top, line_height, viewport_height, padding);
+        match self.direction {
+            Some(MoveDirection::Up) => reveal.max(y),
+            Some(MoveDirection::Down) => reveal.min(y),
+            None => reveal,
         }
     }
 }
@@ -513,6 +551,9 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) projected_block_heights: std::rc::Rc<Vec<(usize, Pixels)>>,
     pub(super) pending_projected_scroll: Option<ProjectedScroll>,
     pub(super) pending_scroll_navigation: bool,
+    pub(super) pending_caret_reveal: Option<CaretReveal>,
+    // The last Y reported to the animation, before source-anchored reflow.
+    pub(super) navigation_y: Pixels,
     pub(super) projected_min_rows: std::rc::Rc<Vec<usize>>,
     pub(super) projected_rows: Option<std::rc::Rc<Vec<(Option<usize>, Option<gpui::Hsla>)>>>,
     pub(super) display_map: DisplayMap,
@@ -1160,6 +1201,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             projected_block_heights: std::rc::Rc::default(),
             pending_projected_scroll: None,
             pending_scroll_navigation: false,
+            pending_caret_reveal: None,
+            navigation_y: px(0.),
             projected_min_rows: std::rc::Rc::default(),
             projected_rows: None,
             last_input_edits: Vec::new(),
@@ -3443,7 +3486,6 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
 
         let mut scroll_offset = self.scroll_handle.offset();
-        let was_offset = scroll_offset;
         let line_height = last_layout.line_height;
 
         let point = self.text.offset_to_point(offset);
@@ -3451,9 +3493,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         let row = point.row;
 
         // Resolve the wrapped row even when the target is outside the last layout.
+        let line_end_affinity = self.line_end_affinity_at(offset);
         let display_row = self
             .display_map
-            .offset_to_display_row(offset, self.line_end_affinity_at(offset));
+            .offset_to_display_row(offset, line_end_affinity);
         let row_offset_y = self.display_map.display_row_top(display_row, line_height);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
@@ -3482,35 +3525,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
-        // Scroll the row into view. Use the same edge clearance helper as
-        // `TextElement::layout_cursors` so both scroll-into-view paths agree
-        // (a mismatch flickered on `Down` at end-of-buffer with a small
-        // `cursor_surrounding_lines` override).
-        let edge_height =
-            if matches!(padding, ScrollPadding::SurroundingLines) && self.is_code_editor() {
-                super::element::cursor_surrounding_padding(
-                    self.mode.is_auto_grow(),
-                    self.cursor_surrounding_lines,
-                    super::element::viewport_visible_lines(bounds.size.height, line_height),
-                    line_height,
-                )
-            } else {
-                px(0.)
-            };
-        scroll_offset.y = super::element::reveal_row(
+        let reveal = CaretReveal {
+            offset,
+            line_end_affinity,
+            padding,
+            direction: if retargeting { None } else { direction },
+        };
+        scroll_offset.y = reveal.scroll_y(
+            self,
             scroll_offset.y,
             row_offset_y,
             line_height,
             bounds.size.height,
-            edge_height,
         );
-
-        // Avoid necessary scroll, when it was already in the correct position.
-        if !retargeting && direction == Some(MoveDirection::Up) {
-            scroll_offset.y = scroll_offset.y.max(was_offset.y);
-        } else if !retargeting && direction == Some(MoveDirection::Down) {
-            scroll_offset.y = scroll_offset.y.min(was_offset.y);
-        }
 
         // Clamp the deferred target into the same safe range that
         // `update_scroll_offset` enforces on persist, so paint never shows an
@@ -3519,6 +3546,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         scroll_offset.x = scroll_offset.x.min(px(0.));
         scroll_offset.y = scroll_offset.y.clamp(safe_y_min, px(0.));
         self.deferred_scroll_offset = Some(scroll_offset);
+        self.pending_caret_reveal = Some(reveal);
         cx.notify();
     }
 
@@ -4059,6 +4087,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Cancel an in-progress or queued content navigation for this editor.
     pub fn cancel_scroll_navigation(&mut self) {
+        self.pending_caret_reveal = None;
         if std::mem::take(&mut self.pending_scroll_navigation) {
             self.deferred_scroll_offset = None;
             self.pending_projected_scroll = None;
