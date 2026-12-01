@@ -3673,9 +3673,11 @@ struct MeasuredTableColumns {
 
 enum FittedTable {
     Natural,
-    Grid { widths: Vec<f32>, padding: f32 },
-    Stacked { padding: f32 },
-    Scroll,
+    Grid {
+        widths: Vec<f32>,
+        padding: f32,
+        overflows: bool,
+    },
 }
 
 impl MeasuredTableColumns {
@@ -3685,8 +3687,7 @@ impl MeasuredTableColumns {
     fn fit(&self, width: f32, padding: f32, em: f32, scale: f32) -> FittedTable {
         let column_count = self.widths.len();
         let dividers = column_count.saturating_sub(1) as f32 * CELL_BORDER_PX;
-        let inside = width - TABLE_BORDER_PX;
-        let budget = ((inside - dividers) * scale).floor() / scale;
+        let budget = ((width - TABLE_BORDER_PX - dividers) * scale).floor() / scale;
         let ceil = |value: f32| (value * scale).ceil() / scale;
         let column_width = |ix: usize, width: f32, padding: f32| {
             let border = if ix + 1 < column_count {
@@ -3706,82 +3707,80 @@ impl MeasuredTableColumns {
             return FittedTable::Natural;
         }
 
-        let compact_padding = padding.min(12.);
-        for candidate_padding in [padding, compact_padding] {
-            let mut widths = Vec::with_capacity(column_count);
-            let mut room = Vec::with_capacity(column_count);
-            for (ix, &natural) in self.widths.iter().enumerate() {
-                let cap = column_width(ix, natural, candidate_padding);
-                let fixed = column_width(ix, self.fixed[ix], candidate_padding);
-                // Dense columns need more room before a grid is readable.
-                // Bound the estimate so one long cell or identifier cannot
-                // force an otherwise useful grid to stack.
-                let readable = (self.demands[ix] / 8.).clamp(em * 4., em * 7.);
-                let minimum = cap.min(ceil(readable + candidate_padding)).max(fixed);
-                widths.push(minimum);
-                room.push((cap - minimum).max(0.));
-            }
-            let mut spare = budget - widths.iter().sum::<f32>();
-            if spare < 0. {
-                continue;
-            }
-            // Once a column fits on its original lines, give its unused
-            // share to the remaining columns. A capped column drops out of
-            // the next pass, so there are at most as many passes as columns.
-            while spare >= 1. / scale {
-                let demand: f32 = self
-                    .demands
-                    .iter()
-                    .zip(&room)
-                    .filter_map(|(&demand, &room)| (room > 0.).then_some(demand.max(em)))
-                    .sum();
-                if demand == 0. {
-                    break;
-                }
-                let mut used = 0.;
-                let mut capped = false;
-                for (ix, room) in room.iter_mut().enumerate().filter(|(_, room)| **room > 0.) {
-                    let share = spare * self.demands[ix].max(em) / demand;
-                    let added = share.min(*room);
-                    widths[ix] += added;
-                    *room -= added;
-                    used += added;
-                    capped |= share > added;
-                }
-                spare -= used;
-                if !capped {
-                    break;
-                }
-            }
-            // Round the cumulative widths down to the available device pixels.
-            // Rounding each column up independently could push the last cell
-            // outside the frame.
-            let mut total = 0.;
-            let mut previous = 0.;
-            for width in &mut widths {
-                total += *width;
-                let next = ((total * scale + 0.001).floor() / scale).min(budget);
-                *width = next - previous;
-                previous = next;
-            }
+        let column_limits = |padding| -> (Vec<f32>, Vec<f32>) {
+            self.widths
+                .iter()
+                .enumerate()
+                .map(|(ix, &natural)| {
+                    let cap = column_width(ix, natural, padding);
+                    let fixed = column_width(ix, self.fixed[ix], padding);
+                    // Give dense columns room to wrap. Bound the estimate
+                    // so one long cell cannot make the whole grid scroll.
+                    let readable = (self.demands[ix] / 8.).clamp(em * 4., em * 7.);
+                    let minimum = cap.min(ceil(readable + padding)).max(fixed);
+                    (minimum, (cap - minimum).max(0.))
+                })
+                .unzip()
+        };
+        let mut padding = padding;
+        let (mut widths, mut room) = column_limits(padding);
+        let mut spare = budget - widths.iter().sum::<f32>();
+        if spare < 0. && padding > 12. {
+            padding = 12.;
+            (widths, room) = column_limits(padding);
+            spare = budget - widths.iter().sum::<f32>();
+        }
+        if spare < 0. {
             return FittedTable::Grid {
                 widths,
-                padding: candidate_padding,
+                padding,
+                overflows: true,
             };
         }
 
-        let widest_fixed = self
-            .fixed
-            .iter()
-            .enumerate()
-            .map(|(ix, &width)| column_width(ix, width, compact_padding))
-            .fold(0., f32::max);
-        if inside >= widest_fixed.max(em * 2. + compact_padding) {
-            FittedTable::Stacked {
-                padding: compact_padding,
+        // Once a column fits on its original lines, give its unused
+        // share to the remaining columns. A capped column drops out of
+        // the next pass, so there are at most as many passes as columns.
+        while spare >= 1. / scale {
+            let demand: f32 = self
+                .demands
+                .iter()
+                .zip(&room)
+                .filter_map(|(&demand, &room)| (room > 0.).then_some(demand.max(em)))
+                .sum();
+            if demand == 0. {
+                break;
             }
-        } else {
-            FittedTable::Scroll
+            let mut used = 0.;
+            let mut capped = false;
+            for (ix, room) in room.iter_mut().enumerate().filter(|(_, room)| **room > 0.) {
+                let share = spare * self.demands[ix].max(em) / demand;
+                let added = share.min(*room);
+                widths[ix] += added;
+                *room -= added;
+                used += added;
+                capped |= share > added;
+            }
+            spare -= used;
+            if !capped {
+                break;
+            }
+        }
+        // Round the cumulative widths down to the available device pixels.
+        // Rounding each column up independently could push the last cell
+        // outside the frame.
+        let mut total = 0.;
+        let mut previous = 0.;
+        for width in &mut widths {
+            total += *width;
+            let next = ((total * scale + 0.001).floor() / scale).min(budget);
+            *width = next - previous;
+            previous = next;
+        }
+        FittedTable::Grid {
+            widths,
+            padding,
+            overflows: false,
         }
     }
 }
@@ -4533,7 +4532,7 @@ impl BlockNode {
         let fit = options
             .table_width
             .filter(|_| table.html_rows.is_none() && !nowrap)
-            .map_or(FittedTable::Scroll, |width| {
+            .map(|width| {
                 measured.fit(
                     f32::from(width),
                     cell_padding,
@@ -4541,8 +4540,14 @@ impl BlockNode {
                     scale_factor,
                 )
             });
-        let scroll = matches!(fit, FittedTable::Scroll)
-            && matches!(style.table().overflow.x, Some(Overflow::Scroll));
+        let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll))
+            && matches!(
+                fit,
+                None | Some(FittedTable::Grid {
+                    overflows: true,
+                    ..
+                })
+            );
         let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
         // Widths were measured with the default cell padding.
         let padding_delta = cell_padding - CELL_PAD_PX;
@@ -4560,7 +4565,7 @@ impl BlockNode {
                 } else {
                     0.
                 };
-                if let FittedTable::Grid { widths, .. } = &fit {
+                if let Some(FittedTable::Grid { widths, .. }) = &fit {
                     let width = widths[ix];
                     return TableColumn {
                         min: width,
@@ -4600,26 +4605,19 @@ impl BlockNode {
                 .read(cx)
                 .clone()
         });
-        let rows = match fit {
-            FittedTable::Stacked { padding } => {
-                Self::render_stacked_table_rows(table, text_size, padding, node_cx, window, cx)
-            }
-            _ => {
-                let padding = match fit {
-                    FittedTable::Grid { padding, .. } if padding < cell_padding => Some(padding),
-                    _ => None,
-                };
-                Self::render_table_rows(
-                    table,
-                    &columns,
-                    padding,
-                    scroll_handle.as_ref(),
-                    node_cx,
-                    window,
-                    cx,
-                )
-            }
+        let padding = match fit {
+            Some(FittedTable::Grid { padding, .. }) if padding < cell_padding => Some(padding),
+            _ => None,
         };
+        let rows = Self::render_table_rows(
+            table,
+            &columns,
+            padding,
+            scroll_handle.as_ref(),
+            node_cx,
+            window,
+            cx,
+        );
         let mut frame = StyleRefinement::default()
             .text_size(text_size)
             .bg(style
@@ -4743,96 +4741,6 @@ impl BlockNode {
             .when_some(style.table_row_hover().filter(|_| !header), |row, color| {
                 row.hover(|row| row.bg(color))
             })
-    }
-
-    fn render_stacked_table_rows(
-        table: &Table,
-        text_size: Pixels,
-        padding: f32,
-        node_cx: &NodeContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Vec<AnyElement> {
-        let Some((header, body)) = table.children.split_first() else {
-            return Vec::new();
-        };
-        let style = &node_cx.style;
-        let label_style = StyleRefinement {
-            text: style.table_head().text.clone(),
-            ..Default::default()
-        }
-        .text_size(text_size * 0.875)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(style.muted_foreground());
-        let radii = Self::table_row_corner_radii(style, window);
-        let headings: Vec<SharedString> = header
-            .children
-            .iter()
-            .map(|cell| cell.children.text().into())
-            .collect();
-        let mut ordinal = header.children.len();
-        let mut render_cell = |cell: &TableCell, index, is_label| {
-            let paragraph = &cell.children;
-            let leaf = table
-                .span
-                .map(|span| TextLeafKey::table_cell(span.start, index));
-            let content = paragraph.render(leaf, node_cx, window, cx);
-            let suffix =
-                node_cx
-                    .markdown_extensions
-                    .render_prose_suffix(paragraph.span, window, cx);
-            TableCellElement(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .refine_style(style.table_cell())
-                    .px(px(padding / 2.))
-                    .when(is_label, |label| label.refine_style(&label_style))
-                    .child(content)
-                    .children(suffix)
-                    .into_any_element(),
-                None,
-            )
-        };
-
-        // The first record carries the actual source-backed header cells.
-        // Later records repeat their labels as plain text, so resizing keeps
-        // one selectable/revealable leaf per source cell.
-        let mut rows = Vec::with_capacity(body.len().max(1));
-        for row_ix in 0..body.len().max(1) {
-            let cells = body
-                .get(row_ix)
-                .map_or(&[][..], |row| row.children.as_slice());
-            let column_count = if row_ix == 0 {
-                cells.len().max(headings.len())
-            } else {
-                cells.len()
-            };
-            let mut row = Self::table_row(row_ix, body.len().max(1), false, radii, style).py_2();
-            for ix in 0..column_count {
-                let mut field = div().py_1().w_full();
-                if row_ix == 0 {
-                    if let Some(heading) = header.children.get(ix) {
-                        field = field.child(render_cell(heading, ix, true));
-                    }
-                } else if let Some(heading) = headings.get(ix).filter(|heading| !heading.is_empty())
-                {
-                    field = field.child(
-                        div()
-                            .px(px(padding / 2.))
-                            .refine_style(&label_style)
-                            .child(heading.clone()),
-                    );
-                }
-                if let Some(cell) = cells.get(ix) {
-                    field = field.child(render_cell(cell, ordinal, false));
-                    ordinal += 1;
-                }
-                row = row.child(field);
-            }
-            rows.push(row.into_any_element());
-        }
-        rows
     }
 
     /// The table rows, each a flex row laid out on the same column grid.

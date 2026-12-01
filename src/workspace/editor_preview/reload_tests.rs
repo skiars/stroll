@@ -438,21 +438,57 @@ fn markdown_narrow_table_wraps_two_long_text_columns() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let mut cx = test_app();
     let words = "small words ".repeat(18);
-    let source = format!("| First | Second |\n| --- | --- |\n| {words} | {words} |\n");
+    let source = format!(
+        "| <u>First</u> | <u>Second</u> |\n| --- | --- |\n\
+         | <u>Start</u> {words}<u>End</u> | <u>Start</u> {words}<u>End</u> |\n"
+    );
     let (_, visual) = open_markdown_preview_fixture(&mut cx, fixture.path(), &source)?;
+    visual.simulate_resize(size(px(780.), px(480.)));
+    draw_frame(visual);
     let pane = visual.debug_bounds("editor-preview-pane").unwrap();
-    let has_thumb = visual.update(|window, _| {
+    assert!(pane.size.width < px(400.));
+    let (has_thumb, mut underlines) = visual.update(|window, _| {
         let scale = window.scale_factor();
-        window.painted_quads().into_iter().any(|quad| {
+        let has_thumb = window.painted_quads().into_iter().any(|quad| {
             let center = quad.bounds.center().map(|value| px(value.as_f32() / scale));
             let height = quad.bounds.size.height.as_f32() / scale;
             let width = quad.bounds.size.width.as_f32() / scale;
             pane.contains(&center) && (5.9..=8.1).contains(&height) && width >= 18.
-        })
+        });
+        let underlines = window
+            .painted_underlines()
+            .into_iter()
+            .map(|line| line.bounds.map(|value| px(value.as_f32() / scale)))
+            .filter(|bounds| pane.contains(&bounds.center()))
+            .collect::<Vec<_>>();
+        (has_thumb, underlines)
     });
     assert!(
         !has_thumb,
         "a two-column text table should wrap in the split preview"
     );
+    underlines.sort_by(|a, b| {
+        a.top()
+            .as_f32()
+            .total_cmp(&b.top().as_f32())
+            .then_with(|| a.left().as_f32().total_cmp(&b.left().as_f32()))
+    });
+    let [
+        left_header,
+        right_header,
+        left_start,
+        right_start,
+        left_end,
+        right_end,
+    ] = underlines.as_slice()
+    else {
+        panic!(
+            "both headers and both ends of each wrapped value should be visible: {underlines:?}"
+        );
+    };
+    assert_eq!(left_header.top(), right_header.top());
+    assert_eq!(left_start.top(), right_start.top());
+    assert!(left_end.top() > left_start.top() && right_end.top() > right_start.top());
+    assert!(left_end.right() < right_start.left());
     Ok(())
 }

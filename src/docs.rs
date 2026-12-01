@@ -3157,11 +3157,101 @@ while header := reader.read(4):
         assert!(dependency.left() < deliverables.left() && deliverables.left() < acceptance.left());
         assert_eq!(phase.top(), acceptance.top());
 
-        let ([phase, dependency, deliverables, acceptance, _, _, _], _) = snapshot(visual, 365.);
-        assert_eq!(phase.left(), acceptance.left());
-        assert!(phase.top() < dependency.top() && dependency.top() < deliverables.top());
-        assert!(deliverables.top() < acceptance.top());
+        visual.simulate_resize(size(px(365.), px(1700.)));
+        draw_scroll_test_frame(visual);
+        let viewport = visual.update(|_, cx| text.read(cx).list_state().viewport_bounds());
+        assert!(document_scroll_thumb(visual, Axis::Horizontal, viewport).is_some());
         assert_eq!(snapshot(visual, 860.).1, wide_height);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_table_scrolls_to_the_last_column_in_a_wide_window(cx: &mut TestAppContext) {
+        let header = (1..=14)
+            .map(|column| format!(" Column {column:02} label |"))
+            .collect::<String>();
+        let source = format!(
+            "|{header}\n|{}\n|{}\n|{} Last entry |",
+            " --- |".repeat(14),
+            " First entry |".repeat(14),
+            " Second entry |".repeat(13),
+        );
+        let markers = [
+            ("Column 01", rgb(0x711122)),
+            ("Column 02", rgb(0x712233)),
+            ("Column 14", rgb(0x713344)),
+            ("Last", rgb(0x714455)),
+        ];
+        let (reader, visual) = cx.add_window_view(|window, cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_smooth_scrolling(false);
+            DocReader::new(
+                PathBuf::new(),
+                "wide-table.md".into(),
+                PreparedDocument::new(source).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        visual.simulate_resize(size(px(1400.), px(650.)));
+        let list = visual.update(|_, cx| {
+            reader.read(cx).text.clone().update(cx, |state, cx| {
+                let rendered = state.rendered_text();
+                state
+                    .set_range_highlights(
+                        markers.map(|(word, color)| {
+                            let start = rendered.as_str().find(word).unwrap();
+                            RangeHighlight::new(start..start + word.len(), color)
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                state.list_state().clone()
+            })
+        });
+        let painted_cells = |visual: &mut VisualTestContext| {
+            visual.update(|window, _| {
+                let quads = window.painted_quads();
+                markers.map(|(_, color)| {
+                    quads
+                        .iter()
+                        .find(|quad| quad.background.as_solid() == Some(color.into()))
+                        .map(|quad| quad.bounds)
+                })
+            })
+        };
+        draw_scroll_test_frame(visual);
+        let viewport = list.viewport_bounds();
+        let [Some(first), Some(second), None, None] = painted_cells(visual) else {
+            panic!("only the leftmost marked headers should be visible before scrolling");
+        };
+        assert_eq!(first.top(), second.top());
+        assert!(first.left() < second.left());
+        let thumb = document_scroll_thumb(visual, Axis::Horizontal, viewport).unwrap();
+        let page_y = list.scroll_px_offset_for_scrollbar().y;
+        visual.simulate_event(ScrollEvent {
+            position: list.bounds_for_item(0).unwrap().center(),
+            delta: ScrollDelta::Lines(point(0., -1000.)),
+            source: ScrollSource::Pointer,
+            touch_phase: TouchPhase::Moved,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        });
+        draw_scroll_test_frame(visual);
+        let [None, _, Some(last_header), Some(last_entry)] = painted_cells(visual) else {
+            panic!("the rightmost header and its value should be visible after scrolling");
+        };
+        assert_eq!(last_header.top(), first.top());
+        assert_eq!(last_header.left(), last_entry.left());
+        assert!(last_header.top() < last_entry.top());
+        let moved_thumb = document_scroll_thumb(visual, Axis::Horizontal, viewport).unwrap();
+        assert!(moved_thumb.left() > thumb.left());
+        assert_eq!(list.scroll_px_offset_for_scrollbar().y, page_y);
     }
 
     #[cfg(target_os = "linux")]

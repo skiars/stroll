@@ -75,9 +75,10 @@ example and benchmark targets. The application tests live in `tests/`.
 
 - The Markdown reader and editor preview lay out GFM tables using the
   virtual list's current item width. Column widths use cached shaped text
-  measurements, with tighter padding and then labeled rows for narrow
-  panes. Wrapped inline code counts its insets once per visual line. Fixed
-  inline elements that exceed the viewport can still scroll horizontally.
+  measurements. Cells wrap and use tighter padding as the pane narrows. If
+  the minimum readable column widths or fixed inline elements exceed the
+  pane, the grid keeps a single header row and scrolls horizontally within
+  its frame. Wrapped inline code counts its insets once per visual line.
   Run the `markdown_roadmap_table`, `markdown_table_`,
   narrow-table, and wide-block tests with the document suite.
 

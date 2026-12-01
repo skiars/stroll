@@ -404,8 +404,8 @@ impl TextViewState {
         self
     }
 
-    /// Fits GFM tables to scrollable document rows, with a vertical layout
-    /// when a shared column grid would make the cells too narrow.
+    /// Fits GFM tables to scrollable document rows, reducing cell padding
+    /// before the grid needs to overflow at its minimum readable width.
     #[doc(hidden)]
     pub fn adaptive_markdown_tables(mut self) -> Self {
         self.adaptive_markdown_tables = true;
