@@ -100,6 +100,8 @@ struct Connection {
     #[cfg(feature = "desktop")]
     locator_directories: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
+    untracked_stats: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
     worktree_lsp: std::sync::OnceLock<bool>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
@@ -317,6 +319,14 @@ impl SshSession {
     #[cfg(feature = "desktop")]
     pub fn supports_review_files(&self) -> bool {
         self.0.review.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn supports_untracked_stats(&self) -> bool {
+        *self.0.untracked_stats.get_or_init(|| {
+            let version = super::UNTRACKED_STATS_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
     }
 
     #[cfg(feature = "desktop")]
@@ -543,6 +553,8 @@ impl Connection {
             workspace_transfer_overwrite: Default::default(),
             #[cfg(feature = "desktop")]
             locator_directories: Default::default(),
+            #[cfg(feature = "desktop")]
+            untracked_stats: Default::default(),
             #[cfg(feature = "desktop")]
             worktree_lsp: Default::default(),
             repository_events: Default::default(),

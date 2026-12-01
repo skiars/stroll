@@ -587,6 +587,29 @@ impl Backend {
         )
     }
 
+    pub(crate) fn untracked_review_stats(
+        &self,
+        detail: &Changes,
+        files: &[ChangedFile],
+    ) -> Result<Option<ChangeStats>> {
+        if self
+            .ssh
+            .as_ref()
+            .is_some_and(|ssh| !ssh.supports_untracked_stats())
+        {
+            return Ok(None);
+        }
+        self.call(
+            crate::remote::Request::UntrackedStats(
+                detail.comparison.clone(),
+                detail.base.clone(),
+                files.to_vec(),
+            ),
+            |state| untracked_review_stats(state, detail.comparison.clone(), &detail.base, files),
+        )
+        .map(Some)
+    }
+
     pub fn openable(&self, files: &[ChangedFile]) -> Result<Vec<bool>> {
         let paths = files
             .iter()
@@ -1089,6 +1112,62 @@ five
             "renamed.txt"
         );
         assert!(stats["binary"].binary);
+        Ok(())
+    }
+
+    #[test]
+    fn untracked_review_counts_text_and_compares_a_recreated_file_with_its_base() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        git(root, &["init", "-qb", "main"])?;
+        fs::write(root.join("recreated.txt"), "keep\nremove\n")?;
+        git(root, &["add", "."])?;
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Review",
+                "-c",
+                "user.email=review@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Base",
+            ],
+        )?;
+        git(root, &["rm", "--cached", "recreated.txt"])?;
+        fs::write(root.join("recreated.txt"), "keep\nadd\nextra\n")?;
+        fs::write(root.join("new.txt"), b"one\r\ntwo\nthree")?;
+        fs::write(root.join("empty.txt"), b"")?;
+        fs::write(root.join("binary"), b"first\n\0second\n")?;
+        fs::write(root.join("large.txt"), vec![b'x'; 4 * 1024 * 1024 + 1])?;
+        let state = state(root);
+        for mode in [Mode::All, Mode::Unstaged] {
+            let comparison = Comparison::Worktree { mode, base: None };
+            let detail = super::review_files(&state, comparison.clone())?;
+            let (recreated, added): (Vec<_>, Vec<_>) = detail
+                .files
+                .iter()
+                .cloned()
+                .partition(|file| file.path == "recreated.txt");
+            reset_spawn_count();
+            let stats =
+                super::untracked_review_stats(&state, comparison.clone(), &detail.base, &added)?;
+            assert_eq!(spawn_count(), 0, "new files use a bounded content read");
+            assert_eq!(stats["new.txt"].counts, Some((3, 0)));
+            assert_eq!(stats["empty.txt"].counts, Some((0, 0)));
+            assert!(stats["binary"].binary);
+            assert_eq!(stats["binary"].counts, None);
+            assert!(!stats["large.txt"].binary);
+            assert_eq!(stats["large.txt"].counts, None);
+            let stats =
+                super::untracked_review_stats(&state, comparison, &detail.base, &recreated)?;
+            assert_eq!(
+                stats["recreated.txt"].counts,
+                Some(if mode == Mode::All { (2, 1) } else { (3, 0) })
+            );
+        }
         Ok(())
     }
 

@@ -532,6 +532,28 @@ fn helper_opens_a_workspace_and_returns_batched_patches() {
 }
 
 #[test]
+fn helper_returns_untracked_stats_without_a_patch_request() {
+    let repo = fixture();
+    std::fs::write(repo.path().join("new file.txt"), "one\r\ntwo\nthree").unwrap();
+    let mut helper = Helper::start();
+    assert_eq!(helper.ok(json!({ "Hello": 47 })), json!(47));
+    helper.ok(json!({ "OpenWorkspace": repo.path().to_string_lossy() }));
+    let changes = helper.ok(json!({ "ReviewFiles": comparison() }));
+    let file = changes["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "new file.txt")
+        .unwrap();
+    assert!(file["counts"].is_null());
+    let stats = helper.ok(json!({
+        "UntrackedStats": [comparison(), changes["base"], [file]]
+    }));
+    assert_eq!(stats["new file.txt"]["counts"], json!([3, 0]));
+    assert_eq!(stats["new file.txt"]["binary"], json!(false));
+}
+
+#[test]
 fn helper_stage_invalidates_cached_state() {
     let repo = fixture();
     let mut helper = Helper::start();

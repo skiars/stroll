@@ -288,6 +288,7 @@ impl Server {
                             | super::WORKSPACE_TRANSFER_OVERWRITE_VERSION
                             | super::LOCATOR_DIRECTORY_VERSION
                             | super::BRANCH_OPERATIONS_VERSION
+                            | super::UNTRACKED_STATS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -696,6 +697,10 @@ impl Server {
             Request::ReviewStats(comparison, base) => {
                 value(session.call(|state| git::review_stats(state, comparison, &base))?)
             }
+            Request::UntrackedStats(comparison, base, files) => value(
+                session
+                    .call(|state| git::untracked_review_stats(state, comparison, &base, &files))?,
+            ),
             Request::Patch(comparison, path, context, whitespace) => {
                 ensure!(context <= 100_000, "Invalid number of diff context lines");
                 value(session.call(|state| {

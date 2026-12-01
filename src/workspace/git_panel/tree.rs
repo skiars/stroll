@@ -295,6 +295,29 @@ impl TreeRows {
 }
 
 impl GitPanel {
+    pub(super) fn visible_tree_files(&self, review: &Review, window: &Window) -> Vec<usize> {
+        if !self.show_tree {
+            return Vec::new();
+        }
+        let cache = review.tree_rows.borrow();
+        let Some(rows) = cache.as_ref() else {
+            return Vec::new();
+        };
+        let scroll = self.tree_scroll.0.borrow();
+        let row_height = tree_motion::row_height(window);
+        let first = rows.top_index(scroll.base_handle.offset().y, row_height);
+        let count = (scroll.base_handle.bounds().size.height / row_height).ceil() as usize + 1;
+        rows.rows
+            .iter()
+            .skip(first)
+            .take(count)
+            .filter_map(|row| match row {
+                Row::File { ix, .. } => Some(*ix),
+                Row::Folder { .. } => None,
+            })
+            .collect()
+    }
+
     pub(super) fn set_tree_filter(&mut self, filter: String, cx: &mut Context<Self>) {
         if filter == self.filter {
             return;
@@ -782,12 +805,15 @@ impl GitPanel {
                                     .child(name),
                             )
                             .when_some(counts.get(&ix).copied().or(stat.counts), |row, counts| {
-                                row.child(baseline_aligned(
-                                    cx,
-                                    GIT_BADGE_SIZE.as_f32(),
-                                    file_name_size,
-                                    diff_counts(counts, GIT_BADGE_SIZE, cx),
-                                ))
+                                row.child(
+                                    baseline_aligned(
+                                        cx,
+                                        GIT_BADGE_SIZE.as_f32(),
+                                        file_name_size,
+                                        diff_counts(counts, GIT_BADGE_SIZE, cx),
+                                    )
+                                    .debug_selector(|| format!("git-tree-counts:{path}")),
+                                )
                             })
                             .when(stat.binary, |row| {
                                 row.child(div().text_color(colors.muted).child("bin"))

@@ -68,6 +68,7 @@ pub(crate) const MARKDOWN_TITLES_VERSION: u32 = 43;
 pub(crate) const WORKSPACE_TRANSFER_OVERWRITE_VERSION: u32 = 44;
 pub(crate) const LOCATOR_DIRECTORY_VERSION: u32 = 45;
 pub(crate) const BRANCH_OPERATIONS_VERSION: u32 = 46;
+pub(crate) const UNTRACKED_STATS_VERSION: u32 = 47;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -318,6 +319,7 @@ pub(crate) enum Request {
     Changes(git::Comparison),
     ReviewFiles(git::Comparison),
     ReviewStats(git::Comparison, String),
+    UntrackedStats(git::Comparison, String, Vec<git::ChangedFile>),
     Patch(git::Comparison, String, usize, bool),
     Snapshot(git::Comparison, String, git::Side),
     ImageDiffSide(git::Comparison, String, String, git::Side),

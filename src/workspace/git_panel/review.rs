@@ -45,6 +45,7 @@ pub(super) struct LivePatch {
 pub(super) const IMAGE_DIFF_HEIGHT: Pixels = px(128.);
 const THUMBNAIL_SIZE: Size<Pixels> = size(px(160.), px(112.));
 const IMAGE_DIFF_CACHE_SIZE: usize = 64;
+const UNTRACKED_STATS_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(super) enum DiffImage {
     Ready(DiffThumbnail),
@@ -286,21 +287,51 @@ impl Review {
     }
 
     fn apply_stats(&mut self, mut stats: git::ChangeStats) {
-        for (ix, file) in self.detail.files.iter().enumerate() {
-            if file.conflict() || file.untracked() {
+        for file in &self.detail.files {
+            if file.conflict() {
                 stats.remove(&file.path);
-            }
-            // Numstat does not cover untracked files. Keep their last count until the patch arrives.
-            if file.untracked()
-                && !matches!(self.patches[ix], PatchState::Ready)
-                && let Some(&stat) = self.stats.get(&file.path)
-            {
-                stats.insert(file.path.clone(), stat);
+            } else if file.untracked() {
+                // A path recreated after staging its deletion can appear in numstat as deleted.
+                match self.stats.get(&file.path) {
+                    Some(&stat) => {
+                        stats.insert(file.path.clone(), stat);
+                    }
+                    None => {
+                        stats.remove(&file.path);
+                    }
+                }
             }
         }
         self.stats = Rc::new(stats);
         self.update_totals();
         self.summary_layout = None;
+    }
+
+    fn merge_untracked_stats(&mut self, stats: git::ChangeStats) -> bool {
+        let mut updated = false;
+        for (path, stat) in stats {
+            let Some(&ix) = self.by_path.get(&path) else {
+                continue;
+            };
+            if self.counts.contains_key(&ix)
+                || (matches!(self.patches[ix], PatchState::Ready) && self.documents[ix].is_binary())
+            {
+                continue;
+            }
+            let previous = change_stat(&self.stats, &self.detail.files[ix]);
+            Rc::make_mut(&mut self.stats).insert(path, stat);
+            if stat != previous {
+                let (old_add, old_del) = previous.counts.unwrap_or_default();
+                let (add, del) = stat.counts.unwrap_or_default();
+                self.totals.0 = self.totals.0 - old_add + add;
+                self.totals.1 = self.totals.1 - old_del + del;
+                updated = true;
+            }
+        }
+        if updated {
+            self.summary_layout = None;
+        }
+        updated
     }
 
     fn update_totals(&mut self) {
@@ -340,7 +371,7 @@ impl Review {
             if file.conflict() || before.conflict() || file.submodule() || before.submodule() {
                 continue;
             }
-            if file.counts.is_none() && !file.binary {
+            if !file.untracked() && file.counts.is_none() && !file.binary {
                 let mut stat = change_stat(&previous.stats, before);
                 stat.counts = previous.counts.get(&old).copied().or(stat.counts);
                 if stat.binary || stat.counts.is_some() {
@@ -381,6 +412,11 @@ impl Review {
                 || file.new_mode != before.new_mode
             {
                 continue;
+            }
+            if file.untracked()
+                && let Some(&stat) = previous.stats.get(&file.path)
+            {
+                Rc::make_mut(&mut self.stats).insert(file.path.clone(), stat);
             }
             if let Some(images) = previous.images.remove(&old) {
                 self.images.insert(ix, images);
@@ -908,6 +944,7 @@ impl GitPanel {
         self.assets_task = Task::ready(());
         self.assets_loading = false;
         self.metadata_tasks = std::array::from_fn(|_| Task::ready(()));
+        self.untracked_stats_task = Task::ready(());
         self.stats_loading = false;
         self.patch_requests.clear();
         self.viewport_queue.clear();
@@ -1163,6 +1200,7 @@ impl GitPanel {
                             this.focus_loaded_vim_diff(window, cx);
                         }
                         this.load_review_metadata(needs_stats, window, cx);
+                        this.load_untracked_stats(window, cx);
                         if let Some(anchor) = viewport {
                             let path = anchor.path();
                             let ix = this.review.as_ref().and_then(|review| {
@@ -1323,6 +1361,101 @@ impl GitPanel {
                 }
                 this.apply_repo_changes(window, cx);
             });
+        });
+    }
+
+    fn load_untracked_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = &self.review else { return };
+        if !matches!(
+            review.detail.comparison.worktree_mode(),
+            Some(Mode::All | Mode::Unstaged)
+        ) || !review.detail.files.iter().any(git::ChangedFile::untracked)
+        {
+            return;
+        }
+        let detail = review.detail.clone();
+        let backend = self.backend.clone();
+        self.untracked_stats_task = cx.spawn_in(window, async move |this, cx| {
+            let mut pending = None;
+            loop {
+                // Let the tree and explicit patch requests run between bounded metadata reads.
+                cx.background_executor()
+                    .timer(UNTRACKED_STATS_INTERVAL)
+                    .await;
+                let Ok(Some(files)) = this.update_in(cx, |this, window, _| {
+                    let review = this
+                        .review
+                        .as_ref()
+                        .filter(|review| Arc::ptr_eq(&review.detail, &detail))?;
+                    let pending = pending.get_or_insert_with(|| {
+                        detail
+                            .files
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ix, file)| {
+                                (file.untracked()
+                                    && !file.conflict()
+                                    && !file.submodule()
+                                    && !review.stats.contains_key(&file.path)
+                                    && !review.counts.contains_key(&ix))
+                                .then_some(ix)
+                            })
+                            .collect::<BTreeSet<_>>()
+                    });
+                    let mut batch = this
+                        .visible_tree_files(review, window)
+                        .into_iter()
+                        .filter(|ix| pending.remove(ix))
+                        .take(git::UNTRACKED_STATS_BATCH)
+                        .collect::<Vec<_>>();
+                    batch.extend(
+                        std::iter::from_fn(|| pending.pop_first())
+                            .take(git::UNTRACKED_STATS_BATCH - batch.len()),
+                    );
+                    Some(
+                        batch
+                            .into_iter()
+                            .filter(|ix| !review.counts.contains_key(ix))
+                            .map(|ix| detail.files[ix].clone())
+                            .collect::<Vec<_>>(),
+                    )
+                }) else {
+                    return;
+                };
+                if files.is_empty() {
+                    if pending.as_ref().is_some_and(|pending| !pending.is_empty()) {
+                        continue;
+                    }
+                    return;
+                }
+                let worker = backend.clone();
+                let request = detail.clone();
+                let Ok(Some(stats)) = cx
+                    .background_executor()
+                    .spawn_with_priority(Priority::Low, async move {
+                        worker.untracked_review_stats(&request, &files)
+                    })
+                    .await
+                else {
+                    return;
+                };
+                if this
+                    .update_in(cx, |this, _, cx| {
+                        if let Some(review) = this
+                            .review
+                            .as_mut()
+                            .filter(|review| Arc::ptr_eq(&review.detail, &detail))
+                            && review.merge_untracked_stats(stats)
+                        {
+                            App::notify(cx, this.tree_pane.entity_id());
+                            App::notify(cx, this.review_pane.entity_id());
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
         });
     }
 
@@ -2050,8 +2183,19 @@ impl GitPanel {
                         .unwrap_or_default()
                 };
                 let before = counts(review);
-                if file.untracked() && review.stats.contains_key(&file.path) {
-                    Rc::make_mut(&mut review.stats).remove(&file.path);
+                if file.untracked() {
+                    if patch.document.is_binary() {
+                        Rc::make_mut(&mut review.counts).remove(&ix);
+                        Rc::make_mut(&mut review.stats).insert(
+                            file.path.clone(),
+                            git::ChangeStat {
+                                binary: true,
+                                counts: None,
+                            },
+                        );
+                    } else if patch.counts.is_some() && change_stat(&review.stats, file).binary {
+                        Rc::make_mut(&mut review.stats).remove(&file.path);
+                    }
                 }
                 if let Some(counts) = patch.counts {
                     Rc::make_mut(&mut review.counts).insert(ix, counts);

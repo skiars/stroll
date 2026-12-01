@@ -172,6 +172,186 @@ fn open<'a>(
 }
 
 #[::core::prelude::v1::test]
+#[ignore = "manual release-mode benchmark with generated Git fixtures"]
+fn git_untracked_review_response() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    command(&root, &["add", "base.txt"]);
+    command(&root, &["commit", "-qm", "Base"]);
+    let oid = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let text = "An untracked line used to measure Git review response.\n".repeat(640);
+    let path = "untracked-000.txt";
+    let row = "git-tree-row:file:untracked-000.txt";
+    for index in 0..512 {
+        fs::write(root.join(format!("untracked-{index:03}.txt")), &text).unwrap();
+    }
+    let mut samples = Vec::new();
+    for _ in 0..20 {
+        let state = tempfile::tempdir().unwrap();
+        let mut cx = test_context();
+        let (panel, visual) = open(&mut cx, state.path(), &root);
+        visual.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            panel.update(cx, |panel, cx| {
+                panel.set_tree_visible(true, cx);
+                panel.select_history_target(Some(oid.trim()), window, cx);
+                panel.worktree_collapsed_files = Arc::new(
+                    (0..512)
+                        .map(|index| format!("untracked-{index:03}.txt"))
+                        .collect(),
+                );
+            });
+        });
+        settle(visual);
+        let draw = |visual: &mut VisualTestContext| {
+            let start = Instant::now();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            start.elapsed().as_secs_f64() * 1000.
+        };
+        let start = Instant::now();
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.select_worktree(window, cx));
+        });
+        let tree_draw = loop {
+            visual.run_until_parked();
+            let tree_draw = draw(visual);
+            if visual.debug_bounds(row).is_some() {
+                break tree_draw;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        };
+        let first_tree = start.elapsed().as_secs_f64() * 1000.;
+        visual.update(|_, cx| {
+            let review = panel.read(cx).review.as_ref().unwrap();
+            assert!(matches!(
+                review.patches[review.by_path[path]],
+                PatchState::Pending
+            ));
+        });
+        let target = visual.debug_bounds(row).unwrap().center();
+        let start = Instant::now();
+        visual.simulate_click(target, Modifiers::default());
+        draw(visual);
+        let click_draw = start.elapsed().as_secs_f64() * 1000.;
+        loop {
+            visual.run_until_parked();
+            draw(visual);
+            if visual.update(|_, cx| {
+                let review = panel.read(cx).review.as_ref().unwrap();
+                matches!(review.patches[review.by_path[path]], PatchState::Ready)
+            }) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        let click_patch = start.elapsed().as_secs_f64() * 1000.;
+        samples.push([first_tree, tree_draw, click_draw, click_patch]);
+    }
+    for (index, label) in ["first_tree", "tree_draw", "click_draw", "click_patch"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut values: Vec<_> = samples.iter().map(|sample| sample[index]).collect();
+        values.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label} p50_ms={:.2} p95_ms={:.2}",
+            values[values.len() / 2],
+            values[values.len() * 95 / 100 - 1],
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn collapsed_untracked_files_show_counts_without_loading_patches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    command(&root, &["commit", "--allow-empty", "-qm", "Base"]);
+    let path = "new.txt";
+    fs::write(root.join(path), "one\r\ntwo\nthree").unwrap();
+    fs::write(root.join("binary"), b"\0not text").unwrap();
+    let mut app = test_context();
+    let (panel, visual) = open(&mut app, temp.path(), &root);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_tree_visible(true, cx);
+            panel.set_files_collapsed(true, cx);
+            panel.load_review(Selection::Worktree(Mode::Unstaged), false, window, cx);
+        });
+    });
+    let has_stats = |visual: &mut VisualTestContext, expected| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            let Some(review) = &panel.review else {
+                return false;
+            };
+            if panel.detail_loading || review.totals != (expected, 0) {
+                return false;
+            }
+            for path in [path, "binary"] {
+                let ix = review.by_path[path];
+                assert!(review.collapsed.contains(path));
+                assert!(matches!(review.patches[ix], PatchState::Pending));
+            }
+            assert_eq!(review.stats[path].counts, Some((expected, 0)));
+            assert!(review.stats["binary"].binary);
+            true
+        })
+    };
+    wait_for_review(visual, "untracked file statistics", |visual| {
+        has_stats(visual, 3)
+    });
+    assert!(visual.debug_bounds("git-tree-counts:new.txt").is_some());
+    fs::write(root.join(path), "one\ntwo\nthree\nfour\n").unwrap();
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.refresh_review_paths([path.to_owned()].into(), window, cx)
+        });
+    });
+    wait_for_review(visual, "updated statistics after an edit", |visual| {
+        has_stats(visual, 4)
+    });
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.toggle_whitespace(window, cx));
+    });
+    wait_for_review(
+        visual,
+        "raw statistics while whitespace is ignored",
+        |visual| has_stats(visual, 4),
+    );
+    let tree_row = visual.debug_bounds("git-tree-row:file:new.txt").unwrap();
+    visual.simulate_click(tree_row.center(), Modifiers::default());
+    wait_for_review(visual, "patch after clicking the tree row", |visual| {
+        visual.update(|_, cx| {
+            let review = panel.read(cx).review.as_ref().unwrap();
+            matches!(review.patches[review.by_path[path]], PatchState::Ready)
+        })
+    });
+    visual.update(|_, cx| {
+        assert_eq!(
+            panel.read(cx).review.as_ref().unwrap().stats[path].counts,
+            Some((4, 0))
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
 fn svg_uses_xml_in_source_and_git_snapshots() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repo");

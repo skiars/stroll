@@ -20,6 +20,7 @@ use crate::{
 
 const PATCH_LIMIT: usize = 4 * 1024 * 1024;
 const SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const UNTRACKED_STATS_BATCH: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Mode {
@@ -243,7 +244,7 @@ fn parse_changes(output: &[u8]) -> Result<Vec<ChangedFile>> {
     Ok(files.into_values().collect())
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChangeStat {
     pub binary: bool,
     pub counts: Option<(usize, usize)>,
@@ -379,6 +380,90 @@ pub(crate) fn review_stats(
             .chain(["--"]),
     )?;
     parse_stats(output.split(|&byte| byte == 0))
+}
+
+pub(crate) fn untracked_review_stats(
+    state: &RepoState,
+    comparison: Comparison,
+    expected_base: &str,
+    files: &[ChangedFile],
+) -> Result<ChangeStats> {
+    ensure!(files.len() <= UNTRACKED_STATS_BATCH, t!("git.output_limit"));
+    ensure!(
+        matches!(comparison.worktree_mode(), Some(Mode::All | Mode::Unstaged)),
+        t!("git.worktree_changed")
+    );
+    let base = comparison_base(state, &comparison)?;
+    ensure!(base == expected_base, t!("git.worktree_changed"));
+    let detail = Changes {
+        comparison,
+        base,
+        files: Vec::new(),
+        status: None,
+    };
+    let mut stats = BTreeMap::new();
+    for file in files {
+        if file.untracked()
+            && !file.conflict()
+            && !file.submodule()
+            && let Ok(Some(stat)) = untracked_stat(state, &detail, file)
+        {
+            stats.insert(file.path.clone(), stat);
+        }
+    }
+    Ok(stats)
+}
+
+fn untracked_stat(
+    state: &RepoState,
+    detail: &Changes,
+    file: &ChangedFile,
+) -> Result<Option<ChangeStat>> {
+    // Validate the worktree path before reading it on behalf of an SSH client.
+    if Path::new(&file.path)
+        .components()
+        .any(|part| !matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")))
+    {
+        return Ok(None);
+    }
+    let Some((new, truncated)) = read_side(state, detail, file, Side::New, SNAPSHOT_LIMIT)? else {
+        return Ok(None);
+    };
+    let unknown = ChangeStat {
+        binary: false,
+        counts: None,
+    };
+    if file.code == '?' && !file.worktree.as_ref().is_some_and(|status| status.staged) {
+        // Match Git's default binary probe for a new file with no old side.
+        let binary = memchr::memchr(0, &new[..new.len().min(8000)]).is_some();
+        let counts = (!binary && !truncated).then(|| {
+            let lines = memchr::memchr_iter(b'\n', &new).count()
+                + usize::from(new.last().is_some_and(|&last| last != b'\n'));
+            (lines, 0)
+        });
+        return Ok(Some(ChangeStat { binary, counts }));
+    }
+    if truncated {
+        return Ok(Some(unknown));
+    }
+    let old = disk_diff_old_side(state, detail, file)?;
+    let old = match &old {
+        Some((_, true)) => return Ok(Some(unknown)),
+        Some((bytes, false)) => bytes.as_slice(),
+        None => &[],
+    };
+    let (output, truncated) = diff_disk_contents(state, old, &new, ["--numstat", "-z"], 16 * 1024)?;
+    if truncated {
+        return Ok(Some(unknown));
+    }
+    let stat = parse_stats(output.split(|&byte| byte == 0))?
+        .into_values()
+        .next()
+        .unwrap_or(ChangeStat {
+            binary: false,
+            counts: Some((0, 0)),
+        });
+    Ok(Some(stat))
 }
 
 fn read_changes(state: &RepoState, comparison: Comparison, stats: bool) -> Result<Changes> {
@@ -1038,23 +1123,31 @@ pub(crate) fn render_patch(file: &ChangedFile, patch: RawPatch) -> Result<Patch>
     })
 }
 
-fn compare_file_sides<'a>(
+fn disk_diff_old_side(
     state: &RepoState,
     detail: &Changes,
     file: &ChangedFile,
-    flags: impl Iterator<Item = &'a str>,
-) -> Result<(Vec<u8>, bool)> {
-    let old = if !file.untracked()
+) -> Result<Option<(Vec<u8>, bool)>> {
+    if !file.untracked()
         || matches!(
             detail.comparison,
             Comparison::Worktree { base: Some(_), .. } | Comparison::Versions { .. }
         )
         || file.worktree.as_ref().is_some_and(|state| state.staged)
     {
-        read_side(state, detail, file, Side::Old, SNAPSHOT_LIMIT)?
+        read_side(state, detail, file, Side::Old, SNAPSHOT_LIMIT)
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+fn compare_file_sides<'a>(
+    state: &RepoState,
+    detail: &Changes,
+    file: &ChangedFile,
+    flags: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<u8>, bool)> {
+    let old = disk_diff_old_side(state, detail, file)?;
     let new = read_side(state, detail, file, Side::New, SNAPSHOT_LIMIT)?
         .context(t!("git.file_removed"))?;
     let (mut new, new_truncated) = new;
@@ -1069,21 +1162,7 @@ fn compare_file_sides<'a>(
     if new_truncated {
         new.truncate(complete_lines(&new).len());
     }
-    let dir = tempfile::tempdir()?;
-    let before = dir.path().join("before");
-    let after = dir.path().join("after");
-    fs::write(&before, old_bytes)?;
-    fs::write(&after, new)?;
-    let mut git = command(
-        state.root(),
-        DIFF_ARGS
-            .iter()
-            .copied()
-            .chain(flags)
-            .chain(["--no-index", "--"]),
-    );
-    git.args([&before, &after]);
-    let (output, truncated) = capture(git, PATCH_LIMIT, true)?;
+    let (output, truncated) = diff_disk_contents(state, old_bytes, &new, flags, PATCH_LIMIT)?;
     let mut patch = patch_prefix(file).into_bytes();
     if output
         .split(|&byte| byte == b'\n')
@@ -1111,6 +1190,30 @@ fn compare_file_sides<'a>(
         patch.extend_from_slice(b"new file mode 100644\n");
     }
     Ok((patch, truncated || old_truncated || new_truncated))
+}
+
+fn diff_disk_contents<'a>(
+    state: &RepoState,
+    old: &[u8],
+    new: &[u8],
+    flags: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> Result<(Vec<u8>, bool)> {
+    let dir = tempfile::tempdir()?;
+    let before = dir.path().join("before");
+    let after = dir.path().join("after");
+    fs::write(&before, old)?;
+    fs::write(&after, new)?;
+    let mut git = command(
+        state.root(),
+        DIFF_ARGS
+            .iter()
+            .copied()
+            .chain(flags)
+            .chain(["--no-index", "--"]),
+    );
+    git.args([&before, &after]);
+    capture(git, limit, true)
 }
 
 pub(super) fn complete_lines(bytes: &[u8]) -> &[u8] {
