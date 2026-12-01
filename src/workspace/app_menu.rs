@@ -7,7 +7,7 @@ use gpui_component::GlobalState;
 #[cfg(not(target_os = "macos"))]
 use gpui_component::{
     Selectable as _, Sizable as _,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit_assets::IconName;
@@ -22,6 +22,9 @@ use super::{
 };
 #[cfg(not(target_os = "macos"))]
 use super::{Palette, icon_button, quiet_button, titlebar_actions, topbar_segments};
+
+#[cfg(not(target_os = "macos"))]
+pub(super) const APP_MENU_TRIGGER_WIDTH: Pixels = px(28.);
 
 actions!(
     workspace,
@@ -509,32 +512,24 @@ fn populate_popup_menu(
 
 #[cfg(not(target_os = "macos"))]
 pub(super) struct InlineAppMenu {
-    pub(super) open: bool,
     menus: Vec<OwnedMenu>,
     active_index: Option<usize>,
     action_context: Option<FocusHandle>,
     popup_menu: Option<Entity<PopupMenu>>,
     _popup_dismiss: Option<Subscription>,
-    focus: FocusHandle,
-    hovered_item: Option<usize>,
-    hovered_trigger: bool,
-    suppress_next_trigger_click: bool,
+    trigger_focus: FocusHandle,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl InlineAppMenu {
     pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
         Self {
-            open: false,
             menus: Vec::new(),
             active_index: None,
             action_context: None,
             popup_menu: None,
             _popup_dismiss: None,
-            focus: cx.focus_handle(),
-            hovered_item: None,
-            hovered_trigger: false,
-            suppress_next_trigger_click: false,
+            trigger_focus: cx.focus_handle(),
         }
     }
 }
@@ -542,7 +537,7 @@ impl InlineAppMenu {
 impl Workspace {
     #[cfg(not(target_os = "macos"))]
     pub(super) fn inline_menu_bar_open(&self) -> bool {
-        self.app_menu.open
+        self.app_menu.active_index.is_some()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -552,18 +547,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.app_menu.open
-            && self.app_menu.active_index.is_none()
-            && self.app_menu.popup_menu.is_none()
-        {
+        if self.app_menu.active_index.take().is_none() {
             return;
         }
-        self.app_menu.open = false;
-        self.app_menu.active_index = None;
         self.app_menu._popup_dismiss = None;
         self.app_menu.popup_menu = None;
         self.app_menu.menus.clear();
-        self.app_menu.hovered_item = None;
         let focus = self.app_menu.action_context.take();
         if restore_focus && let Some(focus) = focus {
             focus.focus(window, cx);
@@ -572,12 +561,8 @@ impl Workspace {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn toggle_inline_menu_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.app_menu.suppress_next_trigger_click) {
-            return;
-        }
-        if self.app_menu.open {
-            self.close_inline_menu_bar(true, window, cx);
+    fn open_inline_menu_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_menu_bar_open() {
             return;
         }
         self.repository_ui.menu_open = false;
@@ -588,31 +573,17 @@ impl Workspace {
             .into_iter()
             .map(Menu::owned)
             .collect();
-        self.app_menu.open = true;
-        self.app_menu.active_index = None;
-        self.app_menu._popup_dismiss = None;
-        self.app_menu.popup_menu = None;
-        self.app_menu.focus.focus(window, cx);
-        cx.notify();
+        self.open_inline_menu_dropdown(0, window, cx);
     }
 
     #[cfg(not(target_os = "macos"))]
     fn open_inline_menu_dropdown(
         &mut self,
-        index: Option<usize>,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.app_menu._popup_dismiss = None;
-        self.app_menu.popup_menu = None;
-        let Some(ix) = index.filter(|&ix| ix < self.app_menu.menus.len()) else {
-            self.app_menu.active_index = None;
-            self.app_menu.focus.focus(window, cx);
-            cx.notify();
-            return;
-        };
-
-        let items = self.app_menu.menus[ix].items.clone();
+        let items = self.app_menu.menus[index].items.clone();
         let action_context = self
             .app_menu
             .action_context
@@ -626,24 +597,14 @@ impl Workspace {
             &popup_menu,
             window,
             |this, _, _: &DismissEvent, window, cx| {
-                if this.app_menu.hovered_item.is_some() {
-                    this.app_menu.active_index = None;
-                    this.app_menu._popup_dismiss = None;
-                    this.app_menu.popup_menu = None;
-                    cx.notify();
-                } else if this.app_menu.hovered_trigger {
-                    this.app_menu.suppress_next_trigger_click = true;
-                    this.close_inline_menu_bar(true, window, cx);
-                } else {
-                    this.close_inline_menu_bar(true, window, cx);
-                }
+                this.close_inline_menu_bar(false, window, cx);
             },
         );
         let focus_handle = popup_menu.read(cx).focus_handle(cx);
         if !focus_handle.contains_focused(window, cx) {
             focus_handle.focus(window, cx);
         }
-        self.app_menu.active_index = Some(ix);
+        self.app_menu.active_index = Some(index);
         self.app_menu._popup_dismiss = Some(subscription);
         self.app_menu.popup_menu = Some(popup_menu);
         cx.notify();
@@ -655,66 +616,37 @@ impl Workspace {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn app_menu_dropdown_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let workspace = cx.entity().downgrade();
-        titlebar_actions()
-            .when(cfg!(target_os = "windows"), |actions| actions.occlude())
-            .child(
-                icon_button("app-menu-trigger", IconName::Menu, t!("menu.app_menu"))
-                    .debug_selector(|| "app-menu-trigger".into())
-                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, window, cx| {
-                        let ws = workspace.upgrade();
-                        let ctx = ws
-                            .as_ref()
-                            .map(|ws| ActiveMenuContext::from_workspace(ws.read(cx)))
-                            .unwrap_or_else(|| ActiveMenuContext::capture(cx));
-                        let fallback_focus = ws.as_ref().map(|ws| ws.read(cx).focus.clone());
-                        if let Some(focus) = window.focused(cx).or(fallback_focus) {
-                            menu = menu.action_context(focus);
-                        }
-                        for top_menu in build_app_menus_for_context(ctx, cx) {
-                            let owned = Menu::owned(top_menu);
-                            let items = owned.items;
-                            menu = menu.submenu(owned.name, window, cx, move |sub, window, cx| {
-                                populate_popup_menu(sub, &items, window, cx)
-                            });
-                        }
-                        menu
-                    }),
-            )
+    pub(super) fn titlebar_app_menu(&self, cx: &Context<Self>, colors: Palette) -> AnyElement {
+        if self.inline_menu_bar_open() {
+            self.inline_app_menu_bar(cx, colors).into_any_element()
+        } else {
+            self.app_menu_trigger(cx).into_any_element()
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn app_menu_trigger(&self, cx: &Context<Self>) -> impl IntoElement {
-        let open = self.app_menu.open;
+    fn app_menu_trigger(&self, cx: &Context<Self>) -> impl IntoElement {
         titlebar_actions()
-            .id("app-menu-trigger-container")
+            .flex_shrink_0()
             .when(cfg!(target_os = "windows"), |actions| actions.occlude())
-            .on_hover(cx.listener(|this, &hovered, _, _| {
-                this.app_menu.hovered_trigger = hovered;
-            }))
             .child(
                 icon_button("app-menu-trigger", IconName::Menu, t!("menu.app_menu"))
                     .debug_selector(|| "app-menu-trigger".into())
-                    .selected(open)
+                    .track_focus(&self.app_menu.trigger_focus)
+                    .w(APP_MENU_TRIGGER_WIDTH)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.toggle_inline_menu_bar(window, cx);
+                        this.open_inline_menu_bar(window, cx);
                     })),
             )
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn inline_app_menu_bar(
-        &self,
-        _window: &Window,
-        cx: &Context<Self>,
-        colors: Palette,
-    ) -> impl IntoElement {
+    fn inline_app_menu_bar(&self, cx: &Context<Self>, colors: Palette) -> impl IntoElement {
         let active_index = self.app_menu.active_index;
         let popup_menu = self.app_menu.popup_menu.clone();
         let count = self.app_menu.menus.len();
@@ -723,44 +655,28 @@ impl Workspace {
             .id("inline-app-menu-bar")
             .debug_selector(|| "inline-app-menu-bar".into())
             .flex_shrink_0()
+            .track_focus(&self.app_menu.trigger_focus)
             .when(cfg!(target_os = "windows"), |bar| bar.occlude())
-            .track_focus(&self.app_menu.focus)
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                if this.app_menu.open
-                    && this.app_menu.active_index.is_none()
-                    && !this.app_menu.hovered_trigger
-                {
-                    this.close_inline_menu_bar(true, window, cx);
-                }
-            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if !this.app_menu.open {
+                let Some(index) = this.app_menu.active_index else {
                     return;
-                }
+                };
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         cx.stop_propagation();
                         this.close_inline_menu_bar(true, window, cx);
                     }
-                    "left" if count > 0 => {
+                    "left" => {
                         cx.stop_propagation();
-                        let next = match this.app_menu.active_index {
-                            Some(ix) if ix > 0 => ix - 1,
-                            _ => count - 1,
-                        };
-                        this.open_inline_menu_dropdown(Some(next), window, cx);
+                        this.open_inline_menu_dropdown((index + count - 1) % count, window, cx);
                     }
-                    "right" if count > 0 => {
+                    "right" => {
                         cx.stop_propagation();
-                        let next = match this.app_menu.active_index {
-                            Some(ix) => (ix + 1) % count,
-                            None => 0,
-                        };
-                        this.open_inline_menu_dropdown(Some(next), window, cx);
+                        this.open_inline_menu_dropdown((index + 1) % count, window, cx);
                     }
                     _ => {}
                 }
@@ -775,13 +691,13 @@ impl Workspace {
                     .id(item_id.clone())
                     .relative()
                     .on_hover(cx.listener(move |this, &hovered, window, cx| {
-                        if hovered {
-                            this.app_menu.hovered_item = Some(ix);
-                            if this.app_menu.open && this.app_menu.active_index != Some(ix) {
-                                this.open_inline_menu_dropdown(Some(ix), window, cx);
-                            }
-                        } else if this.app_menu.hovered_item == Some(ix) {
-                            this.app_menu.hovered_item = None;
+                        if hovered
+                            && this
+                                .app_menu
+                                .active_index
+                                .is_some_and(|active| active != ix)
+                        {
+                            this.open_inline_menu_dropdown(ix, window, cx);
                         }
                     }))
                     .child(
@@ -789,6 +705,7 @@ impl Workspace {
                             .debug_selector(move || format!("app-menu-item:{ix}"))
                             .with_size(px(20.))
                             .h(px(24.))
+                            .when(ix == 0, |button| button.min_w(APP_MENU_TRIGGER_WIDTH))
                             .px_2()
                             .rounded(px(6.))
                             .label(name)
@@ -803,14 +720,9 @@ impl Workspace {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                let next = if this.app_menu.active_index == Some(ix) {
-                                    None
-                                } else {
-                                    Some(ix)
-                                };
-                                this.open_inline_menu_dropdown(next, window, cx);
+                                this.close_inline_menu_bar(true, window, cx);
                             })),
                     )
                     .when_some(popup_for_item, |container, popup| {

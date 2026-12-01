@@ -5391,15 +5391,14 @@ impl Workspace {
         let row = if self.repository.is_some() {
             centered_topbar(cx.entity(), actions, colors).into_any_element()
         } else {
-            let mut row = h_flex().w_full().min_w_0().gap_2().pr_2();
-            row = row.child(self.repository_trigger(window, cx, colors, None));
+            let row = h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .pr_2()
+                .child(self.repository_trigger(window, cx, colors, None));
             #[cfg(not(target_os = "macos"))]
-            {
-                row = row.child(self.app_menu_trigger(cx));
-                if self.inline_menu_bar_open() {
-                    row = row.child(self.inline_app_menu_bar(window, cx, colors));
-                }
-            }
+            let row = row.child(self.titlebar_app_menu(cx, colors));
             row.child(div().flex_1()).child(actions).into_any_element()
         };
         TitleBar::new()
@@ -7174,36 +7173,11 @@ fn centered_topbar(
             #[cfg(not(target_os = "macos"))]
             {
                 let menu_gap = px(4.);
+                let menu_span = app_menu::APP_MENU_TRIGGER_WIDTH + menu_gap;
                 let mut menu_el =
-                    workspace.update(cx, |this, cx| this.app_menu_trigger(cx).into_any_element());
+                    workspace.update(cx, |this, cx| this.titlebar_app_menu(cx, colors));
                 let menu_size = menu_el.layout_as_root(available, window, cx);
-                let menu_span = menu_size.width + menu_gap;
                 let menu_bar_open = workspace.read(cx).inline_menu_bar_open();
-
-                if menu_bar_open {
-                    let mut bar = workspace.update(cx, |this, cx| {
-                        this.inline_app_menu_bar(window, cx, colors)
-                            .into_any_element()
-                    });
-                    let bar_size = bar.layout_as_root(available, window, cx);
-                    let repo_max_width =
-                        (actions_left - gap - bar_size.width - gap - menu_span - bounds.left())
-                            .max(px(0.));
-                    let mut repo = workspace.update(cx, |this, cx| {
-                        this.repository_trigger(window, cx, colors, Some(repo_max_width))
-                    });
-                    let repo_size = repo.layout_as_root(available, window, cx);
-                    let menu_x = bounds.left() + repo_size.width + menu_gap;
-                    let bar_x = (menu_x + menu_size.width + gap)
-                        .min(actions_left - gap - bar_size.width)
-                        .max(menu_x + menu_size.width + menu_gap);
-
-                    repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
-                    menu_el.prepaint_at(origin(menu_x, menu_size.height), window, cx);
-                    bar.prepaint_at(origin(bar_x, bar_size.height), window, cx);
-                    actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
-                    return vec![repo, menu_el, bar, actions];
-                }
 
                 let navigation = |subtitles, window: &Window, cx: &mut App| {
                     workspace.update(cx, |this, cx| {
@@ -7226,6 +7200,7 @@ fn centered_topbar(
                 let nav_left = (center - nav_size.width / 2.)
                     .min(actions_left - gap - nav_size.width)
                     .max(bounds.left() + menu_span + gap);
+                // Keep the repository label width stable when the menu replaces its icon.
                 let repo_max_width = (nav_left - gap - menu_span - bounds.left()).max(px(0.));
                 let mut repo = workspace.update(cx, |this, cx| {
                     this.repository_trigger(window, cx, colors, Some(repo_max_width))
@@ -7235,9 +7210,14 @@ fn centered_topbar(
 
                 repo.prepaint_at(origin(bounds.left(), repo_size.height), window, cx);
                 menu_el.prepaint_at(origin(menu_x, menu_size.height), window, cx);
-                nav.prepaint_at(origin(nav_left, nav_size.height), window, cx);
+                let mut row = vec![repo, menu_el];
+                if !menu_bar_open {
+                    nav.prepaint_at(origin(nav_left, nav_size.height), window, cx);
+                    row.push(nav);
+                }
                 actions.prepaint_at(origin(actions_left, actions_size.height), window, cx);
-                vec![repo, menu_el, nav, actions]
+                row.push(actions);
+                row
             }
             #[cfg(target_os = "macos")]
             {
@@ -8830,7 +8810,9 @@ mod layout_tests {
     fn app_menu_trigger_renders_in_topbar_and_open_local_file_removed_from_repo_menu() -> Result<()>
     {
         let fixture = tempfile::tempdir()?;
-        let root = fixture.path().join("repo");
+        let root = fixture
+            .path()
+            .join("repository-with-a-long-name-for-the-title-bar");
         assert!(
             Command::new("git")
                 .args(["init", "-q"])
@@ -8865,11 +8847,28 @@ mod layout_tests {
                 window.draw(cx).clear(cx);
             });
         };
+        draw(visual);
+        let start_menu = visual.debug_bounds("app-menu-trigger").unwrap();
+        visual.simulate_click(start_menu.center(), Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("app-menu-trigger").is_none());
+        assert!(
+            visual
+                .debug_bounds("app-menu-item:0")
+                .unwrap()
+                .contains(&start_menu.center())
+        );
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("app-menu-trigger").is_some());
+
         visual.update(|window, cx| {
             workspace.update(cx, |this, cx| {
                 this.open_repository(Location { root, file: None }, window, cx);
             });
         });
+        visual.simulate_resize(size(px(740.), px(480.)));
         draw(visual);
 
         let menu = visual
@@ -8886,7 +8885,11 @@ mod layout_tests {
 
         visual.simulate_click(menu.center(), Modifiers::none());
         draw(visual);
-        assert!(visual.debug_bounds("inline-app-menu-bar").is_some());
+        assert!(visual.debug_bounds("app-menu-trigger").is_none());
+        assert_eq!(
+            visual.debug_bounds("inline-app-menu-bar").unwrap().left(),
+            menu.left()
+        );
         assert!(visual.debug_bounds("nav-docs").is_none());
         assert!(visual.debug_bounds("nav-workspace").is_none());
         assert!(visual.debug_bounds("nav-git").is_none());
@@ -8894,8 +8897,7 @@ mod layout_tests {
         let file_item = visual
             .debug_bounds("app-menu-item:0")
             .expect("first top-level menu item must be visible when expanded");
-        visual.simulate_mouse_move(file_item.center(), None, Modifiers::none());
-        draw(visual);
+        assert!(file_item.contains(&menu.center()));
         assert_eq!(
             visual.read(|cx| workspace.read(cx).inline_menu_active_index()),
             Some(0)
@@ -8913,14 +8915,23 @@ mod layout_tests {
         );
         assert!(visual.debug_bounds("popup-menu-surface").is_some());
 
-        let menu = visual.debug_bounds("app-menu-trigger").unwrap();
-        visual.simulate_click(menu.center(), Modifiers::none());
+        visual.simulate_keystrokes("right");
+        draw(visual);
+        assert_eq!(
+            visual.read(|cx| workspace.read(cx).inline_menu_active_index()),
+            Some(2)
+        );
+        visual.simulate_keystrokes("escape");
         draw(visual);
         assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
+        assert_eq!(visual.debug_bounds("app-menu-trigger"), Some(menu));
         assert!(visual.debug_bounds("nav-docs").is_some());
 
+        visual.simulate_click(menu.center(), Modifiers::none());
+        draw(visual);
         visual.simulate_click(repo.center(), Modifiers::none());
         draw(visual);
+        assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
         assert!(visual.debug_bounds("repository-menu-lists").is_some());
         assert!(visual.debug_bounds("open-local-file-menu").is_none());
         Ok(())

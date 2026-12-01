@@ -673,7 +673,7 @@ impl Workspace {
             .child(self.theme_button(cx, colors));
         let topbar = h_flex().w_full().min_w_0().gap_2().pl_1().pr_2();
         #[cfg(not(target_os = "macos"))]
-        let topbar = topbar.child(self.app_menu_dropdown_button(cx));
+        let topbar = topbar.child(self.titlebar_app_menu(cx, colors));
         TitleBar::new()
             .h(px(36.))
             .bg(colors.bg)
@@ -1439,9 +1439,19 @@ fn standalone_topbar_shows_platform_menu_controls() -> Result<()> {
             window.simulate_next_frame(cx);
             window.draw(cx).clear(cx);
         });
-        assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
+        assert!(visual.debug_bounds("app-menu-trigger").is_none());
+        let file_item = visual.debug_bounds("app-menu-item:0").unwrap();
+        assert!(file_item.contains(&trigger.center()));
         assert!(visual.debug_bounds("standalone-file-title").is_some());
         assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_click(file_item.center(), Modifiers::none());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(visual.debug_bounds("app-menu-trigger"), Some(trigger));
+        assert!(visual.debug_bounds("popup-menu-surface").is_none());
     }
     Ok(())
 }
