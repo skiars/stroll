@@ -1322,8 +1322,17 @@ pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn read_fd_with_timeout(
+    fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    read_fd_with_limit(fd, timeout, usize::MAX)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn read_fd_with_limit(
     mut fd: filedescriptor::FileDescriptor,
     timeout: Duration,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
@@ -1348,7 +1357,13 @@ pub(super) fn read_fd_with_timeout(
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
-            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Ok(len) => {
+                anyhow::ensure!(
+                    len <= limit - buffer.len(),
+                    "Pipe data exceeds its size limit"
+                );
+                buffer.extend_from_slice(&chunk[..len]);
+            }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::Interrupted => {}

@@ -514,6 +514,17 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   cover encoding and the Windows file-drag test checks the COM data format.
   See [native drag validation](../docs/workspace-file-operations.md#verification).
 
+- Incoming file offers carry deferred delivery through GPUI to the drop target.
+  Windows reads Unicode Shell file descriptors and their streams or memory
+  contents. AppKit accepts file URLs and file promises. The Linux backends
+  handle the XDG File Transfer Portal and Ark extraction. Ark receives the
+  literal absolute directory path used by KIO. XDND also supports the local
+  X Direct Save path. XDND prioritizes file URI offers over
+  plain text. The workspace transfer test covers staged imports, cancellation,
+  and handing a selected local directory to an extraction source. Win32 and
+  AppKit acknowledge a drop after the target accepts it and deferred receipt
+  starts. Windows rewinds transferred streams and checks the payload length.
+
 ### Markdown headings and reader scrolling
 
 - Markdown readers can opt into a left rule fitted to the painted contents of

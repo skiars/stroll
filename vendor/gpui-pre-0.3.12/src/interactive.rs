@@ -783,6 +783,82 @@ impl Render for ExternalPaths {
     }
 }
 
+type ReceiveExternalFiles =
+    Box<dyn FnOnce(PathBuf) -> anyhow::Result<crate::Task<anyhow::Result<Vec<PathBuf>>>>>;
+
+/// A platform offer that delivers files once a drop target accepts it.
+#[derive(Clone)]
+pub struct ExternalFileOffer {
+    receives_into_destination: bool,
+    receive: std::rc::Rc<std::cell::RefCell<Option<ReceiveExternalFiles>>>,
+    receiving: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl std::fmt::Debug for ExternalFileOffer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExternalFileOffer")
+            .field("receives_into_destination", &self.receives_into_destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExternalFileOffer {
+    /// Creates an offer that returns paths or asks the source to write directly into a destination.
+    pub fn new(
+        receives_into_destination: bool,
+        receive: impl FnOnce(PathBuf) -> crate::Task<anyhow::Result<Vec<PathBuf>>> + 'static,
+    ) -> Self {
+        Self::try_new(receives_into_destination, move |directory| {
+            Ok(receive(directory))
+        })
+    }
+
+    /// Creates an offer whose source can reject receiving before returning a task.
+    pub fn try_new(
+        receives_into_destination: bool,
+        receive: impl FnOnce(PathBuf) -> anyhow::Result<crate::Task<anyhow::Result<Vec<PathBuf>>>>
+        + 'static,
+    ) -> Self {
+        Self {
+            receives_into_destination,
+            receive: std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(receive)))),
+            receiving: std::rc::Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    /// Returns whether the platform requires the final destination and reports no file paths.
+    pub fn receives_into_destination(&self) -> bool {
+        self.receives_into_destination
+    }
+
+    /// Starts receiving the offer once.
+    pub fn receive(&self, directory: PathBuf) -> crate::Task<anyhow::Result<Vec<PathBuf>>> {
+        let receive = self.receive.borrow_mut().take();
+        let result = match receive {
+            Some(receive) => receive(directory),
+            None => Err(anyhow::anyhow!("The file offer was already received")),
+        };
+        match result {
+            Ok(task) => {
+                self.receiving.set(true);
+                task
+            }
+            Err(error) => crate::Task::ready(Err(error)),
+        }
+    }
+
+    pub(crate) fn is_receiving(&self) -> bool {
+        self.receiving.get()
+    }
+}
+
+impl Render for ExternalFileOffer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 /// A file drop event from the platform, generated when files are dragged and dropped onto the window.
 #[derive(Debug, Clone)]
 pub enum FileDropEvent {
@@ -792,6 +868,13 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
+    },
+    /// An offer for files has entered the window.
+    Offered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The platform offer for the files.
+        offer: ExternalFileOffer,
     },
     /// The files are being dragged over the window
     Pending {
@@ -889,6 +972,7 @@ impl PlatformInput {
             }
             Self::FileDrop(
                 FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Offered { position, .. }
                 | FileDropEvent::Pending { position }
                 | FileDropEvent::Submit { position },
             ) => position,

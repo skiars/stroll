@@ -1270,6 +1270,7 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
+    file_drop_handled: Option<bool>,
     mouse_position: Point<Pixels>,
     last_pointer_event_position: Option<Point<Pixels>>,
     pointer_motion: bool,
@@ -2434,6 +2435,7 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
+            file_drop_handled: None,
             mouse_position,
             last_pointer_event_position: None,
             pointer_motion: false,
@@ -2500,6 +2502,8 @@ impl Window {
 pub struct DispatchEventResult {
     pub propagate: bool,
     pub default_prevented: bool,
+    /// Whether a drop handler accepted a platform file drop.
+    pub file_drop_accepted: bool,
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -6178,6 +6182,12 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    pub(crate) fn mark_file_drop_handled(&mut self) {
+        if let Some(handled) = &mut self.file_drop_handled {
+            *handled = true;
+        }
+    }
+
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -6251,6 +6261,7 @@ impl Window {
             | PlatformInput::MouseDown(_)
             | PlatformInput::FileDrop(
                 FileDropEvent::Entered { .. }
+                | FileDropEvent::Offered { .. }
                 | FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
@@ -6266,6 +6277,17 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let file_drop_submit =
+            matches!(event, PlatformInput::FileDrop(FileDropEvent::Submit { .. }));
+        let file_offer = if file_drop_submit {
+            cx.active_drag.as_ref().and_then(|drag| {
+                drag.value
+                    .downcast_ref::<crate::ExternalFileOffer>()
+                    .cloned()
+            })
+        } else {
+            None
+        };
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -6333,6 +6355,21 @@ impl Window {
                         modifiers: Modifiers::default(),
                     })
                 }
+                FileDropEvent::Offered { position, offer } => {
+                    self.mouse_position = position;
+                    cx.active_drag = Some(AnyDrag {
+                        value: Arc::new(offer.clone()),
+                        view: cx.new(|_| offer).into(),
+                        cursor_offset: position,
+                        cursor_style: None,
+                        external_payload_source: None,
+                    });
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    })
+                }
                 FileDropEvent::Pending { position } => {
                     self.mouse_position = position;
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -6387,6 +6424,10 @@ impl Window {
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
+        let previous_file_drop = std::mem::replace(
+            &mut self.file_drop_handled,
+            file_drop_submit.then_some(false),
+        );
         if let Some(any_mouse_event) = event.mouse_event() {
             let previous = std::mem::replace(&mut self.pointer_motion, pointer_motion);
             self.dispatch_mouse_event(any_mouse_event, cx);
@@ -6396,6 +6437,9 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        let file_drop_accepted = std::mem::replace(&mut self.file_drop_handled, previous_file_drop)
+            .unwrap_or(false)
+            && file_offer.is_none_or(|offer| offer.is_receiving());
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
                 crate::TouchPhase::Started if !self.default_prevented => {
@@ -6422,6 +6466,7 @@ impl Window {
         DispatchEventResult {
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
+            file_drop_accepted,
         }
     }
 

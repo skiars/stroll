@@ -1,5 +1,8 @@
+use crate::linux::file_offer::{
+    ARK_PATH, ARK_SERVICE, PORTAL_FILES, ark_offer, finish_after_receive, portal_offer,
+};
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     hash::Hash,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
@@ -93,7 +96,7 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    open_uri_internal, read_fd_with_limit, reveal_path_internal,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_CLIPBOARD_MIME_TYPES, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES,
@@ -421,6 +424,7 @@ pub(crate) struct WaylandClientState {
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
     data_offer: Option<DataOffer>,
+    receiving: Option<Rc<Cell<bool>>>,
     window: Option<Window>,
     position: Point<Pixels>,
     uri_read_generation: u64,
@@ -442,15 +446,10 @@ impl<DataOffer, Window> DragState<DataOffer, Window> {
 }
 
 trait FileDragDataOffer {
-    fn finish(&self);
     fn destroy(&self);
 }
 
 impl FileDragDataOffer for wl_data_offer::WlDataOffer {
-    fn finish(&self) {
-        wl_data_offer::WlDataOffer::finish(self);
-    }
-
     fn destroy(&self) {
         wl_data_offer::WlDataOffer::destroy(self);
     }
@@ -463,6 +462,7 @@ where
 {
     fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
         self.invalidate_uri_read();
+        self.receiving = None;
         let window = self.window.clone()?;
         let data_offer = self.data_offer.clone()?;
         data_offer.destroy();
@@ -471,19 +471,16 @@ where
         Some((window, PlatformInput::FileDrop(FileDropEvent::Exited {})))
     }
 
-    fn handle_drop(&mut self) -> Option<(Window, PlatformInput)> {
+    fn take_drop(&mut self) -> Option<(Window, PlatformInput, DataOffer)> {
         self.invalidate_uri_read();
-        let window = self.window.clone()?;
-        let data_offer = self.data_offer.clone()?;
-        data_offer.finish();
-        data_offer.destroy();
-        self.data_offer = None;
-        self.window = None;
+        let window = self.window.take()?;
+        let data_offer = self.data_offer.take()?;
         Some((
             window,
             PlatformInput::FileDrop(FileDropEvent::Submit {
                 position: self.position,
             }),
+            data_offer,
         ))
     }
 
@@ -1091,6 +1088,7 @@ impl WaylandConnection {
             compose_state: None,
             drag: DragState {
                 data_offer: None,
+                receiving: None,
                 window: None,
                 position: Point::default(),
                 uri_read_generation: 0,
@@ -3027,6 +3025,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
+                    let formats = state
+                        .data_offers
+                        .iter()
+                        .position(|offer| offer.inner.id() == data_offer.id())
+                        .map(|index| state.data_offers.remove(index));
+                    let Some(formats) = formats else {
+                        data_offer.destroy();
+                        return;
+                    };
                     // A drop back in this client can follow Enter before a pipe read
                     // completes. The source already has the paths for this seat.
                     if let Some(paths) = state.external_drag.as_ref().map(|drag| drag.paths.clone())
@@ -3046,18 +3053,73 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     }
 
-                    let pipe = Pipe::new().unwrap();
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                    });
-                    let fd = pipe.read;
-                    drop(pipe.write);
-
-                    let read_task = state.common.borrow().background_executor.spawn(async {
-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
-                        let text = String::from_utf8(buffer)?;
-                        anyhow::Ok(text)
-                    });
+                    let executor = state.common.borrow().background_executor.clone();
+                    let read = |mime: &str| -> anyhow::Result<_> {
+                        let pipe = Pipe::new()?;
+                        data_offer.receive(mime.to_string(), unsafe {
+                            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                        });
+                        drop(pipe.write);
+                        let limit = if mime == FILE_LIST_MIME_TYPE {
+                            usize::MAX
+                        } else {
+                            4096
+                        };
+                        Ok(executor.spawn(async move {
+                            read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, limit)
+                        }))
+                    };
+                    if !formats.has_mime_type(FILE_LIST_MIME_TYPE) {
+                        let offer = if formats.has_mime_type(PORTAL_FILES) {
+                            data_offer.accept(serial, Some(PORTAL_FILES.to_string()));
+                            read(PORTAL_FILES)
+                                .ok()
+                                .map(|key| portal_offer(executor.clone(), key))
+                        } else if formats.has_mime_type(ARK_SERVICE)
+                            && formats.has_mime_type(ARK_PATH)
+                        {
+                            data_offer.accept(serial, Some(ARK_SERVICE.to_string()));
+                            read(ARK_SERVICE)
+                                .and_then(|service| Ok((service, read(ARK_PATH)?)))
+                                .ok()
+                                .map(|(service, path)| {
+                                    ark_offer(executor.clone(), async move {
+                                        Ok((service.await?, path.await?))
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(offer) = offer {
+                            let native_offer = data_offer.clone();
+                            let foreground = state.common.borrow().foreground_executor.clone();
+                            let (offer, receiving) =
+                                finish_after_receive(offer, foreground, move |success| {
+                                    if success {
+                                        native_offer.finish();
+                                    }
+                                    native_offer.destroy();
+                                });
+                            state.drag.receiving = Some(receiving);
+                            let position = point(x.into(), y.into());
+                            state.drag.position = position;
+                            state.drag.window = Some(drag_window.clone());
+                            state.drag.data_offer = Some(data_offer);
+                            drop(state);
+                            drag_window.handle_input(PlatformInput::FileDrop(
+                                FileDropEvent::Offered { position, offer },
+                            ));
+                        } else {
+                            data_offer.accept(serial, None);
+                            data_offer.destroy();
+                        }
+                        return;
+                    }
+                    data_offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_string()));
+                    let Ok(read_task) = read(FILE_LIST_MIME_TYPE) else {
+                        data_offer.destroy();
+                        return;
+                    };
 
                     let this = this.clone();
                     state
@@ -3066,10 +3128,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .foreground_executor
                         .clone()
                         .spawn(async move {
-                            let file_list = match read_task.await {
+                            let file_list = match read_task
+                                .await
+                                .and_then(|list| Ok(String::from_utf8(list)?))
+                            {
                                 Ok(list) => list,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
@@ -3135,10 +3201,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 if let Some(drag) = state.external_drag.as_mut() {
                     drag.returned_drop = None;
                 }
-                let input = state.drag.handle_drop();
+                let receiving = state.drag.receiving.take();
+                let input = state.drag.take_drop();
                 drop(state);
-                if let Some((drag_window, input)) = input {
+                if let Some((drag_window, input, data_offer)) = input {
                     drag_window.handle_input(input);
+                    match receiving {
+                        Some(receiving) if receiving.get() => {}
+                        Some(_) => data_offer.destroy(),
+                        None => {
+                            data_offer.finish();
+                            data_offer.destroy();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3163,13 +3238,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial.as_raw(), Some(mime_type));
-            }
-
             // Clipboard
             if let Some(offer) = state
                 .data_offers
@@ -3368,7 +3436,6 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
 
     use super::*;
 
@@ -3435,10 +3502,6 @@ mod tests {
     }
 
     impl FileDragDataOffer for FakeDataOffer {
-        fn finish(&self) {
-            self.finished.set(true);
-        }
-
         fn destroy(&self) {
             self.destroyed.set(true);
         }
@@ -3447,6 +3510,7 @@ mod tests {
     fn drag_state() -> DragState<FakeDataOffer, &'static str> {
         DragState {
             data_offer: None,
+            receiving: None,
             window: None,
             position: Point::default(),
             uri_read_generation: 0,
@@ -3503,7 +3567,10 @@ mod tests {
         let generation = drag.begin_uri_read();
         let mut entered_windows = Vec::new();
 
-        record_entered(drag.handle_drop(), &mut entered_windows);
+        record_entered(
+            drag.take_drop().map(|(window, event, _)| (window, event)),
+            &mut entered_windows,
+        );
         assert_ne!(drag.uri_read_generation, generation);
         record_entered(drag.handle_leave(), &mut entered_windows);
         record_entered(

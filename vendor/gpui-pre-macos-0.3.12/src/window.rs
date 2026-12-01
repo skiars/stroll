@@ -9,12 +9,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ExternalFileOffer, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -42,16 +43,17 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSFilePromiseReceiver, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting,
+    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSDictionary, NSError, NSInteger, NSNotFound, NSOperatingSystemVersion,
+    NSOperationQueue, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -59,7 +61,7 @@ use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
     cell::Cell,
-    ffi::{CStr, CString, c_void},
+    ffi::{CStr, CString, OsStr, c_void},
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
@@ -1092,10 +1094,13 @@ impl MacWindow {
                 deprecated,
                 reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
             )]
+            let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+            let mut drop_types = vec![NSFilenamesPboardType, unsafe { NSPasteboardTypeFileURL }];
+            let promise_types = promise_types.to_vec();
+            drop_types.extend(promise_types.iter().map(|ty| &**ty));
             let () = msg_send![
                 native_window,
-                registerForDraggedTypes:
-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
+                registerForDraggedTypes: &*NSArray::from_slice(&drop_types)
             ];
             let () = msg_send![
                 native_window,
@@ -3706,8 +3711,17 @@ extern "C" fn dragging_entered(
     let is_source_window = is_drag_from_this_window(this, dragging_info);
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    let paths = external_paths_from_event(dragging_info);
-    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
+    let pasteboard: Option<Retained<NSPasteboard>> =
+        unsafe { msg_send![dragging_info, draggingPasteboard] };
+    let event = pasteboard.and_then(|pasteboard| {
+        let executor = window_state.lock().foreground_executor.clone();
+        if !is_source_window && let Some(offer) = mac_file_offer(&pasteboard, executor) {
+            return Some(FileDropEvent::Offered { position, offer });
+        }
+        external_paths_from_pasteboard(&pasteboard)
+            .map(|paths| FileDropEvent::Entered { position, paths })
+    });
+    if let Some(event) = event
         && send_file_drop_event(window_state, event)
     {
         if is_source_window {
@@ -3725,6 +3739,9 @@ extern "C" fn dragging_updated(
 ) -> NSDragOperation {
     let is_source_window = is_drag_from_this_window(this, dragging_info);
     let window_state = unsafe { get_window_state(this) };
+    if !window_state.lock().external_files_dragged {
+        return NSDragOperation::None;
+    }
     let position = drag_event_position(&window_state, dragging_info);
     if send_file_drop_event(window_state, FileDropEvent::Pending { position }) {
         if is_source_window {
@@ -3748,16 +3765,107 @@ extern "C" fn perform_drag_operation(
     dragging_info: *mut AnyObject,
 ) -> Bool {
     let window_state = unsafe { get_window_state(this) };
+    if !window_state.lock().external_files_dragged {
+        return Bool::NO;
+    }
     let position = drag_event_position(&window_state, dragging_info);
     send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
 }
 
-fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
-    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
-    if pasteboard.is_null() {
+fn file_url_path(url: &NSURL) -> Option<PathBuf> {
+    if !url.isFileURL() {
         return None;
     }
+    let path = unsafe { CStr::from_ptr(url.fileSystemRepresentation().as_ptr()) };
+    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+fn mac_file_offer(
+    pasteboard: &NSPasteboard,
+    executor: ForegroundExecutor,
+) -> Option<ExternalFileOffer> {
+    let classes = NSArray::from_slice(&[class!(NSFilePromiseReceiver)]);
+    let items = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) }?;
+    let receivers = items
+        .to_vec()
+        .into_iter()
+        .filter_map(|item| item.downcast::<NSFilePromiseReceiver>().ok())
+        .collect::<Vec<_>>();
+    if receivers.is_empty() {
+        return None;
+    }
+    Some(ExternalFileOffer::try_new(false, move |directory| {
+        let directory = directory.canonicalize()?;
+        let directory_bytes = CString::new(directory.as_os_str().as_bytes())?;
+        let destination = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                NonNull::new(directory_bytes.as_ptr().cast_mut()).unwrap(),
+                true,
+                None,
+            )
+        };
+        let queue = NSOperationQueue::mainQueue();
+        let (send, mut received) = futures::channel::mpsc::unbounded();
+        let reader = RcBlock::new(move |url: NonNull<NSURL>, error: *mut NSError| {
+            let result = if let Some(error) = unsafe { error.as_ref() } {
+                Err(anyhow::anyhow!("{}", error.localizedDescription()))
+            } else {
+                file_url_path(unsafe { url.as_ref() })
+                    .ok_or_else(|| anyhow::anyhow!("Invalid file promise URL"))
+            };
+            let _ = send.unbounded_send(result);
+        });
+        let mut expected = 0;
+        for receiver in &receivers {
+            unsafe {
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                    &destination,
+                    &NSDictionary::new(),
+                    &queue,
+                    &reader,
+                );
+            }
+            expected += receiver.fileNames().count().max(1);
+        }
+        Ok(executor.spawn(async move {
+            use futures::StreamExt as _;
+            let mut paths = Vec::with_capacity(expected);
+            let mut error = None;
+            for _ in 0..expected {
+                match received.next().await {
+                    Some(Ok(path)) if path.parent() == Some(directory.as_path()) => {
+                        paths.push(path)
+                    }
+                    Some(Ok(_)) => {
+                        error = Some(anyhow::anyhow!("File promise escaped the destination"));
+                    }
+                    Some(Err(failure)) => {
+                        error = Some(failure);
+                    }
+                    None => anyhow::bail!("File promise ended before delivery"),
+                }
+            }
+            drop(receivers);
+            error.map_or(Ok(paths), Err)
+        }))
+    }))
+}
+
+fn external_paths_from_pasteboard(pasteboard: &NSPasteboard) -> Option<ExternalPaths> {
+    let classes = NSArray::from_slice(&[class!(NSURL)]);
+    if let Some(items) = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) } {
+        let paths: SmallVec<_> = items
+            .to_vec()
+            .into_iter()
+            .filter_map(|item| item.downcast::<NSURL>().ok())
+            .filter_map(|url| file_url_path(&url))
+            .collect();
+        if !paths.is_empty() {
+            return Some(ExternalPaths(paths));
+        }
+    }
+
+    let mut paths = SmallVec::new();
     #[expect(
         deprecated,
         reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
@@ -3866,22 +3974,23 @@ fn send_file_drop_event(
     window_state: Rc<Mutex<MacWindowState>>,
     file_drop_event: FileDropEvent,
 ) -> bool {
+    let submitting = matches!(file_drop_event, FileDropEvent::Submit { .. });
     let external_files_dragged = match file_drop_event {
-        FileDropEvent::Entered { .. } => Some(true),
-        FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
+        FileDropEvent::Entered { .. } | FileDropEvent::Offered { .. } => Some(true),
+        FileDropEvent::Submit { .. } | FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
         _ => None,
     };
 
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.event_callback.take() {
         drop(lock);
-        callback(PlatformInput::FileDrop(file_drop_event));
+        let result = callback(PlatformInput::FileDrop(file_drop_event));
         let mut lock = window_state.lock();
         lock.event_callback = Some(callback);
         if let Some(external_files_dragged) = external_files_dragged {
             lock.external_files_dragged = external_files_dragged;
         }
-        true
+        !submitting || result.file_drop_accepted
     } else {
         false
     }

@@ -3116,6 +3116,7 @@ impl Interactivity {
                                 }
 
                                 if can_drop {
+                                    window.mark_file_drop_handled();
                                     listener(drag.value.as_ref(), window, cx);
                                     window.refresh();
                                     cx.stop_propagation();

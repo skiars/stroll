@@ -4166,11 +4166,21 @@ mod tests {
             .debug_bounds("workspace-tree-row:target")
             .unwrap()
             .center();
+        let submit = |visual: &mut VisualTestContext, position| {
+            visual.update(|window, cx| {
+                window
+                    .dispatch_event(
+                        PlatformInput::FileDrop(FileDropEvent::Submit { position }),
+                        cx,
+                    )
+                    .file_drop_accepted
+            })
+        };
         visual.simulate_event(FileDropEvent::Entered {
             position: target,
             paths: ExternalPaths([folder.clone(), local_file.clone()].into_iter().collect()),
         });
-        visual.simulate_event(FileDropEvent::Submit { position: target });
+        assert!(submit(&mut visual, target));
         settle(&mut visual, &workspace, |_| {
             root.join("target/clipboard source.txt").is_file()
         });
@@ -4184,6 +4194,78 @@ mod tests {
         );
         assert!(folder.is_dir());
         assert!(local_file.is_file());
+
+        let staged = Rc::new(RefCell::new(None));
+        let receive = staged.clone();
+        let offer = ExternalFileOffer::new(false, move |directory| {
+            *receive.borrow_mut() = Some(directory.clone());
+            let path = directory.join("promised.txt");
+            Task::ready(
+                fs::write(&path, "promised content")
+                    .map(|_| vec![path])
+                    .map_err(Into::into),
+            )
+        });
+        visual.simulate_event(FileDropEvent::Offered {
+            position: target,
+            offer,
+        });
+        assert!(staged.borrow().is_none());
+        assert!(submit(&mut visual, target));
+        settle(&mut visual, &workspace, |this| {
+            !this.tree_busy && root.join("target/promised.txt").is_file()
+        });
+        assert_eq!(
+            fs::read_to_string(root.join("target/promised.txt"))?,
+            "promised content"
+        );
+        assert!(!staged.borrow().as_ref().unwrap().exists());
+
+        let rejected =
+            ExternalFileOffer::new(false, |_| panic!("The editor cannot receive this offer"));
+        let editor = visual.debug_bounds("workspace-editor").unwrap().center();
+        visual.simulate_event(FileDropEvent::Offered {
+            position: target,
+            offer: rejected,
+        });
+        assert!(!submit(&mut visual, editor));
+
+        let failed =
+            ExternalFileOffer::try_new(false, |_| anyhow::bail!("The source failed to start"));
+        visual.simulate_event(FileDropEvent::Offered {
+            position: target,
+            offer: failed,
+        });
+        assert!(!submit(&mut visual, target));
+        settle(&mut visual, &workspace, |this| !this.tree_busy);
+
+        let cancelled = ExternalFileOffer::new(false, |_| panic!("A cancelled drag offered files"));
+        visual.simulate_event(FileDropEvent::Offered {
+            position: target,
+            offer: cancelled,
+        });
+        visual.simulate_event(FileDropEvent::Exited);
+
+        if !remote {
+            let expected = root.join("target").canonicalize()?;
+            let direct = ExternalFileOffer::new(true, move |directory| {
+                assert_eq!(directory, expected);
+                Task::ready(
+                    fs::write(directory.join("extracted.txt"), "extracted")
+                        .map(|_| Vec::new())
+                        .map_err(Into::into),
+                )
+            });
+            visual.simulate_event(FileDropEvent::Offered {
+                position: target,
+                offer: direct,
+            });
+            assert!(submit(&mut visual, target));
+            settle(&mut visual, &workspace, |this| {
+                !this.tree_busy && root.join("target/extracted.txt").is_file()
+            });
+        }
+
         visual.update(|_, cx| {
             assert_eq!(
                 workspace.read(cx).tabs.paths(),

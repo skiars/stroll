@@ -3051,10 +3051,10 @@ impl App {
 
     pub(crate) fn cancel_internal_drag(&mut self, window: &mut Window) {
         if self.platform_owned_drag.is_none()
-            && self
-                .active_drag
-                .as_ref()
-                .is_some_and(|drag| !drag.value.is::<crate::ExternalPaths>())
+            && self.active_drag.as_ref().is_some_and(|drag| {
+                !drag.value.is::<crate::ExternalPaths>()
+                    && !drag.value.is::<crate::ExternalFileOffer>()
+            })
         {
             self.stop_active_drag(window);
         }

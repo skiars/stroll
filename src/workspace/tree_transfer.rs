@@ -50,13 +50,13 @@ pub(super) struct TreeClipboard {
 #[derive(Clone)]
 enum Source {
     Worktree(PathBuf),
-    Local(PathBuf),
+    Local(PathBuf, Option<Arc<tempfile::TempDir>>),
 }
 
 impl Source {
     fn path(&self) -> &Path {
         match self {
-            Self::Worktree(path) | Self::Local(path) => path,
+            Self::Worktree(path) | Self::Local(path, _) => path,
         }
     }
 }
@@ -290,7 +290,12 @@ impl Workspace {
                     return;
                 }
                 self.run_tree_transfer(
-                    paths.paths().iter().cloned().map(Source::Local).collect(),
+                    paths
+                        .paths()
+                        .iter()
+                        .cloned()
+                        .map(|path| Source::Local(path, None))
+                        .collect(),
                     directory,
                     cut || force_move,
                     Some(Paste::Native {
@@ -406,7 +411,12 @@ impl Workspace {
     ) {
         if self.can_import_external() {
             self.run_tree_transfer(
-                paths.paths().iter().cloned().map(Source::Local).collect(),
+                paths
+                    .paths()
+                    .iter()
+                    .cloned()
+                    .map(|path| Source::Local(path, None))
+                    .collect(),
                 directory,
                 false,
                 None,
@@ -414,6 +424,83 @@ impl Workspace {
                 cx,
             );
         }
+    }
+
+    fn accepts_file_offer(&self, offer: &ExternalFileOffer) -> bool {
+        self.can_import_external()
+            && (!offer.receives_into_destination()
+                || self
+                    .repository
+                    .as_ref()
+                    .is_some_and(|repo| repo.ssh.is_none()))
+    }
+
+    fn import_file_offer(
+        &mut self,
+        offer: &ExternalFileOffer,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_file_offer(offer) {
+            return;
+        }
+        let repo = self.repository.as_ref().unwrap().clone();
+        let result = if offer.receives_into_destination() {
+            (|| {
+                let root = repo.root.canonicalize()?;
+                let target = root.join(&directory);
+                anyhow::ensure!(
+                    target.is_dir()
+                        && target.starts_with(&root)
+                        && target.canonicalize()? == target,
+                    "Invalid drop destination"
+                );
+                Ok((target, None))
+            })()
+        } else {
+            tempfile::Builder::new()
+                .prefix("stroll-file-drop-")
+                .tempdir()
+                .map(|staging| (staging.path().to_owned(), Some(Arc::new(staging))))
+                .map_err(anyhow::Error::from)
+        };
+        let (target, staging) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                toast::error(window, cx, format!("{error:#}"));
+                return;
+            }
+        };
+        self.tree_busy = true;
+        let receive = offer.receive(target);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receive.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if !this
+                    .repository
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                {
+                    return;
+                }
+                this.tree_busy = false;
+                match result {
+                    Ok(paths) if !paths.is_empty() => {
+                        let sources = paths
+                            .into_iter()
+                            .map(|path| Source::Local(path, staging.clone()))
+                            .collect();
+                        this.run_tree_transfer(sources, directory, false, None, window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => toast::error(window, cx, format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn run_tree_transfer(
@@ -437,7 +524,7 @@ impl Workspace {
                 .any(|pending| {
                     sources.iter().any(|source| match source {
                         Source::Worktree(path) => pending.starts_with(path),
-                        Source::Local(path) => paths::simplified(&repo.root)
+                        Source::Local(path, _) => paths::simplified(&repo.root)
                             .join(pending)
                             .starts_with(path),
                     })
@@ -452,7 +539,7 @@ impl Workspace {
         self.tree_busy = true;
         let any_external = sources.iter().any(|source| match source {
             Source::Worktree(_) => false,
-            Source::Local(path) => repo.ssh.is_some() || !path.starts_with(&repo.root),
+            Source::Local(path, _) => repo.ssh.is_some() || !path.starts_with(&repo.root),
         });
         let working = repo.clone();
         let working_dir = directory.clone();
@@ -484,18 +571,20 @@ impl Workspace {
                         .ok()
                         .flatten()
                         .unwrap_or(false),
-                    Source::Local(path) => path.symlink_metadata().is_ok_and(|meta| meta.is_dir()),
+                    Source::Local(path, _) => {
+                        path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                    }
                 };
                 let same_path = match &source {
                     Source::Worktree(path) => path == &destination,
-                    Source::Local(path) if working.ssh.is_none() => {
+                    Source::Local(path, _) if working.ssh.is_none() => {
                         let resolved_source = path
                             .parent()
                             .and_then(|parent| parent.canonicalize().ok())
                             .map(|parent| parent.join(&name));
                         resolved_source.as_ref() == Some(&working.root.join(&destination))
                     }
-                    Source::Local(_) => false,
+                    Source::Local(..) => false,
                 };
                 if same_path && move_entry {
                     continue;
@@ -647,7 +736,7 @@ impl Workspace {
                                 working.operate(&path, operation)?;
                                 Some(path)
                             }
-                            Source::Local(path) => working.import_entry(
+                            Source::Local(path, _staging) => working.import_entry(
                                 &path,
                                 &item.destination,
                                 move_entry,
@@ -1122,14 +1211,14 @@ impl TransferConflictDialog {
         let current = &self.items[current_ix];
         let same_as_source = match &current.source {
             Source::Worktree(path) => path == &candidate,
-            Source::Local(path) if self.repo.ssh.is_none() => {
+            Source::Local(path, _) if self.repo.ssh.is_none() => {
                 let resolved_source = path
                     .parent()
                     .and_then(|parent| parent.canonicalize().ok())
                     .map(|parent| parent.join(&name));
                 resolved_source.as_ref() == Some(&self.repo.root.join(&candidate))
             }
-            Source::Local(_) => false,
+            Source::Local(..) => false,
         };
         if same_as_source {
             self.error = Some(t!("workspace.tree_same_file").into());
@@ -1533,8 +1622,11 @@ pub(super) fn tree_drop_target(
     let internal_directory = directory.clone();
     let hover_internal = drop_hover.clone();
     let hover_internal_dir = directory.clone();
-    let hover_external = drop_hover;
+    let hover_external = drop_hover.clone();
     let hover_external_dir = directory.clone();
+    let hover_offer_dir = directory.clone();
+    let offer_workspace = workspace.clone();
+    let offer_directory = directory.clone();
     row.can_drop(move |value, _, cx| {
         can_drop
             .read_with(cx, |this, _| {
@@ -1551,6 +1643,8 @@ pub(super) fn tree_drop_target(
                         }
                         DropZone::RootContainer => this.accepts_tree_drag(drag, &target),
                     }
+                } else if let Some(offer) = value.downcast_ref::<ExternalFileOffer>() {
+                    this.accepts_file_offer(offer)
                 } else {
                     value.downcast_ref::<ExternalPaths>().is_some() && this.can_import_external()
                 }
@@ -1578,6 +1672,20 @@ pub(super) fn tree_drop_target(
             DropZone::File => style.bg(colors.accent.opacity(0.08)),
             DropZone::Directory => style.bg(colors.accent.opacity(0.18)),
         }
+    })
+    .drag_over::<ExternalFileOffer>(move |style, _, _, _| {
+        *drop_hover.borrow_mut() = Some((hover_offer_dir.clone(), true));
+        match zone {
+            DropZone::RootContainer => style,
+            DropZone::File => style.bg(colors.accent.opacity(0.08)),
+            DropZone::Directory => style.bg(colors.accent.opacity(0.18)),
+        }
+    })
+    .on_drop(move |offer: &ExternalFileOffer, window, cx| {
+        _ = offer_workspace.update(cx, |this, cx| {
+            this.tree_drop_target = None;
+            this.import_file_offer(offer, offer_directory.clone(), window, cx)
+        });
     })
     .on_drop(move |drag: &TreeDrag, window, cx| {
         _ = internal.update(cx, |this, cx| {
