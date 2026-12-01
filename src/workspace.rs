@@ -1597,7 +1597,7 @@ impl Workspace {
                     .then(|| {
                         repo.fast_document_paths()
                             .ok()
-                            .map(DocumentTree::from_paths)
+                            .map(DocumentTree::from_fast_paths)
                     })
                     .flatten();
                     Ok(Some((
@@ -1816,6 +1816,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_locator(window, cx);
+        self.cancel_locator_warm();
         self.tree_scroll = UniformListScrollHandle::new();
         self.tree_horizontal = Default::default();
         self.cancel_file_open();
@@ -1981,6 +1982,7 @@ impl Workspace {
                 .truncate(RECENT_REPOSITORY_LIMIT);
         }
         self.dismiss_locator(window, cx);
+        self.cancel_locator_warm();
         self.tree_scroll = UniformListScrollHandle::new();
         self.tree_horizontal = Default::default();
         self.cancel_file_open();
@@ -2127,6 +2129,7 @@ impl Workspace {
                 }
             }
         }
+        self.schedule_locator_prewarm(window, cx);
     }
 
     fn rebuild_tree(&mut self) {

@@ -815,3 +815,247 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn global_budget_evicts_cold_tier2_before_tier1_and_protects_active_repo() -> Result<()> {
+    let make_repo = |ignored_count: usize| -> Result<(tempfile::TempDir, Repository)> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(root)
+                .status()?
+                .success()
+        );
+        fs::write(root.join(".gitignore"), "ignored/\n")?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join("ignored"))?;
+        fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+        for i in 0..ignored_count {
+            fs::write(root.join(format!("ignored/item_{i:02}.log")), "ignored")?;
+        }
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(["add", ".gitignore", "src/main.rs"])
+                .status()?
+                .success()
+        );
+        let repo = Repository::open(root)?;
+        Ok((dir, repo))
+    };
+
+    let (_d1, r1) = make_repo(20)?;
+    let (_d2, r2) = make_repo(20)?;
+    let (_d3, r3) = make_repo(20)?;
+
+    let mut locator = Locator::new();
+    let now = Instant::now();
+    for (idx, (key, repo)) in [
+        (b"cold".to_vec(), &r1),
+        (b"warm".to_vec(), &r2),
+        (b"active".to_vec(), &r3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = Session::default();
+        session.last_used = now + Duration::from_secs(idx as u64);
+        session.paths.ensure_tier1(repo, 1, &|| false)?;
+        session.paths.build_tier2(repo, 1, &|| false)?;
+        session.titles.seed_known(
+            PathBuf::from("docs/guide.md"),
+            Some(format!("Title {idx}")),
+            1,
+        );
+        locator.sessions.insert(key, session);
+    }
+
+    let cold_tier1_bytes = {
+        let probe = PathCache::default();
+        probe.ensure_tier1(&r1, 1, &|| false)?;
+        probe.estimated_bytes()
+    };
+    let active_bytes = locator.sessions[b"active".as_slice()]
+        .paths
+        .estimated_bytes();
+    let warm_bytes = locator.sessions[b"warm".as_slice()].paths.estimated_bytes();
+
+    // Budget allows active + warm + cold's Tier 1, but not cold's Tier 2.
+    let budget = active_bytes + warm_bytes + cold_tier1_bytes + 64;
+    locator.trim_caches_with_budgets(Some(b"active"), budget, 1);
+
+    // Coldest non-active repo loses Tier 2 first, keeping Tier 1 warm.
+    assert!(!locator.sessions[b"cold".as_slice()].paths.has_tier2());
+    assert!(
+        locator.sessions[b"cold".as_slice()]
+            .paths
+            .has_warm_catalog()
+    );
+    // Warm and active repos remain untouched for paths; active repo's titles are protected.
+    assert!(locator.sessions[b"warm".as_slice()].paths.has_tier2());
+    assert!(locator.sessions[b"active".as_slice()].paths.has_tier2());
+    assert!(
+        locator.sessions[b"active".as_slice()]
+            .titles
+            .estimated_bytes()
+            > 0
+    );
+
+    // Tighter budget forces coldest repo's Tier 1 to clear while still protecting active repo.
+    locator.trim_caches_with_budgets(Some(b"active"), active_bytes, 1);
+    assert!(
+        !locator.sessions[b"cold".as_slice()]
+            .paths
+            .has_warm_catalog()
+    );
+    assert!(locator.sessions[b"active".as_slice()].paths.has_tier2());
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn locator_fast_probe_non_blank_typing_and_docs_tree_search() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?.join("repo");
+    fs::create_dir_all(root.join("temp"))?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("ignored_docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join(".gitignore"), "temp/\nignored_docs/\n")?;
+    fs::write(root.join("temp/profile.log"), "profile log\n")?;
+    fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    fs::write(root.join("docs/guide.md"), "# Architecture Guide\n")?;
+    fs::write(root.join("ignored_docs/secret.md"), "# Secret Notes\n")?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["add", ".gitignore", "src/main.rs", "docs/guide.md"])
+            .status()?
+            .success()
+    );
+
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(960.), px(640.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(crate::workspace::Location { root, file: None }, window, cx);
+        });
+    });
+    wait_for(visual, "workspace ready", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.repository.is_some() && !this.rows.is_empty()
+        })
+    })?;
+
+    // Open Locator in Editor view and search exact ignored path (`temp/prof`).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "locator open", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("temp/prof");
+    wait_for(visual, "temp/prof match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.path == Path::new("temp/profile.log"))
+        })
+    })?;
+
+    // Typing additional query characters in Mode::Files must not blank items synchronously.
+    visual.simulate_input("i");
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).locator.items.is_empty());
+    });
+    wait_for(visual, "temp/profi match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.path == Path::new("temp/profile.log"))
+        })
+    })?;
+
+    // Fuzzy segment query (`tmp/prof`) also resolves `temp/profile.log`.
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("tmp/prof");
+    wait_for(visual, "tmp/prof fuzzy match", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator
+                    .items
+                    .iter()
+                    .any(|item| item.path == Path::new("temp/profile.log"))
+        })
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait_for(visual, "locator closed", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).locator.open)
+    })?;
+
+    // Switch to Docs view and verify Locator searches via docs_tree (including ignored docs).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+        });
+    });
+    wait_for(visual, "docs tree complete", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.view == WorkspaceView::Docs && this.docs_tree_complete
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_locator(window, cx));
+    });
+    wait_for(visual, "docs locator open", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_input("secret");
+    wait_for(visual, "ignored doc found via docs_tree", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator
+                    .items
+                    .iter()
+                    .any(|item| item.path == Path::new("ignored_docs/secret.md"))
+        })
+    })?;
+    Ok(())
+}

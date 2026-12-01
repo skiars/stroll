@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -31,8 +31,9 @@ use serde_json::Value;
 use crate::{
     docs,
     locator::{
-        self, FileHit, FileQuery, FileSearch, FileSearchPage, FileType, PathCache, Results,
-        TextHit, TextQuery, TextSearch, TitleCache,
+        self, FileHit, FileQuery, FileSearch, FileSearchPage, FileType, GLOBAL_PATH_BUDGET_BYTES,
+        GLOBAL_TITLE_BUDGET_BYTES, PathCache, ProbeCache, Results, TextHit, TextQuery, TextSearch,
+        TitleCache,
     },
     lsp, paths,
     remote::{Request, SshSession},
@@ -219,14 +220,32 @@ impl ResultRow {
     }
 }
 
-#[derive(Default)]
 struct Session {
     tabs: [Tab; 7],
     recent: Vec<PathBuf>,
     paths: Arc<PathCache>,
     titles: Arc<TitleCache>,
+    probe: Arc<ProbeCache>,
     path_revision: u64,
+    title_revision: u64,
     scope_open: [bool; 2],
+    last_used: Instant,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            tabs: std::array::from_fn(|_| Tab::default()),
+            recent: Vec::new(),
+            paths: Arc::default(),
+            titles: Arc::default(),
+            probe: Arc::default(),
+            path_revision: 0,
+            title_revision: 0,
+            scope_open: [false; 2],
+            last_used: Instant::now(),
+        }
+    }
 }
 
 fn next_search_id() -> u64 {
@@ -498,6 +517,9 @@ pub(super) struct Locator {
     search_task: Task<()>,
     search_cancel: Option<CancelSearch>,
     streaming: bool,
+    warm_task: Task<()>,
+    warm_cancel: Option<Arc<AtomicBool>>,
+    warm_revision: Option<(Vec<u8>, u64)>,
     preview_task: Task<()>,
 }
 
@@ -581,7 +603,83 @@ impl Locator {
             search_task: Task::ready(()),
             search_cancel: None,
             streaming: false,
+            warm_task: Task::ready(()),
+            warm_cancel: None,
+            warm_revision: None,
             preview_task: Task::ready(()),
+        }
+    }
+
+    fn trim_caches(&self, active_key: Option<&[u8]>) {
+        self.trim_caches_with_budgets(
+            active_key,
+            GLOBAL_PATH_BUDGET_BYTES,
+            GLOBAL_TITLE_BUDGET_BYTES,
+        );
+    }
+
+    fn trim_caches_with_budgets(
+        &self,
+        active_key: Option<&[u8]>,
+        path_budget: usize,
+        title_budget: usize,
+    ) {
+        let mut inactive: Vec<(Instant, &Vec<u8>)> = self
+            .sessions
+            .iter()
+            .filter(|(key, _)| Some(key.as_slice()) != active_key)
+            .map(|(key, session)| (session.last_used, key))
+            .collect();
+        inactive.sort_unstable_by_key(|(last_used, _)| *last_used);
+
+        let mut total_path_bytes: usize = self
+            .sessions
+            .values()
+            .map(|session| session.paths.estimated_bytes() + session.probe.estimated_bytes())
+            .sum();
+        if total_path_bytes > path_budget {
+            for (_, key) in &inactive {
+                if total_path_bytes <= path_budget {
+                    break;
+                }
+                if let Some(session) = self.sessions.get(*key) {
+                    total_path_bytes = total_path_bytes.saturating_sub(session.paths.evict_tier2());
+                }
+            }
+            for (_, key) in &inactive {
+                if total_path_bytes <= path_budget {
+                    break;
+                }
+                if let Some(session) = self.sessions.get(*key) {
+                    total_path_bytes = total_path_bytes.saturating_sub(session.probe.clear());
+                }
+            }
+            for (_, key) in &inactive {
+                if total_path_bytes <= path_budget {
+                    break;
+                }
+                if let Some(session) = self.sessions.get(*key) {
+                    total_path_bytes = total_path_bytes.saturating_sub(session.paths.clear_all());
+                }
+            }
+        }
+
+        let mut total_title_bytes: usize = self
+            .sessions
+            .values()
+            .map(|session| session.titles.estimated_bytes())
+            .sum();
+        if total_title_bytes > title_budget {
+            for (_, key) in &inactive {
+                if total_title_bytes <= title_budget {
+                    break;
+                }
+                if let Some(session) = self.sessions.get(*key) {
+                    let excess = total_title_bytes - title_budget;
+                    total_title_bytes =
+                        total_title_bytes.saturating_sub(session.titles.evict_coldest(excess));
+                }
+            }
         }
     }
 
@@ -633,7 +731,9 @@ impl Workspace {
             .repository
             .as_ref()
             .map_or(&[][..], |repo| repo.storage_key());
-        self.locator.sessions.get_mut(key).unwrap()
+        let session = self.locator.sessions.get_mut(key).unwrap();
+        session.last_used = Instant::now();
+        session
     }
 
     fn locator_tab_index(&self) -> usize {
@@ -659,7 +759,202 @@ impl Workspace {
         if let Some(repo) = &self.repository
             && let Some(session) = self.locator.sessions.get_mut(repo.storage_key())
         {
+            session.paths.mark_stale();
+            session.probe.clear();
             session.path_revision = next_search_id();
+            session.title_revision = next_search_id();
+        }
+    }
+
+    pub(super) fn invalidate_locator_paths_for_changes(
+        &mut self,
+        full_rescan: bool,
+        directories: &BTreeSet<PathBuf>,
+        paths: &BTreeSet<String>,
+    ) {
+        if let Some(repo) = &self.repository
+            && let Some(session) = self.locator.sessions.get_mut(repo.storage_key())
+        {
+            session.paths.mark_stale();
+            session.path_revision = next_search_id();
+            if full_rescan {
+                session.probe.clear();
+                session.title_revision = next_search_id();
+            } else {
+                session.probe.invalidate_paths(directories, paths);
+            }
+        }
+    }
+
+    pub(super) fn cancel_locator_warm(&mut self) {
+        if let Some(cancel) = self.locator.warm_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.locator.warm_revision = None;
+        self.locator.warm_task = Task::ready(());
+    }
+
+    pub(super) fn schedule_locator_prewarm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.repository.as_ref().filter(|repo| repo.ssh.is_none()) else {
+            self.cancel_locator_warm();
+            return;
+        };
+        let key = repo.storage_key().to_vec();
+        if let Some(session) = self.locator.sessions.get_mut(&key) {
+            session.last_used = Instant::now();
+            if session.paths.has_warm_catalog() {
+                session.paths.mark_stale();
+                session.probe.clear();
+                session.path_revision = next_search_id();
+            }
+        }
+        self.start_locator_warm(Some(Duration::from_millis(350)), true, window, cx);
+    }
+
+    fn start_locator_warm(
+        &mut self,
+        delay: Option<Duration>,
+        build_tier2: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone().filter(|repo| repo.ssh.is_none()) else {
+            return;
+        };
+        let key = repo.storage_key().to_vec();
+        let revision_now = self
+            .locator
+            .sessions
+            .entry(key.clone())
+            .or_default()
+            .path_revision;
+        if delay.is_none()
+            && self
+                .locator
+                .warm_revision
+                .as_ref()
+                .is_some_and(|(active_key, active_rev)| {
+                    active_key == &key && *active_rev == revision_now
+                })
+        {
+            return;
+        }
+        self.cancel_locator_warm();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.locator.warm_cancel = Some(cancel.clone());
+        if delay.is_none() {
+            self.locator.warm_revision = Some((key.clone(), revision_now));
+        }
+        let watch_active = self.repository_watch_active;
+        self.locator.warm_task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(delay) = delay {
+                cx.background_executor().timer(delay).await;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(Some((paths, revision, snapshot))) = this.update(cx, |this, _| {
+                if !this
+                    .repository
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                {
+                    return None;
+                }
+                let session = this.locator.sessions.entry(key.clone()).or_default();
+                session.last_used = Instant::now();
+                let revision = session.path_revision;
+                this.locator.warm_revision = Some((key.clone(), revision));
+                let snapshot = session.paths.snapshot_fast(revision, watch_active);
+                Some((session.paths.clone(), revision, snapshot))
+            }) else {
+                return;
+            };
+            if snapshot.needs_tier1 {
+                let tier1_cancel = cancel.clone();
+                let tier1_repo = repo.clone();
+                let tier1_paths = paths.clone();
+                let _ = cx
+                    .background_spawn(async move {
+                        tier1_paths.ensure_tier1(&tier1_repo, revision, &|| {
+                            tier1_cancel.load(Ordering::Relaxed)
+                        })
+                    })
+                    .await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = this.update(cx, |this, _| {
+                    if this
+                        .repository
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                    {
+                        this.locator.trim_caches(Some(&key));
+                    }
+                });
+            }
+            if build_tier2 && snapshot.needs_tier2 {
+                let tier2_cancel = cancel.clone();
+                let tier2_repo = repo.clone();
+                let tier2_paths = paths.clone();
+                let built = cx
+                    .background_spawn(async move {
+                        tier2_paths.build_tier2(&tier2_repo, revision, &|| {
+                            tier2_cancel.load(Ordering::Relaxed)
+                        })
+                    })
+                    .await;
+                if cancel.load(Ordering::Relaxed) || built.is_err() {
+                    return;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !this
+                        .repository
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                    {
+                        return;
+                    }
+                    if this
+                        .locator
+                        .warm_revision
+                        .as_ref()
+                        .is_some_and(|(k, r)| k == &key && *r == revision)
+                    {
+                        this.locator.warm_revision = None;
+                    }
+                    this.locator.trim_caches(Some(&key));
+                    if this.locator.open
+                        && this.locator.mode == Mode::Files
+                        && this.view != WorkspaceView::Docs
+                    {
+                        this.locator_search_with_selection(true, window, cx);
+                    }
+                });
+            } else {
+                let _ = this.update(cx, |this, _| {
+                    if this
+                        .locator
+                        .warm_revision
+                        .as_ref()
+                        .is_some_and(|(k, r)| k == &key && *r == revision)
+                    {
+                        this.locator.warm_revision = None;
+                    }
+                });
+            }
+        });
+    }
+
+    pub(super) fn refresh_open_docs_locator(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locator.open && self.locator.mode == Mode::Files && self.view == WorkspaceView::Docs
+        {
+            self.locator_search_with_selection(true, window, cx);
         }
     }
 
@@ -769,14 +1064,11 @@ impl Workspace {
         {
             return false;
         }
-        self.locator
-            .sessions
-            .entry(
-                self.repository
-                    .as_ref()
-                    .map_or_else(Vec::new, |repo| repo.storage_key().to_vec()),
-            )
-            .or_default();
+        let key = self
+            .repository
+            .as_ref()
+            .map_or_else(Vec::new, |repo| repo.storage_key().to_vec());
+        self.locator.sessions.entry(key).or_default().last_used = Instant::now();
         if self.locator.motion.is_some() || mode == Mode::References {
             self.locator_set_items(Vec::new());
         }
@@ -922,11 +1214,22 @@ impl Workspace {
         tab.query.scope.include = include;
         tab.query.scope.exclude = exclude;
         tab.selected = 0;
-        self.locator_set_items(Vec::new());
-        self.locator_search(window, cx);
+        if self.locator.mode != Mode::Files {
+            self.locator_set_items(Vec::new());
+        }
+        self.locator_search_with_selection(false, window, cx);
     }
 
     fn locator_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.locator_search_with_selection(true, window, cx);
+    }
+
+    fn locator_search_with_selection(
+        &mut self,
+        preserve_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.locator.search_task = Task::ready(());
         self.locator.search_cancel = None;
         self.locator.streaming = false;
@@ -953,18 +1256,62 @@ impl Workspace {
         let recent = self.locator_session().recent.clone();
         let paths = self.locator_session().paths.clone();
         let titles = self.locator_session().titles.clone();
+        let probe = self.locator_session().probe.clone();
         let revision = self.locator_session().path_revision;
-        let file_type = if self.view == WorkspaceView::Docs {
+        let title_revision = self.locator_session().title_revision;
+        let docs_view = self.view == WorkspaceView::Docs;
+        let file_type = if docs_view {
             FileType::Markdown
         } else {
             FileType::All
         };
+        let docs_seeded_catalog =
+            (mode == Mode::Files && docs_view && self.docs_tree_seeded).then(|| {
+                for (path, title) in self.markdown_titles.cache.iter() {
+                    if !path.is_absolute() {
+                        titles.seed_known(
+                            path.clone(),
+                            title.as_ref().map(|s| s.to_string()),
+                            title_revision,
+                        );
+                    }
+                }
+                (self.docs_tree.to_locator_catalog(), self.docs_tree_complete)
+            });
+        let local_snapshot = (mode == Mode::Files
+            && !docs_view
+            && repo.as_ref().is_some_and(|repo| repo.ssh.is_none()))
+        .then(|| paths.snapshot_fast(revision, self.repository_watch_active));
+        if local_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.needs_tier2)
+        {
+            self.start_locator_warm(None, true, window, cx);
+        }
+        let debounce = match mode {
+            Mode::References => None,
+            Mode::Files => {
+                let warm = docs_seeded_catalog.is_some()
+                    || local_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.catalog.is_some());
+                (!warm).then_some(Duration::from_millis(40))
+            }
+            Mode::Text | Mode::DocumentSymbols | Mode::WorkspaceSymbols => {
+                Some(Duration::from_millis(180))
+            }
+        };
         let remote = repo
             .as_ref()
             .and_then(|repo| repo.ssh.as_ref())
-            .filter(|ssh| mode.has_scope() && ssh.supports_workspace_locator())
+            .filter(|ssh| {
+                mode.has_scope()
+                    && docs_seeded_catalog.is_none()
+                    && ssh.supports_workspace_locator()
+            })
             .map(|ssh| (ssh.clone(), next_search_id()));
         let mut continuation = None;
+        let mut wait_for_background = false;
         let source = self.locator.source.clone();
         let lsp = source
             .as_ref()
@@ -984,10 +1331,8 @@ impl Workspace {
         });
         self.locator.busy = true;
         self.locator.search_task = cx.spawn_in(window, async move |this, cx| {
-            if mode != Mode::References {
-                cx.background_executor()
-                    .timer(Duration::from_millis(180))
-                    .await;
+            if let Some(delay) = debounce {
+                cx.background_executor().timer(delay).await;
             }
             started.store(true, Ordering::SeqCst);
             if cancelled.load(Ordering::SeqCst) {
@@ -1026,7 +1371,28 @@ impl Workspace {
                     let page: Result<_> = cx
                         .background_spawn(async move {
                             let cancelled = || cancelled.load(Ordering::Relaxed);
-                            if let Some((ssh, id)) = remote {
+                            if let Some((catalog, docs_complete)) = docs_seeded_catalog {
+                                let probe = repo.ssh.is_none().then_some(probe);
+                                let mut search = Box::new(
+                                    FileSearch::new(
+                                        catalog,
+                                        query,
+                                        titles,
+                                        title_revision,
+                                        &cancelled,
+                                    )?
+                                    .with_probe(probe, !docs_complete),
+                                );
+                                let page = search.next_page(&repo, &cancelled)?;
+                                let more = page.indexing.then(|| {
+                                    SearchContinuation::Files(FileContinuation::Local(repo, search))
+                                });
+                                Ok((
+                                    map_results(page.results, Entry::file_hit),
+                                    more,
+                                    !docs_complete,
+                                ))
+                            } else if let Some((ssh, id)) = remote {
                                 if ssh.supports_markdown_titles() {
                                     let page: FileSearchPage =
                                         ssh.call(Request::SearchWorkspaceFilesWithTitles {
@@ -1037,34 +1403,54 @@ impl Workspace {
                                     let more = page.indexing.then(|| {
                                         SearchContinuation::Files(FileContinuation::Remote(ssh, id))
                                     });
-                                    Ok((map_results(page.results, Entry::file_hit), more))
+                                    Ok((map_results(page.results, Entry::file_hit), more, false))
                                 } else {
                                     let result = ssh.call(Request::SearchWorkspaceFiles {
                                         id,
                                         revision,
                                         query,
                                     })?;
-                                    Ok((map_results(result, Entry::file), None))
+                                    Ok((map_results(result, Entry::file), None, false))
                                 }
                             } else if repo.ssh.is_some() {
                                 let paths = paths.load(&repo, revision, &cancelled)?;
                                 let result = locator::search_files(&paths, &query, cancelled)?;
-                                Ok((map_results(result, Entry::file), None))
+                                Ok((map_results(result, Entry::file), None, false))
                             } else {
-                                let paths = paths.load(&repo, revision, &cancelled)?;
-                                let mut search = Box::new(FileSearch::new(
-                                    paths, query, titles, revision, &cancelled,
-                                )?);
+                                let snapshot = local_snapshot.expect("local files snapshot");
+                                let (catalog, incomplete_or_capped) = match snapshot.catalog {
+                                    Some(catalog) => {
+                                        (catalog, !snapshot.complete || snapshot.capped)
+                                    }
+                                    None => {
+                                        (paths.ensure_tier1(&repo, revision, &cancelled)?, true)
+                                    }
+                                };
+                                let mut search = Box::new(
+                                    FileSearch::new(
+                                        catalog,
+                                        query,
+                                        titles,
+                                        title_revision,
+                                        &cancelled,
+                                    )?
+                                    .with_probe(Some(probe), incomplete_or_capped),
+                                );
                                 let page = search.next_page(&repo, &cancelled)?;
                                 let more = page.indexing.then(|| {
                                     SearchContinuation::Files(FileContinuation::Local(repo, search))
                                 });
-                                Ok((map_results(page.results, Entry::file_hit), more))
+                                Ok((
+                                    map_results(page.results, Entry::file_hit),
+                                    more,
+                                    snapshot.needs_tier2,
+                                ))
                             }
                         })
                         .await;
-                    page.map(|(result, more)| {
+                    page.map(|(result, more, background)| {
                         continuation = more;
+                        wait_for_background = background;
                         result
                     })
                 } else if mode == Mode::Text {
@@ -1126,7 +1512,7 @@ impl Workspace {
             } else {
                 Err(anyhow::anyhow!(t!("locator.unavailable")))
             };
-            let has_more = continuation.is_some();
+            let has_more = continuation.is_some() || wait_for_background;
             let updated = this.update_in(cx, |this, window, cx| {
                 let result = if mode == Mode::References && !this.reference_source_is_current(cx) {
                     Err(anyhow::anyhow!(t!("lsp.references_source_changed")))
@@ -1135,11 +1521,13 @@ impl Workspace {
                 };
                 this.locator.busy = false;
                 this.locator.streaming = has_more;
-                if !has_more {
+                if continuation.is_none() {
                     this.locator_disarm_remote_cancel();
                 }
                 let mut selected = this.locator_tab().selected;
-                let previous = this.locator.items.get(selected);
+                let previous = preserve_selection
+                    .then(|| this.locator.items.get(selected))
+                    .flatten();
                 match result {
                     Ok(result) => {
                         if let Some(old) = previous {
@@ -1194,8 +1582,14 @@ impl Workspace {
                 continuation = more;
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.locator.streaming = continuation.is_some();
-                        if !this.locator.streaming {
+                        let still_waiting_docs =
+                            mode == Mode::Files && docs_view && !this.docs_tree_complete;
+                        let still_waiting_tier2 = mode == Mode::Files
+                            && !docs_view
+                            && this.locator.warm_revision.is_some();
+                        this.locator.streaming =
+                            continuation.is_some() || still_waiting_docs || still_waiting_tier2;
+                        if continuation.is_none() {
                             this.locator_disarm_remote_cancel();
                         }
                         match result {

@@ -72,18 +72,23 @@ pub(crate) fn is_root_readme(path: &Path) -> bool {
 pub struct DocumentTree {
     pub children: HashMap<PathBuf, Vec<Entry>>,
     pub initial: Option<PathBuf>,
+    pub fast_paths: Option<Arc<HashSet<PathBuf>>>,
 }
 
 impl DocumentTree {
     pub fn from_repo(repo: &Repository) -> Self {
         let mut parents = BTreeSet::new();
         let mut paths = BTreeSet::new();
+        let mut fast = HashSet::new();
         for entry in repo
             .children
             .values()
             .flatten()
             .filter(|entry| !entry.directory && !entry.symlink && is_markdown(&entry.path))
         {
+            if !entry.ignored {
+                fast.insert(entry.path.clone());
+            }
             paths.insert(entry.path.clone());
             parents.extend(
                 entry
@@ -124,10 +129,27 @@ impl DocumentTree {
             })
             .or_else(|| paths.first())
             .cloned();
-        Self { children, initial }
+        Self {
+            children,
+            initial,
+            fast_paths: Some(Arc::new(fast)),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_paths(paths: Vec<PathBuf>) -> Self {
+        Self::from_paths_with_fast(paths, None)
+    }
+
+    pub(crate) fn from_fast_paths(paths: Vec<PathBuf>) -> Self {
+        let fast = Arc::new(paths.iter().cloned().collect());
+        Self::from_paths_with_fast(paths, Some(fast))
+    }
+
+    pub(crate) fn from_paths_with_fast(
+        paths: Vec<PathBuf>,
+        fast_paths: Option<Arc<HashSet<PathBuf>>>,
+    ) -> Self {
         let paths: BTreeSet<_> = paths.into_iter().collect();
         let initial = paths
             .iter()
@@ -168,7 +190,49 @@ impl DocumentTree {
         for entries in children.values_mut() {
             entries.sort_by(|a, b| (!a.directory, &a.path).cmp(&(!b.directory, &b.path)));
         }
-        Self { children, initial }
+        Self {
+            children,
+            initial,
+            fast_paths,
+        }
+    }
+
+    pub(crate) fn to_locator_catalog(&self) -> crate::locator::Catalog {
+        use crate::locator::{Candidate, Priority};
+
+        let mut dir_priorities: HashMap<PathBuf, Priority> = HashMap::new();
+        let mut candidates = Vec::new();
+        for entry in self.children.values().flatten() {
+            if entry.directory {
+                continue;
+            }
+            let priority = if self
+                .fast_paths
+                .as_ref()
+                .is_none_or(|fast| fast.contains(&entry.path))
+            {
+                Priority::Visible
+            } else {
+                Priority::Other
+            };
+            for ancestor in entry.path.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                dir_priorities
+                    .entry(ancestor.to_owned())
+                    .and_modify(|existing| *existing = (*existing).min(priority))
+                    .or_insert(priority);
+            }
+            candidates.push(Candidate::new(priority, entry.path.clone(), false, false));
+        }
+        for (path, priority) in dir_priorities {
+            candidates.push(Candidate::new(priority, path, true, true));
+        }
+        candidates.sort_unstable_by(|a, b| {
+            (a.priority, a.directory, &a.path).cmp(&(b.priority, b.directory, &b.path))
+        });
+        candidates.into()
     }
 }
 

@@ -23,7 +23,10 @@ use crate::{
         tools::Tools,
         worktree::{WorktreeLsp, WorktreeServer},
     },
-    locator::{self, FileSearch, PathCache, Results, TextHit, TextSearch, TitleCache},
+    locator::{
+        self, FileQuery, FileSearch, PathCache, ProbeCache, Results, TextHit, TextSearch,
+        TitleCache,
+    },
     pty,
     repository::{
         Repository, RepositoryInfo, files::WorkspaceImport, recreate_document, write_checked,
@@ -39,6 +42,7 @@ struct Server {
     documents: Mutex<Option<(u64, crate::repository::files::DocumentScan)>>,
     locator_paths: PathCache,
     locator_titles: Arc<TitleCache>,
+    locator_probe: Arc<ProbeCache>,
     locator: Mutex<ActiveSearch>,
     watch: Mutex<Option<git::watch::RepoWatcher>>,
     watch_replies: Option<mpsc::SyncSender<Reply>>,
@@ -61,7 +65,10 @@ struct ActiveSearch {
 
 enum SearchContinuation {
     Text(TextSearch),
-    Files(FileSearch),
+    Files {
+        search: FileSearch,
+        pending_tier2: Option<(u64, FileQuery)>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -227,11 +234,18 @@ impl Server {
         repo: &Repository,
         id: u64,
         mut search: FileSearch,
+        pending_tier2: Option<(u64, FileQuery)>,
     ) -> Result<locator::FileSearchPage> {
-        let page = search.next_page(repo, || self.search_cancelled(id))?;
+        let mut page = search.next_page(repo, || self.search_cancelled(id))?;
+        if pending_tier2.is_some() {
+            page.indexing = true;
+        }
         let mut current = self.locator.lock().unwrap();
         if page.indexing && current.id == id && !current.cancelled {
-            current.continuation = Some(SearchContinuation::Files(search));
+            current.continuation = Some(SearchContinuation::Files {
+                search,
+                pending_tier2,
+            });
         }
         Ok(page)
     }
@@ -478,6 +492,8 @@ impl Server {
             Request::FileOperation(path, operation) => {
                 let _guard = self.mutations.lock().unwrap();
                 repo.operate(path.as_path(), operation)?;
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
                 self.locator_titles
                     .invalidate(|candidate| candidate.starts_with(path.as_path()));
                 session.invalidate();
@@ -521,6 +537,8 @@ impl Server {
                     upload
                         .context("The workspace import is closed")?
                         .publish(root)?;
+                    self.locator_paths.mark_stale();
+                    self.locator_probe.clear();
                     session.invalidate();
                 }
                 value(())
@@ -554,29 +572,64 @@ impl Server {
             } => {
                 self.begin_search(id)?;
                 let cancelled = || self.search_cancelled(id);
-                let paths = self.locator_paths.load(&repo, revision, &cancelled)?;
+                let watch_active = self.watch.lock().unwrap().is_some();
+                let snapshot = self.locator_paths.snapshot_fast(revision, watch_active);
+                if snapshot.needs_tier1 {
+                    self.locator_probe.clear();
+                }
+                let (paths, incomplete_or_capped) = match snapshot.catalog {
+                    Some(catalog) => (catalog, !snapshot.complete || snapshot.capped),
+                    None => (
+                        self.locator_paths
+                            .ensure_tier1(&repo, revision, &cancelled)?,
+                        true,
+                    ),
+                };
+                let pending_tier2 = snapshot.needs_tier2.then(|| (revision, query.clone()));
                 let search = FileSearch::new(
                     paths,
                     query,
                     self.locator_titles.clone(),
                     revision,
                     cancelled,
-                )?;
-                value(self.file_page(&repo, id, search)?)
+                )?
+                .with_probe(Some(self.locator_probe.clone()), incomplete_or_capped);
+                value(self.file_page(&repo, id, search, pending_tier2)?)
             }
             Request::ContinueWorkspaceFileSearch(id) => {
-                let search = {
+                let (search, pending_tier2) = {
                     let mut current = self.locator.lock().unwrap();
                     ensure!(
                         current.id == id && !current.cancelled,
                         "The workspace search was superseded"
                     );
                     match current.continuation.take() {
-                        Some(SearchContinuation::Files(search)) => search,
+                        Some(SearchContinuation::Files {
+                            search,
+                            pending_tier2,
+                        }) => (search, pending_tier2),
                         _ => anyhow::bail!("The workspace search has finished"),
                     }
                 };
-                value(self.file_page(&repo, id, search)?)
+                let search = if let Some((revision, query)) = pending_tier2 {
+                    let cancelled = || self.search_cancelled(id);
+                    let watch_active = self.watch.lock().unwrap().is_some();
+                    let merged = self
+                        .locator_paths
+                        .build_tier2(&repo, revision, &cancelled)?;
+                    let snapshot = self.locator_paths.snapshot_fast(revision, watch_active);
+                    FileSearch::new(
+                        merged,
+                        query,
+                        self.locator_titles.clone(),
+                        revision,
+                        cancelled,
+                    )?
+                    .with_probe(Some(self.locator_probe.clone()), snapshot.capped)
+                } else {
+                    search
+                };
+                value(self.file_page(&repo, id, search, None)?)
             }
             Request::SearchWorkspaceText {
                 id,
@@ -676,6 +729,8 @@ impl Server {
             Request::RecreateDocument { path, bytes } => {
                 let _guard = self.mutations.lock().unwrap();
                 let recreated = recreate_document(root, path.as_path(), &bytes.0)?;
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
                 self.locator_titles
                     .invalidate(|candidate| candidate == path.as_path());
                 value(recreated)

@@ -559,7 +559,9 @@ impl Workspace {
         let source = repo.clone();
         let task = cx.background_spawn(async move {
             if source.supports_document_batches() {
-                source.fast_document_paths().map(DocumentTree::from_paths)
+                source
+                    .fast_document_paths()
+                    .map(DocumentTree::from_fast_paths)
             } else {
                 Ok(DocumentTree::default())
             }
@@ -594,15 +596,19 @@ impl Workspace {
             .filter(|entry| !entry.directory)
             .map(|entry| entry.path.clone())
             .collect();
+        let fast_paths = self.docs_tree.fast_paths.clone();
         let work = cx.background_spawn(async move { source.supports_document_batches() });
         self.docs_tree_task = cx.spawn_in(window, async move |this, cx| {
             let result: Result<()> = async {
                 if !work.await {
                     let source = repo.clone();
+                    let fast_paths = fast_paths.clone();
                     let tree = cx
                         .background_spawn(async move {
                             match source.document_paths()? {
-                                Some(paths) => Ok(DocumentTree::from_paths(paths)),
+                                Some(paths) => {
+                                    Ok(DocumentTree::from_paths_with_fast(paths, fast_paths))
+                                }
                                 None => source
                                     .complete_tree()
                                     .map(|tree| DocumentTree::from_repo(&tree)),
@@ -653,8 +659,11 @@ impl Workspace {
                         } else {
                             shown.iter().cloned().collect()
                         };
+                        let fast_paths = fast_paths.clone();
                         let tree = cx
-                            .background_spawn(async move { DocumentTree::from_paths(listing) })
+                            .background_spawn(async move {
+                                DocumentTree::from_paths_with_fast(listing, fast_paths)
+                            })
                             .await;
                         let published = this
                             .update_in(cx, |this, window, cx| {
@@ -721,6 +730,7 @@ impl Workspace {
             {
                 self.open_doc(path, None, window, cx);
             }
+            self.refresh_open_docs_locator(window, cx);
         }
         cx.notify();
     }
@@ -1364,7 +1374,11 @@ impl Workspace {
                 .is_some_and(|name| name == ".gitignore")
         });
         if changes.index || changes.structure || changes.refs || changes.rescan {
-            self.invalidate_locator_paths();
+            self.invalidate_locator_paths_for_changes(
+                changes.rescan || changes.refs,
+                &changes.directories,
+                &changes.paths,
+            );
         }
         let changed = |path: &Path| {
             !path.is_absolute()
