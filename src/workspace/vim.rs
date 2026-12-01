@@ -77,8 +77,7 @@ struct KeyHint {
 enum Command {
     Files,
     Text,
-    DocumentSymbols,
-    WorkspaceSymbols,
+    Symbols,
     View(WorkspaceView),
     Tree,
     Git,
@@ -135,13 +134,8 @@ const LEADER_BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "ss",
-        command: Command::DocumentSymbols,
-        label: "locator.document_symbols",
-    },
-    Binding {
-        keys: "sS",
-        command: Command::WorkspaceSymbols,
-        label: "locator.workspace_symbols",
+        command: Command::Symbols,
+        label: "locator.symbols",
     },
     Binding {
         keys: "1",
@@ -988,9 +982,7 @@ impl Workspace {
     fn vim_command_available(&self, command: Command, window: &Window, cx: &App) -> bool {
         let source = self.vim_source(window, cx);
         match command {
-            Command::DocumentSymbols | Command::WorkspaceSymbols => {
-                self.locator_symbols_available(command == Command::WorkspaceSymbols, cx)
-            }
+            Command::Symbols => self.locator_symbols_available(cx),
             Command::Close => self.view == WorkspaceView::Editor && self.tabs.active().is_some(),
             Command::Comment => source.is_some_and(|file| !self.file_editor_locked(file)),
             Command::CodeActions => {
@@ -1024,9 +1016,7 @@ impl Workspace {
         match command {
             Command::Files => self.open_locator(window, cx),
             Command::Text => self.open_text_locator(window, cx),
-            Command::DocumentSymbols | Command::WorkspaceSymbols => {
-                self.open_symbol_locator(command == Command::WorkspaceSymbols, window, cx);
-            }
+            Command::Symbols => self.open_symbol_locator(window, cx),
             Command::View(view) => {
                 self.switch_view_shortcut(&super::SwitchWorkspaceView(view), window, cx);
             }

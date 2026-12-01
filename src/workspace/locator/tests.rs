@@ -43,7 +43,7 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
     );
     fs::write(root.join(&main), "word();\n")?;
     fs::write(root.join(&usage), "😀 word();\n")?;
-    fs::write(root.join(&declaration), "int word();\n")?;
+    fs::write(root.join(&declaration), "int word();\nint wor();\n")?;
     if vim {
         let readme = (0..40)
             .map(|row| {
@@ -155,6 +155,14 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                         && !locator.streaming
                         && !locator.preview_busy
                         && locator.preview.is_some();
+                    if ready && mode == Mode::Symbols {
+                        let paths: Vec<_> = locator.items.iter().map(|item| &item.path).collect();
+                        if query.is_none() {
+                            assert_eq!(paths, [&main]);
+                        } else {
+                            assert_eq!(paths, [&main, &declaration]);
+                        }
+                    }
                     if ready && query == Some("ignored_reader_term") {
                         assert_eq!(locator.items.len(), 501);
                         assert_eq!(locator.rows.len(), 502);
@@ -170,6 +178,9 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                     ready
                 })
             })?;
+            if mode == Mode::Symbols && query == Some("word") {
+                visual.simulate_keystrokes("down");
+            }
             visual.simulate_keystrokes("enter");
             Ok(())
         };
@@ -204,19 +215,52 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                 check_editor(visual, "jump back before the next query", &main, origin)
             };
         visual.simulate_keystrokes("l l");
+        round_trip(visual, "space s s", Mode::Symbols, None, &main, 0, 2)?;
+        visual.simulate_keystrokes("space s s");
+        visual.simulate_input("wor");
+        wait_for(
+            visual,
+            "current-file symbols before workspace results",
+            |visual| {
+                visual.update(|_, cx| {
+                    let locator = &workspace.read(cx).locator;
+                    locator.mode == Mode::Symbols
+                        && !locator.busy
+                        && locator.streaming
+                        && locator.preview.is_some()
+                        && locator.items.len() == 1
+                        && locator.items[0].path == main
+                })
+            },
+        )?;
+        visual.simulate_keystrokes("up");
+        fs::write(root.join("release-symbols"), "")?;
+        wait_for(visual, "merged symbols and preserved selection", |visual| {
+            visual.update(|_, cx| {
+                let this = workspace.read(cx);
+                let locator = &this.locator;
+                if locator.busy || locator.streaming || locator.preview_busy {
+                    return false;
+                }
+                assert_eq!(locator.items.len(), 2);
+                assert_eq!(locator.items[0].path, declaration);
+                assert_eq!(locator.items[1].path, main);
+                assert_eq!(this.locator_tab().selected, 1);
+                assert!(matches!(
+                    locator.preview.as_ref(),
+                    Some(Preview::File(preview)) if preview.entry.path == main
+                ));
+                true
+            })
+        })?;
+        visual.simulate_keystrokes("enter");
+        check_editor(visual, "jump to the preserved selection", &main, 0)?;
+        visual.simulate_keystrokes("ctrl-o");
+        check_editor(visual, "return to the originating caret", &main, 2)?;
         round_trip(
             visual,
             "space s s",
-            Mode::DocumentSymbols,
-            None,
-            &main,
-            0,
-            2,
-        )?;
-        round_trip(
-            visual,
-            "space s shift-s",
-            Mode::WorkspaceSymbols,
+            Mode::Symbols,
             Some("word"),
             &declaration,
             4,

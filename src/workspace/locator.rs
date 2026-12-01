@@ -147,25 +147,18 @@ enum Mode {
     #[default]
     Files,
     Text,
-    DocumentSymbols,
-    WorkspaceSymbols,
+    Symbols,
     References,
 }
 
 impl Mode {
-    const ALL: [Self; 4] = [
-        Self::Files,
-        Self::Text,
-        Self::DocumentSymbols,
-        Self::WorkspaceSymbols,
-    ];
+    const ALL: [Self; 3] = [Self::Files, Self::Text, Self::Symbols];
 
     fn label(self) -> SharedString {
         match self {
             Self::Files => t!("locator.files"),
             Self::Text => t!("locator.text"),
-            Self::DocumentSymbols => t!("locator.document_symbols"),
-            Self::WorkspaceSymbols => t!("locator.workspace_symbols"),
+            Self::Symbols => t!("locator.symbols"),
             Self::References => t!("lsp.find_references"),
         }
         .into_owned()
@@ -176,8 +169,7 @@ impl Mode {
         match self {
             Self::Files => t!("locator.files_prompt"),
             Self::Text => t!("locator.text_prompt"),
-            Self::DocumentSymbols => t!("locator.document_prompt"),
-            Self::WorkspaceSymbols => t!("locator.workspace_prompt"),
+            Self::Symbols => t!("locator.symbols_prompt"),
             Self::References => return SharedString::default(),
         }
         .into_owned()
@@ -221,7 +213,7 @@ impl ResultRow {
 }
 
 struct Session {
-    tabs: [Tab; 7],
+    tabs: [Tab; Mode::References as usize + 3],
     recent: Vec<PathBuf>,
     paths: Arc<PathCache>,
     titles: Arc<TitleCache>,
@@ -253,7 +245,7 @@ fn next_search_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Symbol {
     name: String,
     container: String,
@@ -261,6 +253,12 @@ struct Symbol {
     depth: usize,
     position: Option<lsp_types::Range>,
     resolve: Option<Value>,
+}
+
+impl Symbol {
+    fn location_key(&self) -> Option<(&str, u64, Position)> {
+        Some((&self.name, self.kind, self.position?.start))
+    }
 }
 
 #[derive(Clone)]
@@ -502,6 +500,7 @@ pub(super) struct Locator {
     mode: Mode,
     sessions: HashMap<Vec<u8>, Session>,
     source: Option<PathBuf>,
+    symbol_selected: bool,
     references: Option<ReferenceSearch>,
     items: Vec<Entry>,
     rows: Vec<ResultRow>,
@@ -588,6 +587,7 @@ impl Locator {
             mode: Mode::Files,
             sessions: HashMap::new(),
             source: None,
+            symbol_selected: false,
             references: None,
             items: Vec::new(),
             rows: Vec::new(),
@@ -740,7 +740,7 @@ impl Workspace {
         let mode = self.locator.mode;
         mode as usize
             + if self.view == WorkspaceView::Docs && mode.has_scope() {
-                5
+                Mode::References as usize + 1
             } else {
                 0
             }
@@ -978,35 +978,23 @@ impl Workspace {
         }
     }
 
-    pub(super) fn locator_symbols_available(&self, workspace: bool, cx: &App) -> bool {
+    pub(super) fn locator_symbols_available(&self, cx: &App) -> bool {
         self.view != WorkspaceView::Docs
             && self.repository.is_some()
             && self.locator_source(cx).is_some_and(|path| {
                 self.files.get(path).is_some_and(|file| {
                     !file.missing
                         && file.language_server.as_ref().is_some_and(|server| {
-                            server.document.supports_locator_symbols(workspace)
+                            server.document.supports_locator_symbols(false)
+                                || server.document.supports_locator_symbols(true)
                         })
                 })
             })
     }
 
-    pub(super) fn open_symbol_locator(
-        &mut self,
-        workspace: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.view == WorkspaceView::Docs {
-            return;
-        }
-        let mode = if workspace {
-            Mode::WorkspaceSymbols
-        } else {
-            Mode::DocumentSymbols
-        };
-        if self.show_locator(mode, window, cx) {
-            self.locator_mode(mode, window, cx);
+    pub(super) fn open_symbol_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != WorkspaceView::Docs && self.show_locator(Mode::Symbols, window, cx) {
+            self.locator_mode(Mode::Symbols, window, cx);
         }
     }
 
@@ -1241,11 +1229,13 @@ impl Workspace {
         let tab = self.locator_tab();
         let mode = self.locator.mode;
         let query = tab.query.clone();
-        if self.locator.line_command(tab)
-            || (matches!(mode, Mode::Text | Mode::WorkspaceSymbols) && query.query.is_empty())
-        {
+        if self.locator.line_command(tab) || (mode == Mode::Text && query.query.is_empty()) {
             self.locator_set_items(Vec::new());
             self.notify_locator(cx);
+            return;
+        }
+        if mode == Mode::Symbols {
+            self.locator_search_symbols(query.query, preserve_selection, window, cx);
             return;
         }
         let repo = self.repository.clone();
@@ -1297,9 +1287,8 @@ impl Workspace {
                         .is_some_and(|snapshot| snapshot.catalog.is_some());
                 (!warm).then_some(Duration::from_millis(40))
             }
-            Mode::Text | Mode::DocumentSymbols | Mode::WorkspaceSymbols => {
-                Some(Duration::from_millis(180))
-            }
+            Mode::Text => Some(Duration::from_millis(180)),
+            Mode::Symbols => unreachable!(),
         };
         let remote = repo
             .as_ref()
@@ -1313,15 +1302,6 @@ impl Workspace {
         let mut continuation = None;
         let mut wait_for_background = false;
         let source = self.locator.source.clone();
-        let lsp = source
-            .as_ref()
-            .and_then(|path| self.files.get(path))
-            .and_then(|file| {
-                Some((
-                    file.language_server.as_ref()?.document.clone(),
-                    file.editor.read(cx).text().clone(),
-                ))
-            });
         let cancelled = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
         self.locator.search_cancel = Some(CancelSearch {
@@ -1494,20 +1474,7 @@ impl Workspace {
                         result
                     })
                 } else {
-                    async {
-                        let source =
-                            source.ok_or_else(|| anyhow::anyhow!(t!("locator.needs_file")))?;
-                        let (document, text) =
-                            lsp.ok_or_else(|| anyhow::anyhow!(t!("locator.unavailable")))?;
-                        let value = document
-                            .locator_symbols(
-                                text,
-                                (mode == Mode::WorkspaceSymbols).then(|| query.query.clone()),
-                            )
-                            .await?;
-                        symbols(&repo, source, mode, &query.query, value)
-                    }
-                    .await
+                    unreachable!()
                 }
             } else {
                 Err(anyhow::anyhow!(t!("locator.unavailable")))
@@ -1726,6 +1693,169 @@ impl Workspace {
         );
     }
 
+    fn locator_search_symbols(
+        &mut self,
+        query: String,
+        preserve_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.locator.symbol_selected = false;
+        let source = self.locator.source.clone();
+        let lsp = source
+            .as_ref()
+            .and_then(|path| self.files.get(path))
+            .filter(|file| !file.missing)
+            .and_then(|file| {
+                Some((
+                    file.language_server.as_ref()?.document.clone(),
+                    file.editor.read(cx).text().clone(),
+                ))
+            });
+        let Some(((repo, source), (document, text))) =
+            self.repository.clone().zip(source.clone()).zip(lsp)
+        else {
+            self.locator.error = Some(if source.is_some() {
+                t!("locator.unavailable").into_owned()
+            } else {
+                t!("locator.needs_file").into_owned()
+            });
+            self.locator_set_items(Vec::new());
+            self.notify_locator(cx);
+            return;
+        };
+        let has_document = document.supports_locator_symbols(false);
+        let has_workspace = document.supports_locator_symbols(true);
+        let query = query.trim().to_owned();
+        let search_workspace = has_workspace && !query.is_empty();
+        let mut pending = usize::from(has_document) + usize::from(search_workspace);
+        if pending == 0 {
+            self.locator.error = Some(if has_workspace {
+                t!("locator.query_required").into_owned()
+            } else {
+                t!("locator.unavailable").into_owned()
+            });
+            self.locator_set_items(Vec::new());
+            self.notify_locator(cx);
+            return;
+        }
+
+        self.locator.busy = true;
+        let previous = preserve_selection
+            .then(|| self.locator.items.get(self.locator_tab().selected).cloned())
+            .flatten();
+        self.locator.search_task = cx.spawn_in(window, async move |this, cx| {
+            if !query.is_empty() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+            }
+            let (send, receive) = async_channel::unbounded();
+            let tasks =
+                [(false, has_document), (true, search_workspace)].map(|(workspace, enabled)| {
+                    enabled.then(|| {
+                        let repo = repo.clone();
+                        let source = source.clone();
+                        let document = document.clone();
+                        let text = text.clone();
+                        let query = query.clone();
+                        let send = send.clone();
+                        cx.spawn(async move |_| {
+                            let result = document
+                                .locator_symbols(text, workspace.then_some(query))
+                                .await
+                                .and_then(|value| symbols(&repo, &source, workspace, value));
+                            _ = send.try_send((workspace, result));
+                        })
+                    })
+                });
+            drop(send);
+            let query = query.to_lowercase();
+            let mut document_items = Vec::new();
+            let mut workspace_items = Vec::new();
+            let mut succeeded = false;
+            let mut error = None;
+            while let Ok((workspace, result)) = receive.recv().await {
+                match result {
+                    Ok(items) => {
+                        succeeded = true;
+                        if workspace {
+                            workspace_items = items;
+                        } else {
+                            document_items = items;
+                        }
+                    }
+                    Err(failure) => {
+                        error.get_or_insert_with(|| failure.to_string());
+                    }
+                }
+                pending -= 1;
+                let items = merge_symbols(&source, &query, &document_items, &workspace_items);
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.locator.busy = pending > 0 && items.is_empty();
+                        this.locator.streaming = pending > 0;
+                        if pending == 0 && !succeeded {
+                            this.locator.error = error.take();
+                        }
+                        this.locator_apply_symbols(items, previous.as_ref(), window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop(tasks);
+        });
+        self.notify_locator(cx);
+    }
+
+    fn locator_apply_symbols(
+        &mut self,
+        mut items: Vec<Entry>,
+        previous: Option<&Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const LIMIT: usize = 500;
+        let old_index = self.locator_tab().selected;
+        let old = self.locator.items.get(old_index);
+        let wanted = if self.locator.symbol_selected {
+            old
+        } else {
+            previous
+        };
+        let mut selected = wanted
+            .and_then(|wanted| items.iter().position(|item| same_symbol(item, wanted)))
+            .unwrap_or(0);
+        self.locator.truncated = items.len() > LIMIT;
+        if selected >= LIMIT {
+            items.swap(LIMIT - 1, selected);
+            selected = LIMIT - 1;
+        }
+        items.truncate(LIMIT);
+        let keep_preview = old
+            .zip(items.get(selected))
+            .is_some_and(|(old, new)| old.path == new.path && old.symbol == new.symbol)
+            && (self.locator.preview.is_some()
+                || self.locator.preview_busy
+                || self.locator.preview_error.is_some());
+        self.locator_set_items(items);
+        if keep_preview {
+            let row = self.locator.entry_rows.get(selected).copied();
+            let tab = self.locator_tab_mut();
+            tab.selected = selected;
+            if let Some(row) = row.filter(|_| old_index != selected) {
+                tab.scroll.scroll_to_reveal_item(row);
+            }
+            self.notify_locator(cx);
+        } else {
+            let open_after_preview = self.locator.open_after_preview;
+            self.locator_select(selected, old_index != selected, window, cx);
+            self.locator.open_after_preview = open_after_preview && self.locator.preview_busy;
+        }
+    }
+
     fn locator_set_items(&mut self, items: Vec<Entry>) {
         let locator = &mut self.locator;
         locator.rows.clear();
@@ -1763,6 +1893,19 @@ impl Workspace {
             tab.scroll.scroll_to_reveal_item(row);
         }
         self.locator_preview(window, cx);
+    }
+
+    fn locator_choose(
+        &mut self,
+        index: usize,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
+            self.locator.symbol_selected = true;
+        }
+        self.locator_select(index, show, window, cx);
     }
 
     fn locator_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1980,6 +2123,9 @@ impl Workspace {
         if self.locator.busy {
             return;
         }
+        if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
+            self.locator.symbol_selected = true;
+        }
         if self.locator.mode == Mode::Files {
             let selected = self.locator_tab().selected;
             if let Some(entry) = self.locator.items.get(selected).cloned() {
@@ -2190,13 +2336,7 @@ fn parse_position(query: &str) -> Option<Position> {
     ))
 }
 
-fn symbols(
-    repo: &Repository,
-    path: PathBuf,
-    mode: Mode,
-    query: &str,
-    value: Value,
-) -> Result<Results<Entry>> {
+fn symbols(repo: &Repository, path: &Path, workspace: bool, value: Value) -> Result<Vec<Entry>> {
     fn nested(
         items: &mut Vec<Entry>,
         path: &Path,
@@ -2226,10 +2366,10 @@ fn symbols(
     }
     let mut items = Vec::new();
     for value in value.as_array().into_iter().flatten() {
-        if mode == Mode::DocumentSymbols && value.get("selectionRange").is_some() {
+        if !workspace && value.get("selectionRange").is_some() {
             nested(
                 &mut items,
-                &path,
+                path,
                 serde_json::from_value(value.clone())?,
                 "",
                 0,
@@ -2238,11 +2378,11 @@ fn symbols(
         }
         let location = &value["location"];
         let uri = location["uri"].as_str().unwrap_or_default();
-        let path = repo.source_path(uri).unwrap_or_default();
+        let Some(path) = repo.source_path(uri) else {
+            continue;
+        };
         let position = serde_json::from_value(location["range"].clone()).ok();
-        let resolve =
-            (mode == Mode::WorkspaceSymbols && position.is_none() && !path.as_os_str().is_empty())
-                .then(|| value.clone());
+        let resolve = (workspace && position.is_none()).then(|| value.clone());
         let symbol = if let Ok(flat) = serde_json::from_value::<SymbolInformation>(value.clone()) {
             Symbol {
                 name: flat.name,
@@ -2273,24 +2413,78 @@ fn symbols(
             ..Entry::file(path)
         });
     }
-    if mode == Mode::DocumentSymbols {
-        let query = query.to_lowercase();
-        items.retain(|item| {
-            item.symbol.as_ref().is_some_and(|symbol| {
-                format!("{}.{}", symbol.container, symbol.name)
-                    .to_lowercase()
-                    .contains(&query)
-            })
-        });
-        items.sort_by_key(Entry::line);
+    Ok(items)
+}
+
+fn symbol_match(symbol: &Symbol, query: &str) -> u8 {
+    let name = symbol.name.to_lowercase();
+    if name == query {
+        return 0;
     }
-    let truncated = items.len() > 500;
-    items.truncate(500);
-    Ok(Results {
-        items,
-        truncated,
-        skipped: 0,
-    })
+    let qualified = format!("{}.{}", symbol.container.to_lowercase(), name);
+    if !symbol.container.is_empty() && qualified == query {
+        0
+    } else if name.starts_with(query) {
+        1
+    } else if name.contains(query) {
+        2
+    } else if qualified.contains(query) {
+        3
+    } else {
+        4
+    }
+}
+
+fn same_symbol(left: &Entry, right: &Entry) -> bool {
+    left.path == right.path
+        && left
+            .symbol
+            .as_ref()
+            .zip(right.symbol.as_ref())
+            .is_some_and(
+                |(left, right)| match (left.location_key(), right.location_key()) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => left == right,
+                },
+            )
+}
+
+fn merge_symbols(
+    source: &Path,
+    query: &str,
+    document: &[Entry],
+    workspace: &[Entry],
+) -> Vec<Entry> {
+    if query.is_empty() {
+        let mut items = document.to_vec();
+        items.sort_by_key(|item| {
+            item.symbol
+                .as_ref()
+                .and_then(|symbol| symbol.position)
+                .map(|range| range.start)
+        });
+        return items;
+    }
+    let mut seen = HashSet::new();
+    let mut matches = Vec::new();
+    for (workspace, entries) in [(false, document), (true, workspace)] {
+        for item in entries {
+            let symbol = item.symbol.as_ref().expect("symbol result");
+            let quality = symbol_match(symbol, query);
+            if (workspace || quality < 4)
+                && symbol
+                    .location_key()
+                    .is_none_or(|key| seen.insert((&item.path, key)))
+            {
+                matches.push((quality, item.path != source, item));
+            }
+        }
+    }
+    matches.sort_by_key(|(quality, outside, _)| (*quality, *outside));
+    matches
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
 }
 
 impl Workspace {
@@ -2404,7 +2598,7 @@ impl Workspace {
                 .unwrap_or_else(|| t!("locator.needs_file").into_owned())
         } else if locator.items.is_empty()
             && tab.query.query.is_empty()
-            && !matches!(mode, Mode::DocumentSymbols | Mode::References)
+            && !matches!(mode, Mode::Symbols | Mode::References)
         {
             t!("locator.query_required").into_owned()
         } else if locator.items.is_empty() {
@@ -2598,7 +2792,7 @@ impl Workspace {
                         return;
                     }
                     let index = this.locator_tab().selected.saturating_add(1);
-                    this.locator_select(index, true, window, cx);
+                    this.locator_choose(index, true, window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -2610,7 +2804,7 @@ impl Workspace {
                         return;
                     }
                     let index = this.locator_tab().selected.saturating_sub(1);
-                    this.locator_select(index, true, window, cx);
+                    this.locator_choose(index, true, window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -2651,8 +2845,8 @@ impl Workspace {
                     {
                         this.locator_accept(window, cx)
                     }
-                    "up" => this.locator_select(index.saturating_sub(1), true, window, cx),
-                    "down" => this.locator_select(index.saturating_add(1), true, window, cx),
+                    "up" => this.locator_choose(index.saturating_sub(1), true, window, cx),
+                    "down" => this.locator_choose(index.saturating_add(1), true, window, cx),
                     _ => return,
                 }
                 window.prevent_default();
@@ -3260,7 +3454,9 @@ impl Workspace {
                         if event.click_count() >= 2 {
                             this.locator_open_row(index, window, cx);
                         } else if index != this.locator_tab().selected {
-                            this.locator_select(index, false, window, cx);
+                            this.locator_choose(index, false, window, cx);
+                        } else if this.locator.mode == Mode::Symbols {
+                            this.locator.symbol_selected = true;
                         }
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
