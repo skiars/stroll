@@ -51,6 +51,7 @@ mod heading_numbers;
 pub(crate) mod link_preview;
 mod markdown_alerts;
 mod online_images;
+mod table_math;
 
 pub(crate) use markdown_alerts::quote_prose;
 
@@ -369,9 +370,11 @@ fn scrollable_inline_text(node: &Node) -> bool {
 }
 
 pub(crate) fn parse_markdown(source: &str) -> Result<Node> {
-    markdown_alerts::parser()
+    let parser = markdown_alerts::parser();
+    let root = parser
         .parse_mdast(source)
-        .map_err(|error| anyhow::anyhow!("{error}"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(table_math::recover_body_rows(source, root, parser))
 }
 
 fn headings(ast: &Node) -> Vec<Heading> {
@@ -2307,6 +2310,50 @@ impl DocReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_table_math_paints_in_reader_and_editor_preview(cx: &mut TestAppContext) {
+        const SOURCE: &str = include_str!("../tests/fixtures/markdown-table-math.md");
+        cx.update(gpui_component::init);
+
+        for preview in [false, true] {
+            let (reader, visual) = cx.add_window_view(|window, cx| {
+                let document = if preview {
+                    PreparedDocument::from_editor(SOURCE.into(), None)
+                } else {
+                    PreparedDocument::new(SOURCE.into())
+                };
+                let mut reader = DocReader::new(
+                    PathBuf::new(),
+                    "table-math.md".into(),
+                    document.unwrap(),
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                );
+                if preview {
+                    reader.set_editor_preview(false);
+                }
+                reader
+            });
+            visual.simulate_resize(size(px(1000.), px(700.)));
+            draw_scroll_test_frame(visual);
+            visual.update(|window, cx| {
+                let rendered = reader.read(cx).text.read(cx).rendered_text();
+                assert_eq!(rendered.source(), SOURCE);
+                for literal in [r"$O(|\Delta| \log N)$", r"$O(|\Delta|\log N)$", "PASS"] {
+                    let start = SOURCE.find(literal).unwrap();
+                    let range = rendered
+                        .range_for_source(start..start + literal.len())
+                        .unwrap();
+                    assert_eq!(&rendered.as_str()[range], literal.trim_matches('$'));
+                }
+                assert_eq!(window.painted_images().len(), 5, "preview: {preview}");
+            });
+        }
+    }
 
     #[gpui::test]
     fn markdown_alerts_keep_body_offsets_and_fall_back_to_quotes(cx: &mut TestAppContext) {
