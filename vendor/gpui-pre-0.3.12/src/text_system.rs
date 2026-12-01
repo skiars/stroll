@@ -342,6 +342,28 @@ impl TextSystem {
             .next()
     }
 
+    pub(crate) fn font_postscript_name(&self, id: FontId) -> Option<String> {
+        self.platform_text_system.font_postscript_name(id)
+    }
+
+    pub(crate) fn fallback_face_name(&self, font: &Font, ch: char) -> Option<String> {
+        let mut utf8 = [0; 4];
+        let value = ch.encode_utf8(&mut utf8);
+        let layout = self.platform_text_system.layout_line(
+            value,
+            px(16.),
+            &[FontRun {
+                len: value.len(),
+                font_id: self.resolve_font(font),
+            }],
+        );
+        let run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.id.0 != 0))?;
+        self.font_postscript_name(run.font_id)
+    }
+
     /// Resolves the specified font, falling back to the default font stack if
     /// the font fails to load.
     ///

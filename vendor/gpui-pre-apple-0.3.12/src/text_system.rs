@@ -179,6 +179,14 @@ impl PlatformTextSystem for AppleTextSystem {
         }
     }
 
+    fn font_postscript_name(&self, font_id: FontId) -> Option<String> {
+        self.0
+            .read()
+            .postscript_names_by_font_id
+            .get(&font_id)
+            .cloned()
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].metrics())
     }

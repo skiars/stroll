@@ -141,6 +141,22 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         }
     }
 
+    fn font_postscript_name(&self, font_id: FontId) -> Option<String> {
+        let state = self.state.read();
+        let face = &state.fonts.get(font_id.0)?.font_face;
+        let mut names = None;
+        let mut exists = BOOL(0);
+        unsafe {
+            face.GetInformationalStrings(
+                DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+                &mut names,
+                &mut exists,
+            )
+            .ok()?;
+        }
+        get_name(names?, &self.components.locale).ok()
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         self.state.read().font_metrics(font_id)
     }

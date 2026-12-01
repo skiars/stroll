@@ -1,6 +1,6 @@
 use crate::{
-    AssetSource, DevicePixels, IsZero, Pixels, RenderImage, Result, SharedString, Size, px, size,
-    swap_rgba_pa_to_bgra,
+    AssetSource, DevicePixels, Font, FontStyle, FontWeight, IsZero, Pixels, RenderImage, Result,
+    SharedString, Size, TextSystem, px, size, swap_rgba_pa_to_bgra,
 };
 use image::Frame;
 use resvg::tiny_skia::Pixmap;
@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use usvg::fontdb::{Database, Family, Query};
 
 #[cfg(target_os = "macos")]
 const EMOJI_FONT_FAMILIES: &[&str] = &["Apple Color Emoji", ".AppleColorEmojiUI"];
@@ -117,6 +118,7 @@ pub struct RenderSvgParams {
 /// A struct holding everything necessary to render SVGs.
 pub struct SvgRenderer {
     asset_source: Arc<dyn AssetSource>,
+    font_db: Arc<OnceLock<Arc<Database>>>,
     usvg_options: Arc<usvg::Options<'static>>,
 }
 
@@ -145,6 +147,11 @@ impl ParsedSvg {
         let intrinsic = self.tree.size();
         size(px(intrinsic.width()), px(intrinsic.height()))
     }
+
+    /// Whether this image contains text whose outlines depend on the font resolver.
+    pub fn has_text(&self) -> bool {
+        self.tree.has_text_nodes()
+    }
 }
 
 /// The size in which to rasterize the SVG.
@@ -167,31 +174,18 @@ impl From<f32> for SvgSize {
 impl SvgRenderer {
     /// Creates a new SVG renderer with the provided asset source.
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
-        static SYSTEM_FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        });
-
         // Build the enriched font DB lazily on first SVG render rather than
         // eagerly at construction time. This avoids the expensive deep-clone
         // of the system font database for code paths that never render SVGs
         // (e.g. tests).
-        let enriched_fontdb: Arc<OnceLock<Arc<usvg::fontdb::Database>>> = Arc::new(OnceLock::new());
+        let font_db = Arc::new(OnceLock::new());
 
         let default_font_resolver = usvg::FontResolver::default_font_selector();
         let font_resolver = Box::new({
             let asset_source = asset_source.clone();
+            let font_db = font_db.clone();
             move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
-                if db.is_empty() {
-                    let fontdb = enriched_fontdb.get_or_init(|| {
-                        let mut db = (**SYSTEM_FONT_DB).clone();
-                        load_bundled_fonts(&*asset_source, &mut db);
-                        fix_generic_font_families(&mut db);
-                        Arc::new(db)
-                    });
-                    *db = fontdb.clone();
-                }
+                initialize_font_db(db, &font_db, &*asset_source);
                 if let Some(id) = default_font_resolver(font, db) {
                     return Some(id);
                 }
@@ -234,8 +228,66 @@ impl SvgRenderer {
         };
         Self {
             asset_source,
+            font_db,
             usvg_options: Arc::new(options),
         }
+    }
+
+    /// Uses GPUI's default text family and glyph fallbacks when parsing SVG text.
+    /// Explicit SVG families remain the first choice when they are available.
+    pub fn with_text_fonts(
+        mut self,
+        text: Arc<TextSystem>,
+        body: Font,
+        mono: SharedString,
+    ) -> Self {
+        let previous = self.usvg_options;
+        let default_family = body.family.to_string();
+        let select_font = {
+            let font_db = self.font_db.clone();
+            let asset_source = self.asset_source.clone();
+            let text = text.clone();
+            let body = body.clone();
+            let previous = previous.clone();
+            Box::new(move |font: &usvg::Font, db: &mut Arc<Database>| {
+                initialize_font_db(db, &font_db, &*asset_source);
+                select_text_font(font, db, &text, &body, &mono)
+                    .or_else(|| (previous.font_resolver.select_font)(font, db))
+            })
+        };
+        let select_fallback = Box::new(
+            move |ch, fonts: &[usvg::fontdb::ID], db: &mut Arc<Database>| {
+                let native = || {
+                    let face = db.face(*fonts.first()?)?;
+                    let font = Font {
+                        family: face.families.first()?.0.clone().into(),
+                        style: gpui_font_style(face.style),
+                        weight: FontWeight(f32::from(face.weight.0)),
+                        ..body.clone()
+                    };
+                    let name = text.fallback_face_name(&font, ch)?;
+                    db.faces()
+                        .find(|face| face.post_script_name == name && !fonts.contains(&face.id))
+                        .map(|face| face.id)
+                        .filter(|id| font_has_char(db, *id, ch))
+                };
+                if !is_emoji_presentation(ch)
+                    && let Some(id) = native()
+                {
+                    return Some(id);
+                }
+                (previous.font_resolver.select_fallback)(ch, fonts, db)
+            },
+        );
+        self.usvg_options = Arc::new(usvg::Options {
+            font_family: default_family,
+            font_resolver: usvg::FontResolver {
+                select_font,
+                select_fallback,
+            },
+            ..Default::default()
+        });
+        self
     }
 
     /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
@@ -283,6 +335,7 @@ impl SvgRenderer {
     /// Parses a standalone SVG without resolving embedded or external images.
     pub fn parse_standalone_svg(&self, source: &str) -> Result<ParsedSvg, usvg::Error> {
         let options = usvg::Options {
+            font_family: self.usvg_options.font_family.clone(),
             font_resolver: usvg::FontResolver {
                 select_font: Box::new(|font, db| {
                     (self.usvg_options.font_resolver.select_font)(font, db)
@@ -359,6 +412,109 @@ impl SvgRenderer {
     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
         let tree = usvg::Tree::from_data(bytes, &self.usvg_options)?;
         rasterize_tree(&tree, size)
+    }
+}
+
+fn initialize_font_db(
+    db: &mut Arc<Database>,
+    enriched: &OnceLock<Arc<Database>>,
+    assets: &dyn AssetSource,
+) {
+    static SYSTEM_FONT_DB: LazyLock<Database> = LazyLock::new(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        db
+    });
+    if db.is_empty() {
+        *db = enriched
+            .get_or_init(|| {
+                let mut db = SYSTEM_FONT_DB.clone();
+                load_bundled_fonts(assets, &mut db);
+                fix_generic_font_families(&mut db);
+                Arc::new(db)
+            })
+            .clone();
+    }
+}
+
+fn select_text_font(
+    font: &usvg::Font,
+    db: &Database,
+    text: &TextSystem,
+    body: &Font,
+    mono: &str,
+) -> Option<usvg::fontdb::ID> {
+    let query = Query {
+        weight: usvg::fontdb::Weight(font.weight()),
+        stretch: svg_font_stretch(font.stretch()),
+        style: match font.style() {
+            usvg::FontStyle::Normal => usvg::fontdb::Style::Normal,
+            usvg::FontStyle::Italic => usvg::fontdb::Style::Italic,
+            usvg::FontStyle::Oblique => usvg::fontdb::Style::Oblique,
+        },
+        ..Query::default()
+    };
+    font.families().iter().find_map(|family| {
+        use usvg::FontFamily::*;
+        let family = match family {
+            SansSerif => Family::Name(&body.family),
+            Monospace => Family::Name(mono),
+            Named(name) => match name.as_str() {
+                "system-ui" | "ui-sans-serif" => Family::Name(&body.family),
+                "ui-monospace" => Family::Name(mono),
+                name => Family::Name(name),
+            },
+            Serif => Family::Serif,
+            Cursive => Family::Cursive,
+            Fantasy => Family::Fantasy,
+        };
+        if let Family::Name(name) = family
+            && (name == body.family.as_str() || name == mono)
+            && query.stretch == usvg::fontdb::Stretch::Normal
+        {
+            let font = Font {
+                family: name.to_owned().into(),
+                style: gpui_font_style(query.style),
+                weight: FontWeight(f32::from(query.weight.0)),
+                ..body.clone()
+            };
+            if let Some(name) = text.font_postscript_name(text.resolve_font(&font))
+                && let Some(face) = db.faces().find(|face| face.post_script_name == name)
+            {
+                return Some(face.id);
+            }
+        }
+        let family = match family {
+            Family::Name(name) => Family::Name(crate::font_name_with_fallbacks(name, "")),
+            family => family,
+        };
+        db.query(&Query {
+            families: &[family],
+            ..query
+        })
+    })
+}
+
+fn gpui_font_style(style: usvg::fontdb::Style) -> FontStyle {
+    match style {
+        usvg::fontdb::Style::Normal => FontStyle::Normal,
+        usvg::fontdb::Style::Italic => FontStyle::Italic,
+        usvg::fontdb::Style::Oblique => FontStyle::Oblique,
+    }
+}
+
+fn svg_font_stretch(stretch: usvg::FontStretch) -> usvg::fontdb::Stretch {
+    use usvg::{FontStretch, fontdb::Stretch};
+    match stretch {
+        FontStretch::UltraCondensed => Stretch::UltraCondensed,
+        FontStretch::ExtraCondensed => Stretch::ExtraCondensed,
+        FontStretch::Condensed => Stretch::Condensed,
+        FontStretch::SemiCondensed => Stretch::SemiCondensed,
+        FontStretch::Normal => Stretch::Normal,
+        FontStretch::SemiExpanded => Stretch::SemiExpanded,
+        FontStretch::Expanded => Stretch::Expanded,
+        FontStretch::ExtraExpanded => Stretch::ExtraExpanded,
+        FontStretch::UltraExpanded => Stretch::UltraExpanded,
     }
 }
 

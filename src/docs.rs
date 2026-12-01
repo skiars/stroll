@@ -4167,6 +4167,139 @@ while header := reader.read(4):
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn document_svg_rasters_follow_ui_fonts_offscreen() -> Result<()> {
+        use gpui_component::{Root, Theme, ThemeMode};
+        use gpui_wgpu::WgpuHeadlessRenderer;
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let platform_text = gpui_platform::current_platform(true).text_system();
+        let installed = platform_text.all_font_names();
+        let body = "DejaVu Sans";
+        let mono = "DejaVu Sans Mono";
+        let sans = "Noto Sans CJK SC";
+        let serif = "Noto Serif CJK SC";
+        if [body, mono, sans, serif]
+            .iter()
+            .any(|family| !installed.iter().any(|name| name == family))
+        {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("fonts.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="280" height="120" font-size="24">
+                <text x="8" y="28">iiiiWW</text>
+                <text x="8" y="68" font-family="DejaVu Sans">iiiiWW</text>
+                <text x="8" y="108" font-family="sans-serif">中文回退。</text>
+            </svg>"#,
+        )?;
+        let mut app = HeadlessAppContext::with_platform(
+            platform_text,
+            Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let set_fonts = |cx: &mut App, body: &str, fallback: &str| {
+            Theme::update(cx, |theme| {
+                theme.font_family = body.to_owned().into();
+                theme.font_fallbacks = Some(FontFallbacks::from_fonts(vec![fallback.to_owned()]));
+            });
+        };
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::apply_theme(ThemeMode::Light, cx);
+            set_fonts(cx, body, sans);
+        });
+        let window = app
+            .open_window(size(px(580.), px(480.)), |window, cx| {
+                let reader = cx.new(|cx| {
+                    DocReader::new(
+                        directory.path().to_path_buf(),
+                        "fonts.md".into(),
+                        PreparedDocument::new(
+                            "中文回退。\n\n```mermaid\nflowchart TD\nA[\"中文回退。\"]\n```\n\n![Font sample](fonts.svg)\n"
+                                .into(),
+                        )
+                        .unwrap(),
+                        None,
+                        WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(reader, window, cx))
+            })?
+            .into();
+        let capture = |app: &mut HeadlessAppContext, before: &[PolychromeSprite]| -> Result<_> {
+            let start = Instant::now();
+            let images = loop {
+                app.run_until_parked();
+                app.advance_clock(Duration::from_millis(16));
+                let mut images = app.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.painted_images().to_vec()
+                })?;
+                images.sort_by(|a, b| a.bounds.top().0.total_cmp(&b.bounds.top().0));
+                if images.len() == 2
+                    && images
+                        .iter()
+                        .zip(before)
+                        .all(|(new, old)| new.tile != old.tile)
+                {
+                    break images;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "Expected fresh Mermaid and SVG rasters: {images:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+            let screenshot = app.capture_screenshot(window)?;
+            let [mermaid, svg] = std::array::from_fn(|index| {
+                let bounds = images[index].bounds;
+                image::imageops::crop_imm(
+                    &screenshot,
+                    bounds.left().0 as u32,
+                    bounds.top().0 as u32,
+                    bounds.size.width.0 as u32,
+                    bounds.size.height.0 as u32,
+                )
+                .to_image()
+            });
+            Ok((images, screenshot, mermaid, svg))
+        };
+        let (before, sans_screen, sans_diagram, before_svg) = capture(&mut app, &[])?;
+        app.update(|cx| set_fonts(cx, mono, serif));
+        let (_, serif_screen, serif_diagram, after_svg) = capture(&mut app, &before)?;
+        if let Some(output) = std::env::var_os("STROLL_DOCUMENT_FONT_SCREENSHOTS") {
+            let output = PathBuf::from(output);
+            sans_screen.save(output.join("document-font-sans.png"))?;
+            serif_screen.save(output.join("document-font-serif.png"))?;
+        }
+        let svg_row = |svg: &image::RgbaImage, row: u32| {
+            let height = svg.height() / 3;
+            let row =
+                image::imageops::crop_imm(svg, 0, row * height, svg.width(), height).to_image();
+            assert!(row.pixels().filter(|pixel| pixel[0] < 64).count() > 20);
+            row
+        };
+        assert!(svg_row(&before_svg, 0) != svg_row(&after_svg, 0), "UI font");
+        assert!(
+            svg_row(&before_svg, 1) == svg_row(&after_svg, 1),
+            "authored font"
+        );
+        assert!(
+            svg_row(&before_svg, 2) != svg_row(&after_svg, 2),
+            "SVG fallback"
+        );
+        assert!(sans_diagram != serif_diagram, "Mermaid fallback");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn document_svg_rasters_match_display_scale_offscreen() -> Result<()> {
         use gpui_component::ThemeMode;
         use gpui_wgpu::WgpuHeadlessRenderer;

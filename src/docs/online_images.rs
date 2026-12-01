@@ -29,6 +29,7 @@ use ureq::{
 use url::Url;
 
 use crate::{
+    doc_graphics::DocumentFonts,
     image_viewer,
     network::{self, Client},
     repository::{
@@ -95,17 +96,22 @@ impl DocumentImages {
     pub(super) fn preview_source(&self, uri: &SharedString, cx: &mut App) -> Option<ImageSource> {
         let request = self.request(uri, true)?;
         let display = if matches!(request, ImageRequest::Online { .. }) {
-            if let Some((Ok(ImageContent::Svg(svg, _)), _)) = self
+            if let Some(cached) = self
                 .display
                 .read(cx)
                 .results
                 .get(&self.request(uri, false)?)
+                && cached.matches_fonts(&DocumentFonts::from_theme(cx))
+                && let Ok(ImageContent::Svg(svg, _)) = &cached.result
             {
                 return Some(online_svg(svg.clone(), true).into());
             }
             DisplayedImages::new(cx)
         } else {
-            if let Some((Ok(image), _)) = self.display.read(cx).results.get(&request) {
+            if let Some(cached) = self.display.read(cx).results.get(&request)
+                && cached.matches_fonts(&DocumentFonts::from_theme(cx))
+                && let Ok(image) = &cached.result
+            {
                 return Some(match image {
                     ImageContent::Raster(image) => ImageSource::Render(image.clone()),
                     ImageContent::Svg(..) => image.clone().into(),
@@ -188,12 +194,24 @@ fn request_source(
 // shared cache stores the original image files, including across app launches.
 #[derive(Default)]
 pub(super) struct DisplayedImages {
-    results: HashMap<ImageRequest, (LoadedImage, Instant)>,
+    results: HashMap<ImageRequest, DisplayedImage>,
     blocks: RefCell<HashMap<ImageRequest, HashSet<usize>>>,
     changed: HashSet<usize>,
     ssh_images: usize,
     ssh_bytes: usize,
     ssh_paused: Arc<AtomicBool>,
+}
+
+struct DisplayedImage {
+    result: LoadedImage,
+    completed: Instant,
+    fonts: Option<DocumentFonts>,
+}
+
+impl DisplayedImage {
+    fn matches_fonts(&self, fonts: &DocumentFonts) -> bool {
+        self.fonts.as_ref().is_none_or(|previous| previous == fonts)
+    }
 }
 
 impl DisplayedImages {
@@ -203,8 +221,8 @@ impl DisplayedImages {
                 images.pause_ssh(true);
                 let images = std::mem::take(&mut images.results);
                 cx.defer(move |cx| {
-                    for (result, _) in images.into_values() {
-                        if let Ok(ImageContent::Raster(image)) = result
+                    for cached in images.into_values() {
+                        if let Ok(ImageContent::Raster(image)) = cached.result
                             && Arc::strong_count(&image) == 1
                         {
                             cx.drop_image(image, None);
@@ -345,28 +363,38 @@ fn use_image(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<LoadedImage> {
+    let fonts = DocumentFonts::from_theme(cx);
     let displayed = display.read(cx);
-    if let Some((result, completed)) = displayed.results.get(request)
-        && (!visible || result.is_ok() || completed.elapsed() < RETRY_DELAY)
+    let cached = displayed.results.get(request);
+    if let Some(block) = block
+        && cached.is_none_or(|image| image.result.is_err() || image.fonts.is_some())
     {
-        return Some(result.clone());
-    }
-
-    if matches!(request, ImageRequest::Remote { .. }) {
-        if displayed.ssh_paused.load(Ordering::Acquire) {
-            return None;
-        }
-        if !displayed.can_load_ssh_image() {
-            return Some(Err(ssh_budget_error()));
-        }
-    }
-    if let Some(block) = block {
         displayed
             .blocks
             .borrow_mut()
             .entry(request.clone())
             .or_default()
             .insert(block);
+    }
+    if let Some(cached) = cached
+        && (!visible
+            || (cached.matches_fonts(&fonts)
+                && (cached.result.is_ok() || cached.completed.elapsed() < RETRY_DELAY)))
+    {
+        return Some(cached.result.clone());
+    }
+    let previous = cached
+        .and_then(|cached| cached.result.as_ref().ok())
+        .cloned()
+        .map(Ok);
+
+    if matches!(request, ImageRequest::Remote { .. }) {
+        if displayed.ssh_paused.load(Ordering::Acquire) {
+            return previous;
+        }
+        if previous.is_none() && !displayed.can_load_ssh_image() {
+            return Some(Err(ssh_budget_error()));
+        }
     }
 
     if !visible {
@@ -382,13 +410,13 @@ fn use_image(
     let mut state = pending.borrow_mut();
     if let Some(load) = state.loads.get_mut(request) {
         load.add_view(view, display, &paused);
-        return None;
+        return previous;
     }
 
     // Wake visible readers when a slot opens, without queuing closed documents.
     if !has_capacity(request, state.loads.keys()) {
         state.waiting_views.insert(view);
-        return None;
+        return previous;
     }
     let mut load = PendingImage::default();
     load.add_view(view, display, &paused);
@@ -398,7 +426,7 @@ fn use_image(
 
     let cache = online.cache.clone();
     let client = online.client.clone();
-    let svg = cx.svg_renderer();
+    let svg = fonts.svg_renderer(cx);
     let remote = remote.cloned();
     let ssh_check =
         match (request, &remote, &cache) {
@@ -488,20 +516,30 @@ fn use_image(
                 {
                     displayed = true;
                     display.update(cx, |images, cx| {
-                        if images
-                            .results
-                            .get(&request)
-                            .is_some_and(|(image, _)| image.is_ok())
-                        {
+                        let cached = images.results.get(&request);
+                        let was_loaded = cached.is_some_and(|image| image.result.is_ok());
+                        if was_loaded && cached.is_some_and(|image| image.matches_fonts(&fonts)) {
                             return;
                         }
                         let result = fetched.clone().and_then(|(image, ssh_bytes)| {
-                            if let Some(bytes) = ssh_bytes {
+                            if let Some(bytes) = ssh_bytes
+                                && !was_loaded
+                            {
                                 images.record_ssh_image(bytes)?;
                             }
                             Ok(image)
                         });
-                        images.results.insert(request.clone(), (result, now));
+                        let fonts =
+                            matches!(&result, Ok(ImageContent::Svg(svg, _)) if svg.has_text())
+                                .then(|| fonts.clone());
+                        images.results.insert(
+                            request.clone(),
+                            DisplayedImage {
+                                result,
+                                completed: now,
+                                fonts,
+                            },
+                        );
                         if let Some(blocks) = images.blocks.get_mut().get(&request) {
                             images.changed.extend(blocks);
                             cx.notify();
@@ -519,7 +557,7 @@ fn use_image(
         });
     })
     .detach();
-    None
+    previous
 }
 
 fn has_capacity<'a>(
@@ -1045,6 +1083,7 @@ mod tests {
         );
         let directory = tempfile::tempdir()?;
         let (first_display, second_display) = app.update(|cx| {
+            gpui_component::init(cx);
             cx.set_global(OnlineImages {
                 pending: Rc::default(),
                 cache: Some(ResourceCache::new(directory.path().to_owned())),
@@ -1080,9 +1119,13 @@ mod tests {
         let started = Instant::now();
         let loaded = loop {
             app.run_until_parked();
-            if let Some((result, _)) =
-                app.read(|cx| first_display.read(cx).results.get(&request).cloned())
-            {
+            if let Some(result) = app.read(|cx| {
+                first_display
+                    .read(cx)
+                    .results
+                    .get(&request)
+                    .map(|image| image.result.clone())
+            }) {
                 break result?;
             }
             assert!(
@@ -1091,7 +1134,8 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         };
-        let second_image = app.read(|cx| second_display.read(cx).results[&request].0.clone())?;
+        let second_image =
+            app.read(|cx| second_display.read(cx).results[&request].result.clone())?;
         let (ImageContent::Svg(loaded, layout), ImageContent::Svg(second_image, _)) =
             (loaded, second_image)
         else {

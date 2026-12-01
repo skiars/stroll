@@ -589,10 +589,15 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 
 ### Mermaid rendering
 
-Han characters and ideographic punctuation in SVGs first use a fallback
-face at the requested weight, style, and stretch. Emoji keep their own fallback.
-The SVG renderer tests cover the case where a heavier font is listed first,
-and the Mermaid reader offscreen test exercises the Chinese diagram fixture.
+Document SVGs and generated Mermaid diagrams take their default and generic
+font families from the reader. For missing glyphs, the SVG resolver looks up
+the face chosen by GPUI's native text system by PostScript name. The existing
+SVG fallback still handles faces absent from the SVG font database and
+prefers weight-matched faces for Han characters and ideographic punctuation.
+Emoji keep their own fallback. Run `document_svg_rasters_follow_ui_fonts_offscreen`
+to verify live font changes, including the Chinese fallback and an authored
+SVG family, and `mermaid_reader_renders_light_and_dark_offscreen` for the
+Chinese diagram fixture.
 
 `merman-render-0.9.3` is the published renderer with an opt-in reader presentation
 for ELK flowcharts. Decision nodes become rounded rectangles before layout.

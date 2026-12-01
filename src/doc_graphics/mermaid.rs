@@ -5,10 +5,7 @@ use std::{
 };
 
 use anyhow::Result;
-use gpui::{
-    App, FontFallbacks, FontStyle, FontWeight, Image, ImageFormat, SharedString, TextRun,
-    TextSystem, Window, WindowTextSystem, px,
-};
+use gpui::{FontStyle, FontWeight, Image, ImageFormat, TextRun, TextSystem, WindowTextSystem, px};
 use merman::{
     MermaidConfig, OperationControl, RenderOutput, RenderRequest, Renderer, SourceSpan,
     SvgEnvironment, SvgRequest, preprocess_diagram,
@@ -22,7 +19,7 @@ use merman::{
 use regex::Regex;
 use rust_i18n::t;
 
-use super::{Picture, svg_size};
+use super::{DocumentFonts, Picture, svg_size};
 
 const MIN_SCALE: f32 = 0.75;
 const STATE_EDGE_WRAP_WIDTH: i32 = 200;
@@ -109,60 +106,16 @@ impl Palette {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct DiagramFonts {
-    body: SharedString,
-    mono: SharedString,
-    fallbacks: Option<FontFallbacks>,
-}
-
-impl DiagramFonts {
-    pub(super) fn inherit(window: &Window, cx: &App) -> Self {
-        let style = window.text_style();
-        let system = window.text_system();
-        let body = style.font();
-        let mut mono = gpui::font(crate::workspace::ui_code_font(cx));
-        mono.fallbacks = style.font_fallbacks.clone();
-        let resolved_family = |font: gpui::Font| {
-            system
-                .get_font_for_id(system.resolve_font(&font))
-                .map_or(font.family, |resolved| resolved.family)
-        };
-        Self {
-            body: resolved_family(body),
-            mono: resolved_family(mono),
-            fallbacks: style.font_fallbacks,
-        }
-    }
-
+impl DocumentFonts {
     fn body_stack(&self) -> String {
-        let system = if cfg!(target_os = "macos") {
-            r#"".AppleSystemUIFont", ".SF NS", "SF Pro Text", "Helvetica Neue""#.to_owned()
-        } else if cfg!(target_os = "windows") {
-            r#""Segoe UI""#.to_owned()
-        } else {
-            r#""IBM Plex Sans""#.to_owned()
-        };
-        let primary = if self.body == ".SystemUIFont" {
-            Some(system)
-        } else {
-            css_family(gpui::font_name_with_fallbacks(&self.body, ""))
-        };
-        primary
-            .into_iter()
-            .chain(self.fallbacks.iter().flat_map(|fonts| {
-                fonts
-                    .fallback_list()
-                    .iter()
-                    .filter_map(|name| css_family(name))
-            }))
-            .chain(["sans-serif".to_owned()])
-            .collect::<Vec<_>>()
-            .join(", ")
+        css_family(&self.body.family).map_or_else(
+            || "sans-serif".to_owned(),
+            |family| format!("{family}, sans-serif"),
+        )
     }
 
     fn mono_stack(&self) -> String {
-        css_family(gpui::font_name_with_fallbacks(&self.mono, "")).map_or_else(
+        css_family(&self.mono).map_or_else(
             || "monospace".to_owned(),
             |family| format!("{family}, monospace"),
         )
@@ -170,14 +123,17 @@ impl DiagramFonts {
 
     fn measurement(self, text_system: Arc<TextSystem>) -> Result<TextMeasurementPolicy> {
         let body_stack = self.body_stack();
+        let mono_stack = self.mono_stack();
         let text = Mutex::new(WindowTextSystem::new(text_system));
         let widths =
             DeterministicTextMeasurer::default().with_width_callback(move |value, style| {
-                let family = style.font_family.as_deref();
-                let family = match family {
-                    None => self.body.as_str(),
-                    Some(family) if family == body_stack => self.body.as_str(),
+                let family = match style.font_family.as_deref() {
+                    None | Some("sans-serif" | "system-ui" | "ui-sans-serif") => {
+                        self.body.family.as_str()
+                    }
+                    Some(family) if family == body_stack => self.body.family.as_str(),
                     Some("monospace" | "ui-monospace") => self.mono.as_str(),
+                    Some(family) if family == mono_stack => self.mono.as_str(),
                     Some(family) => family
                         .split(',')
                         .next()
@@ -185,8 +141,10 @@ impl DiagramFonts {
                         .trim()
                         .trim_matches(['"', '\'']),
                 };
-                let mut font = gpui::font(family.to_owned());
-                font.fallbacks = self.fallbacks.clone();
+                let mut font = gpui::Font {
+                    family: family.to_owned().into(),
+                    ..self.body.clone()
+                };
                 font.style = match style.font_style.as_deref() {
                     Some("italic") => FontStyle::Italic,
                     Some("oblique") => FontStyle::Oblique,
@@ -256,7 +214,7 @@ pub(super) fn diagram_with_fonts(
     source: &str,
     dark: bool,
     reflowed: bool,
-    fonts: Option<(DiagramFonts, Arc<TextSystem>)>,
+    fonts: Option<(DocumentFonts, Arc<TextSystem>)>,
 ) -> Result<Picture> {
     let engine = merman::Engine::new();
     let resources = RenderResourcePolicy::interactive();
@@ -636,10 +594,9 @@ mod tests {
         let source = format!("flowchart TD\nA[\"{body_label}\"] --> B[\"<code>CodeOnly</code>\"]");
         let mut widths = Vec::new();
         for (body, mono) in [(body, mono), (mono, body)] {
-            let fonts = DiagramFonts {
-                body: body.into(),
+            let fonts = DocumentFonts {
+                body: gpui::font(body),
                 mono: mono.into(),
-                fallbacks: None,
             };
             let picture =
                 diagram_with_fonts(&source, false, false, Some((fonts.clone(), text.clone())))?;

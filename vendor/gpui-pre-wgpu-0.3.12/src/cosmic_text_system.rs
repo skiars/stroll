@@ -188,6 +188,13 @@ impl PlatformTextSystem for CosmicTextSystem {
         self.0.write().resolve_font(font, false)
     }
 
+    fn font_postscript_name(&self, font_id: FontId) -> Option<String> {
+        let state = self.0.read();
+        let loaded = state.loaded_fonts.get(font_id.0)?;
+        let face = state.font_system.db().face(loaded.font.id())?;
+        Some(face.post_script_name.clone())
+    }
+
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         self.0.write().prewarm_fonts(font_ids);
     }

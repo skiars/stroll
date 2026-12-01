@@ -10,9 +10,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Image, ImageContent, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, ParsedSvg, SharedString, Styled, StyledImage as _, Window, canvas, div,
-    img, px,
+    App, Font, Image, ImageContent, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, ParsedSvg, SharedString, Styled, StyledImage as _, SvgRenderer, Window,
+    canvas, div, img, px,
 };
 use gpui_component::{
     ActiveTheme, ThemeMode, h_flex,
@@ -65,6 +65,38 @@ struct Picture<T = Arc<Image>> {
 
 const MATH_FONT_SIZE: f32 = 16.;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DocumentFonts {
+    body: Font,
+    mono: SharedString,
+}
+
+impl DocumentFonts {
+    pub(crate) fn from_theme(cx: &App) -> Self {
+        let mut body = gpui::font(cx.theme().font_family.clone());
+        body.fallbacks = cx.theme().font_fallbacks.clone();
+        Self {
+            body,
+            mono: crate::workspace::ui_code_font(cx),
+        }
+    }
+
+    fn inherit(window: &Window, cx: &App) -> Self {
+        Self {
+            body: window.text_style().font(),
+            mono: crate::workspace::ui_code_font(cx),
+        }
+    }
+
+    pub(crate) fn svg_renderer(&self, cx: &App) -> SvgRenderer {
+        cx.svg_renderer().with_text_fonts(
+            cx.text_system().clone(),
+            self.body.clone(),
+            self.mono.clone(),
+        )
+    }
+}
+
 impl Picture<Arc<ParsedSvg>> {
     fn element(&self, scale: f32) -> gpui::Img {
         img(ImageContent::svg(self.image.clone()))
@@ -87,7 +119,7 @@ struct GraphicRequest {
     source: SharedString,
     dark: bool,
     reflowed: bool,
-    diagram_fonts: Option<mermaid::DiagramFonts>,
+    diagram_fonts: Option<DocumentFonts>,
 }
 
 #[derive(Clone)]
@@ -96,7 +128,7 @@ struct DiagramPresentation {
     scale: f32,
     width: f32,
     dark: bool,
-    fonts: Option<mermaid::DiagramFonts>,
+    fonts: Option<DocumentFonts>,
 }
 
 type GraphicObserver = dyn Fn(&[usize], &mut App) + Send + Sync;
@@ -206,7 +238,10 @@ impl Graphics {
             .diagram_fonts
             .as_ref()
             .map(|_| cx.text_system().clone());
-        let renderer = cx.svg_renderer();
+        let renderer = request
+            .diagram_fonts
+            .as_ref()
+            .map_or_else(|| cx.svg_renderer(), |fonts| fonts.svg_renderer(cx));
         cx.spawn(async move |cx| {
             let work = request.clone();
             let picture = cx
@@ -337,7 +372,7 @@ impl GraphicPlugin {
             dark: cx.theme().mode == ThemeMode::Dark,
             reflowed: false,
             diagram_fonts: (self.kind == GraphicKind::Diagram)
-                .then(|| mermaid::DiagramFonts::inherit(window, cx)),
+                .then(|| DocumentFonts::inherit(window, cx)),
         }
     }
 
