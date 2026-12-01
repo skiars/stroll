@@ -73,7 +73,7 @@ impl HistoryCommand {
     fn icon(self, colors: Palette, enabled: bool) -> Icon {
         let (name, color) = match self {
             Self::Reword => (IconName::Pencil, None),
-            Self::Squash => (IconName::GitMerge, None),
+            Self::Squash => (IconName::ListChevronsDownUp, None),
             Self::Rebase => (IconName::ListOrdered, None),
             Self::Drop => (IconName::Trash, Some(colors.danger)),
             Self::Undo => (IconName::Undo2, None),
