@@ -1295,6 +1295,7 @@ fn helper_manages_worktrees_and_branches_independently() {
     let mut helper = Helper::start();
     assert_eq!(helper.ok(json!({"Hello": 32})), 32);
     assert_eq!(helper.ok(json!({"Hello": 33})), 33);
+    assert_eq!(helper.ok(json!({"Hello": 46})), 46);
     helper.ok(json!({"OpenWorkspace": root}));
 
     helper.ok(json!({"ManageGit": {"AddTree": {
@@ -1363,6 +1364,38 @@ fn helper_manages_worktrees_and_branches_independently() {
             .iter()
             .any(|entry| entry["branch"]["label"] == "archived")
     );
+
+    helper.ok(json!({"ManageGit": {"CreateAndCheckoutBranch": {
+        "name": "switched", "reference": "refs/heads/main", "oid": oid
+    }}}));
+    let state = helper.ok(json!("History"));
+    assert_eq!(state["checkout"], "refs/heads/switched");
+    assert!(
+        helper
+            .call(json!({"ManageGit": {"ForceDeleteBranch": {
+                "name": "switched", "oid": oid
+            }}}))
+            .get("Err")
+            .is_some()
+    );
+    git(
+        root,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Commit on switched branch",
+        ],
+    );
+    let target = helper.ok(json!("History"))["head"].clone();
+    helper.ok(json!({"ManageGit": {"CheckoutBranch": {"name": "main", "oid": oid}}}));
+    helper.ok(json!({"EditHistory": [{"Integrate": [
+        {"branch": "refs/heads/main", "oid": oid},
+        {"Branch": {"reference": "refs/heads/switched", "oid": target, "rebase": false}}
+    ]}, false]}));
+    let state = helper.ok(json!("History"));
+    assert_eq!(state["checkout"], "refs/heads/main");
+    assert_eq!(state["head"], target);
 
     git(
         root,

@@ -2577,6 +2577,7 @@ fn git_ref_picker_keeps_checkout_first_and_browses_remote_refs_and_annotated_tag
     );
     git(&root, &["remote", "add", "origin", "."]);
     git(&root, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+    git(&root, &["branch", "--set-upstream-to=a-first", "current"]);
     git(&root, &["commit", "--allow-empty", "-qm", "New work"]);
 
     let mut app = TestAppContext::build_with_text_system(
@@ -2630,6 +2631,18 @@ fn git_ref_picker_keeps_checkout_first_and_browses_remote_refs_and_annotated_tag
         });
     };
     click(visual, "repository-menu-trigger");
+    let marker = |visual: &mut VisualTestContext, path: &Path| {
+        let selector = format!(
+            "repository-worktree-marker:{}",
+            crate::paths::display(&path.canonicalize().unwrap())
+        )
+        .leak();
+        visual.debug_bounds(selector).unwrap()
+    };
+    assert_eq!(
+        marker(visual, &root).center().x,
+        marker(visual, &linked).center().x
+    );
     let linked_row: &str =
         Box::leak(format!("worktree-info:{}", crate::paths::display(&linked)).into_boxed_str());
     let row = visual.debug_bounds(linked_row).unwrap();
@@ -2678,6 +2691,15 @@ fn git_ref_picker_keeps_checkout_first_and_browses_remote_refs_and_annotated_tag
     let first = visual.debug_bounds("git-ref:refs/heads/a-first").unwrap();
     assert_eq!(current.size.height, first.size.height);
     assert!(current.bottom() <= first.top());
+    let star = visual
+        .debug_bounds("git-ref-current:refs/heads/current")
+        .unwrap();
+    let occupied = visual
+        .debug_bounds("git-ref-worktree:refs/heads/a-first")
+        .unwrap();
+    assert_eq!(star.center().x, occupied.center().x);
+    assert_eq!(star.center().y, current.center().y);
+    assert_eq!(occupied.center().y, first.center().y);
     visual.simulate_mouse_move(first.center(), None, Modifiers::default());
     visual.executor().advance_clock(Duration::from_millis(550));
     settle(visual);
@@ -2781,6 +2803,18 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
         &root,
         &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
     );
+    git(&root, &["remote", "add", "origin", "."]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&root, &["branch", "--set-upstream-to=origin/main", "main"]);
+    git(
+        &root,
+        &["commit", "--allow-empty", "-qm", "Ahead of upstream"],
+    );
+    git(&root, &["branch", "z-tracking"]);
+    git(
+        &root,
+        &["branch", "--set-upstream-to=origin/main", "z-tracking"],
+    );
 
     let untracked = linked.join("local.txt");
 
@@ -2844,6 +2878,30 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
                 quad.bounds == bounds && quad.background.as_solid() == Some(danger.alpha(0.12))
             }));
         });
+        click(visual, "git-management-branches");
+        let current = visual
+            .debug_bounds("git-ref-current:refs/heads/main")
+            .unwrap();
+        let linked = visual
+            .debug_bounds("git-ref-worktree:refs/heads/topic")
+            .unwrap();
+        let current_remove = visual.debug_bounds("git-branch-delete:0").unwrap();
+        let linked_remove = visual.debug_bounds("git-branch-delete:1").unwrap();
+        let tracking_remove = visual.debug_bounds("git-branch-delete:2").unwrap();
+        let tracking = visual
+            .debug_bounds("git-ref-sync:refs/heads/z-tracking")
+            .unwrap();
+        let current_sync = visual.debug_bounds("git-ref-sync:refs/heads/main").unwrap();
+        assert_eq!(current.center().x, linked.center().x);
+        assert_eq!(current_remove.center().x, linked_remove.center().x);
+        assert_eq!(current.center().y, current_remove.center().y);
+        assert_eq!(linked.center().y, linked_remove.center().y);
+        assert_eq!(
+            tracking_remove.left() - tracking.right(),
+            linked_remove.left() - linked.right()
+        );
+        assert!((tracking.center().y - tracking_remove.center().y).abs() <= px(0.5));
+        assert!(current_sync.right() < current.left());
         click(visual, "git-management-close");
     }
 
@@ -2933,6 +2991,150 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
     assert!(!stale.exists());
     assert!(!saved.exists());
     assert!(visual.debug_bounds("git-worktree-remove:1").is_none());
+}
+
+#[::core::prelude::v1::test]
+fn git_branch_menus_switch_worktrees_and_review_unmerged_deletion() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    let linked = fixture.path().join("linked");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    fs::write(root.join("draft.txt"), "original\n").unwrap();
+    git(&root, &["add", "draft.txt"]);
+    git(&root, &["commit", "-qm", "Initial"]);
+    git(
+        &root,
+        &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join("topic.txt"), "topic change\n").unwrap();
+    git(&linked, &["add", "topic.txt"]);
+    git(&linked, &["commit", "-qm", "Topic change"]);
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut owner = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        owner = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = owner.unwrap();
+    visual.simulate_resize(size(px(1000.), px(560.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+    let click = |visual: &mut VisualTestContext, selector| {
+        let center = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(center, Modifiers::default());
+        settle(visual);
+    };
+    let menu = |visual: &mut VisualTestContext, selector, keys| {
+        let center = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    click(visual, "git-management");
+    click(visual, "git-management-branches");
+    assert!(visual.debug_bounds("git-management-new").is_none());
+    assert!(
+        visual
+            .debug_bounds("git-ref-worktree:refs/heads/topic")
+            .is_some()
+    );
+    click(visual, "git-branch-delete:1");
+    assert!(visual.debug_bounds("git-management-apply").is_none());
+    git(&root, &["show-ref", "--verify", "refs/heads/topic"]);
+
+    menu(visual, "git-management-branch:1", "down down enter");
+    assert!(visual.debug_bounds("git-management-apply").is_some());
+    visual.simulate_input("from-topic");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert!(root.join("topic.txt").is_file());
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), "from-topic");
+    click(visual, "git-management-close");
+    let draft_path = PathBuf::from("draft.txt");
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.switch_view(WorkspaceView::Editor, window, cx);
+            workspace.open_file(draft_path.clone(), false, window, cx);
+        });
+    });
+    settle(visual);
+    visual.update(|window, cx| {
+        let editor = workspace.read(cx).files[&draft_path].editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_range(0.."original\n".len(), cx);
+            editor.focus(window, cx);
+        });
+    });
+    visual.simulate_input("local draft\n");
+    settle(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.files[&draft_path].is_dirty());
+            workspace.switch_view(WorkspaceView::Git, window, cx);
+        });
+    });
+    settle(visual);
+    click(visual, "git-branch-picker");
+    menu(visual, "git-ref:refs/heads/main", "down enter");
+    assert!(visual.has_pending_prompt());
+    assert!(root.join("topic.txt").is_file());
+    visual.simulate_prompt_answer(&t!("git.worktree_save_continue"));
+    settle(visual);
+    assert!(!root.join("topic.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(&draft_path)).unwrap(),
+        "local draft\n"
+    );
+
+    click(visual, "git-management");
+    click(visual, "git-management-branches");
+    click(visual, "git-branch-delete:0");
+    assert!(visual.debug_bounds("git-branch-delete-commits").is_some());
+    click(visual, "git-management-apply");
+    assert!(
+        !Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/from-topic"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(&root, &["show-ref", "--verify", "refs/heads/topic"]);
 }
 
 #[::core::prelude::v1::test]

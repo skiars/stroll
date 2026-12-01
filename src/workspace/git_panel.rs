@@ -437,6 +437,8 @@ pub(super) struct GitPanel {
     detail_loading: bool,
     staging: bool,
     management_busy: bool,
+    follow_next_checkout: bool,
+    worktree_save: Option<Subscription>,
     confirm_restore: Option<(String, usize)>,
     whitespace: bool,
     split: bool,
@@ -719,6 +721,8 @@ impl GitPanel {
             detail_loading: false,
             staging: false,
             management_busy: false,
+            follow_next_checkout: false,
+            worktree_save: None,
             confirm_restore: None,
             whitespace: config.ignore_whitespace,
             split: config.diff_layout == DiffLayout::Split,
@@ -952,7 +956,8 @@ impl GitPanel {
                             this.branch == history.checkout.as_deref().unwrap_or("HEAD")
                         });
                         let checkout = history.checkout.as_deref().unwrap_or("HEAD");
-                        if first_load
+                        if std::mem::take(&mut this.follow_next_checkout)
+                            || first_load
                             || followed_checkout
                             || !history.has_browsable_ref(&this.branch)
                         {
@@ -1085,6 +1090,10 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if changes.refs || changes.rescan {
+            cx.emit(management::BranchRefsChanged);
+            self.refresh_open_ref_worktrees(window, cx);
+        }
         self.repo_changes.merge(changes);
         self.apply_repo_changes(window, cx);
     }

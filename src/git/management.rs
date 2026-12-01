@@ -5,7 +5,10 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Branch, ChangedFile, Comparison, RepoState, changes, command, object_id, read, text};
+use super::{
+    Branch, ChangedFile, Comparison, RepoState, capture_repository, changes, command, object_id,
+    operations::OperationLock, read, text,
+};
 use crate::repository::{Worktree, local_worktrees};
 
 mod worktree_removal;
@@ -458,6 +461,19 @@ pub(crate) enum ManageGit {
         name: String,
         oid: String,
     },
+    ForceDeleteBranch {
+        name: String,
+        oid: String,
+    },
+    CheckoutBranch {
+        name: String,
+        oid: String,
+    },
+    CreateAndCheckoutBranch {
+        name: String,
+        reference: String,
+        oid: String,
+    },
     Fetch {
         remote: Option<String>,
     },
@@ -495,6 +511,16 @@ pub(crate) enum ManageGit {
     RemoveRemote {
         name: String,
     },
+}
+
+#[cfg(feature = "desktop")]
+impl ManageGit {
+    pub(crate) fn switches_branch(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckoutBranch { .. } | Self::CreateAndCheckoutBranch { .. }
+        )
+    }
 }
 
 fn clean_worktree(path: &Path) -> Result<bool> {
@@ -573,7 +599,7 @@ pub(crate) fn git_management(root: &Path) -> Result<Management> {
         .map(|branch| {
             let worktree = trees
                 .iter()
-                .find(|entry| entry.tree.branch.as_deref() == Some(&branch.reference))
+                .find(|entry| entry.tree.occupied_branch() == Some(&branch.reference))
                 .map(|entry| entry.tree.root.clone());
             let target = branch
                 .tracking
@@ -640,16 +666,32 @@ fn branch_unchanged(root: &Path, name: &str, oid: &str) -> Result<()> {
         text(&actual).trim_end() == oid,
         t!("git.management_changed")
     );
-    ensure!(
-        !local_worktrees(root)?
-            .iter()
-            .any(|tree| tree.branch.as_deref() == Some(&reference)),
-        t!("git.branch_checked_out")
-    );
     Ok(())
 }
 
-fn resolve_start(root: &Path, start: &str) -> Result<String> {
+fn delete_branch(root: &Path, name: &str, oid: &str, force: bool) -> Result<()> {
+    let _lock = OperationLock::acquire(root)?;
+    branch_unchanged(root, name, oid)?;
+    let reference = format!("refs/heads/{name}");
+    ensure!(
+        !local_worktrees(root)?
+            .iter()
+            .any(|tree| tree.occupied_branch() == Some(&reference)),
+        t!("git.branch_checked_out")
+    );
+    let result = capture_repository(command(
+        root,
+        ["branch", if force { "-D" } else { "-d" }, "--", name],
+    ));
+    match result {
+        Err(error) if !force && error.to_string().contains("is not fully merged") => {
+            anyhow::bail!(t!("git.branch_delete_requires_force"))
+        }
+        result => result.map(|_| ()),
+    }
+}
+
+pub(super) fn resolve_start(root: &Path, start: &str) -> Result<String> {
     let start = format!("{start}^{{commit}}");
     Ok(text(&read(
         root,
@@ -657,6 +699,18 @@ fn resolve_start(root: &Path, start: &str) -> Result<String> {
     )?)
     .trim_end()
     .into())
+}
+
+fn checkout_ready(root: &Path) -> Result<()> {
+    ensure!(
+        !super::commit_state(root)?.blocked,
+        t!("git.history_edit_blocked")
+    );
+    ensure!(
+        super::history_edit_progress(root).is_none(),
+        t!("git.history_backup_pending")
+    );
+    Ok(())
 }
 
 fn known_remote(root: &Path, name: &str) -> Result<()> {
@@ -761,13 +815,58 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
             new_name,
             oid,
         } => {
+            let _lock = OperationLock::acquire(root)?;
             branch_unchanged(root, &name, &oid)?;
             branch_ref(root, &new_name)?;
             read(root, ["branch", "--move", "--", &name, &new_name])?;
         }
-        DeleteBranch { name, oid } => {
+        DeleteBranch { name, oid } => delete_branch(root, &name, &oid, false)?,
+        ForceDeleteBranch { name, oid } => delete_branch(root, &name, &oid, true)?,
+        CheckoutBranch { name, oid } => {
+            let _lock = OperationLock::acquire(root)?;
+            checkout_ready(root)?;
             branch_unchanged(root, &name, &oid)?;
-            read(root, ["branch", "--delete", "--", &name])?;
+            capture_repository(command(
+                root,
+                [
+                    "checkout",
+                    "--no-guess",
+                    "--no-overwrite-ignore",
+                    "--no-recurse-submodules",
+                    &name,
+                    "--",
+                ],
+            ))?;
+        }
+        CreateAndCheckoutBranch {
+            name,
+            reference,
+            oid,
+        } => {
+            let _lock = OperationLock::acquire(root)?;
+            checkout_ready(root)?;
+            branch_ref(root, &name)?;
+            let track = reference.starts_with("refs/remotes/");
+            ensure!(
+                (track || reference.starts_with("refs/heads/"))
+                    && object_id(&oid)
+                    && resolve_start(root, &reference)? == oid,
+                t!("git.management_changed")
+            );
+            capture_repository(command(
+                root,
+                [
+                    "checkout",
+                    "--no-guess",
+                    "--no-overwrite-ignore",
+                    "--no-recurse-submodules",
+                    if track { "--track" } else { "--no-track" },
+                    "-b",
+                    &name,
+                    if track { &reference } else { &oid },
+                    "--",
+                ],
+            ))?;
         }
         Fetch {
             remote: Some(remote),

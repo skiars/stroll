@@ -96,12 +96,20 @@ pub(crate) struct Worktree {
     pub(crate) locked: bool,
     #[serde(default)]
     pub(crate) branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_branch: Option<String>,
     #[serde(default)]
     pub(crate) head: Option<String>,
     #[serde(default)]
     pub(crate) missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prunable: Option<String>,
+}
+
+impl Worktree {
+    pub(crate) fn occupied_branch(&self) -> Option<&str> {
+        self.branch.as_deref().or(self.operation_branch.as_deref())
+    }
 }
 
 impl Repository {
@@ -152,6 +160,11 @@ pub(crate) fn local_worktrees(root: &Path) -> Result<Vec<Worktree>> {
             let missing = path
                 .symlink_metadata()
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let operation_branch = if available && branch.is_none() {
+                crate::git::worktree_operation_branch(&path)
+            } else {
+                None
+            };
             worktrees.push(Worktree {
                 root: if available {
                     path.canonicalize().unwrap_or(path)
@@ -159,6 +172,7 @@ pub(crate) fn local_worktrees(root: &Path) -> Result<Vec<Worktree>> {
                     path
                 },
                 branch: branch.as_ref().map(|name| format!("refs/heads/{name}")),
+                operation_branch,
                 locked,
                 missing,
                 head: head.clone(),

@@ -42,7 +42,7 @@ use crate::repository::{
 use super::{
     CloseRepositoryPicker, CompleteRepositoryPath, NextRepositoryPath, OpenRepository, Palette,
     PreviousRepositoryPath, RepositoryOpen, Workspace, action_button, compact_icon_button, icon,
-    icon_button, quiet_button, text_base_size, topbar_segment, topbar_segments,
+    icon_button, quiet_button, text_base_size, topbar_segment, topbar_segments, worktree_marker,
 };
 
 const REPOSITORY_PICKER_SCROLL_GUTTER: Pixels = px(11.);
@@ -1618,19 +1618,14 @@ impl Workspace {
                 let root = tree.root.clone();
                 let tooltip = paths::display(&root);
                 let focus = if tree.available { handles.next() } else { None };
-                let status = if !tree.available {
-                    t!("repository.missing_directory")
-                } else if tree.main {
+                let kind = if tree.main {
                     t!("repository.main_worktree")
                 } else {
-                    Cow::Borrowed("")
+                    t!("git.worktree_badge")
                 };
+                let unavailable = (!tree.available).then(|| t!("repository.missing_directory"));
                 let mut info = super::hover_info::Info::new(tree.reference.clone());
-                info.badge = Some(if status.is_empty() {
-                    t!("git.worktree_badge").into()
-                } else {
-                    status.clone().into()
-                });
+                info.badge = Some(unavailable.as_ref().unwrap_or(&kind).clone().into());
                 info.commit(tree.head.as_deref());
                 info.row(t!("hover.worktree_path"), tooltip.clone());
                 info.branch_to_copy = tree.branch.as_deref().map(|branch| {
@@ -1640,6 +1635,11 @@ impl Workspace {
                         .to_owned()
                         .into()
                 });
+                let label = unavailable.as_ref().map_or_else(
+                    || format!("{} · {kind}", tree.reference),
+                    |reason| format!("{} · {kind} · {reason}", tree.reference),
+                );
+                let marker_selector = format!("repository-worktree-marker:{tooltip}");
                 let row = picker_row(
                     format!("worktree:{tooltip}"),
                     IconName::GitBranch,
@@ -1650,13 +1650,20 @@ impl Workspace {
                     colors,
                 )
                 .flex_none()
+                .accessibility_label(label)
                 .disabled(!tree.available || opening)
                 .when_some(focus, |button, focus| button.track_focus(focus))
+                .when_some(unavailable, |button, reason| {
+                    button.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(reason),
+                    )
+                })
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(colors.muted)
-                        .child(status),
+                    worktree_marker(tree.main, colors)
+                        .debug_selector(move || marker_selector.clone()),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_directory_path(root.clone(), window, cx)

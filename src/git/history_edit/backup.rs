@@ -189,6 +189,31 @@ fn intersects(left: &Path, right: &Path) -> bool {
     inside(left, right) || inside(right, left)
 }
 
+pub(super) fn overlaps_local_changes(root: &Path, touched: &[u8]) -> Result<bool> {
+    let touched = git_paths(touched).collect::<Result<Vec<_>>>()?;
+    let changes = read(
+        root,
+        [
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "-z",
+        ],
+    )?;
+    for record in changes
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let path = PathBuf::from(file_name(&record[3..])?);
+        if touched.iter().any(|target| intersects(&path, target)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn untracked_paths(root: &Path, touched: &[u8]) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let listed = read(root, ["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut files = BTreeSet::new();

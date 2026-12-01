@@ -185,6 +185,7 @@ impl RepoWatcher {
         for folder in [
             common.join("refs"),
             common.join("reftable"),
+            common.join("worktrees"),
             git.join("logs"),
         ] {
             if folder.is_dir() && !folder.starts_with(&root) {
@@ -345,7 +346,10 @@ fn classify(root: &Path, git: &Path, common: &Path, event: notify::Event) -> Rep
         if let Ok(path) = path.strip_prefix(common) {
             changes.refs |= path == Path::new("packed-refs")
                 || (path.starts_with("refs") && path.extension().is_none_or(|ext| ext != "lock"))
-                || path.starts_with("reftable");
+                || path.starts_with("reftable")
+                || path.starts_with("worktrees")
+                    && (path.file_name().is_some_and(|name| name == "HEAD")
+                        || structural && path.components().count() <= 2);
         }
         if path.starts_with(git) || path.starts_with(common) {
             continue;

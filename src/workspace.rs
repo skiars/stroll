@@ -7683,6 +7683,19 @@ pub(crate) fn icon(name: IconName, color: Hsla, size: f32) -> Icon {
         .flex_shrink_0()
 }
 
+fn worktree_marker(starred: bool, colors: Palette) -> Div {
+    let (name, color) = if starred {
+        (IconName::Star, colors.warning)
+    } else {
+        (IconName::FolderGit2, colors.muted)
+    };
+    h_flex()
+        .size(px(16.))
+        .justify_center()
+        .flex_shrink_0()
+        .child(icon(name, color, 13.))
+}
+
 pub(crate) fn action_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).rounded(px(5.))
 }

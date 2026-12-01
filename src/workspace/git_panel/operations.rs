@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use gpui::{PromptButton, PromptLevel};
 use gpui_component::{
     WindowExt as _,
     button::DropdownButton,
@@ -29,12 +30,89 @@ impl GitPanel {
     pub(super) fn writes_busy(&self, cx: &App) -> bool {
         self.staging
             || self.management_busy
+            || self.worktree_save.is_some()
             || self
                 .workspace
                 .read_with(cx, |workspace, _| {
                     workspace.tree_busy || !workspace.git_edit.is_empty()
                 })
                 .unwrap_or(true)
+    }
+
+    pub(super) fn save_worktree_drafts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        resume: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.editor.has_pending_projection(self) || self.worktree_save.is_some() {
+            self.report_operation_error(
+                anyhow::anyhow!(t!("git.history_edit_save_first")),
+                window,
+                cx,
+            );
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Info,
+            &t!("git.worktree_save_title"),
+            None,
+            &[
+                PromptButton::new(t!("git.worktree_save_continue")),
+                PromptButton::new(t!("common.cancel")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if prompt.await.ok() != Some(0) {
+                return;
+            }
+            _ = this.update_in(cx, |panel, window, cx| {
+                let Some(workspace) = panel.workspace.upgrade() else {
+                    return;
+                };
+                let mut resume = Some(resume);
+                panel.worktree_save =
+                    Some(
+                        cx.observe_in(&workspace, window, move |panel, workspace, window, cx| {
+                            if !workspace.read(cx).saving.is_empty() {
+                                return;
+                            }
+                            panel.worktree_save.take();
+                            cx.notify();
+                            if !panel.has_unsaved_worktree_changes(cx)
+                                && let Some(resume) = resume.take()
+                            {
+                                resume(panel, window, cx);
+                            }
+                        }),
+                    );
+                workspace.update(cx, |workspace, cx| {
+                    let paths: Vec<_> = workspace
+                        .files
+                        .iter()
+                        .filter(|(_, file)| file.is_dirty() || file.unconfirmed_save.is_some())
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    for path in paths {
+                        if !workspace.files[&path].document.conflict {
+                            workspace.start_save(path, false, window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                if workspace.read(cx).saving.is_empty() && panel.has_unsaved_worktree_changes(cx) {
+                    panel.worktree_save.take();
+                    panel.report_operation_error(
+                        anyhow::anyhow!(t!("git.history_edit_save_first")),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn refresh_commit_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,4 +1,5 @@
 mod backup;
+mod integration;
 mod rewrite;
 
 use std::{
@@ -17,6 +18,8 @@ use super::Backend;
 use super::{capture_repository, command, commit_state, head, object_id, read, text};
 use super::{operations::OperationLock, repo::git_dir};
 use backup::BackupPhase;
+use integration::IntegrationOperation;
+pub(crate) use integration::{Integration, PullDiverged};
 pub(crate) use rewrite::{RewriteKind, RewriteRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +83,7 @@ pub(crate) enum HistoryEdit {
     Revert(HistoryTip, String),
     CherryPick(HistoryTip, Vec<String>),
     Resume(HistoryProgress, HistoryResolution),
+    Integrate(HistoryTip, Integration),
 }
 
 #[derive(Debug)]
@@ -98,6 +102,7 @@ impl HistoryEdit {
         match self {
             Self::Rebase(plan) if plan.rewrite.is_some() => Some(&plan.tip),
             Self::Amend(tip, ..) | Self::CherryPick(tip, _) => Some(tip),
+            Self::Integrate(tip, _) => Some(tip),
             Self::Resume(
                 progress,
                 HistoryResolution::Continue | HistoryResolution::RestoreSaved,
@@ -130,6 +135,7 @@ enum Operation {
     CherryPick(String),
     CherryPickSequence(Vec<String>),
     UndoRewrite,
+    Integrate(IntegrationOperation, String),
 }
 
 impl Operation {
@@ -161,9 +167,17 @@ impl HistoryProgress {
         self.owner.operation.is_cherry_pick()
     }
 
+    pub fn is_integration(&self) -> bool {
+        matches!(self.owner.operation, Operation::Integrate(..))
+    }
+
     pub fn paused_label(&self) -> std::borrow::Cow<'static, str> {
         match self.owner.operation {
             Operation::Rebase => t!("git.history_edit_rebase_paused"),
+            Operation::Integrate(IntegrationOperation::Rebase, _) => {
+                t!("git.history_edit_rebase_paused")
+            }
+            Operation::Integrate(..) => t!("git.integration_merge_paused"),
             Operation::CherryPick(_) | Operation::CherryPickSequence(_) => {
                 t!("git.history_edit_cherry_pick_paused")
             }
@@ -177,6 +191,8 @@ pub(crate) struct SavedChanges {
     pub reference: String,
     pub can_restore: bool,
     pub completed_cherry_picks: Option<usize>,
+    #[serde(default)]
+    pub integration_updated: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,6 +208,7 @@ pub(crate) enum HistoryResolution {
 pub(crate) enum HistoryEditReply {
     Completed(Option<String>, Option<RewriteRecord>),
     PublishedHistory,
+    PullDiverged,
 }
 
 #[cfg(feature = "desktop")]
@@ -276,6 +293,25 @@ impl Backend {
         edit: HistoryEdit,
         confirmed: bool,
     ) -> Result<(Option<String>, Option<RewriteRecord>)> {
+        if let HistoryEdit::Integrate(tip, integration) = &edit
+            && let Err(error) = self.require_branch_operations()
+        {
+            if let Integration::Pull {
+                remote,
+                upstream,
+                rebase: false,
+            } = integration
+            {
+                self.manage(super::ManageGit::Pull {
+                    source: tip.branch.clone(),
+                    oid: tip.oid.clone(),
+                    remote: remote.clone(),
+                    upstream: upstream.clone(),
+                })?;
+                return Ok((self.checked_out_head()?, None));
+            }
+            return Err(error);
+        }
         let reply = self.history_edit_call(
             crate::remote::Request::EditHistory(edit.clone(), confirmed),
             |root| run_history_edit(root, edit, confirmed),
@@ -283,6 +319,7 @@ impl Backend {
         match reply {
             HistoryEditReply::Completed(head, record) => Ok((head, record)),
             HistoryEditReply::PublishedHistory => Err(PublishedHistory.into()),
+            HistoryEditReply::PullDiverged => Err(PullDiverged.into()),
         }
     }
 
@@ -336,6 +373,12 @@ pub(crate) fn run_history_edit(
         .is_err_and(|error| error.is::<PublishedHistory>())
     {
         return Ok(HistoryEditReply::PublishedHistory);
+    }
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<PullDiverged>())
+    {
+        return Ok(HistoryEditReply::PullDiverged);
     }
     result?;
     let head = head(root)?;
@@ -649,6 +692,24 @@ fn active_commit(root: &Path, owner: &Owner) -> Option<Option<String>> {
             )
         }
         Operation::UndoRewrite => None,
+        Operation::Integrate(IntegrationOperation::FastForward, _) => None,
+        Operation::Integrate(IntegrationOperation::Merge, target) => {
+            (matches_file("MERGE_HEAD", target) && check_tip(root, &owner.tip).is_ok())
+                .then(|| Some(target.clone()))
+        }
+        Operation::Integrate(IntegrationOperation::Rebase, target) => {
+            if !matches_file("rebase-merge/orig-head", &owner.tip.oid)
+                || !matches_file("rebase-merge/head-name", &owner.tip.branch)
+                || !matches_file("rebase-merge/onto", target)
+            {
+                return None;
+            }
+            Some(
+                fs::read_to_string(git.join("REBASE_HEAD"))
+                    .ok()
+                    .map(|oid| oid.trim_end().to_owned()),
+            )
+        }
         Operation::Revert(oid) | Operation::CherryPick(oid) => {
             let marker = if owner.operation.is_cherry_pick() {
                 "CHERRY_PICK_HEAD"
@@ -711,6 +772,11 @@ pub(crate) fn history_edit_progress(root: &Path) -> Option<HistoryProgress> {
             reference: backup.reference,
             can_restore: backup.phase == BackupPhase::Ready,
             completed_cherry_picks,
+            integration_updated: matches!(owner.operation, Operation::Integrate(..))
+                && head(root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|oid| oid != owner.tip.oid),
         })
     } else {
         None
@@ -753,6 +819,7 @@ fn rewrite_paths<'a>(root: &Path, commits: impl Iterator<Item = &'a str>) -> Res
             "diff-tree",
             "--stdin",
             "--root",
+            "-m",
             "-r",
             "--no-commit-id",
             "--no-renames",
@@ -1021,6 +1088,9 @@ fn execute_history_edit(root: &Path, edit: HistoryEdit, confirmed: bool) -> Resu
     let _lock = OperationLock::acquire(root)?;
     match edit {
         HistoryEdit::Rebase(plan) => rebase(root, plan, confirmed),
+        HistoryEdit::Integrate(tip, operation) => {
+            integration::integrate(root, tip, operation, confirmed)
+        }
         HistoryEdit::Amend(tip, expected, message) => {
             amend(root, tip, expected, &message, confirmed)
         }
@@ -1114,9 +1184,14 @@ fn execute_history_edit(root: &Path, edit: HistoryEdit, confirmed: bool) -> Resu
             );
             let subcommand = match current.owner.operation {
                 Operation::Rebase => "rebase",
+                Operation::Integrate(IntegrationOperation::Rebase, _) => "rebase",
+                Operation::Integrate(IntegrationOperation::Merge, _) => "merge",
                 Operation::CherryPick(_) | Operation::CherryPickSequence(_) => "cherry-pick",
                 Operation::Revert(_) => "revert",
-                Operation::UndoRewrite => anyhow::bail!(t!("git.history_edit_stale")),
+                Operation::UndoRewrite
+                | Operation::Integrate(IntegrationOperation::FastForward, _) => {
+                    anyhow::bail!(t!("git.history_edit_stale"))
+                }
             };
             let flag = if matches!(action, HistoryResolution::Abort) {
                 if current.stopped_before_pick {
@@ -1189,6 +1264,154 @@ mod tests {
         fn plan(&self, start: &str) -> Result<HistoryPlan> {
             prepare_history_plan(&self.root, self.tip()?, &[start.to_owned()])
         }
+    }
+
+    #[test]
+    fn branch_merge_preserves_dirty_layers_when_continued_or_aborted() -> Result<()> {
+        for complete in [false, true] {
+            let repo = Fixture::new()?;
+            repo.change("shared", "base\n", "Base")?;
+            repo.change("staged", "base\n", "Staging base")?;
+            repo.git(["switch", "-qc", "topic"])?;
+            let target = repo.change("shared", "incoming\n", "Incoming")?;
+            repo.git(["switch", "-q", "main"])?;
+            let original = repo.change("shared", "current\n", "Current")?;
+            fs::write(repo.root.join("staged"), "staged\n")?;
+            repo.git(["add", "staged"])?;
+            fs::write(repo.root.join("staged"), "unstaged\n")?;
+            fs::write(repo.root.join("untracked"), "local only\n")?;
+            let expected = repo.git(["status", "--porcelain"])?;
+
+            let edit = HistoryEdit::Integrate(
+                repo.tip()?,
+                Integration::Branch {
+                    reference: "refs/heads/topic".into(),
+                    oid: target.clone(),
+                    rebase: false,
+                },
+            );
+            assert!(edit_history(&repo.root, edit).is_err());
+            let progress = history_edit_progress(&repo.root).context("expected merge conflict")?;
+            assert_eq!(progress.conflicts, ["shared"]);
+            assert!(progress.saved.is_none());
+            assert!(!repo.root.join("untracked").exists());
+            if complete {
+                fs::write(repo.root.join("shared"), "resolved\n")?;
+                edit_history(
+                    &repo.root,
+                    HistoryEdit::Resume(progress, HistoryResolution::Stage("shared".into())),
+                )?;
+                let progress =
+                    history_edit_progress(&repo.root).context("expected pending merge")?;
+                edit_history(
+                    &repo.root,
+                    HistoryEdit::Resume(progress, HistoryResolution::Continue),
+                )?;
+                assert_eq!(repo.git(["rev-parse", "HEAD^2"])?, target);
+                assert_eq!(repo.git(["show", "HEAD:shared"])?, "resolved");
+            } else {
+                edit_history(
+                    &repo.root,
+                    HistoryEdit::Resume(progress, HistoryResolution::Abort),
+                )?;
+                assert_eq!(repo.git(["rev-parse", "HEAD"])?, original);
+            }
+            assert_eq!(repo.git(["show", "HEAD:staged"])?, "base");
+            assert_eq!(repo.git(["show", ":staged"])?, "staged");
+            assert_eq!(fs::read_to_string(repo.root.join("staged"))?, "unstaged\n");
+            assert_eq!(
+                fs::read_to_string(repo.root.join("untracked"))?,
+                "local only\n"
+            );
+            assert_eq!(repo.git(["status", "--porcelain"])?, expected);
+            assert!(repo.git(["stash", "list"])?.is_empty());
+            assert!(history_edit_progress(&repo.root).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pulls_preserve_local_layers_and_rebase_respects_rewritten_upstream() -> Result<()> {
+        let remote = Fixture::new()?;
+        let base = remote.change("base", "base\n", "Base")?;
+        let repo = Fixture::new()?;
+        repo.git([
+            "remote",
+            "add",
+            "origin",
+            remote.root.to_str().context("remote path")?,
+        ])?;
+        repo.git(["fetch", "origin"])?;
+        repo.git(["checkout", "-q", "-B", "main", "origin/main"])?;
+        repo.git(["branch", "--set-upstream-to=origin/main"])?;
+        fs::write(repo.root.join("base"), "staged\n")?;
+        repo.git(["add", "base"])?;
+        fs::write(repo.root.join("base"), "working\n")?;
+        fs::write(repo.root.join("untracked"), "local\n")?;
+        let pull = |rebase| Integration::Pull {
+            remote: "origin".into(),
+            upstream: "refs/remotes/origin/main".into(),
+            rebase,
+        };
+
+        let old_upstream = remote.change("old", "old upstream\n", "Old upstream")?;
+        edit_history(&repo.root, HistoryEdit::Integrate(repo.tip()?, pull(false)))?;
+        assert_eq!(repo.git(["rev-parse", "HEAD"])?, old_upstream);
+        repo.git(["commit", "--allow-empty", "-qm", "Local commit", "--only"])?;
+        let original = repo.tip()?;
+        let status = repo.git(["status", "--porcelain"])?;
+        remote.git(["reset", "--hard", &base])?;
+        let new_upstream = remote.change("new", "new upstream\n", "New upstream")?;
+        assert!(matches!(
+            run_history_edit(
+                &repo.root,
+                HistoryEdit::Integrate(original.clone(), pull(false)),
+                false
+            )?,
+            HistoryEditReply::PullDiverged
+        ));
+        assert_eq!(repo.tip()?, original);
+        assert_eq!(repo.git(["rev-parse", "origin/main"])?, new_upstream);
+        assert_eq!(repo.git(["status", "--porcelain"])?, status);
+        edit_history(&repo.root, HistoryEdit::Integrate(repo.tip()?, pull(true)))?;
+        assert_eq!(repo.git(["rev-parse", "HEAD^"])?, new_upstream);
+        assert_eq!(repo.git(["log", "-1", "--format=%s"])?, "Local commit");
+        assert!(!repo.root.join("old").exists());
+        assert_eq!(repo.git(["show", ":base"])?, "staged");
+        assert_eq!(fs::read_to_string(repo.root.join("base"))?, "working\n");
+        assert_eq!(fs::read_to_string(repo.root.join("untracked"))?, "local\n");
+        assert_eq!(repo.git(["status", "--porcelain"])?, status);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_forward_restore_conflict_retains_backup_and_reports_updated_branch() -> Result<()> {
+        let repo = Fixture::new()?;
+        repo.change("shared", "base\n", "Base")?;
+        repo.git(["switch", "-qc", "topic"])?;
+        let target = repo.change("shared", "incoming\n", "Incoming")?;
+        repo.git(["switch", "-q", "main"])?;
+        fs::write(repo.root.join("shared"), "local\n")?;
+        let operation = HistoryEdit::Integrate(
+            repo.tip()?,
+            Integration::Branch {
+                reference: "refs/heads/topic".into(),
+                oid: target.clone(),
+                rebase: false,
+            },
+        );
+        assert!(edit_history(&repo.root, operation).is_err());
+        assert_eq!(repo.git(["rev-parse", "HEAD"])?, target);
+        let saved = history_edit_progress(&repo.root)
+            .and_then(|progress| progress.saved)
+            .context("expected saved local changes after fast-forward")?;
+        assert!(saved.integration_updated);
+        assert!(!saved.can_restore);
+        assert_eq!(
+            repo.git(["show", &format!("{}:shared", saved.reference)])?,
+            "local"
+        );
+        Ok(())
     }
 
     #[test]

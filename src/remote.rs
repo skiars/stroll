@@ -67,6 +67,7 @@ pub(crate) const FILE_KIND_VERSION: u32 = 42;
 pub(crate) const MARKDOWN_TITLES_VERSION: u32 = 43;
 pub(crate) const WORKSPACE_TRANSFER_OVERWRITE_VERSION: u32 = 44;
 pub(crate) const LOCATOR_DIRECTORY_VERSION: u32 = 45;
+pub(crate) const BRANCH_OPERATIONS_VERSION: u32 = 46;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

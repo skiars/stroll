@@ -1,6 +1,7 @@
 use gpui_component::{
     Icon, IndexPath, Selectable, Size as ControlSize, StyleSized as _, ThemeMode,
     list::{List, ListDelegate, ListState as PickerList},
+    menu::ContextMenuExt as _,
     popover::Popover,
 };
 
@@ -8,7 +9,10 @@ use super::*;
 use crate::{
     paths,
     repository::Worktree,
-    workspace::hover_info::{BranchHover, Info},
+    workspace::{
+        hover_info::{BranchHover, Info},
+        worktree_marker,
+    },
 };
 
 const ROW_HEIGHT: Pixels = px(29.);
@@ -54,6 +58,36 @@ struct RefChoice {
     current: bool,
     tracking: Option<git::Tracking>,
     oid: Option<String>,
+}
+
+pub(super) fn branch_status(
+    reference: &str,
+    current: bool,
+    occupied: bool,
+    tracking: Option<&git::Tracking>,
+    cx: &App,
+) -> Option<Div> {
+    let mode = cx.theme().mode;
+    let colors = Palette::for_mode(mode);
+    let sync = tracking.and_then(|tracking| sync_status(tracking, colors, mode));
+    let marker = (current || occupied).then(|| {
+        let kind = if current { "current" } else { "worktree" };
+        let selector = format!("git-ref-{kind}:{reference}");
+        worktree_marker(current, colors).debug_selector(move || selector.clone())
+    });
+    if sync.is_none() && marker.is_none() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .when_some(sync, |row, status| {
+                let selector = format!("git-ref-sync:{reference}");
+                row.child(status.debug_selector(move || selector.clone()))
+            })
+            .children(marker),
+    )
 }
 
 impl RefChoice {
@@ -130,7 +164,10 @@ fn worktree_label(main: bool) -> Cow<'static, str> {
     }
 }
 
-fn sync_status(tracking: &git::Tracking, colors: Palette, mode: ThemeMode) -> Div {
+fn sync_status(tracking: &git::Tracking, colors: Palette, mode: ThemeMode) -> Option<Div> {
+    if !tracking.gone && tracking.ahead == 0 && tracking.behind == 0 {
+        return None;
+    }
     let ahead_color: Hsla = rgb(if mode.is_dark() { 0x93dcc6 } else { 0x146953 }).into();
     let count = |value: usize, down: bool, color: Hsla| {
         h_flex()
@@ -145,19 +182,21 @@ fn sync_status(tracking: &git::Tracking, colors: Palette, mode: ThemeMode) -> Di
             )
             .child(value.to_string())
     };
-    h_flex()
-        .flex_shrink_0()
-        .gap(px(4.))
-        .text_size(GIT_BADGE_SIZE)
-        .when(tracking.gone, |row| {
-            row.child(icon(IconName::Unlink2, colors.warning, 11.))
-        })
-        .when(!tracking.gone && tracking.behind > 0, |row| {
-            row.child(count(tracking.behind, true, colors.warning))
-        })
-        .when(!tracking.gone && tracking.ahead > 0, |row| {
-            row.child(count(tracking.ahead, false, ahead_color))
-        })
+    Some(
+        h_flex()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .text_size(GIT_BADGE_SIZE)
+            .when(tracking.gone, |row| {
+                row.child(icon(IconName::Unlink2, colors.warning, 11.))
+            })
+            .when(!tracking.gone && tracking.behind > 0, |row| {
+                row.child(count(tracking.behind, true, colors.warning))
+            })
+            .when(!tracking.gone && tracking.ahead > 0, |row| {
+                row.child(count(tracking.ahead, false, ahead_color))
+            }),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -313,7 +352,6 @@ impl ListDelegate for RefList {
                 let name = choice.reference.clone();
                 let worktree = self.worktrees.get(&name);
                 let label = choice.tooltip(worktree.map(|tree| tree.main));
-                let badge_selector = format!("git-ref-worktree:{name}");
                 RefRow {
                     id: SharedString::from(format!("git-ref:{name}")).into(),
                     selector: format!("git-ref:{name}"),
@@ -322,6 +360,26 @@ impl ListDelegate for RefList {
                     expanded: None,
                     committed: name == self.selected,
                     keyboard: false,
+                    branch_menu: choice
+                        .oid
+                        .as_ref()
+                        .filter(|_| {
+                            name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")
+                        })
+                        .map(|oid| {
+                            super::management::BranchMenu::new(
+                                self.panel.clone(),
+                                git::Branch {
+                                    label: choice.name.to_string(),
+                                    reference: name.clone(),
+                                    oid: oid.clone(),
+                                    remote: choice.group == Group::Remote,
+                                    tracking: choice.tracking.clone(),
+                                },
+                                choice.current,
+                                worktree.cloned(),
+                            )
+                        }),
                     body: h_flex()
                         .size_full()
                         .gap(px(6.))
@@ -333,19 +391,14 @@ impl ListDelegate for RefList {
                                 .truncate()
                                 .child(choice.name.clone()),
                         )
-                        .when(choice.current, |row| {
-                            row.child(icon(IconName::Star, colors.warning, 13.))
-                        })
-                        .when(worktree.is_some() && !choice.current, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .debug_selector(move || badge_selector.clone())
-                                    .child(icon(IconName::FolderGit2, colors.muted, 13.)),
-                            )
-                        })
-                        .when_some(choice.tracking.as_ref(), |row, tracking| {
-                            row.child(sync_status(tracking, colors, mode))
+                        .when(choice.group == Group::Local, |row| {
+                            row.children(branch_status(
+                                &name,
+                                choice.current,
+                                worktree.is_some(),
+                                choice.tracking.as_ref(),
+                                cx,
+                            ))
                         })
                         .into_any_element(),
                 }
@@ -369,6 +422,7 @@ impl ListDelegate for RefList {
                     expanded: Some(expanded),
                     committed: false,
                     keyboard: false,
+                    branch_menu: None,
                     body: h_flex()
                         .size_full()
                         .gap(px(6.))
@@ -474,6 +528,7 @@ struct RefRow {
     committed: bool,
     keyboard: bool,
     body: AnyElement,
+    branch_menu: Option<super::management::BranchMenu>,
 }
 
 impl Selectable for RefRow {
@@ -490,7 +545,7 @@ impl Selectable for RefRow {
 impl RenderOnce for RefRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = Palette::for_mode(cx.theme().mode);
-        div()
+        let row = div()
             .id(self.id)
             .debug_selector(move || self.selector.clone())
             .w_full()
@@ -510,7 +565,14 @@ impl RenderOnce for RefRow {
             .when(self.committed, |row| row.font_semibold())
             .when_some(self.expanded, |row, expanded| row.aria_expanded(expanded))
             .when_some(self.tooltip, |row, (info, hover)| info.attach(row, hover))
-            .child(self.body)
+            .child(self.body);
+        if let Some(branch) = self.branch_menu {
+            row.context_menu(move |menu, _, cx| branch.menu(menu, cx))
+                .shared_layer()
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 }
 
@@ -650,7 +712,12 @@ impl RefPicker {
 }
 
 impl GitPanel {
-    fn set_ref_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_ref_picker_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ref_picker.open = open;
         if open {
             self.ref_picker.list.update(cx, |list, cx| {
@@ -669,32 +736,42 @@ impl GitPanel {
                 list.focus(window, cx);
                 cx.notify();
             });
-            let repo = self.repository.clone();
-            let root = repo.root.clone();
-            self.ref_picker.worktree_task = cx.spawn_in(window, async move |panel, cx| {
-                let trees = cx.background_spawn(async move { repo.worktrees() }).await;
-                if let Ok(trees) = trees {
-                    let worktrees = trees
-                        .into_iter()
-                        .filter(|tree| tree.available)
-                        .filter_map(|tree| {
-                            let reference = tree
-                                .branch
-                                .clone()
-                                .or_else(|| (tree.root == root).then(|| "HEAD".to_owned()));
-                            reference.map(|reference| (reference, tree))
-                        })
-                        .collect();
-                    _ = panel.update(cx, |panel, cx| {
-                        panel.ref_picker.list.update(cx, |list, cx| {
-                            list.delegate_mut().worktrees = worktrees;
-                            cx.notify();
-                        });
-                    });
-                }
-            });
+            self.refresh_open_ref_worktrees(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn refresh_open_ref_worktrees(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ref_picker.open {
+            return;
+        }
+        let repo = self.repository.clone();
+        let root = repo.root.clone();
+        self.ref_picker.worktree_task = cx.spawn_in(window, async move |panel, cx| {
+            let trees = cx.background_spawn(async move { repo.worktrees() }).await;
+            if let Ok(trees) = trees {
+                let worktrees = trees
+                    .into_iter()
+                    .filter_map(|tree| {
+                        let reference = tree
+                            .occupied_branch()
+                            .map(str::to_owned)
+                            .or_else(|| (tree.root == root).then(|| "HEAD".to_owned()));
+                        reference.map(|reference| (reference, tree))
+                    })
+                    .collect();
+                _ = panel.update(cx, |panel, cx| {
+                    panel.ref_picker.list.update(cx, |list, cx| {
+                        list.delegate_mut().worktrees = worktrees;
+                        cx.notify();
+                    });
+                });
+            }
+        });
     }
 
     pub(super) fn render_ref_picker(
@@ -739,9 +816,10 @@ impl GitPanel {
                     .text_color(colors.ink)
                     .child(icon(group.icon(), colors.accent, 13.))
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .when_some(
-                        choice.and_then(|item| item.tracking.as_ref()),
-                        |row, tracking| row.child(sync_status(tracking, colors, mode)),
+                    .children(
+                        choice
+                            .and_then(|item| item.tracking.as_ref())
+                            .and_then(|tracking| sync_status(tracking, colors, mode)),
                     )
                     .child(icon(IconName::ChevronDown, colors.muted, 12.)),
             );

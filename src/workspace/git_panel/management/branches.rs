@@ -1,0 +1,402 @@
+use gpui_component::menu::ContextMenuExt as _;
+
+use super::*;
+use crate::workspace::git_panel::ref_picker::branch_status;
+
+#[derive(Clone, Copy)]
+enum BranchAction {
+    Checkout,
+    Create,
+    Track,
+    Rename,
+    Delete,
+    OpenWorktree,
+    Integrate { rebase: bool },
+}
+
+pub(in crate::workspace::git_panel) struct BranchMenu {
+    owner: WeakEntity<GitPanel>,
+    branch: git::Branch,
+    current: bool,
+    worktree: Option<Worktree>,
+    dialog: Option<WeakEntity<ManagementDialog>>,
+}
+
+impl BranchMenu {
+    pub(in crate::workspace::git_panel) fn new(
+        owner: WeakEntity<GitPanel>,
+        branch: git::Branch,
+        current: bool,
+        worktree: Option<Worktree>,
+    ) -> Self {
+        Self {
+            owner,
+            branch,
+            current,
+            worktree,
+            dialog: None,
+        }
+    }
+
+    pub(in crate::workspace::git_panel) fn menu(&self, mut menu: PopupMenu, cx: &App) -> PopupMenu {
+        let Ok((busy, checkout)) = self.owner.read_with(cx, |panel, cx| {
+            (
+                panel.writes_busy(cx),
+                panel
+                    .history
+                    .as_ref()
+                    .and_then(|history| history.checkout.clone()),
+            )
+        }) else {
+            return menu;
+        };
+        let occupied = self.current || self.worktree.is_some();
+        let item = |label: Cow<'static, str>, icon, action, disabled| {
+            let branch = self.branch.clone();
+            let tree = self.worktree.clone();
+            let owner = self.owner.clone();
+            let dialog = self.dialog.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    Self::apply(
+                        &owner,
+                        dialog.as_ref(),
+                        &branch,
+                        tree.as_ref(),
+                        action,
+                        window,
+                        cx,
+                    );
+                })
+        };
+        if self.branch.remote {
+            menu = menu.item(item(
+                t!("git.branch_checkout_tracking"),
+                IconName::GitBranch,
+                BranchAction::Track,
+                busy,
+            ));
+        } else {
+            menu = menu.item(item(
+                t!("git.branch_checkout"),
+                IconName::GitBranch,
+                BranchAction::Checkout,
+                occupied || busy,
+            ));
+            if let Some(tree) = self.worktree.as_ref().filter(|_| !self.current) {
+                menu = menu.item(item(
+                    t!("git.branch_open_worktree"),
+                    IconName::FolderGit2,
+                    BranchAction::OpenWorktree,
+                    busy || !tree.available,
+                ));
+            }
+        }
+        menu = menu.item(item(
+            t!("git.branch_create_from"),
+            IconName::Plus,
+            BranchAction::Create,
+            busy,
+        ));
+        if let Some(checkout) = checkout
+            .as_deref()
+            .filter(|checkout| *checkout != self.branch.reference)
+        {
+            let current = branch_name(checkout);
+            let chosen = &self.branch.label;
+            menu = menu
+                .separator()
+                .item(item(
+                    t!("git.branch_merge_into", source = chosen, target = current),
+                    IconName::GitMerge,
+                    BranchAction::Integrate { rebase: false },
+                    busy,
+                ))
+                .item(item(
+                    t!("git.branch_rebase_onto", source = current, target = chosen),
+                    IconName::GitBranch,
+                    BranchAction::Integrate { rebase: true },
+                    busy,
+                ));
+        }
+        if !self.branch.remote {
+            menu = menu
+                .separator()
+                .item(item(
+                    t!("git.rename_branch"),
+                    IconName::Pencil,
+                    BranchAction::Rename,
+                    busy,
+                ))
+                .item(item(
+                    t!("git.delete_branch"),
+                    IconName::Trash,
+                    BranchAction::Delete,
+                    occupied || busy,
+                ));
+            if self.dialog.is_none() && occupied {
+                let reason = self.worktree.as_ref().map_or_else(
+                    || t!("git.current_worktree"),
+                    |tree| {
+                        t!(
+                            "git.branch_in_worktree",
+                            path = crate::paths::display(&tree.root)
+                        )
+                    },
+                );
+                menu = menu.item(PopupMenuItem::new(reason).disabled(true));
+            }
+        }
+        menu
+    }
+
+    fn apply(
+        owner: &WeakEntity<GitPanel>,
+        dialog: Option<&WeakEntity<ManagementDialog>>,
+        branch: &git::Branch,
+        tree: Option<&Worktree>,
+        action: BranchAction,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let form = match action {
+            BranchAction::Create => Some((Form::Branch(branch.clone()), Default::default())),
+            BranchAction::Track => Some((
+                Form::Branch(branch.clone()),
+                [
+                    branch
+                        .label
+                        .split_once('/')
+                        .map_or(branch.label.as_str(), |(_, name)| name)
+                        .to_owned(),
+                    String::new(),
+                    String::new(),
+                ],
+            )),
+            BranchAction::Rename => Some((
+                Form::Rename(branch.clone()),
+                [branch.label.clone(), String::new(), String::new()],
+            )),
+            _ => None,
+        };
+        let operation = match action {
+            BranchAction::Checkout => Some(ManageGit::CheckoutBranch {
+                name: branch.label.clone(),
+                oid: branch.oid.clone(),
+            }),
+            BranchAction::Delete => Some(ManageGit::DeleteBranch {
+                name: branch.label.clone(),
+                oid: branch.oid.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(dialog) = dialog.and_then(WeakEntity::upgrade) {
+            if let Some((form, fields)) = form {
+                dialog.update(cx, |this, cx| this.start_form(form, fields, window, cx));
+                return;
+            }
+            if let Some(operation) = operation {
+                dialog.update(cx, |this, cx| this.run(operation, window, cx));
+                return;
+            }
+            window.close_dialog(cx);
+        }
+        _ = owner.update(cx, |panel, cx| {
+            panel.set_ref_picker_open(false, window, cx);
+            if let Some(form) = form {
+                ManagementDialog::open(panel, Page::Standalone, Some(form), window, cx);
+            } else if let Some(operation) = operation {
+                let run =
+                    move |panel: &mut GitPanel, window: &mut Window, cx: &mut Context<GitPanel>| {
+                        if let Err(error) = panel.run_management(operation, None, window, cx) {
+                            panel.report_operation_error(error, window, cx);
+                        }
+                    };
+                if matches!(action, BranchAction::Checkout)
+                    && panel.has_unsaved_worktree_changes(cx)
+                {
+                    panel.save_worktree_drafts(window, cx, run);
+                } else {
+                    run(panel, window, cx);
+                }
+            } else if let BranchAction::Integrate { rebase } = action {
+                if let Some(tip) = panel.integration_tip() {
+                    panel.start_history_edit(
+                        HistoryEdit::Integrate(
+                            tip,
+                            Integration::Branch {
+                                reference: branch.reference.clone(),
+                                oid: branch.oid.clone(),
+                                rebase,
+                            },
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            } else if let Some(tree) = tree {
+                let root = tree.root.clone();
+                _ = panel.workspace.update(cx, |workspace, cx| {
+                    workspace.open_repository(Location { root, file: None }, window, cx);
+                });
+            }
+        });
+    }
+}
+
+impl ManagementDialog {
+    pub(super) fn branch_row(
+        &self,
+        index: usize,
+        item: &ManagedBranch,
+        trees: &[ManagedTree],
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let branch = &item.branch;
+        let occupying = item
+            .worktree
+            .as_ref()
+            .and_then(|path| trees.iter().find(|tree| &tree.tree.root == path));
+        let current = occupying.is_some_and(|tree| {
+            tree.current && tree.tree.branch.as_deref() == Some(&branch.reference)
+        });
+        let reason = item
+            .worktree
+            .as_ref()
+            .map(|path| t!("git.branch_in_worktree", path = crate::paths::display(path)));
+        let status = reason.clone().unwrap_or_else(|| {
+            if item.merged {
+                t!("git.branch_merged")
+            } else {
+                t!("git.branch_not_merged")
+            }
+        });
+        let worktree = occupying.map(|tree| {
+            let mut tree = tree.tree.clone();
+            if let Ok(Some(root)) = self.panel.read_with(cx, |panel, _| {
+                panel
+                    .repository
+                    .ssh
+                    .as_ref()
+                    .map(|ssh| ssh.target().locator(&tree.root))
+            }) {
+                tree.root = root;
+            }
+            tree
+        });
+        let mut menu = BranchMenu::new(self.panel.clone(), branch.clone(), current, worktree);
+        menu.dialog = Some(cx.weak_entity());
+        let delete = ManageGit::DeleteBranch {
+            name: branch.label.clone(),
+            oid: branch.oid.clone(),
+        };
+        row(index, &branch.label, status, None, colors)
+            .debug_selector(move || format!("git-management-branch:{index}"))
+            .children(branch_status(
+                &branch.reference,
+                current,
+                item.worktree.is_some(),
+                branch.tracking.as_ref(),
+                cx,
+            ))
+            .child(
+                remove_button(
+                    ("git-branch-delete", index),
+                    t!("git.delete_branch"),
+                    self.pending || self.loading || reason.is_some(),
+                    colors,
+                    cx,
+                )
+                .debug_selector(move || format!("git-branch-delete:{index}"))
+                .when_some(reason, |button, reason| button.tooltip(reason))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.run(delete.clone(), window, cx)),
+                ),
+            )
+            .context_menu(move |popup, _, cx| menu.menu(popup, cx))
+            .shared_layer()
+    }
+
+    pub(super) fn load_delete_preview(
+        &mut self,
+        backend: git::Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Form::DeleteBranch { oid, base, .. }) = self.form.as_ref() else {
+            return;
+        };
+        let (oid, base) = (oid.clone(), base.clone());
+        self.loading = true;
+        let task = cx.background_spawn({
+            let (oid, base) = (oid.clone(), base.clone());
+            async move {
+                backend
+                    .compare_upstream(oid, base)
+                    .ok()
+                    .map(|comparison| comparison.outgoing)
+            }
+        });
+        cx.spawn_in(window, async move |dialog, cx| {
+            let result = task.await;
+            _ = dialog.update_in(cx, |this, _, cx| {
+                this.loading = false;
+                if let Some(Form::DeleteBranch {
+                    oid: current,
+                    base: current_base,
+                    commits,
+                    ..
+                }) = &mut this.form
+                    && *current == oid
+                    && *current_base == base
+                {
+                    *commits = result;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub(super) fn deletion_details(
+    name: &str,
+    oid: &str,
+    base: &str,
+    commits: Option<&[git::UpstreamCommit]>,
+    loading: bool,
+    colors: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_2()
+        .child(message(
+            t!(
+                "git.branch_delete_warning",
+                branch = name,
+                commit = git::short(oid),
+                base = branch_name(base)
+            ),
+            colors.warning,
+        ))
+        .when_some(commits, |body, commits| {
+            body.child(
+                v_flex()
+                    .id("git-branch-delete-commits")
+                    .debug_selector(|| "git-branch-delete-commits".into())
+                    .max_h(px(192.))
+                    .overflow_y_scroll()
+                    .children(commits.iter().map(|commit| {
+                        message(format!("{}  {}", commit.oid, commit.subject), colors.ink)
+                    })),
+            )
+        })
+        .when(!loading && commits.is_none(), |body| {
+            body.child(message(
+                t!("git.branch_delete_preview_unavailable"),
+                colors.muted,
+            ))
+        })
+}

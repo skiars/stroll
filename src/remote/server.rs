@@ -287,6 +287,7 @@ impl Server {
                             | super::MARKDOWN_TITLES_VERSION
                             | super::WORKSPACE_TRANSFER_OVERWRITE_VERSION
                             | super::LOCATOR_DIRECTORY_VERSION
+                            | super::BRANCH_OPERATIONS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );

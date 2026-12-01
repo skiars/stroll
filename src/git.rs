@@ -21,6 +21,20 @@ pub(crate) use repo::GitSession;
 pub(crate) use repo::{RepoState, session_for};
 pub(crate) use worktree_edit::*;
 
+pub(crate) fn worktree_operation_branch(root: &Path) -> Option<String> {
+    let git = repo::git_dir(root);
+    for marker in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Ok(value) = std::fs::read_to_string(git.join(marker))
+            && value.trim_end().starts_with("refs/heads/")
+        {
+            return Some(value.trim_end().to_owned());
+        }
+    }
+    let bisect = std::fs::read_to_string(git.join("BISECT_START")).ok()?;
+    let branch = bisect.trim_end();
+    (!branch.is_empty() && !object_id(branch)).then(|| format!("refs/heads/{branch}"))
+}
+
 use std::{
     ffi::OsStr,
     io::{Read, Seek},
@@ -377,6 +391,14 @@ impl Backend {
     }
 
     pub fn manage(&self, operation: ManageGit) -> Result<()> {
+        if matches!(
+            &operation,
+            ManageGit::CheckoutBranch { .. }
+                | ManageGit::CreateAndCheckoutBranch { .. }
+                | ManageGit::ForceDeleteBranch { .. }
+        ) {
+            self.require_branch_operations()?;
+        }
         let result = if let Some(ssh) = &self.ssh {
             let version = if matches!(&operation, ManageGit::PushReviewed { .. }) {
                 crate::remote::PUSH_REVIEW_VERSION
@@ -403,6 +425,17 @@ impl Backend {
         };
         self.invalidate();
         result
+    }
+
+    fn require_branch_operations(&self) -> Result<()> {
+        if let Some(ssh) = &self.ssh {
+            let version = crate::remote::BRANCH_OPERATIONS_VERSION;
+            anyhow::ensure!(
+                ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
+                t!("git.upgrade_branch_operations")
+            );
+        }
+        Ok(())
     }
 
     pub fn disconnected(&self) -> bool {

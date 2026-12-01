@@ -7,7 +7,8 @@ use gpui_component::{
 use super::*;
 use crate::git::{
     CommitRange, HistoryAction, HistoryEdit, HistoryPlan, HistoryProgress, HistoryResolution,
-    HistoryTip, PublishedHistory, ResetMode, ResetPlan, RewriteKind, RewriteRecord, SavedChanges,
+    HistoryTip, Integration, PublishedHistory, PullDiverged, ResetMode, ResetPlan, RewriteKind,
+    RewriteRecord, SavedChanges,
 };
 
 #[derive(Default)]
@@ -620,6 +621,20 @@ impl GitPanel {
         self.run_history_edit(edit, false, window, cx);
     }
 
+    pub(super) fn has_unsaved_worktree_changes(&self, cx: &App) -> bool {
+        self.editor.has_pending_projection(self)
+            || self
+                .workspace
+                .read_with(cx, |workspace, _| {
+                    !workspace.saving.is_empty()
+                        || workspace
+                            .files
+                            .values()
+                            .any(|file| file.is_dirty() || file.unconfirmed_save.is_some())
+                })
+                .unwrap_or(true)
+    }
+
     fn run_history_edit(
         &mut self,
         edit: HistoryEdit,
@@ -631,22 +646,31 @@ impl GitPanel {
             self.report_operation_error(anyhow::anyhow!(t!("git.git_busy")), window, cx);
             return;
         }
-        let dirty = self
-            .workspace
-            .read_with(cx, |workspace, _| match &edit {
-                HistoryEdit::Undo(_)
-                | HistoryEdit::Amend(..)
-                | HistoryEdit::Reset(_, ResetMode::Soft | ResetMode::Mixed)
-                | HistoryEdit::Resume(_, HistoryResolution::KeepBackup) => false,
-                HistoryEdit::Resume(_, HistoryResolution::Stage(path)) => {
-                    workspace.tab_is_dirty(std::path::Path::new(path))
-                }
-                _ => workspace
-                    .files
-                    .values()
-                    .any(|file| file.is_dirty() || file.unconfirmed_save.is_some()),
-            })
-            .unwrap_or(true);
+        if matches!(&edit, HistoryEdit::Integrate(..)) && self.has_unsaved_worktree_changes(cx) {
+            self.save_worktree_drafts(window, cx, move |panel, window, cx| {
+                panel.run_history_edit(edit, confirmed, window, cx);
+            });
+            return;
+        }
+        let dirty = if matches!(&edit, HistoryEdit::Integrate(..)) {
+            self.has_unsaved_worktree_changes(cx)
+        } else {
+            self.workspace
+                .read_with(cx, |workspace, _| match &edit {
+                    HistoryEdit::Undo(_)
+                    | HistoryEdit::Amend(..)
+                    | HistoryEdit::Reset(_, ResetMode::Soft | ResetMode::Mixed)
+                    | HistoryEdit::Resume(_, HistoryResolution::KeepBackup) => false,
+                    HistoryEdit::Resume(_, HistoryResolution::Stage(path)) => {
+                        workspace.tab_is_dirty(std::path::Path::new(path))
+                    }
+                    _ => workspace
+                        .files
+                        .values()
+                        .any(|file| file.is_dirty() || file.unconfirmed_save.is_some()),
+                })
+                .unwrap_or(true)
+        };
         if dirty {
             self.report_operation_error(
                 anyhow::anyhow!(t!("git.history_edit_save_first")),
@@ -664,6 +688,8 @@ impl GitPanel {
             HistoryEdit::Reset(..) | HistoryEdit::UndoRewrite(_) | HistoryEdit::Amend(..) => {
                 Some(Mode::All)
             }
+            HistoryEdit::Integrate(..) => Some(Mode::All),
+            HistoryEdit::Resume(progress, _) if progress.is_integration() => Some(Mode::All),
             _ => None,
         };
         let update_commit = review_worktree.is_none()
@@ -711,6 +737,36 @@ impl GitPanel {
                     return;
                 }
                 let completed = result.is_ok();
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<PullDiverged>())
+                    && let HistoryEdit::Integrate(
+                        tip,
+                        Integration::Pull {
+                            remote, upstream, ..
+                        },
+                    ) = &edit
+                {
+                    HistoryDialog::open(
+                        t!("git.pull_rebase").into(),
+                        DialogBody::Confirm(
+                            t!("git.pull_diverged").into(),
+                            HistoryEdit::Integrate(
+                                tip.clone(),
+                                Integration::Pull {
+                                    remote: remote.clone(),
+                                    upstream: upstream.clone(),
+                                    rebase: true,
+                                },
+                            ),
+                        ),
+                        cx.weak_entity(),
+                        window,
+                        cx,
+                    );
+                    panel.refresh(window, cx);
+                    return;
+                }
                 if amend && completed {
                     panel.clear_commit_amend(window, cx);
                 }
@@ -742,11 +798,11 @@ impl GitPanel {
                     None
                 } {
                     panel.history_pick.clear();
-                    if entered
-                        && panel
-                            .history_progress
-                            .as_ref()
-                            .is_some_and(HistoryProgress::is_cherry_pick)
+                    if (matches!(&edit, HistoryEdit::Integrate(..))
+                        || entered
+                            && panel.history_progress.as_ref().is_some_and(|progress| {
+                                progress.is_cherry_pick() || progress.is_integration()
+                            }))
                         && panel.foreign_branch()
                         && let Some(branch) = panel
                             .history
@@ -834,6 +890,22 @@ impl GitPanel {
                     }),
             )
             .child(div().text_xs().text_color(colors.muted).child(detail))
+            .when(blocked && progress.is_integration(), |banner| {
+                let paths = progress
+                    .conflicts
+                    .iter()
+                    .take(3)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                banner.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .truncate()
+                        .child(paths),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -904,6 +976,8 @@ impl GitPanel {
             .child(div().font_semibold().text_color(colors.warning).child(
                 if let Some(count) = saved.completed_cherry_picks {
                     t!("git.history_backup_cherry_pick_completed", count = count)
+                } else if saved.integration_updated {
+                    t!("git.integration_backup_after_update")
                 } else {
                     t!("git.history_backup_retained")
                 },
@@ -1444,6 +1518,17 @@ impl Render for HistoryDialog {
         let colors = Palette::for_mode(cx.theme().mode);
         let valid = self.valid(cx);
         let reset = matches!(self.content, DialogContent::Reset(..));
+        let rebase_pull = matches!(
+            &self.content,
+            DialogContent::Confirm(
+                _,
+                Some(HistoryEdit::Integrate(
+                    _,
+                    Integration::Pull { rebase: true, .. }
+                )),
+                false
+            )
+        );
         let danger = matches!(
             self.content,
             DialogContent::Reset(_, _, ResetMode::Hard) | DialogContent::Confirm(_, _, true)
@@ -1653,6 +1738,8 @@ impl Render for HistoryDialog {
                             .debug_selector(|| "git-history-edit-apply".into())
                             .label(if reset {
                                 t!("git.reset_apply")
+                            } else if rebase_pull {
+                                t!("git.pull_rebase")
                             } else {
                                 t!("git.history_edit_apply")
                             })
