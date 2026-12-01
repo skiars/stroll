@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rust_i18n::t;
 
-use super::*;
+use super::{inline_arrow::ArrowLabel, *};
 use crate::session::SourceLocation;
 use crate::workspace::{
     FindInDocument, SourcePosition, WorkspaceView, baseline_shift,
@@ -3375,7 +3375,7 @@ impl GitPanel {
                     }
                     _ => t!("git.compare_versions"),
                 };
-                (title.into(), String::new())
+                (title.into(), ArrowLabel::default())
             }
             Comparison::Commit { commit, .. } => (
                 subject(commit),
@@ -3383,7 +3383,8 @@ impl GitPanel {
                     "{}  ·  {}",
                     commit.author,
                     display_date(&commit.committed_at)
-                ),
+                )
+                .into(),
             ),
             Comparison::Worktree { mode, base } => {
                 let checkout = self
@@ -3412,7 +3413,10 @@ impl GitPanel {
                     (Mode::Staged, None) => t!("git.to_index", base = head).into_owned(),
                     (Mode::Unstaged, None) => t!("git.index_to_worktree").into(),
                 };
-                (title.into(), format!("{checkout}  ·  {baseline}"))
+                let prefix = format!("{checkout}  ·  ");
+                let arrow = baseline.find('→').map(|start| prefix.len() + start);
+                let text = format!("{prefix}{baseline}").into();
+                (title.into(), ArrowLabel { text, arrow })
             }
         };
         let commit = match &review.detail.comparison {
@@ -3471,13 +3475,14 @@ impl GitPanel {
                     .min_w_0()
                     .text_size(GIT_TEXT_SIZE)
                     .text_color(colors.muted)
-                    .when(!subtitle.is_empty(), |row| {
+                    .when(!subtitle.text.is_empty(), |row| {
                         row.child(
-                            div()
-                                .debug_selector(|| "git-review-author-date".into())
-                                .min_w_0()
-                                .truncate()
-                                .child(subtitle),
+                            subtitle.render(
+                                div()
+                                    .debug_selector(|| "git-review-author-date".into())
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
                         )
                     })
                     .when_some(commit, |row, commit| {
@@ -3904,7 +3909,7 @@ impl GitPanel {
         )
     }
 
-    pub(super) fn review_notice(&self, path: &str, cx: &App) -> Option<SharedString> {
+    pub(super) fn review_notice(&self, path: &str, cx: &App) -> Option<ArrowLabel> {
         let review = self.review.as_ref()?;
         let &ix = review.by_path.get(path)?;
         let file = &review.detail.files[ix];
@@ -3932,7 +3937,11 @@ impl GitPanel {
                         && !file.new_mode.is_empty()
                         && file.old_mode != file.new_mode =>
                 {
-                    t!("git.mode_changed", old = file.old_mode, new = file.new_mode)
+                    return Some(ArrowLabel::localized(t!(
+                        "git.mode_changed",
+                        old = file.old_mode,
+                        new = file.new_mode
+                    )));
                 }
                 Some(false) => t!("git.no_text_diff"),
             }
@@ -3999,11 +4008,8 @@ impl GitPanel {
             let view_for_menu = view.clone();
             let failed = display.error.is_some();
             let path = file.path.clone();
-            let title = file
-                .old_path
-                .as_ref()
-                .filter(|old| *old != &path)
-                .map_or_else(|| path.clone(), |old| format!("{old} → {path}"));
+            let title =
+                ArrowLabel::path(&path, file.old_path.as_deref().filter(|old| *old != path));
             let state = file.worktree.clone();
             let show_stage = stage_allowed && state.as_ref().is_some_and(|state| !state.conflict);
             let editor_view = view.clone();

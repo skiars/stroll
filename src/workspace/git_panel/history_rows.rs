@@ -9,7 +9,7 @@ use crate::{git, workspace::ui_code_font};
 
 use super::{
     CommitRow, GIT_BADGE_SIZE, GIT_RESIZE_GUTTER, GIT_TEXT_SIZE, MESSAGE_LINE_HEIGHT, Palette,
-    file_count, icon, quiet_button, text_base_size,
+    file_count, icon, inline_arrow::ArrowLabel, quiet_button, text_base_size,
 };
 
 use gpui_component::popover::Popover;
@@ -270,7 +270,7 @@ fn ref_strip(
             )
         })
         .children(references.iter().zip(visible).map(|(reference, width)| {
-            let label: SharedString = reference.label.clone().into();
+            let label = ArrowLabel::reference(reference);
             let color = if reference.tag {
                 colors.ink
             } else {
@@ -293,7 +293,7 @@ fn ref_strip(
                 })
                 .text_color(color)
                 .child(icon(ref_icon(reference), color, REF_ICON.as_f32()))
-                .child(div().min_w_0().truncate().child(label))
+                .child(label.render(div().min_w_0().truncate()))
         }))
         .when(hidden > 0, |row| {
             let refs = refs.clone();
@@ -341,7 +341,10 @@ fn ref_strip(
                                                 colors.muted,
                                                 REF_ICON.as_f32(),
                                             ))
-                                            .child(div().min_w_0().child(reference.label.clone()))
+                                            .child(
+                                                ArrowLabel::reference(reference)
+                                                    .render(div().min_w_0()),
+                                            )
                                     }),
                             )
                     }),

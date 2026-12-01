@@ -6,6 +6,7 @@ mod graph;
 mod history_edit;
 mod history_preview;
 mod history_rows;
+mod inline_arrow;
 mod management;
 mod operations;
 mod ref_picker;

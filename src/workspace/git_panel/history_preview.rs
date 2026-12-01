@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use rust_i18n::t;
 
-use super::{CommitRow, Palette, file_count, history_rows::References};
+use super::{CommitRow, Palette, file_count, history_rows::References, inline_arrow::ArrowLabel};
 
 const MARGIN: Pixels = px(8.);
 const GAP: Pixels = px(10.);
@@ -60,7 +60,7 @@ fn available_width(viewport: Bounds<Pixels>, row_right: Pixels) -> Option<Pixels
 pub(super) struct PreviewContent {
     subject: SharedString,
     details: SharedString,
-    labels: SharedString,
+    labels: ArrowLabel,
     body: SharedString,
 }
 
@@ -82,7 +82,7 @@ impl PreviewContent {
         Self {
             subject,
             details: details.unwrap_or_default().into(),
-            labels: SharedString::default(),
+            labels: ArrowLabel::default(),
             body: SharedString::default(),
         }
     }
@@ -97,12 +97,18 @@ impl PreviewContent {
             .get(commit.oid.as_str())
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut labels = references
-            .iter()
-            .take(3)
-            .map(|reference| reference.label.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let mut labels = String::new();
+        let mut arrow = None;
+        for reference in references.iter().take(3) {
+            if !labels.is_empty() {
+                labels.push_str(" · ");
+            }
+            let label = ArrowLabel::reference(reference);
+            if let Some(start) = label.arrow {
+                arrow = Some(labels.len() + start);
+            }
+            labels.push_str(&label.text);
+        }
         if references.len() > 3 {
             labels.push_str(&format!(" · +{}", references.len() - 3));
         }
@@ -115,7 +121,10 @@ impl PreviewContent {
         Self {
             subject,
             details: details.into(),
-            labels: labels.into(),
+            labels: ArrowLabel {
+                text: labels.into(),
+                arrow,
+            },
             body: commit.body_preview.clone(),
         }
     }
@@ -168,13 +177,11 @@ impl Render for Preview {
                         .child(details.clone()),
                 )
             })
-            .when(!labels.is_empty(), |card| {
+            .when(!labels.text.is_empty(), |card| {
                 card.child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_color(colors.muted)
-                        .child(labels.clone()),
+                    labels
+                        .clone()
+                        .render(div().w_full().truncate().text_color(colors.muted)),
                 )
             })
             .when(!body.is_empty(), |card| {

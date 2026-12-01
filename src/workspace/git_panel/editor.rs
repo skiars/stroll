@@ -1,4 +1,5 @@
 use super::{
+    inline_arrow::ArrowLabel,
     review::{ActionBlocks, HunkTarget},
     *,
 };
@@ -948,7 +949,7 @@ pub(super) struct ReviewEditor {
     wrap_rows: Rc<RefCell<Rc<Vec<usize>>>>,
     wrap_revision: Rc<Cell<Option<(usize, usize)>>>,
     block_layout: Option<(Pixels, Pixels, Pixels, f32, Option<usize>)>,
-    notices: Rc<HashMap<usize, SharedString>>,
+    notices: Rc<HashMap<usize, ArrowLabel>>,
     highlight_revision: usize,
     theme: Option<gpui_component::ThemeMode>,
     context_click: Rc<RefCell<Option<DiffLinePosition>>>,
@@ -2931,19 +2932,21 @@ impl Projection {
     }
 }
 
-fn render_notice(path: &str, label: SharedString, colors: Palette, cx: &App) -> AnyElement {
-    div()
-        .debug_selector(|| format!("git-editor-notice:{path}"))
-        .w_full()
-        .min_w_0()
-        .px_4()
-        .py_3()
-        .text_size(px(text_base_size(cx)))
-        .line_height(relative(1.5))
-        .text_color(colors.muted)
-        .whitespace_normal()
-        .bg(colors.soft)
-        .child(label)
+fn render_notice(path: &str, label: ArrowLabel, colors: Palette, cx: &App) -> AnyElement {
+    label
+        .render(
+            div()
+                .debug_selector(|| format!("git-editor-notice:{path}"))
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .text_size(px(text_base_size(cx)))
+                .line_height(relative(1.5))
+                .text_color(colors.muted)
+                .whitespace_normal()
+                .bg(colors.soft),
+        )
         .into_any_element()
 }
 
@@ -2996,7 +2999,7 @@ fn render_header(
 }
 
 pub(super) fn file_header_name(
-    title: String,
+    title: ArrowLabel,
     colors: Palette,
     progress: f32,
     dark: bool,
@@ -3009,7 +3012,7 @@ pub(super) fn file_header_name(
         .font_medium()
         .text_color(ink);
     if progress == 0. {
-        return name.child(title);
+        return title.render(name);
     }
 
     let (warm_ink, glow) = if dark {
@@ -3018,25 +3021,28 @@ pub(super) fn file_header_name(
         (rgb(0x66451e), rgb(0xeea548))
     };
     let glow = Hsla::from(glow).opacity(0.26 * progress);
-    let title = StyledText::new(title);
-    let layout = title.layout().clone();
-    name.relative()
+    let text = title.styled();
+    let layout = text.layout().clone();
+    let arrow = title.arrow;
+    let name = name
+        .relative()
         .text_color(ink.blend(Hsla::from(warm_ink).opacity(progress)))
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    paint_file_name_glow(&layout, glow, bounds, window);
+                    paint_file_name_glow(&layout, arrow, glow, bounds, window);
                 },
             )
             .absolute()
             .inset_0(),
-        )
-        .child(title)
+        );
+    title.render_styled(name, text)
 }
 
 fn paint_file_name_glow(
     layout: &TextLayout,
+    arrow: Option<usize>,
     color: Hsla,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -3062,12 +3068,17 @@ fn paint_file_name_glow(
         SAMPLES.map(|(x, y, weight)| (point(RADIUS * x, RADIUS * y), color.opacity(weight)));
     let line_height = layout.line_height();
     let mut origin = layout.bounds().origin;
+    let mut line_start = 0;
     window.paint_layer(bounds, |window| {
         for line in layout.line_layouts() {
             let baseline =
                 origin + point(px(0.), (line_height + line.ascent() - line.descent()) / 2.);
             for run in line.runs() {
-                for glyph in run.glyphs.iter().filter(|glyph| !glyph.is_emoji) {
+                for glyph in run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| !glyph.is_emoji && arrow != Some(line_start + glyph.index))
+                {
                     for (offset, color) in samples {
                         _ = window.paint_glyph(
                             baseline + glyph.position + offset,
@@ -3080,6 +3091,7 @@ fn paint_file_name_glow(
                 }
             }
             origin.y += line_height;
+            line_start += line.len() + 1;
         }
     });
 }

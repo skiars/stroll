@@ -6,7 +6,7 @@ use gpui_component::{
     select::{Select, SelectDelegate, SelectItem, SelectState},
 };
 
-use super::*;
+use super::{inline_arrow::ArrowLabel, *};
 
 fn comparison_label(base: Option<&str>, target: Option<&str>) -> Cow<'static, str> {
     let base = base
@@ -311,35 +311,33 @@ impl GitPanel {
             _ => None,
         };
         if let Some((id, base, target, previous)) = versions {
-            let label = comparison_label(base, target);
+            let label = ArrowLabel::localized(comparison_label(base, target));
+            let button = action_button(id)
+                .debug_selector(move || id.into())
+                .secondary()
+                .min_w_0()
+                .accessibility_label(label.text.clone())
+                .child(label.clone().render(div().min_w_0().truncate()))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    let view = weak.clone();
+                    menu.item(custom_item(t!("git.custom_comparison"), weak.clone()))
+                        .when_some(previous.clone(), |menu, previous| {
+                            menu.item(PopupMenuItem::new(t!("git.return_to_comparison")).on_click(
+                                move |_, window, cx| {
+                                    _ = view.update(cx, |this, cx| {
+                                        this.load_review(previous.clone(), false, window, cx)
+                                    });
+                                },
+                            ))
+                        })
+                });
             return Some(
-                action_button(id)
-                    .debug_selector(move || id.into())
-                    .secondary()
+                div()
+                    .id((ElementId::from(id), "tooltip"))
                     .min_w_0()
-                    .label(label.clone())
-                    .tooltip(label)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        let view = weak.clone();
-                        menu.item(custom_item(t!("git.custom_comparison"), weak.clone()))
-                            .when_some(previous.clone(), |menu, previous| {
-                                menu.item(
-                                    PopupMenuItem::new(t!("git.return_to_comparison")).on_click(
-                                        move |_, window, cx| {
-                                            _ = view.update(cx, |this, cx| {
-                                                this.load_review(
-                                                    previous.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                )
-                            })
-                    })
+                    .managed_tooltip(label.tooltip())
+                    .child(button)
                     .into_any_element(),
             );
         }
@@ -400,15 +398,19 @@ impl GitPanel {
                 let current = *mode;
                 let editable = base.is_none();
                 let label = base.as_deref().map_or_else(
-                    || mode.label(),
-                    |oid| t!("git.to_worktree", base = git::short(oid)),
+                    || ArrowLabel::from(mode.label()),
+                    |oid| ArrowLabel::localized(t!("git.to_worktree", base = git::short(oid))),
                 );
-                action_button("git-worktree-mode")
+                let button = action_button("git-worktree-mode")
                     .debug_selector(|| "git-worktree-mode".into())
                     .secondary()
                     .min_w_0()
-                    .label(label.clone())
-                    .tooltip(label)
+                    .when(label.arrow.is_none(), |button| {
+                        button.label(label.text.clone()).tooltip(label.text.clone())
+                    })
+                    .when(label.arrow.is_some(), |button| {
+                        button.child(label.clone().render(div().min_w_0().truncate()))
+                    })
                     .dropdown_caret(true)
                     .accessibility_label(t!("git.comparison_mode"))
                     .dropdown_menu(move |mut menu, _, _| {
@@ -433,7 +435,18 @@ impl GitPanel {
                             menu = menu.separator();
                         }
                         menu.item(custom_item(t!("git.compare_other_version"), weak.clone()))
-                    })
+                    });
+                if label.arrow.is_some() {
+                    return Some(
+                        div()
+                            .id("git-worktree-mode-tooltip")
+                            .min_w_0()
+                            .managed_tooltip(label.tooltip())
+                            .child(button)
+                            .into_any_element(),
+                    );
+                }
+                button
             }
             Comparison::Versions { .. } => return None,
         };

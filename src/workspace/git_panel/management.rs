@@ -6,7 +6,7 @@ use gpui_component::{
     window_paddings,
 };
 
-use super::*;
+use super::{inline_arrow::ArrowLabel, *};
 use crate::git::{
     ManageGit, ManagedBranch, ManagedTree, Management, WorktreeRemovalAction,
     WorktreeRemovalPreview,
@@ -762,10 +762,31 @@ fn worktree_removal_details(
                     code => t!("git.worktree_entry_tracked", status = code.trim()),
                 };
                 let path = path.escape_debug().to_string();
-                if label.is_empty() {
-                    text(Cow::Owned(path), colors.ink)
+                let arrow = if status.contains(['R', 'C']) {
+                    let mut separators = path.match_indices(" → ");
+                    separators.next().and_then(|(start, _)| {
+                        separators
+                            .next()
+                            .is_none()
+                            .then_some(label.len() + 2 + start + 1)
+                    })
                 } else {
-                    text(Cow::Owned(format!("{label}  {path}")), colors.ink)
+                    None
+                };
+                let text = if label.is_empty() {
+                    path
+                } else {
+                    format!("{label}  {path}")
+                };
+                if arrow.is_some() {
+                    let row = message(SharedString::default(), colors.ink).px_1().py_1();
+                    ArrowLabel {
+                        text: text.into(),
+                        arrow,
+                    }
+                    .render(row)
+                } else {
+                    message(text, colors.ink).px_1().py_1()
                 }
             }));
         body = body

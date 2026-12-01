@@ -533,22 +533,16 @@ impl PushDialog {
             range
                 .map(|index| {
                     let file = &files.files[index];
-                    let path = SharedString::from(match &file.old_path {
-                        Some(old) => format!("{old} → {}", file.path),
-                        None => file.path.clone(),
-                    });
+                    let path = ArrowLabel::path(&file.path, file.old_path.as_deref());
                     h_flex()
                         .id(("git-push-file", index))
                         .debug_selector(move || format!("git-push-file:{index}"))
                         .h(file_row_height)
                         .gap_2()
                         .px_2()
-                        .managed_tooltip({
-                            let path = path.clone();
-                            move |window, cx| Tooltip::new(path.clone()).build(window, cx)
-                        })
+                        .managed_tooltip(path.clone().tooltip())
                         .child(status_badge(file, colors, GIT_TEXT_SIZE.as_f32(), cx))
-                        .child(div().flex_1().min_w_0().truncate().child(path))
+                        .child(path.render(div().flex_1().min_w_0().truncate()))
                         .when_some(file.counts, |row, counts| {
                             row.child(diff_counts(counts, GIT_BADGE_SIZE, cx))
                         })
