@@ -510,7 +510,7 @@ fn apply_theme_with_fonts(
             mode,
         );
         theme.highlight_theme = highlight;
-        theme.window_radius = px(8.);
+        theme.window_radius = px(10.);
         theme.font_size = ui_font_size;
         theme.control_font_size = ui_font_size;
         theme.mono_font_size = px(13.5);
