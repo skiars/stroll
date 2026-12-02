@@ -4,12 +4,16 @@ mod test_support;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, TestAppContext, VisualTestContext, Window, div, point, px, rgb,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TestAppContext, VisualTestContext,
+    Window, div, point, px, rgb, size,
 };
 use gpui_component::{
-    Placement, Root, WindowExt as _,
-    tooltip::{ManagedTooltipExt as _, Tooltip},
+    IndexPath, Placement, Root, Theme, WindowExt as _,
+    button::Button,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    select::{SearchableVec, Select, SelectItem, SelectState},
+    tooltip::{ManagedTooltipExt as _, Tooltip, label_with_overflow_tooltip},
 };
 
 // Distinct fill colors let assertions observe each tooltip in the painted
@@ -185,4 +189,181 @@ fn modal_tooltip_paints_above_the_dialog_and_clears_between_surfaces() {
 
     cx.update(|window, cx| window.close_dialog(cx));
     assert_hidden(&mut cx, 1);
+}
+
+const LONG_OPTION: &str = "Noto Sans Extended Display with a Long Family Name";
+const LONG_LABEL: &str = "overflow-label:Noto Sans Extended Display with a Long Family Name";
+const LONG_TOOLTIP: &str =
+    "overflow-label-tooltip:Noto Sans Extended Display with a Long Family Name";
+const SHORT_OPTION: &str = "Mono";
+const SHORT_LABEL: &str = "overflow-label:Mono";
+const SHORT_TOOLTIP: &str = "overflow-label-tooltip:Mono";
+
+fn hover_label(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector).unwrap();
+    cx.simulate_mouse_move(bounds.center(), None, Default::default());
+    wait(cx);
+}
+
+#[derive(Clone)]
+struct Choice(&'static str);
+
+impl SelectItem for Choice {
+    type Value = &'static str;
+
+    fn title(&self) -> SharedString {
+        self.0.into()
+    }
+
+    fn value(&self) -> &&'static str {
+        &self.0
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        label_with_overflow_tooltip(self.title())
+    }
+}
+
+#[test]
+fn select_overflow_tooltips_follow_popup_width_and_preserve_keyboard_selection() {
+    struct Probe(Entity<SelectState<SearchableVec<Choice>>>);
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p_4().child(
+                div().w(px(160.)).child(
+                    Select::new(&self.0)
+                        .menu_min_width(px(500.))
+                        .label_tooltip_on_overflow(),
+                ),
+            )
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+        Theme::update(cx, |theme| theme.control_font_size = px(18.));
+    });
+    let mut select = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::from(vec![Choice(LONG_OPTION), Choice(SHORT_OPTION)]),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        select = Some(state.clone());
+        let probe = cx.new(|_| Probe(state));
+        Root::new(probe, window, cx)
+    });
+    let select = select.unwrap();
+    visual.simulate_resize(size(px(280.), px(300.)));
+    draw(visual);
+    hover_label(visual, LONG_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_some());
+
+    let trigger = visual.debug_bounds(LONG_LABEL).unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    draw(visual);
+    let popup = visual.debug_bounds("select-popup-surface").unwrap();
+    assert!(popup.size.width > px(160.));
+    assert!(popup.left() >= px(8.) && popup.right() <= px(272.));
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_none());
+
+    hover_label(visual, LONG_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_some());
+    hover_label(visual, SHORT_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_none());
+    assert!(visual.debug_bounds(SHORT_TOOLTIP).is_none());
+
+    visual.simulate_resize(size(px(620.), px(300.)));
+    draw(visual);
+    let popup = visual.debug_bounds("select-popup-surface").unwrap();
+    assert_eq!(popup.size.width, px(500.));
+    hover_label(visual, LONG_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_none());
+
+    visual.simulate_input(SHORT_OPTION);
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+    draw(visual);
+    assert!(visual.debug_bounds(LONG_LABEL).is_none());
+    visual.simulate_keystrokes("down enter");
+    visual.run_until_parked();
+    draw(visual);
+    visual.update(|_, cx| assert_eq!(select.read(cx).selected_value(), Some(&SHORT_OPTION)));
+    assert!(visual.debug_bounds("select-popup-surface").is_none());
+}
+
+#[test]
+fn dropdown_overflow_tooltips_preserve_option_clicks() {
+    struct Probe(&'static str);
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let probe = cx.entity();
+            div().size_full().p_6().child(
+                Button::new("setting")
+                    .w(px(140.))
+                    .label(self.0)
+                    .dropdown_caret(true)
+                    .label_tooltip_on_overflow()
+                    .dropdown_menu(move |menu, _, _| {
+                        let probe = probe.clone();
+                        menu.max_w(px(200.))
+                            .label_tooltips_on_overflow()
+                            .item(PopupMenuItem::new(LONG_OPTION).on_click(move |_, _, cx| {
+                                probe.update(cx, |probe, cx| {
+                                    probe.0 = LONG_OPTION;
+                                    cx.notify();
+                                });
+                            }))
+                            .item(PopupMenuItem::new(SHORT_OPTION))
+                    }),
+            )
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let probe = cx.new(|_| Probe(SHORT_OPTION));
+        Root::new(probe, window, cx)
+    });
+    draw(visual);
+    hover_label(visual, SHORT_LABEL);
+    assert!(visual.debug_bounds(SHORT_TOOLTIP).is_none());
+
+    let trigger = visual.debug_bounds(SHORT_LABEL).unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    draw(visual);
+    hover_label(visual, LONG_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_some());
+    let option = visual.debug_bounds(LONG_LABEL).unwrap();
+    visual.simulate_click(option.center(), Default::default());
+    visual.run_until_parked();
+    draw(visual);
+    assert!(visual.debug_bounds("popup-menu-surface").is_none());
+    assert!(visual.debug_bounds(LONG_LABEL).is_some());
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_none());
+    hover_label(visual, LONG_LABEL);
+    assert!(visual.debug_bounds(LONG_TOOLTIP).is_some());
 }

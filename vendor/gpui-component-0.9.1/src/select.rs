@@ -19,6 +19,7 @@ use crate::{
         SearchableListChange, SearchableListDelegate, SearchableListItem, SearchableListState,
     },
     sizing::DROPDOWN_LIST_PADDING,
+    tooltip::label_with_overflow_tooltip,
     v_flex,
 };
 use gpui_base::{GlobalState, Select as BaseSelect};
@@ -87,7 +88,9 @@ struct SelectOptions {
     title_prefix: Option<SharedString>,
     search_placeholder: Option<SharedString>,
     menu_width: Length,
+    menu_min_width: Option<Pixels>,
     menu_max_h: Length,
+    label_tooltip_on_overflow: bool,
     scroll_bounce: Option<bool>,
     disabled: bool,
     appearance: bool,
@@ -105,7 +108,9 @@ impl Default for SelectOptions {
             accessibility_label: None,
             title_prefix: None,
             menu_width: Length::Auto,
+            menu_min_width: None,
             menu_max_h: rems(20.).into(),
+            label_tooltip_on_overflow: false,
             scroll_bounce: None,
             disabled: false,
             appearance: true,
@@ -132,6 +137,8 @@ where
     popup_row_height: Option<Pixels>,
     icon: Option<Icon>,
     title_prefix: Option<SharedString>,
+    menu_min_width: Option<Pixels>,
+    label_tooltip_on_overflow: bool,
     focus_ring_enabled: bool,
 }
 
@@ -299,6 +306,8 @@ where
             popup_row_height: None,
             icon: None,
             title_prefix: None,
+            menu_min_width: None,
+            label_tooltip_on_overflow: false,
             focus_ring_enabled: true,
         }
     }
@@ -488,12 +497,21 @@ where
     }
 
     fn display_title(&mut self, _: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let default_title = div().text_color(cx.theme().muted_foreground).child(
-            self.state
-                .placeholder
-                .clone()
-                .unwrap_or_else(|| t!("Select.placeholder").into()),
-        );
+        let render_label = |label: SharedString| {
+            if self.label_tooltip_on_overflow && !self.state.open {
+                label_with_overflow_tooltip(label).into_any_element()
+            } else {
+                label.into_any_element()
+            }
+        };
+        let default_title = div()
+            .text_color(cx.theme().muted_foreground)
+            .child(render_label(
+                self.state
+                    .placeholder
+                    .clone()
+                    .unwrap_or_else(|| t!("Select.placeholder").into()),
+            ));
 
         let Some(selected_index) = self.selected_index(cx) else {
             return default_title;
@@ -510,9 +528,9 @@ where
                 if let Some(el) = item.display_title() {
                     el
                 } else if let Some(prefix) = self.title_prefix.as_ref() {
-                    format!("{}{}", prefix, item.title()).into_any_element()
+                    render_label(format!("{}{}", prefix, item.title()).into())
                 } else {
-                    item.title().into_any_element()
+                    render_label(item.title())
                 }
             })
         else {
@@ -580,7 +598,7 @@ where
             };
         let minimum_height =
             fixed_height + self.popup_row_height.unwrap_or_default() + 2. * DROPDOWN_LIST_PADDING;
-        let (positioner, popup_height) =
+        let (positioner, popup_height, available_width) =
             crate::popover::dropdown_list_positioner(bounds, minimum_height, window);
         let available_rows_height = (popup_height - fixed_height).max(px(0.));
         let rows_height = match self.state.menu_max_h {
@@ -682,7 +700,12 @@ where
                             .overflow_hidden()
                             .max_h(popup_height)
                             .map(|this| match self.state.menu_width {
-                                Length::Auto => this.w(bounds.size.width),
+                                Length::Auto => this.w(self.menu_min_width.map_or(
+                                    bounds.size.width,
+                                    |min_width| {
+                                        bounds.size.width.max(min_width).min(available_width)
+                                    },
+                                )),
                                 Length::Definite(w) => this.w(w),
                             })
                             .popover_style(cx)
@@ -735,6 +758,18 @@ where
     /// Set the width of the dropdown menu, default: `Length::Auto`.
     pub fn menu_width(mut self, width: impl Into<Length>) -> Self {
         self.options.menu_width = width.into();
+        self
+    }
+
+    /// Let the automatically sized menu grow wider than its trigger, up to the viewport width.
+    pub fn menu_min_width(mut self, width: Pixels) -> Self {
+        self.options.menu_min_width = Some(width);
+        self
+    }
+
+    /// Show the full plain-text trigger label on hover when ellipsized.
+    pub fn label_tooltip_on_overflow(mut self) -> Self {
+        self.options.label_tooltip_on_overflow = true;
         self
     }
 
@@ -906,6 +941,8 @@ where
             this.focus_ring_enabled = opts.focus_ring_enabled;
             this.icon = opts.icon;
             this.title_prefix = opts.title_prefix;
+            this.menu_min_width = opts.menu_min_width;
+            this.label_tooltip_on_overflow = opts.label_tooltip_on_overflow;
 
             if let Some(empty) = empty {
                 this.state.empty = Some(empty);

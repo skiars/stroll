@@ -66,6 +66,7 @@ where
             .when(options.layout().is_vertical(), |this| this.w_full())
             .accessibility_label(format!("{}: {}", self.title, old_label))
             .label(old_label)
+            .label_tooltip_on_overflow()
             .label_size(options.font_size())
             .line_height(CONTROL_LINE_HEIGHT)
             .dropdown_caret(true)
@@ -90,7 +91,7 @@ where
                             }),
                     )
                 });
-                menu.scrollable(scrollable)
+                menu.label_tooltips_on_overflow().scrollable(scrollable)
             })
             .into_any_element()
     }

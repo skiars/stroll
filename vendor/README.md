@@ -125,6 +125,10 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Default inputs and dropdowns are twice the UI font size. Custom
   heights are respected, and fixed-height input groups fit the inner field inside
   the group's border. The popup and Git integration tests check control geometry.
+- Settings dropdowns use the shared tooltip overlay to reveal ellipsized values
+  and options. The tooltip leaves option clicks available. Font menus can grow
+  to fit their labels within the viewport. Run the `tooltips` and `popups`
+  integration tests for narrow windows, hover, and selection.
 - Resize handles support configurable hit padding and hover delay, scroll
   passthrough, and drag callbacks anchored at the initial press. These options
   let consumers customize a splitter through the existing appearance hook.

@@ -24,7 +24,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     popover::Popover,
     scroll::{ScrollableElement as _, ScrollbarViewport as _},
-    tooltip::{ManagedTooltipExt as _, Tooltip},
+    tooltip::{ManagedTooltipExt as _, Tooltip, label_with_overflow_tooltip},
     v_flex, window_corner_radii,
 };
 use gpui_kit_assets::IconName;
@@ -1458,7 +1458,11 @@ impl Workspace {
             .map(|tree| tree.reference.as_str())
             .unwrap_or_else(|| &self.repository_snapshot.as_deref().unwrap_or(repo).branch)
             .to_owned();
-        let label = format!("{name} · {branch}");
+        let description = if branch.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} · {branch}")
+        };
         let branch_hover = ui.branch_hover.clone();
         let dismissible = ui.opening.is_none();
         let hover = colors.nav_hover.unwrap_or(cx.theme().secondary_hover);
@@ -1527,30 +1531,23 @@ impl Workspace {
                     .label_size(cx.theme().control_font_size)
                     .px(px(7.))
                     .max_w(max_width)
-                    .accessibility_label(t!("repository.switch"))
-                    .tooltip(label)
+                    .accessibility_label(format!("{}: {description}", t!("repository.switch")))
                     .track_focus(&ui.trigger_focus)
                     .child(icon(IconName::FolderGit2, colors.repository_icon, 15.))
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
+                        label_with_overflow_tooltip(name)
                             .font_semibold()
-                            .text_color(colors.ink)
-                            .child(name),
+                            .text_color(colors.ink),
                     )
                     .when(!branch.is_empty(), |button| {
                         button.child(
-                            div()
-                                .min_w_0()
+                            label_with_overflow_tooltip(branch)
                                 .max_w(max_width * 0.46)
-                                .truncate()
                                 .rounded_sm()
                                 .px_1()
                                 .text_size(cx.theme().control_font_size - px(1.))
                                 .text_color(colors.muted)
-                                .font_family(super::ui_code_font(cx))
-                                .child(branch),
+                                .font_family(super::ui_code_font(cx)),
                         )
                     })
                     .child(icon(IconName::ChevronDown, colors.muted, 14.)),
@@ -1763,12 +1760,8 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        path_line(colors, cx)
-                            .truncate()
-                            .child(path_label)
-                            .managed_tooltip(move |_, cx| {
-                                cx.new(|_| Tooltip::new(path.clone())).into()
-                            }),
+                        path_line(path_label, path, colors, cx)
+                            .debug_selector(|| "current-repository-path".into()),
                     ),
             )
             .child(
@@ -2399,18 +2392,24 @@ impl Workspace {
         let missing = show_missing && ui.unavailable.contains(&root);
         let ssh = self.online_repository_ssh(&root);
         let online = ssh.is_some();
-        let detail = path_line(colors, cx)
-            .debug_selector(|| "recent-repository-path".into())
-            .truncate()
-            .child(ui.repository_path_label(
-                &root,
-                &item.common_dir,
-                ssh.and_then(SshSession::home),
-            ));
+        let path = paths::display(&root);
+        let name = item.name();
+        let accessible_label = if online {
+            format!("{name} · {} · {path}", t!("repository.connected"))
+        } else {
+            format!("{name} · {path}")
+        };
+        let detail = path_line(
+            ui.repository_path_label(&root, &item.common_dir, ssh.and_then(SshSession::home)),
+            path,
+            colors,
+            cx,
+        )
+        .debug_selector(|| "recent-repository-path".into());
         picker_row(
             format!("recent-repository:{}", root.display()),
             IconName::FolderGit2,
-            item.name(),
+            name,
             online.then(|| online_dot(cx)),
             Some(detail),
             active,
@@ -2420,11 +2419,8 @@ impl Workspace {
         .flex_1()
         .when(show_missing, |button| button.bg(transparent_black()))
         .disabled(ui.opening.is_some())
-        .tooltip(paths::display(&root))
+        .accessibility_label(accessible_label)
         .when_some(focus, |button, focus| button.track_focus(focus))
-        .when(online, |button| {
-            button.accessibility_label(format!("{} · {}", item.name(), t!("repository.connected")))
-        })
         .when(missing, |button| {
             button.child(
                 div()
@@ -2872,11 +2868,27 @@ fn ssh_repository_path_label_omits_only_redundant_components() {
     );
 }
 
-fn path_line(colors: Palette, cx: &App) -> Stateful<Div> {
-    div()
-        .id("repository-path-label")
-        .min_w_0()
-        .text_size(px(11.5))
+fn path_line(label: String, full_path: String, colors: Palette, cx: &App) -> Stateful<Div> {
+    let line = if label == full_path {
+        label_with_overflow_tooltip(label)
+    } else {
+        let full_path: SharedString = full_path.into();
+        div()
+            .id("repository-path-label")
+            .min_w_0()
+            .truncate()
+            .child(label)
+            .managed_tooltip(move |window, cx| {
+                let full_path = full_path.clone();
+                Tooltip::element(move |_, _| {
+                    div()
+                        .debug_selector(|| "repository-full-path-tooltip".into())
+                        .child(gpui::text!(full_path.clone()))
+                })
+                .build(window, cx)
+            })
+    };
+    line.text_size(px(11.5))
         .text_color(colors.muted)
         .font_family(super::ui_code_font(cx))
 }

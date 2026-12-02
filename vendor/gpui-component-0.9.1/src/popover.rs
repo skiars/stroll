@@ -33,7 +33,7 @@ pub(crate) fn dropdown_list_positioner(
     bounds: Bounds<Pixels>,
     minimum_height: Pixels,
     window: &Window,
-) -> (Positioner, Pixels) {
+) -> (Positioner, Pixels, Pixels) {
     let viewport = Positioner::viewport_bounds(window, DROPDOWN_MARGIN);
     let below = bounds.bottom() + DROPDOWN_GAP;
     let above = bounds.top() - DROPDOWN_GAP;
@@ -48,6 +48,7 @@ pub(crate) fn dropdown_list_positioner(
     (
         Positioner::corner(anchor, point(bounds.left(), y)).margin(DROPDOWN_MARGIN),
         height,
+        viewport.size.width,
     )
 }
 

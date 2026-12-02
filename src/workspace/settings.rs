@@ -17,6 +17,7 @@ use gpui_component::{
         AnySettingField, NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
         Settings,
     },
+    tooltip::label_with_overflow_tooltip,
     v_flex, window_corner_radii,
 };
 
@@ -177,7 +178,10 @@ pub(super) struct SettingsPage {
     ai_key: Entity<InputState>,
     ai_saving: bool,
     ai_fetching_models: bool,
-    ai_models: Option<(Entity<SelectState<SearchableVec<String>>>, Subscription)>,
+    ai_models: Option<(
+        Entity<SelectState<SearchableVec<ModelChoice>>>,
+        Subscription,
+    )>,
     ai_models_error: Option<String>,
     code_preview_open: bool,
     error: Option<String>,
@@ -190,6 +194,8 @@ struct FontChoice {
     family: SharedString,
     default_key: &'static str,
 }
+
+const FONT_CHOICE_SIZE: Pixels = px(13.5);
 
 impl SelectItem for FontChoice {
     type Value = SharedString;
@@ -207,14 +213,75 @@ impl SelectItem for FontChoice {
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .text_size(px(13.5))
+        label_with_overflow_tooltip(self.title())
+            .text_size(FONT_CHOICE_SIZE)
             .line_height(CONTROL_LINE_HEIGHT)
-            .child(self.title())
     }
 }
 
 type FontChoices = SearchableVec<FontChoice>;
+
+struct FontPicker {
+    select: Entity<SelectState<FontChoices>>,
+    _subscription: Subscription,
+    choices: Vec<FontChoice>,
+    label_width: Option<(Font, SharedString, Pixels)>,
+}
+
+impl FontPicker {
+    fn menu_width(&mut self, window: &Window, cx: &App) -> Pixels {
+        let mut font = gpui::font(cx.theme().font_family.clone());
+        font.fallbacks = cx.theme().font_fallbacks.clone();
+        let default_label = self.choices[0].title();
+        let width = match &self.label_width {
+            Some((cached_font, cached_default_label, width))
+                if *cached_font == font && *cached_default_label == default_label =>
+            {
+                *width
+            }
+            _ => {
+                let width = self
+                    .choices
+                    .iter()
+                    .map(|choice| {
+                        let label = choice.title();
+                        let mut run = window.text_style().to_run(label.len());
+                        run.font = font.clone();
+                        window
+                            .text_system()
+                            .shape_text(label, FONT_CHOICE_SIZE, &[run], None, None)
+                    })
+                    .filter_map(Result::ok)
+                    .flatten()
+                    .map(|line| line.size(FONT_CHOICE_SIZE).width)
+                    .fold(px(0.), Pixels::max);
+                self.label_width = Some((font, default_label, width));
+                width
+            }
+        };
+        // Leave room for the row padding, check mark, and popup edges.
+        width.ceil() + rems(2.).to_pixels(window.rem_size()) + px(10.)
+    }
+}
+
+#[derive(Clone)]
+struct ModelChoice(String);
+
+impl SelectItem for ModelChoice {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.0.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        label_with_overflow_tooltip(self.title())
+    }
+}
 
 impl Theme {
     pub(super) const MODES: [Self; 3] = [Self::System, Self::Light, Self::Dark];
@@ -1610,6 +1677,7 @@ impl SettingsPage {
                                     Select::new(models)
                                         .w_full()
                                         .disabled(busy)
+                                        .label_tooltip_on_overflow()
                                         .placeholder(t!("ai.choose_model"))
                                         .accessibility_label(t!("ai.choose_model"))
                                         .search_placeholder(t!("ai.search_models")),
@@ -1681,7 +1749,9 @@ impl SettingsPage {
                         let selected = models.iter().position(|model| model == current.as_str());
                         let state = cx.new(|cx| {
                             SelectState::new(
-                                SearchableVec::from(models),
+                                SearchableVec::from(
+                                    models.into_iter().map(ModelChoice).collect::<Vec<_>>(),
+                                ),
                                 selected.map(IndexPath::new),
                                 window,
                                 cx,
@@ -1893,6 +1963,7 @@ impl SettingsPage {
                 .icon(current.icon())
                 .icon_size(px(15.))
                 .label(current.label())
+                .label_tooltip_on_overflow()
                 .label_size(options.font_size())
                 .line_height(CONTROL_LINE_HEIGHT)
                 .accessibility_label(
@@ -1900,9 +1971,9 @@ impl SettingsPage {
                 )
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    Theme::MODES
-                        .into_iter()
-                        .fold(menu.check_side(Side::Right), |menu, mode| {
+                    Theme::MODES.into_iter().fold(
+                        menu.check_side(Side::Right).label_tooltips_on_overflow(),
+                        |menu, mode| {
                             let write = write.clone();
                             menu.item(
                                 PopupMenuItem::new(mode.label())
@@ -1910,7 +1981,8 @@ impl SettingsPage {
                                     .checked(mode == current)
                                     .on_click(move |_, _, cx| write(mode, cx)),
                             )
-                        })
+                        },
+                    )
                 })
         })
         .on_reset(
@@ -1947,7 +2019,7 @@ impl SettingsPage {
                 let selected = fonts.iter().position(|font| font.family == family);
                 let state = cx.new(|cx| {
                     SelectState::new(
-                        FontChoices::from(fonts),
+                        FontChoices::from(fonts.clone()),
                         selected.map(IndexPath::new),
                         window,
                         cx,
@@ -1961,9 +2033,15 @@ impl SettingsPage {
                             write(family.to_string(), cx);
                         }
                     });
-                (state, subscription)
+                FontPicker {
+                    select: state,
+                    _subscription: subscription,
+                    choices: fonts,
+                    label_width: None,
+                }
             });
-            let state = picker.read(cx).0.clone();
+            let menu_width = picker.update(cx, |picker, cx| picker.menu_width(window, cx));
+            let state = picker.read(cx).select.clone();
             let selected = state.read(cx).selected_value();
             if selected != Some(&family) && (selected.is_some() || family.is_empty()) {
                 state.update(cx, |state, cx| {
@@ -1972,6 +2050,8 @@ impl SettingsPage {
             }
             Select::new(&state)
                 .accessibility_label(label.clone())
+                .label_tooltip_on_overflow()
+                .menu_min_width(menu_width)
                 .placeholder(family)
                 .search_placeholder(t!("settings.search_fonts"))
                 .with_size(options.size())

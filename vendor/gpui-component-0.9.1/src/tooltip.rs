@@ -7,9 +7,10 @@ use std::{
 };
 
 use gpui::{
-    Action, AnyElement, AnyView, App, AppContext, Bounds, Context, GlobalElementId,
-    HoverListenerMode, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
+    Action, AnyElement, AnyView, App, AppContext, Bounds, Context, Div, ElementId, GlobalElementId,
+    HoverListenerMode, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels,
+    Render, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
+    StyledText, Window, div, prelude::FluentBuilder, px,
 };
 pub use gpui_base::{Positioner, TooltipDefaults, TooltipRequest};
 use gpui_base::{Tooltip as BaseTooltip, TooltipOverlay as BaseTooltipOverlay};
@@ -20,6 +21,38 @@ use crate::{
 
 pub(crate) fn init(_cx: &mut App) {
     // No app-level init needed — TooltipOverlay is per-window via Root.
+}
+
+/// A single-line label that shows its full text on hover when ellipsized.
+pub fn label_with_overflow_tooltip(label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    let text = StyledText::new(label.clone());
+    let layout = text.layout().clone();
+    div()
+        .id((ElementId::from("overflow-label"), label.clone()))
+        .debug_selector(|| format!("overflow-label:{label}"))
+        .min_w_0()
+        .truncate()
+        .child(text)
+        .managed_tooltip_request(true, move |bounds, _, _| {
+            if layout.text() == label.as_ref() {
+                return None;
+            }
+
+            let label = label.clone();
+            Some(
+                TooltipRequest::new(bounds, move |window, cx| {
+                    let label = label.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| format!("overflow-label-tooltip:{label}"))
+                            .child(gpui::text!(label.clone()))
+                    })
+                    .build(window, cx)
+                })
+                .paint_only(),
+            )
+        })
 }
 
 // ── Tooltip view (unchanged API) ────────────────────────────────────────────

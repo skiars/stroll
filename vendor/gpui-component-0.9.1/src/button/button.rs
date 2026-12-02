@@ -7,7 +7,7 @@ use crate::{
     h_flex,
     select::Caret,
     styled::{FocusLine, focus_style},
-    tooltip::{ManagedTooltipExt as _, Tooltip},
+    tooltip::{ManagedTooltipExt as _, Tooltip, label_with_overflow_tooltip},
 };
 use gpui::{
     AbsoluteLength, AnyElement, App, Background, ClickEvent, Corners, Edges, ElementId,
@@ -223,6 +223,7 @@ pub struct Button {
     tooltip_show_delay: Option<Duration>,
     tooltip_restart_delay: bool,
     tooltip_builder: Option<Rc<dyn Fn(&mut Window, &mut App) -> gpui::AnyView>>,
+    label_tooltip_on_overflow: bool,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
     loading: bool,
@@ -273,6 +274,7 @@ impl Button {
             tooltip_show_delay: None,
             tooltip_restart_delay: false,
             tooltip_builder: None,
+            label_tooltip_on_overflow: false,
             on_click: None,
             focus_ring_enabled: true,
             focus_handle: None,
@@ -401,6 +403,12 @@ impl Button {
     /// Set label to the Button, if no label is set, the button will be in Icon Button mode.
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Show the full label on hover when ellipsized, unless an explicit tooltip is set.
+    pub fn label_tooltip_on_overflow(mut self) -> Self {
+        self.label_tooltip_on_overflow = true;
         self
     }
 
@@ -811,6 +819,9 @@ impl RenderOnce for Button {
             .or_else(|| self.label.clone());
         // Like an HTML `title`, the tooltip describes the button.
         let description = self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone());
+        let label_tooltip = self.label_tooltip_on_overflow
+            && self.tooltip.is_none()
+            && self.tooltip_builder.is_none();
         let content = h_flex()
             .id("label")
             .size_full()
@@ -837,13 +848,17 @@ impl RenderOnce for Button {
                 )
             })
             .when_some(self.label, |this, label| {
-                this.child(
-                    div()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(label),
-                )
+                if label_tooltip {
+                    this.child(label_with_overflow_tooltip(label))
+                } else {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label),
+                    )
+                }
             })
             .children(children)
             .when(self.dropdown_caret, |this| {

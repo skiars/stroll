@@ -3,6 +3,7 @@ use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollbarViewport;
+use crate::tooltip::label_with_overflow_tooltip;
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
@@ -304,6 +305,7 @@ pub struct PopupMenu {
     min_width: Option<Pixels>,
     max_width: Option<Pixels>,
     max_height: Option<Pixels>,
+    label_tooltips_on_overflow: bool,
     bounds: Bounds<Pixels>,
     size: Size,
     check_side: Side,
@@ -360,6 +362,7 @@ impl PopupMenu {
             min_width: None,
             max_width: None,
             max_height: None,
+            label_tooltips_on_overflow: false,
             check_side: Side::Left,
             checkable: HashSet::new(),
             bounds: Bounds::default(),
@@ -475,6 +478,12 @@ impl PopupMenu {
     /// default 16px rem)
     pub fn max_w(mut self, width: impl Into<Pixels>) -> Self {
         self.max_width = Some(width.into());
+        self
+    }
+
+    /// Keep option labels on one line and show the full text on hover when ellipsized.
+    pub fn label_tooltips_on_overflow(mut self) -> Self {
+        self.label_tooltips_on_overflow = true;
         self
     }
 
@@ -1526,7 +1535,13 @@ impl PopupMenu {
                         .gap_3()
                         .items_center()
                         .justify_between()
-                        .when(!show_link_icon, |this| this.child(label.clone()))
+                        .when(!show_link_icon, |this| {
+                            if self.label_tooltips_on_overflow {
+                                this.child(label_with_overflow_tooltip(label.clone()))
+                            } else {
+                                this.child(label.clone())
+                            }
+                        })
                         .children(right_check_icon)
                         .when(show_link_icon, |this| {
                             this.child(

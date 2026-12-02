@@ -9,6 +9,122 @@ fn frame(visual: &mut VisualTestContext) {
 }
 
 #[::core::prelude::v1::test]
+fn repository_tooltips_reveal_clipped_labels_and_shortened_paths() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let current = root.join("repository-label");
+    let recent = root.join("recent-repository-with-a-name-long-enough-to-truncate-in-the-picker");
+    let store = Arc::new(Store::new(root.join("state"))?);
+    for path in [&current, &recent] {
+        fs::create_dir(path)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-qb", "feature/long-name"])
+                .current_dir(path)
+                .status()?
+                .success()
+        );
+        store.remember_repository(&Repository::open(path)?)?;
+    }
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.repository_ui.home = None;
+            this.open_repository(
+                Location {
+                    root: current.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    let hover = |visual: &mut VisualTestContext, label| {
+        visual.simulate_mouse_move(point(px(10.), px(110.)), None, Modifiers::none());
+        frame(visual);
+        let bounds = visual.debug_bounds(label).expect(label);
+        visual.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        visual.executor().advance_clock(Duration::from_secs(1));
+        frame(visual);
+    };
+    let trigger_labels = [
+        (
+            "overflow-label:repository-label",
+            "overflow-label-tooltip:repository-label",
+        ),
+        (
+            "overflow-label:feature/long-name",
+            "overflow-label-tooltip:feature/long-name",
+        ),
+    ];
+    visual.simulate_resize(size(px(620.), px(540.)));
+    frame(visual);
+    for (label, tooltip) in trigger_labels {
+        hover(visual, label);
+        assert!(
+            visual.debug_bounds(tooltip).is_some(),
+            "{label} in a narrow window"
+        );
+    }
+
+    visual.simulate_resize(size(px(1600.), px(680.)));
+    frame(visual);
+    for (label, tooltip) in trigger_labels {
+        hover(visual, label);
+        assert!(
+            visual.debug_bounds(tooltip).is_none(),
+            "{label} in a wide window"
+        );
+    }
+
+    let trigger = visual.debug_bounds("repository-menu-trigger").unwrap();
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    frame(visual);
+    let full_path_tooltip = "repository-full-path-tooltip";
+    let current_overflow = format!("overflow-label-tooltip:{}", paths::display(&current)).leak();
+    hover(visual, "current-repository-path");
+    assert!(visual.debug_bounds(current_overflow).is_none());
+    assert!(visual.debug_bounds(full_path_tooltip).is_none());
+
+    let recent_overflow = format!("overflow-label-tooltip:{}", paths::display(&recent)).leak();
+    hover(visual, "recent-repository-path");
+    assert!(visual.debug_bounds(recent_overflow).is_some());
+    assert!(visual.debug_bounds(full_path_tooltip).is_none());
+
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.repository_ui.home = Some(root.clone());
+            cx.notify();
+        });
+    });
+    frame(visual);
+    for path in ["current-repository-path", "recent-repository-path"] {
+        hover(visual, path);
+        assert!(visual.debug_bounds(full_path_tooltip).is_some(), "{path}");
+    }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn repository_picker_keeps_switches_in_place_and_submits_the_displayed_action() -> anyhow::Result<()>
 {
     let fixture = tempfile::tempdir()?;
