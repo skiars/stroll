@@ -94,6 +94,7 @@ use gpui_component::{
     h_flex,
     input::{Editor, EditorState, Enter, IndentInline, InputEvent, Rope, Search},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    native_menu::NativeMenu,
     resizable::HandleEdge,
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode, thin_scrollbar},
     tooltip::{ManagedTooltipExt as _, Tooltip},
@@ -145,6 +146,28 @@ actions!(
 #[derive(Action, Clone, Copy, PartialEq)]
 #[action(namespace = workspace, no_json, no_register)]
 pub struct SwitchWorkspaceView(pub WorkspaceView);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = workspace, no_json, no_register)]
+struct CopyPathAndLine(String);
+
+impl CopyPathAndLine {
+    fn new(path: &Path, line: usize) -> Self {
+        Self(format!("{}:{line}", paths::display(path)))
+    }
+
+    fn menu(self, menu: NativeMenu) -> NativeMenu {
+        menu.separator().menu_with_icon(
+            t!("editor.copy_path_and_line"),
+            IconName::Link2,
+            Box::new(self),
+        )
+    }
+
+    fn copy(&self, _: &mut Window, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.0.clone()));
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct PaneDrag {
@@ -337,6 +360,17 @@ fn editor_scroll_viewport(state: &Entity<EditorState>, background: Hsla, enabled
                 .partial_scroll(move |cx| state.read(cx).scroll_offset().y)
                 .child(scroll_viewport_background(background))
         })
+}
+
+fn editor_row_at_point(editor: &EditorState, point: Point<Pixels>) -> Option<usize> {
+    if !editor.input_bounds().contains(&point) {
+        return None;
+    }
+    editor.visible_row_range()?.find(|&row| {
+        editor
+            .projected_line_bounds(row)
+            .is_some_and(|bounds| point.y >= bounds.top() && point.y < bounds.bottom())
+    })
 }
 
 pub(crate) fn scroll_viewport_background(background: Hsla) -> impl IntoElement {
@@ -6498,6 +6532,7 @@ impl Workspace {
                     .capture_any_mouse_down(cx.listener(Self::begin_source_click))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::end_source_click))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_source_click))
+                    .on_action(CopyPathAndLine::copy)
                     .on_action(cx.listener(Self::close_editor_git_hunk))
                     .on_action(cx.listener(|this, _: &ClearCommitMarkers, _, cx| {
                         this.clear_editor_commit_markers(cx);
@@ -6536,9 +6571,11 @@ impl Workspace {
                             .map(|editor| {
                                 let workspace = cx.weak_entity();
                                 let git = self.repository.is_some() && !file.path.is_absolute();
+                                let path = file.path.clone();
                                 let editor_state = file.editor.clone();
-                                editor.extend_context_menu(move |menu, _, app| {
-                                    let menu = if language_server
+                                editor.extend_context_menu(move |menu, window, app| {
+                                    let editor = editor_state.read(app);
+                                    let mut menu = if language_server
                                         .as_ref()
                                         .and_then(|document| document.upgrade())
                                         .is_some_and(|document| document.supports_references())
@@ -6551,12 +6588,8 @@ impl Workspace {
                                     } else {
                                         menu
                                     };
-                                    if !git {
-                                        return menu;
-                                    }
-                                    let editor = editor_state.read(app);
-                                    let mut actions =
-                                        gpui_component::native_menu::NativeMenu::new()
+                                    if git {
+                                        let mut actions = NativeMenu::new()
                                             .menu(
                                                 t!("git.view_file_history"),
                                                 Box::new(ViewFileGitHistory),
@@ -6567,18 +6600,25 @@ impl Workspace {
                                                     || editor.is_composing(),
                                                 Box::new(ViewSelectionGitHistory),
                                             );
-                                    if workspace
-                                        .read_with(app, |workspace, _| {
-                                            workspace.commit_markers.active()
-                                        })
-                                        .unwrap_or(false)
-                                    {
-                                        actions = actions.separator().menu(
-                                            t!("git.editor_clear_commit_markers"),
-                                            Box::new(ClearCommitMarkers),
-                                        );
+                                        if workspace
+                                            .read_with(app, |workspace, _| {
+                                                workspace.commit_markers.active()
+                                            })
+                                            .unwrap_or(false)
+                                        {
+                                            actions = actions.separator().menu(
+                                                t!("git.editor_clear_commit_markers"),
+                                                Box::new(ClearCommitMarkers),
+                                            );
+                                        }
+                                        menu = menu.separator().submenu("Git", actions);
                                     }
-                                    menu.separator().submenu("Git", actions)
+                                    match editor_row_at_point(editor, window.mouse_position()) {
+                                        Some(row) if !untitled::is_untitled(&path) => {
+                                            CopyPathAndLine::new(&path, row + 1).menu(menu)
+                                        }
+                                        _ => menu,
+                                    }
                                 })
                             }),
                     )

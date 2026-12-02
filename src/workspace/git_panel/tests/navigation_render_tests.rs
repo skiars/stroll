@@ -938,9 +938,47 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
             assert!(column_bounds.contains(&target));
             target
         });
+        if !opposite_padding {
+            menu_click(visual, target, "up enter");
+            let source_path = if history && side == DiffSide::Original {
+                "old.txt"
+            } else {
+                path
+            };
+            assert_eq!(
+                visual.read_from_clipboard().and_then(|item| item.text()),
+                Some(format!("{source_path}:{line}")),
+            );
+        }
         menu_click(visual, target, "down enter");
         assert_editor(visual, path, expected);
     }
+
+    let (editor, selection, offset) = visual.update(|_, cx| {
+        let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+        let (selection, offset) = editor.update(cx, |editor, cx| {
+            let text = editor.text();
+            let offset = text.line_start_offset(33) + 1;
+            let selection = text.line_start_offset(32)..text.line_start_offset(35);
+            editor.set_selected_range(selection.clone(), cx);
+            (selection, offset)
+        });
+        (editor, selection, offset)
+    });
+    settle(visual);
+    let target = visual.update(|_, cx| {
+        editor
+            .read(cx)
+            .range_to_bounds(&(offset..offset + 1))
+            .unwrap()
+            .center()
+    });
+    menu_click(visual, target, "up enter");
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        Some(format!("{path}:34")),
+    );
+    visual.update(|_, cx| assert_eq!(editor.read(cx).selected_range(), selection));
 
     show_diff(visual, false, false);
     let guide_index = visual.update(|_, cx| {
@@ -3545,7 +3583,7 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
         visual.simulate_mouse_down(hit, MouseButton::Right, Modifiers::default());
         visual.simulate_mouse_up(hit, MouseButton::Right, Modifiers::default());
         settle(visual);
-        visual.simulate_keystrokes("up enter");
+        visual.simulate_keystrokes("up up enter");
         settle(visual);
         visual.simulate_keystrokes(if selected { "down enter" } else { "enter" });
         settle(visual);

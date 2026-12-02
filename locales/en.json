@@ -856,6 +856,7 @@
   "settings.line_numbers": "Show line numbers",
   "settings.selection_highlight": "Highlight selected text occurrences",
   "settings.selection_highlight_description": "Highlight other occurrences of the selected text in the active editor.",
+  "editor.copy_path_and_line": "Copy Path and Line",
   "editor.find_limit": "Search exceeded the file or match limit.",
   "editor.find_empty_matches": "The regular expression matched only empty ranges.",
   "editor.find_capture": "Unknown replacement capture: %{capture}",

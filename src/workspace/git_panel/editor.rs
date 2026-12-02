@@ -4,9 +4,10 @@ use super::{
     *,
 };
 use crate::workspace::{
-    DiffSource, OpenFile, WorkspaceView,
+    CopyPathAndLine, DiffSource, OpenFile, WorkspaceView,
     code_theme::HunkPalette,
     editor_git::{HunkDirection, hunk_label, hunk_toolbar_row, restore_text_edit},
+    editor_row_at_point,
     image_preview::ImageHoverDismiss,
     inlay_hints::InlayHints,
     line_alignment::LineAlignment,
@@ -40,6 +41,11 @@ struct FileHeaderPosition {
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = git, no_json, no_register)]
 struct OpenDiffRowInEditor(DiffLinePosition);
+
+struct DiffContextClick {
+    open: DiffLinePosition,
+    copy: Option<CopyPathAndLine>,
+}
 
 #[derive(Clone)]
 struct Line {
@@ -732,6 +738,18 @@ impl Column {
         }
     }
 
+    fn source_at_row(&self, row: usize) -> Option<DiffLinePosition> {
+        Some(
+            self.projection
+                .borrow()
+                .lines
+                .get(row)?
+                .as_ref()?
+                .position
+                .clone(),
+        )
+    }
+
     fn capture_selections(
         &self,
         projection: &Projection,
@@ -952,7 +970,7 @@ pub(super) struct ReviewEditor {
     notices: Rc<HashMap<usize, ArrowLabel>>,
     highlight_revision: usize,
     theme: Option<gpui_component::ThemeMode>,
-    context_click: Rc<RefCell<Option<DiffLinePosition>>>,
+    context_click: Rc<RefCell<Option<DiffContextClick>>>,
     alignment_task: Option<Task<()>>,
 }
 
@@ -1304,27 +1322,6 @@ impl ReviewEditor {
         }
     }
 
-    fn row_at_point(&self, point: Point<Pixels>, cx: &App) -> Option<DiffLinePosition> {
-        let left = self.split
-            && self
-                .original
-                .editor
-                .read(cx)
-                .input_bounds()
-                .contains(&point);
-        let column = if left { &self.original } else { &self.modified };
-        let editor = column.editor.read(cx);
-        if !editor.input_bounds().contains(&point) {
-            return None;
-        }
-        let row = editor.visible_row_range()?.find(|&row| {
-            editor
-                .projected_line_bounds(row)
-                .is_some_and(|bounds| point.y >= bounds.top() && point.y < bounds.bottom())
-        })?;
-        self.source_at_row(row, left)
-    }
-
     pub(super) fn source_at_caret(
         &self,
         editor: &Entity<EditorState>,
@@ -1355,18 +1352,7 @@ impl ReviewEditor {
 
     fn source_at_row(&self, row: usize, left: bool) -> Option<DiffLinePosition> {
         let column = if left { &self.original } else { &self.modified };
-        let position = |column: &Column| {
-            Some(
-                column
-                    .projection
-                    .borrow()
-                    .lines
-                    .get(row)?
-                    .as_ref()?
-                    .position
-                    .clone(),
-            )
-        };
+        let position = |column: &Column| column.source_at_row(row);
         if !self.split {
             return position(column);
         }
@@ -2020,23 +2006,27 @@ impl ReviewEditor {
                 .readonly(readonly)
                 .size_full()
                 .extend_context_menu(move |menu, _, cx| {
-                    let Some(position) = context_click.borrow_mut().take() else {
+                    let Some(click) = context_click.borrow_mut().take() else {
                         return menu;
                     };
                     let can_open = panel
                         .read_with(cx, |panel, _| {
-                            panel.openable_review_file(position.path()).is_some()
+                            panel.openable_review_file(click.open.path()).is_some()
                         })
                         .unwrap_or(false);
-                    NativeMenu::new()
+                    let menu = NativeMenu::new()
                         .menu_with_icon_disabled(
                             t!("git.open_in_editor"),
                             IconName::FileInput,
                             !can_open,
-                            Box::new(OpenDiffRowInEditor(position)),
+                            Box::new(OpenDiffRowInEditor(click.open)),
                         )
                         .separator()
-                        .append(menu)
+                        .append(menu);
+                    match click.copy {
+                        Some(copy) => copy.menu(menu),
+                        None => menu,
+                    }
                 })
         };
         let controls = canvas(
@@ -2538,16 +2528,17 @@ impl ReviewEditor {
                         move |event, _, cx| {
                             if event.button == MouseButton::Right {
                                 // Keep the clicked source row even if right-click moves the caret.
-                                let position = panel
+                                let click = panel
                                     .read_with(cx, |panel, cx| {
-                                        panel.editor.row_at_point(event.position, cx)
+                                        panel.diff_context_click(event.position, cx)
                                     })
                                     .ok()
                                     .flatten();
-                                context_click.replace(position);
+                                context_click.replace(click);
                             }
                         }
                     })
+                    .on_action(CopyPathAndLine::copy)
                     .on_action(
                         cx.listener(|panel, action: &OpenDiffRowInEditor, window, cx| {
                             panel.open_diff_row_in_editor(&action.0, window, cx);
@@ -3500,6 +3491,37 @@ impl GitPanel {
             .editor
             .read(cx)
             .projected_line_bounds(projection.text.offset_to_point(offset).row)
+    }
+
+    fn diff_context_click(&self, point: Point<Pixels>, cx: &App) -> Option<DiffContextClick> {
+        let editor = &self.editor;
+        let left = editor.split
+            && editor
+                .original
+                .editor
+                .read(cx)
+                .input_bounds()
+                .contains(&point);
+        let column = if left {
+            &editor.original
+        } else {
+            &editor.modified
+        };
+        let row = editor_row_at_point(column.editor.read(cx), point)?;
+        let open = editor.source_at_row(row, left)?;
+        let copy = column.source_at_row(row).and_then(|position| {
+            let review = self.review.as_ref()?;
+            let document = &review.documents[*review.by_path.get(position.path().as_str())?];
+            let path = match position.side() {
+                DiffSide::Original => document.original_path(),
+                DiffSide::Modified => document.modified_path(),
+            }?;
+            Some(CopyPathAndLine::new(
+                Path::new(path.as_str()),
+                position.line(),
+            ))
+        });
+        Some(DiffContextClick { open, copy })
     }
 
     pub(super) fn diff_source(&self, position: &DiffLinePosition, cx: &App) -> Option<DiffSource> {
