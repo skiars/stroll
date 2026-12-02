@@ -7162,7 +7162,9 @@ impl Workspace {
             .min_h_0()
             .h_full()
             .when(corner > px(0.), |pane| {
-                pane.bg(colors.bg).rounded_tl(corner)
+                pane.bg(colors.bg)
+                    .rounded_tl(corner)
+                    .rounded_br(window_corner_radii(window, cx).bottom_right)
             })
             .when(!self.standalone, |pane| {
                 pane.child(self.document_toolbar(window, cx, colors))

@@ -674,7 +674,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
                         && quad.background == bar.background
                 })
                 .unwrap_or_else(|| panic!("project gradient in the {name} sidebar"));
-            quads
+            let content = quads
                 .iter()
                 .find(|quad| {
                     quad.bounds.left() == fade.content_mask.bounds.right()
@@ -682,8 +682,16 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
                         && quad.corner_radii.top_left == ScaledPixels(24.)
                         && quad.background == Background::from(rgb(background))
                 })
-                .unwrap_or_else(|| panic!("rounded {name} content"))
-                .bounds
+                .unwrap_or_else(|| panic!("rounded {name} content"));
+            if view == WorkspaceView::Docs {
+                let radius = gpui_component::window_corner_radii(window, cx).bottom_right;
+                assert!(radius > px(0.));
+                assert_eq!(
+                    content.corner_radii.bottom_right,
+                    radius.scale(window.scale_factor())
+                );
+            }
+            content.bounds
         })?;
         if view == WorkspaceView::Git {
             history_toggle = Some(point(
@@ -694,8 +702,13 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
         if let Some(output) = &screenshots {
             cx.run_until_parked();
             cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
-            cx.capture_screenshot(handle.into())?
-                .save(output.join(format!("project-gradient-{name}.png")))?;
+            let screenshot = cx.capture_screenshot(handle.into())?;
+            if view == WorkspaceView::Docs {
+                let x = corner.right().0 as u32 - 1;
+                let y = corner.bottom().0 as u32 - 1;
+                assert_eq!(screenshot.get_pixel(x, y).0, [0, 0, 0, 255]);
+            }
+            screenshot.save(output.join(format!("project-gradient-{name}.png")))?;
         }
     }
 
