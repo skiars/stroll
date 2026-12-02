@@ -431,6 +431,13 @@ impl Workspace {
                 cx.notify();
             }
             this.track_source_caret(&editor, window, cx);
+            if let Some(file) = this.files.values().find(|file| file.editor == editor) {
+                super::language_service::DiagnosticSettler::flush_if_moved_row(
+                    &file.diagnostic_settler,
+                    &file.editor,
+                    cx,
+                );
+            }
             this.refresh_caret_hints(&editor, false, window, cx);
             this.refresh_selection_highlight(&editor, window, cx);
             if this.view == WorkspaceView::Editor

@@ -73,6 +73,7 @@ pub struct Lsp {
     /// The active theme resolves their names at paint time.
     pub(crate) semantic_revision: Option<u64>,
     pub(crate) semantic_tokens: Vec<(std::ops::Range<usize>, SharedString)>,
+    pub(crate) semantic_dirty_ranges: Vec<std::ops::Range<usize>>,
     pub(crate) code_action_probe: CodeActionProbe,
     pub(crate) _hover_task: Task<Result<()>>,
     pub(crate) _definition_task: Task<Result<()>>,
@@ -96,6 +97,7 @@ impl Default for Lsp {
             document_colors: vec![],
             semantic_revision: None,
             semantic_tokens: vec![],
+            semantic_dirty_ranges: vec![],
             code_action_probe: CodeActionProbe::default(),
             _hover_task: Task::ready(Ok(())),
             _definition_task: Task::ready(Ok(())),
@@ -146,9 +148,18 @@ impl Lsp {
         self._document_color_task = Task::ready(());
     }
 
+    pub(crate) fn pause_for_ime(&mut self) {
+        self.code_action_probe.task = None;
+        self._hover_task = Task::ready(Ok(()));
+        self._definition_task = Task::ready(Ok(()));
+        self._document_color_task = Task::ready(());
+        self._semantic_tokens_task = Task::ready(());
+    }
+
     pub(crate) fn reset_semantic_tokens(&mut self) {
         self.semantic_revision = None;
         self.semantic_tokens.clear();
+        self.semantic_dirty_ranges.clear();
         self._semantic_tokens_task = Task::ready(());
     }
 }

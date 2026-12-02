@@ -5,6 +5,7 @@ pub(super) use worktree_config::{WorktreeLanguageState, read_config as read_work
 use rust_i18n::t;
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
@@ -45,7 +46,152 @@ use super::{
     language_for, status_button,
 };
 
+const DIAGNOSTIC_SETTLE_DELAY: Duration = Duration::from_millis(300);
+
+pub(super) struct DiagnosticSettler {
+    typing_active: bool,
+    edited_row: Option<usize>,
+    pending: Option<(u64, Vec<lsp_types::Diagnostic>)>,
+    settle_task: Task<()>,
+}
+
+impl Default for DiagnosticSettler {
+    fn default() -> Self {
+        Self {
+            typing_active: false,
+            edited_row: None,
+            pending: None,
+            settle_task: Task::ready(()),
+        }
+    }
+}
+
+impl DiagnosticSettler {
+    pub(super) fn reset(&mut self) {
+        self.typing_active = false;
+        self.edited_row = None;
+        self.pending = None;
+        self.settle_task = Task::ready(());
+    }
+
+    pub(super) fn note_edit(
+        settler: &Rc<RefCell<Self>>,
+        editor: &Entity<gpui_component::input::EditorState>,
+        cx: &mut App,
+    ) {
+        let state = editor.read(cx);
+        let row = gpui_component::input::RopeExt::offset_to_point(state.text(), state.cursor()).row;
+        let mut guard = settler.borrow_mut();
+        guard.typing_active = true;
+        guard.edited_row = Some(row);
+        let weak_settler = Rc::downgrade(settler);
+        let weak_editor = editor.downgrade();
+        guard.settle_task = cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(DIAGNOSTIC_SETTLE_DELAY)
+                .await;
+            _ = cx.update(|cx| {
+                if let Some((settler, editor)) = weak_settler.upgrade().zip(weak_editor.upgrade()) {
+                    Self::flush(&settler, &editor, cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn flush_if_moved_row(
+        settler: &Rc<RefCell<Self>>,
+        editor: &Entity<gpui_component::input::EditorState>,
+        cx: &mut App,
+    ) {
+        let should_flush = {
+            let guard = settler.borrow();
+            let Some(edited_row) = guard.edited_row else {
+                return;
+            };
+            let state = editor.read(cx);
+            let row =
+                gpui_component::input::RopeExt::offset_to_point(state.text(), state.cursor()).row;
+            row != edited_row
+        };
+        if should_flush {
+            Self::flush(settler, editor, cx);
+        }
+    }
+
+    pub(super) fn flush(
+        settler: &Rc<RefCell<Self>>,
+        editor: &Entity<gpui_component::input::EditorState>,
+        cx: &mut App,
+    ) {
+        let pending = {
+            let mut guard = settler.borrow_mut();
+            guard.typing_active = false;
+            guard.edited_row = None;
+            guard.settle_task = Task::ready(());
+            guard.pending.take()
+        };
+        let Some((revision, next)) = pending else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            if editor.document_revision() != revision {
+                return;
+            }
+            let text = editor.text().clone();
+            let Some(set) = editor.diagnostics_mut() else {
+                return;
+            };
+            if set.equals_lsp(&text, &next) {
+                return;
+            }
+            set.reset(&text);
+            set.extend(next);
+            editor.invalidate_code_action_indicator();
+            cx.notify();
+        });
+    }
+
+    fn apply_or_defer(
+        settler: &Rc<RefCell<Self>>,
+        editor: &mut gpui_component::input::EditorState,
+        text: &gpui_component::input::Rope,
+        diagnostics: Vec<lsp_types::Diagnostic>,
+        cx: &mut Context<gpui_component::input::EditorState>,
+    ) {
+        let next = crate::lsp::editor_diagnostics(text, diagnostics);
+        let revision = editor.document_revision();
+        let Some(set) = editor.diagnostics_mut() else {
+            return;
+        };
+        if set.equals_lsp(text, &next) {
+            settler.borrow_mut().pending = None;
+            return;
+        }
+        let typing_active = settler.borrow().typing_active;
+        if !typing_active || next.is_empty() || set.contains_all_lsp(text, &next) {
+            settler.borrow_mut().pending = None;
+            set.reset(text);
+            set.extend(next);
+            editor.invalidate_code_action_indicator();
+            cx.notify();
+            return;
+        }
+        let next_lines: HashSet<u32> = next.iter().map(|item| item.range.start.line).collect();
+        if set.retain_lines(&next_lines) {
+            editor.invalidate_code_action_indicator();
+            cx.notify();
+        }
+        settler.borrow_mut().pending = Some((revision, next));
+    }
+}
+
 impl Workspace {
+    pub(super) fn flush_file_diagnostics(&mut self, path: &Path, cx: &mut App) {
+        if let Some(file) = self.files.get(path) {
+            DiagnosticSettler::flush(&file.diagnostic_settler, &file.editor, cx);
+        }
+    }
+
     pub(super) fn block_pending_completion_acceptance(&self, window: &Window, cx: &mut App) {
         if let Some(file) = self.active_file() {
             let editor = file.editor.read(cx);
@@ -664,6 +810,7 @@ impl Workspace {
                     )
                 });
         let file = self.files.get_mut(path).unwrap();
+        file.diagnostic_settler.borrow_mut().reset();
         let inlay_provider: Option<super::inlay_hints::Provider> = server.as_ref().map(|server| {
             let document = server.document.clone();
             Rc::new(move |text: &_, rows: &[_], cx: &App| {
@@ -731,6 +878,7 @@ impl Workspace {
             editor.refresh(cx);
         });
         let document = server.as_ref().map(|server| server.document.clone());
+        let diagnostic_settler = file.diagnostic_settler.clone();
         file.language_server = server;
         file._lsp_refresh = refresh.zip(document).map_or_else(
             || Task::ready(()),
@@ -744,13 +892,14 @@ impl Workspace {
                             let text = editor.text().clone();
                             let (semantic_refresh, inlay_refresh, diagnostics) =
                                 document.take_updates(&text);
-                            if let Some(diagnostics) = diagnostics
-                                && let Some(set) = editor.diagnostics_mut()
-                            {
-                                set.reset(&text);
-                                set.extend(crate::lsp::editor_diagnostics(&text, diagnostics));
-                                editor.invalidate_code_action_indicator();
-                                cx.notify();
+                            if let Some(diagnostics) = diagnostics {
+                                DiagnosticSettler::apply_or_defer(
+                                    &diagnostic_settler,
+                                    editor,
+                                    &text,
+                                    diagnostics,
+                                    cx,
+                                );
                             }
                             if semantic_refresh {
                                 editor.refresh(cx);

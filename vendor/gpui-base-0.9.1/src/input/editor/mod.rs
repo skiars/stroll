@@ -35,6 +35,18 @@ impl InputModeKind for EditorMode {
         state.extras.lsp.reset();
     }
 
+    fn pause_language_features_for_ime(
+        state: &mut InputBaseState<Self>,
+        cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+        state.hide_context_menu_for_edit(cx);
+        state.clear_inline_completion(cx);
+        state.extras.hover_popover = None;
+        state.extras.dismissed_hover_target = None;
+        state.extras.hover_definition.clear();
+        state.extras.lsp.pause_for_ime();
+    }
+
     fn reset_annotations(state: &mut InputBaseState<Self>) {
         state.extras.hover_popover = None;
         state.extras.dismissed_hover_target = None;

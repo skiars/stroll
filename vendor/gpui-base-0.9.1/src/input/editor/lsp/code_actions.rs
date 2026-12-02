@@ -76,8 +76,8 @@ pub struct CodeActionItem {
 #[derive(Default)]
 pub(crate) struct CodeActionProbe {
     key: Option<(u64, usize)>,
-    available: Option<(u64, usize)>,
-    task: Option<Task<()>>,
+    available: Option<usize>,
+    pub(super) task: Option<Task<()>>,
 }
 
 impl InputBaseState<EditorMode> {
@@ -358,7 +358,7 @@ impl InputBaseState<EditorMode> {
             .lsp
             .code_action_probe
             .available
-            .filter(|previous| *previous == key);
+            .filter(|&previous| previous == row);
         self.extras.lsp.code_action_probe = CodeActionProbe {
             key: Some(key),
             available,
@@ -402,7 +402,7 @@ impl InputBaseState<EditorMode> {
                 _ = editor.update(cx, |editor, cx| {
                     let probe = &mut editor.extras.lsp.code_action_probe;
                     if probe.key == Some(key) && editor.document_revision == key.0 {
-                        let available = available.then_some(key);
+                        let available = available.then_some(row);
                         if probe.available != available {
                             probe.available = available;
                             cx.notify();
@@ -435,10 +435,13 @@ impl InputBaseState<EditorMode> {
         let index = layout.visible_buffer_lines.binary_search(&row).ok()?;
         let line = &layout.lines[index];
         let end = line.position_for_index(range.len(), layout, true)?;
-        let baseline = line.wrapped_lines.last()?.baseline_offset(layout.line_height);
+        let baseline = line
+            .wrapped_lines
+            .last()?
+            .baseline_offset(layout.line_height);
         let viewport = self.input_bounds();
-        let origin = self.last_bounds?.origin
-            + point(layout.line_number_width, layout.line_top(index));
+        let origin =
+            self.last_bounds?.origin + point(layout.line_number_width, layout.line_top(index));
         let start = origin + end;
         if start.x < viewport.left() + layout.line_number_width
             || start.y < viewport.top()
@@ -448,7 +451,10 @@ impl InputBaseState<EditorMode> {
         }
         let width = viewport.right() - start.x;
         (width > px(0.)).then(|| {
-            (Bounds::new(start, gpui::size(width, layout.line_height)), start.y + baseline)
+            (
+                Bounds::new(start, gpui::size(width, layout.line_height)),
+                start.y + baseline,
+            )
         })
     }
 
@@ -456,7 +462,7 @@ impl InputBaseState<EditorMode> {
         let range = self.code_action_line_range();
         let row = self.text.offset_to_point(range.start).row;
         let probe = &self.extras.lsp.code_action_probe;
-        if probe.available != Some((self.document_revision, row))
+        if probe.available != Some(row)
             || !self.can_open_code_actions()
             || self.extras.context_menu_content.completion.open
             || self.display_map.is_folded_at(row)

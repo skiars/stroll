@@ -1096,13 +1096,12 @@ impl Session {
             if kind == TextDocumentSyncKind::NONE {
                 return Ok(false);
             }
-            let mut change = json!({ "text": text.to_string() });
-            if kind == TextDocumentSyncKind::INCREMENTAL {
-                change["range"] = json!(Range::new(
-                    Position::default(),
-                    lsp_position(&document.text, document.text.len())
-                ));
-            }
+            let change = if kind == TextDocumentSyncKind::INCREMENTAL {
+                let (range, replacement) = incremental_change(&document.text, &text);
+                json!({ "range": range, "text": replacement })
+            } else {
+                json!({ "text": text.to_string() })
+            };
             document.version += 1;
             document
                 .synced_version
@@ -1911,6 +1910,57 @@ pub(crate) fn lsp_position(text: &Rope, offset: usize) -> Position {
     Position::new(point.row as u32, column as u32)
 }
 
+fn incremental_change(old: &Rope, new: &Rope) -> (Range, String) {
+    let mut prefix = 0usize;
+    for (left, right) in old.chars().zip(new.chars()) {
+        if left != right {
+            break;
+        }
+        prefix += left.len_utf8();
+    }
+    if prefix > 0
+        && old.byte(prefix - 1) == b'\r'
+        && ((prefix < old.len() && old.byte(prefix) == b'\n')
+            || (prefix < new.len() && new.byte(prefix) == b'\n'))
+    {
+        prefix -= 1;
+    }
+
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    for (left, right) in old
+        .chars_at(old.len())
+        .reversed()
+        .zip(new.chars_at(new.len()).reversed())
+    {
+        let byte_len = left.len_utf8();
+        if left != right || old_end - prefix < byte_len || new_end - prefix < byte_len {
+            break;
+        }
+        old_end -= byte_len;
+        new_end -= byte_len;
+    }
+    if (old_end > prefix
+        && old.byte(old_end - 1) == b'\r'
+        && old_end < old.len()
+        && old.byte(old_end) == b'\n')
+        || (new_end > prefix
+            && new.byte(new_end - 1) == b'\r'
+            && new_end < new.len()
+            && new.byte(new_end) == b'\n')
+    {
+        if old_end < old.len() && new_end < new.len() {
+            old_end += 1;
+            new_end += 1;
+        }
+    }
+
+    (
+        Range::new(lsp_position(old, prefix), lsp_position(old, old_end)),
+        new.slice(prefix..new_end).to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2060,5 +2110,26 @@ print("Unexpected startup output")
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn incremental_change_handles_utf16_crlf_and_boundaries() {
+        let old = Rope::from("😀 old\nnext");
+        let new = Rope::from("😀 调用()\nnext");
+        let (range, text) = incremental_change(&old, &new);
+        assert_eq!(range, Range::new(Position::new(0, 3), Position::new(0, 6)));
+        assert_eq!(text, "调用()");
+
+        let old_crlf = Rope::from("a\r\nb");
+        let new_lf = Rope::from("a\nb");
+        let (range, text) = incremental_change(&old_crlf, &new_lf);
+        assert_eq!(range, Range::new(Position::new(0, 1), Position::new(1, 0)));
+        assert_eq!(text, "\n");
+
+        let old_insert = Rope::from("int x = 1;");
+        let new_insert = Rope::from("int xy = 1;");
+        let (range, text) = incremental_change(&old_insert, &new_insert);
+        assert_eq!(range, Range::new(Position::new(0, 5), Position::new(0, 5)));
+        assert_eq!(text, "y");
     }
 }

@@ -46,7 +46,12 @@ impl DisplayMap {
         }
     }
 
-    pub(crate) fn wrapper_mut_init_text(&mut self, text: &Rope, longest_row: usize, longest_len: usize) {
+    pub(crate) fn wrapper_mut_init_text(
+        &mut self,
+        text: &Rope,
+        longest_row: usize,
+        longest_len: usize,
+    ) {
         self.wrap_map.wrapper_mut().set_default_text(text);
         self.wrap_map.set_longest_row_hint(longest_row, longest_len);
     }
@@ -302,6 +307,10 @@ impl DisplayMap {
 
     pub(crate) fn inlay_line(&self, row: usize) -> Option<&std::rc::Rc<InlayLine>> {
         self.wrap_map.inlay_line(row)
+    }
+
+    pub(crate) fn has_removed_inlays(&self, rows: &[Range<usize>], hints: &[InlayHint]) -> bool {
+        self.wrap_map.has_removed_inlays(rows, hints)
     }
 
     pub(crate) fn source_column(&self, row: usize, column: usize) -> usize {

@@ -6261,7 +6261,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         // Collapse any extra cursors so we never leave stale secondary cursors behind.
         self.selections.remove_all_but_active();
 
-        M::reset_language_features(self);
+        M::pause_language_features_for_ime(self, cx);
 
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
         let old_text = self.text.clone();
@@ -6305,6 +6305,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         self.display_map
             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
 
+        let edit = super::mode::replacement_input_edit(&old_text, &self.text, &range, new_text);
         self.mode.update_highlighter::<M>(
             super::mode::HighlighterUpdate {
                 selected_range: &range,
@@ -6312,7 +6313,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 new_text: &self.text,
                 change_text: &new_text,
                 force: true,
-                input_edit: None,
+                input_edit: Some(edit),
             },
             window,
             cx,
@@ -14259,6 +14260,13 @@ impl InputBaseState<crate::input::EditorMode> {
         }
     }
 
+    /// Whether replacing the current buffer hints with `hints` would drop visible
+    /// hints on any row inside `rows`.
+    #[doc(hidden)]
+    pub fn has_removed_inlay_hints(&self, rows: &[Range<usize>], hints: &[InlayHint]) -> bool {
+        self.display_map.has_removed_inlays(rows, hints)
+    }
+
     /// Create a source-code editor state.
     ///
     /// Default options: line numbers on, tab size 2 with soft tabs, indent
@@ -14293,7 +14301,8 @@ impl InputBaseState<crate::input::EditorMode> {
         longest_row: usize,
         longest_len: usize,
     ) -> Self {
-        self.display_map.wrapper_mut_init_text(&text, longest_row, longest_len);
+        self.display_map
+            .wrapper_mut_init_text(&text, longest_row, longest_len);
         self.default_file_text(text)
     }
 

@@ -140,6 +140,52 @@ impl CompletionQuery<'_> {
     }
 }
 
+fn has_member_prefix(text: &Rope, start: usize) -> bool {
+    let mut chars = text.chars_at(start).reversed();
+    match chars.next() {
+        Some('.') => true,
+        Some('>') => chars.next() == Some('-'),
+        Some(':') => chars.next() == Some(':'),
+        _ => false,
+    }
+}
+
+fn allow_trigger_character(
+    editor: &EditorState,
+    activation: CompletionActivation,
+    text: &Rope,
+    caret: usize,
+    insertion_start: Option<usize>,
+    ch: char,
+) -> bool {
+    let pos = insertion_start.unwrap_or_else(|| caret.saturating_sub(ch.len_utf8()));
+    let syntax = editor.syntax_context_at(pos);
+    let line_start = text.line_start_offset(text.offset_to_point(pos).row);
+    let trimmed = text.slice(line_start..pos).to_string();
+    let trimmed = trimmed.trim_start();
+    let is_include = trimmed.starts_with("#include") || trimmed.starts_with("#import");
+    let prev = text.chars_at(pos).reversed().next();
+    match ch {
+        '"' | '\'' => activation == CompletionActivation::Link || is_include,
+        '<' => {
+            activation == CompletionActivation::Link
+                || (is_include && syntax != SyntaxContext::Comment)
+        }
+        '>' => syntax == SyntaxContext::Code && prev == Some('-'),
+        '/' => {
+            activation == CompletionActivation::Link
+                || (is_include && syntax != SyntaxContext::Comment)
+        }
+        '*' => false,
+        ':' => {
+            activation != CompletionActivation::Code
+                || (syntax == SyntaxContext::Code && prev == Some(':'))
+        }
+        '.' => activation != CompletionActivation::Code || syntax == SyntaxContext::Code,
+        _ => activation != CompletionActivation::Code || syntax == SyntaxContext::Code,
+    }
+}
+
 fn chars_eq_ignore_case(left: char, right: char) -> bool {
     left == right || left.to_lowercase().eq(right.to_lowercase())
 }
@@ -209,10 +255,16 @@ impl CompletionProvider for EditorLsp {
             CompletionInput::Invoked => (prefix(text, caret), invoked, None, Duration::ZERO, false),
             CompletionInput::Deleted(removed) => {
                 let start = prefix(text, caret);
-                if activation != CompletionActivation::Code
-                    || text.chars_at(start).reversed().next() != Some('.')
-                    || !removed.chars().all(identifier)
-                {
+                if activation != CompletionActivation::Code || !removed.chars().all(identifier) {
+                    return None;
+                }
+                let has_member_trigger = has_member_prefix(text, start);
+                let active_session = previous.is_some_and(|snapshot| {
+                    snapshot.revision.wrapping_add(1) == revision
+                        && caret >= snapshot.start
+                        && start == snapshot.start
+                });
+                if !has_member_trigger && !active_session {
                     return None;
                 }
                 // The server may have filtered against the longer prefix.
@@ -232,6 +284,7 @@ impl CompletionProvider for EditorLsp {
                     .trigger_characters
                     .as_ref()
                     .is_some_and(|triggers| triggers.iter().any(|trigger| trigger == typed))
+                    && allow_trigger_character(editor, activation, text, caret, insertion_start, ch)
                 {
                     (
                         caret,

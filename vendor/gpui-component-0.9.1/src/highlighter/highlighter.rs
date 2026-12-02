@@ -636,6 +636,10 @@ impl SyntaxHighlighter {
         &self.language
     }
 
+    pub(crate) fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
     /// Returns a reference to the current text.
     pub fn text(&self) -> &Rope {
         &self.text

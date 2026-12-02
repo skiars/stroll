@@ -6,14 +6,17 @@
 /// - Incremental updates when text or layout changes
 use std::{borrow::Cow, collections::BTreeMap, ops::Range, rc::Rc};
 
-use gpui::{App, Font, Pixels};
+use gpui::{App, Font, Pixels, SharedString};
 use ropey::Rope;
 
 use super::fold_map::FoldMap;
 use super::text_wrapper::{LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
 use super::{BufferPoint, WrapPoint};
 use crate::input::RopeExt;
-use crate::input::{InlayHint, inlay_hints::InlayLine};
+use crate::input::{
+    InlayHint,
+    inlay_hints::{InlayLine, remap_hint_offset},
+};
 
 /// WrapMap manages soft-wrapping and provides buffer ↔ wrap coordinate mapping.
 ///
@@ -145,9 +148,19 @@ impl WrapMap {
             .range(start.row..first_unchanged)
             .map(|(&row, _)| row)
             .collect();
+        let mut remapped: Vec<(usize, SharedString)> = Vec::new();
         for row in touched {
-            self.inlays.remove(&row);
-            self.replace_inlay_row(row, &source, cx);
+            let line_start = source.line_start_offset(row);
+            if let Some(inlay_line) = self.inlays.remove(&row) {
+                for span in &inlay_line.spans {
+                    if let Some(offset) =
+                        remap_hint_offset(line_start + span.source, range, new_text.len())
+                    {
+                        remapped.push((offset, span.label.clone()));
+                    }
+                }
+                self.replace_inlay_row(row, &source, cx);
+            }
         }
 
         let mut display = self.wrapper.text().clone();
@@ -164,6 +177,40 @@ impl WrapMap {
                     .into_iter()
                     .map(|(row, hints)| (row.saturating_add_signed(delta), hints)),
             );
+        }
+        if !remapped.is_empty() {
+            let mut by_row = BTreeMap::<usize, Vec<InlayHint>>::new();
+            for (offset, label) in remapped {
+                if offset <= changed_text.len() && changed_text.is_char_boundary(offset) {
+                    let row = changed_text.offset_to_point(offset).row;
+                    if offset <= changed_text.line_end_offset(row) {
+                        by_row
+                            .entry(row)
+                            .or_default()
+                            .push(InlayHint { offset, label });
+                    }
+                }
+            }
+            for (row, mut row_hints) in by_row {
+                let row_start = changed_text.line_start_offset(row);
+                if let Some(existing) = self.inlays.get(&row) {
+                    let mut combined: Vec<_> = existing
+                        .spans
+                        .iter()
+                        .map(|span| InlayHint {
+                            offset: row_start + span.source,
+                            label: span.label.clone(),
+                        })
+                        .collect();
+                    combined.extend(row_hints);
+                    combined.sort_by_key(|hint| hint.offset);
+                    row_hints = combined;
+                }
+                let line = changed_text.slice_line(row).to_string();
+                self.inlays
+                    .insert(row, Rc::new(InlayLine::new(&line, row_start, &row_hints)));
+                self.replace_inlay_row(row, changed_text, cx);
+            }
         }
         self.source = (!self.inlays.is_empty()).then(|| changed_text.clone());
     }
@@ -190,14 +237,7 @@ impl WrapMap {
         mut hints: Vec<InlayHint>,
         cx: &mut App,
     ) -> bool {
-        hints.retain(|hint| {
-            hint.offset <= text.len()
-                && text.is_char_boundary(hint.offset)
-                && !hint.label.trim().is_empty()
-                && !hint
-                    .label
-                    .contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
-        });
+        hints.retain(|hint| is_valid_inlay_hint(text, hint));
         hints.sort_by_key(|hint| hint.offset);
         let mut inlays = BTreeMap::new();
         for hints in hints.chunk_by(|a, b| {
@@ -226,6 +266,27 @@ impl WrapMap {
         }
         self.source = (!self.inlays.is_empty()).then(|| text.clone());
         true
+    }
+
+    pub(super) fn has_removed_inlays(&self, rows: &[Range<usize>], hints: &[InlayHint]) -> bool {
+        if self.inlays.is_empty() {
+            return false;
+        }
+        let text = self.text();
+        let mut counts = BTreeMap::<usize, usize>::new();
+        for hint in hints {
+            if is_valid_inlay_hint(text, hint) {
+                let row = text.offset_to_point(hint.offset).row;
+                if hint.offset <= text.line_end_offset(row) {
+                    *counts.entry(row).or_default() += 1;
+                }
+            }
+        }
+        rows.iter().any(|range| {
+            self.inlays
+                .range(range.clone())
+                .any(|(&row, line)| counts.get(&row).copied().unwrap_or(0) < line.spans.len())
+        })
     }
 
     fn clear_inlays(&mut self, cx: &mut App) {
@@ -339,5 +400,86 @@ impl WrapMap {
         wrap_range
             .filter(|&wr| fold_map.wrap_row_to_display_row(wr).is_some())
             .count()
+    }
+}
+
+fn is_valid_inlay_hint(text: &Rope, hint: &InlayHint) -> bool {
+    hint.offset <= text.len()
+        && text.is_char_boundary(hint.offset)
+        && !hint.label.trim().is_empty()
+        && !hint
+            .label
+            .contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext, font};
+
+    #[gpui::test]
+    fn on_text_changed_remaps_same_line_and_multiline_inlays(cx: &mut TestAppContext) {
+        let mut text = Rope::from("  auto f = [] { return true; };\n  bool b = f();\n");
+        let f_end = text.to_string().find(" =").unwrap();
+        let lambda_end = text.to_string().find(" {").unwrap();
+        let mut map = cx.update(|cx| {
+            let mut map = WrapMap::new(font("monospace"), px(14.), None);
+            map.set_text(&text, cx);
+            assert!(map.set_inlays(
+                &text,
+                vec![
+                    InlayHint {
+                        offset: f_end,
+                        label: ": (lambda)".into(),
+                    },
+                    InlayHint {
+                        offset: lambda_end,
+                        label: "-> bool".into(),
+                    },
+                ],
+                cx,
+            ));
+            map
+        });
+
+        // Edit after both hints on line 0 (`true` -> `false`)
+        let true_start = text.to_string().find("true").unwrap();
+        let true_end = true_start + "true".len();
+        text.replace(true_start..true_end, "false");
+        cx.update(|cx| {
+            map.on_text_changed(&text, &(true_start..true_end), &Rope::from("false"), cx);
+        });
+        let line0 = map.inlay_line(0).unwrap();
+        assert_eq!(line0.spans.len(), 2);
+        assert_eq!(line0.spans[0].source, f_end);
+        assert_eq!(line0.spans[1].source, lambda_end);
+
+        // Insert spaces before `auto` on line 0 -> shifts both hints right
+        text.replace(0..0, "  ");
+        cx.update(|cx| {
+            map.on_text_changed(&text, &(0..0), &Rope::from("  "), cx);
+        });
+        let line0 = map.inlay_line(0).unwrap();
+        assert_eq!(line0.spans[0].source, f_end + 2);
+        assert_eq!(line0.spans[1].source, lambda_end + 2);
+
+        // Split line 0 after `= ` -> second hint moves to line 1 while first stays on line 0
+        let eq_end = text.to_string().find("[]").unwrap();
+        text.replace(eq_end..eq_end, "\n  ");
+        cx.update(|cx| {
+            map.on_text_changed(&text, &(eq_end..eq_end), &Rope::from("\n  "), cx);
+        });
+        assert_eq!(map.inlay_line(0).unwrap().spans.len(), 1);
+        assert_eq!(map.inlay_line(0).unwrap().spans[0].source, f_end + 2);
+        let line1 = map.inlay_line(1).unwrap();
+        assert_eq!(line1.spans.len(), 1);
+        assert_eq!(line1.spans[0].label.as_ref(), "-> bool");
+        assert_eq!(
+            text.slice_line(1)
+                .to_string()
+                .get(..line1.spans[0].source)
+                .unwrap(),
+            "  []"
+        );
     }
 }

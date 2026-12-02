@@ -755,7 +755,14 @@ fn apply_language_text_edits(
     cx: &mut Context<EditorState>,
 ) {
     let before = editor.text().clone();
-    let changes = language_edit_changes(&before, edits);
+    let refined = refined_language_edits(&before, edits);
+    if refined.is_empty() {
+        return;
+    }
+    let changes: Vec<_> = refined
+        .iter()
+        .map(|(range, text)| (range.clone(), text.len()))
+        .collect();
     let caret = editor.cursor();
     let scroll = (editor.visible_row_range().is_some()
         && !editor
@@ -763,7 +770,7 @@ fn apply_language_text_edits(
             .is_some_and(|bounds| editor.input_bounds().contains(&bounds.center())))
     .then(|| editor.scroll_offset());
     editor.edit_ranges_mapping_selection_ranges(
-        edits,
+        &refined,
         group,
         |after, selection| {
             let start = map_language_edit_offset(&before, after, &changes, selection.start, true);
@@ -782,14 +789,10 @@ fn apply_language_text_edits(
     }
 }
 
-// Refine the selection mapping without changing the edits applied to the buffer.
-pub(super) fn language_edit_changes(
-    before: &Rope,
-    edits: &[(Range<usize>, String)],
-) -> Vec<(Range<usize>, usize)> {
+fn refined_language_edits(before: &Rope, edits: &[(Range<usize>, String)]) -> TextEdits {
     let deadline = Instant::now() + Duration::from_millis(25);
     let mut remaining_bytes = 1024 * 1024;
-    let mut changes = Vec::new();
+    let mut refined = Vec::new();
     for (range, replacement) in edits {
         let bytes = range.len().saturating_add(replacement.len());
         if range.is_empty()
@@ -797,7 +800,9 @@ pub(super) fn language_edit_changes(
             || bytes > remaining_bytes
             || Instant::now() >= deadline
         {
-            changes.push((range.clone(), replacement.len()));
+            if before.slice(range.clone()) != replacement.as_str() {
+                refined.push((range.clone(), replacement.clone()));
+            }
             continue;
         }
         remaining_bytes -= bytes;
@@ -813,16 +818,24 @@ pub(super) fn language_edit_changes(
                     .map(|part| part.len())
                     .sum::<usize>();
             if op.tag() != DiffTag::Equal {
-                let inserted_len = diff.new_slices()[op.new_range()]
-                    .iter()
-                    .map(|part| part.len())
-                    .sum::<usize>();
-                changes.push((old..old_end, inserted_len));
+                let inserted: String = diff.new_slices()[op.new_range()].concat();
+                refined.push((old..old_end, inserted));
             }
             old = old_end;
         }
     }
-    changes
+    refined
+}
+
+// Refine the selection mapping without changing the edits applied to the buffer.
+pub(super) fn language_edit_changes(
+    before: &Rope,
+    edits: &[(Range<usize>, String)],
+) -> Vec<(Range<usize>, usize)> {
+    refined_language_edits(before, edits)
+        .into_iter()
+        .map(|(range, replacement)| (range, replacement.len()))
+        .collect()
 }
 
 pub(super) fn map_language_edit_offset(
@@ -966,12 +979,14 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok(Some(edits)) if !edits.is_empty() => {
-                        editor.editor.update(cx, |editor, cx| {
-                            apply_language_text_edits(editor, &edits, None, window, cx)
-                        });
+                    Ok(Some(edits)) => {
+                        if !edits.is_empty() {
+                            editor.editor.update(cx, |editor, cx| {
+                                apply_language_text_edits(editor, &edits, None, window, cx)
+                            });
+                        }
+                        workspace.flush_file_diagnostics(&source.path, cx);
                     }
-                    Ok(Some(_)) => {}
                     Ok(None) => toast::info(window, cx, t!("lsp.format_unavailable")),
                     Err(error) => workspace.show_error(
                         error.context(t!("lsp.format_failed").into_owned()),
@@ -1023,6 +1038,7 @@ impl Workspace {
             self.files[path].editor.update(cx, |editor, cx| {
                 apply_language_text_edits(editor, &target.edits, group, window, cx);
             });
+            self.flush_file_diagnostics(path, cx);
         }
         if let Some(group) = group {
             self.language_action_groups.insert(group, paths);

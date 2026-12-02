@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
     sync::{
@@ -29,11 +29,13 @@ pub fn input_highlighter_factory() -> InputHighlighterFactory {
 }
 
 const PARSE_DEBOUNCE: Duration = Duration::from_millis(40);
+const SYNC_PARSE_BUDGET: Duration = Duration::from_millis(2);
 
 struct TreeSitterInputHighlighter {
     language: SharedString,
     inner: Rc<RefCell<Option<SyntaxHighlighter>>>,
     parse_task: Option<Task<()>>,
+    in_flight: Rc<Cell<bool>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -49,6 +51,7 @@ impl TreeSitterInputHighlighter {
             language: language.to_owned().into(),
             inner: Rc::default(),
             parse_task: None,
+            in_flight: Rc::new(Cell::new(false)),
             cancel: Arc::default(),
         }
     }
@@ -61,6 +64,35 @@ impl TreeSitterInputHighlighter {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<EditorState>,
     ) {
+        let edits: Vec<(InputEdit, &Rope)> = edits.into_iter().collect();
+        let mut already_edited = false;
+        if !edits.is_empty() && !self.in_flight.get() {
+            let mut guard = self.inner.borrow_mut();
+            if let Some(highlighter) = guard.as_mut()
+                && !highlighter.is_external()
+            {
+                let ts_edits: Vec<InputEdit> = edits.iter().map(|(edit, _)| *edit).collect();
+                if highlighter.update_edits(&ts_edits, text, Some(SYNC_PARSE_BUDGET)) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.parse_task = None;
+                    if folding {
+                        let folds = highlighter
+                            .tree()
+                            .map(extract_fold_ranges)
+                            .unwrap_or_default();
+                        let editor = cx.entity().downgrade();
+                        window.defer(cx, move |_, cx| {
+                            let _ = editor.update(cx, |state, cx| {
+                                state.apply_highlighter_fold_candidates(folds, cx)
+                            });
+                        });
+                    }
+                    return;
+                }
+                already_edited = true;
+            }
+        }
+
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
@@ -68,8 +100,10 @@ impl TreeSitterInputHighlighter {
         let language = self.language.clone();
         let text = text.clone();
         let (previous, injections) = if let Some(highlighter) = inner.borrow_mut().as_mut() {
-            for (edit, intermediate) in edits {
-                highlighter.edit_tree(Some(edit), intermediate);
+            if !already_edited {
+                for (edit, intermediate) in edits {
+                    highlighter.edit_tree(Some(edit), intermediate);
+                }
             }
             (
                 highlighter.tree().cloned(),
@@ -78,7 +112,9 @@ impl TreeSitterInputHighlighter {
         } else {
             (None, None)
         };
-        let debounce = self.parse_task.is_some();
+        let debounce = self.in_flight.get();
+        self.in_flight.set(true);
+        let in_flight = self.in_flight.clone();
         self.parse_task = Some(cx.spawn_in(window, async move |editor, cx| {
             if debounce {
                 cx.background_executor().timer(PARSE_DEBOUNCE).await;
@@ -102,13 +138,14 @@ impl TreeSitterInputHighlighter {
                     Some((highlighter, folds))
                 })
                 .await;
-            if let Some((highlighter, folds)) = result
-                && !cancel.load(Ordering::Relaxed)
-            {
-                *inner.borrow_mut() = Some(highlighter);
-                let _ = editor.update(cx, |state, cx| {
-                    state.apply_highlighter_fold_candidates(folds, cx)
-                });
+            if !cancel.load(Ordering::Relaxed) {
+                in_flight.set(false);
+                if let Some((highlighter, folds)) = result {
+                    *inner.borrow_mut() = Some(highlighter);
+                    let _ = editor.update(cx, |state, cx| {
+                        state.apply_highlighter_fold_candidates(folds, cx)
+                    });
+                }
             }
         }));
     }

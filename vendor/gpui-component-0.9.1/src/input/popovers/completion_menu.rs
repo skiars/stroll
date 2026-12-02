@@ -287,6 +287,7 @@ pub struct CompletionMenu {
     open: bool,
     placement: Cell<Option<Placement>>,
     placement_session: u64,
+    selection_session: u64,
 
     /// The offset of the first character that triggered the completion.
     pub(crate) trigger_start_offset: Option<usize>,
@@ -327,6 +328,7 @@ impl CompletionMenu {
                 open: false,
                 placement: Cell::default(),
                 placement_session: 0,
+                selection_session: 0,
                 trigger_start_offset: None,
                 query: SharedString::default(),
                 _subscriptions,
@@ -456,7 +458,8 @@ impl CompletionMenu {
         cx: &mut Context<Self>,
     ) {
         let items = items.into();
-        let preserve_selection = self.open && offset != self.offset;
+        let preserve_selection = self.open && self.selection_session == self.placement_session;
+        self.selection_session = self.placement_session;
         self.offset = offset;
         self.open = true;
         self.list.update(cx, |this, cx| {

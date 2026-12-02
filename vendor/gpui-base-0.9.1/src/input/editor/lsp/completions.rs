@@ -104,6 +104,21 @@ pub fn highlight_characters(query: &str, item: &CompletionItem) -> Vec<Range<usi
     ranges
 }
 
+fn completion_item_matches(query: &str, item: &CompletionItem) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let target = item
+        .filter_text
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .unwrap_or(&item.label);
+    let mut target = target.chars();
+    query
+        .chars()
+        .all(|next| target.any(|ch| chars_eq_ignore_case(ch, next)))
+}
+
 fn chars_eq_ignore_case(left: char, right: char) -> bool {
     left == right
         || left.eq_ignore_ascii_case(&right)
@@ -281,6 +296,9 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if new_text.is_empty() {
+            return;
+        }
         let Some(provider) = self.extras.lsp.completion_provider.clone() else {
             return;
         };
@@ -440,6 +458,7 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let is_deleted = matches!(input, CompletionInput::Deleted(_));
         let insertion_start = match input {
             CompletionInput::Typed {
                 insertion_start, ..
@@ -449,6 +468,9 @@ impl InputBaseState<EditorMode> {
         let was_open =
             std::mem::take(&mut self.extras.context_menu_content.completion.open_before_edit);
         let Some((start, task)) = provider.prepare_completion(self, input, window, cx) else {
+            if was_open {
+                self.extras.context_menu_content.completion.end_session();
+            }
             return false;
         };
         let caret = self.cursor();
@@ -457,12 +479,25 @@ impl InputBaseState<EditorMode> {
         }
         let query = self.text().slice(start..caret).to_string();
         let menu = &mut self.extras.context_menu_content.completion;
-        // Keep the last list on screen when typing extends its query. Its
-        // origin still describes the old document until fresh items arrive.
-        menu.open = was_open
+        let is_extending = was_open
             && menu.trigger_start_offset == Some(start)
             && insertion_start == Some(start + menu.query.len())
             && query.starts_with(&menu.query);
+        let is_shrinking = was_open
+            && is_deleted
+            && menu.trigger_start_offset == Some(start)
+            && menu.query.starts_with(&query);
+        // Keep the last list on screen while typing or backspacing within the same query.
+        // Its document_revision still describes the old document until fresh items arrive.
+        menu.open = is_extending || is_shrinking;
+        if menu.open && menu.query != query {
+            menu.query.clone_from(&query);
+            if is_extending {
+                menu.items
+                    .retain(|item| completion_item_matches(&query, item));
+            }
+            menu.bump();
+        }
         if was_open && !menu.open {
             menu.end_session();
         }

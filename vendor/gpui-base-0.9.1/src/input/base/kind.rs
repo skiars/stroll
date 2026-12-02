@@ -241,6 +241,14 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     /// Drops cached language-server results, e.g. after the text is replaced.
     fn reset_language_features(_state: &mut InputBaseState<Self>) {}
 
+    /// Cancels in-flight requests and transient overlays during IME preedit
+    /// while preserving shifted semantic highlights and colors.
+    fn pause_language_features_for_ime(
+        _state: &mut InputBaseState<Self>,
+        _cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+    }
+
     /// Drops decorations and hover state when the text is replaced wholesale.
     fn reset_annotations(_state: &mut InputBaseState<Self>) {}
 

@@ -12,6 +12,7 @@ pub(super) type Provider =
     Rc<dyn Fn(&Rope, &[Range<usize>], &App) -> Task<anyhow::Result<Vec<InlayHint>>>>;
 
 const PAGE_LINES: usize = 64;
+const SETTLE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(PartialEq, Eq)]
 struct Request {
@@ -142,8 +143,8 @@ impl InlayHints {
             if !is_current(&requests, &request) {
                 return;
             }
-            let Ok(Some(task)) = editor.read_with(cx, |editor, cx| {
-                let text = editor.text();
+            let Ok(Some((provider, text, ranges))) = editor.read_with(cx, |editor, _| {
+                let text = editor.text().clone();
                 if editor.document_revision() != revision
                     || editor.is_composing()
                     || text.len() == 0
@@ -156,7 +157,7 @@ impl InlayHints {
                     .iter()
                     .map(|range| range.start..range.end.min(line_count))
                     .collect();
-                Some(provider(text, &ranges, cx))
+                Some((provider.clone(), text, ranges))
             }) else {
                 if let Some(requests) = requests.upgrade() {
                     requests.borrow_mut().requested = None;
@@ -164,11 +165,37 @@ impl InlayHints {
                 return;
             };
 
-            let Ok(hints) = task.await else {
+            let task = cx.update(|cx| provider(&text, &ranges, cx));
+            let Ok(mut hints) = task.await else {
                 return;
             };
             if !is_current(&requests, &request) {
                 return;
+            }
+            let removes_visible = editor
+                .read_with(cx, |editor, _| {
+                    editor.document_revision() == revision
+                        && editor.has_removed_inlay_hints(&ranges, &hints)
+                })
+                .unwrap_or(false);
+            if removes_visible {
+                cx.background_executor().timer(SETTLE_DELAY).await;
+                if !is_current(&requests, &request) {
+                    return;
+                }
+                let Ok(Some(confirm_task)) = editor.read_with(cx, |editor, cx| {
+                    (editor.document_revision() == revision && !editor.is_composing())
+                        .then(|| provider(editor.text(), &ranges, cx))
+                }) else {
+                    return;
+                };
+                let Ok(confirmed) = confirm_task.await else {
+                    return;
+                };
+                if !is_current(&requests, &request) {
+                    return;
+                }
+                hints = confirmed;
             }
             let Some(requests) = requests.upgrade() else {
                 return;

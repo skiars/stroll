@@ -17,8 +17,9 @@ pub(crate) struct InlayLine {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct InlaySpan {
-    source: usize,
+    pub(crate) source: usize,
     pub(crate) display: Range<usize>,
+    pub(crate) label: SharedString,
 }
 
 impl InlayLine {
@@ -34,6 +35,7 @@ impl InlayLine {
             spans.push(InlaySpan {
                 source: offset,
                 display: begin..text.len(),
+                label: hint.label.clone(),
             });
             tail = offset;
         }
@@ -70,9 +72,39 @@ impl InlayLine {
     }
 }
 
+pub(crate) fn remap_hint_offset(
+    offset: usize,
+    edited: &Range<usize>,
+    inserted_len: usize,
+) -> Option<usize> {
+    if edited.is_empty() {
+        Some(if offset > edited.start {
+            offset + inserted_len
+        } else {
+            offset
+        })
+    } else if offset <= edited.start {
+        Some(offset)
+    } else if offset < edited.end {
+        None
+    } else {
+        Some(offset - edited.len() + inserted_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remap_hint_offset_preserves_anchors_across_edits() {
+        assert_eq!(remap_hint_offset(8, &(12..12), 3), Some(8));
+        assert_eq!(remap_hint_offset(8, &(8..8), 1), Some(8));
+        assert_eq!(remap_hint_offset(8, &(2..2), 2), Some(10));
+        assert_eq!(remap_hint_offset(8, &(2..4), 0), Some(6));
+        assert_eq!(remap_hint_offset(8, &(0..10), 5), None);
+        assert_eq!(remap_hint_offset(8, &(4..8), 1), Some(5));
+    }
 
     #[test]
     fn labels_share_a_source_anchor_and_keep_response_order() {

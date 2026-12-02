@@ -784,6 +784,7 @@ struct OpenFile {
     server_project: Option<ServerProject>,
     language_server: Option<Rc<EditorLsp>>,
     _lsp_refresh: Task<()>,
+    diagnostic_settler: Rc<RefCell<language_service::DiagnosticSettler>>,
     inlay_hints: inlay_hints::InlayHints,
     caret_hints: caret_hints::CaretHints,
     selection_highlight: selection_highlight::SelectionHighlight,
@@ -3790,6 +3791,7 @@ impl Workspace {
                 server_project: project,
                 language_server: None,
                 _lsp_refresh: Task::ready(()),
+                diagnostic_settler: Rc::default(),
                 inlay_hints,
                 caret_hints,
                 selection_highlight,
@@ -3989,6 +3991,11 @@ impl Workspace {
         .then(|| path.clone());
         if let Some(server) = &file.language_server {
             server.document.changed(file.committed.clone());
+            language_service::DiagnosticSettler::note_edit(
+                &file.diagnostic_settler,
+                &file.editor,
+                cx,
+            );
         }
         if self.standalone {
             file.dirty = file.committed != file.saved;
@@ -4790,6 +4797,11 @@ impl Workspace {
                         }
                         if let Some(server) = &file.language_server {
                             server.document.saved(text);
+                            language_service::DiagnosticSettler::flush(
+                                &file.diagnostic_settler,
+                                &file.editor,
+                                cx,
+                            );
                         }
                     } else {
                         result?;

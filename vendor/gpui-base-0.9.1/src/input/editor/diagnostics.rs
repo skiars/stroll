@@ -1,4 +1,7 @@
-use std::ops::{Deref, Range};
+use std::{
+    collections::HashSet,
+    ops::{Deref, Range},
+};
 
 use gpui::SharedString;
 use ropey::Rope;
@@ -209,6 +212,47 @@ impl DiagnosticSet {
     pub fn reset(&mut self, text: &Rope) {
         self.text = text.clone();
         self.clear();
+    }
+
+    pub fn equals_lsp(&self, text: &Rope, diagnostics: &[lsp_types::Diagnostic]) -> bool {
+        if self.len() != diagnostics.len() {
+            return false;
+        }
+        self.diagnostics
+            .iter()
+            .zip(diagnostics)
+            .all(|(existing, next)| {
+                let diagnostic = Diagnostic::from(next.clone());
+                let start = text.position_to_offset(&diagnostic.range.start);
+                let end = text.position_to_offset(&diagnostic.range.end);
+                existing.range == (start..end) && existing.diagnostic == diagnostic
+            })
+    }
+
+    pub fn contains_all_lsp(&self, text: &Rope, diagnostics: &[lsp_types::Diagnostic]) -> bool {
+        diagnostics.iter().all(|next| {
+            let diagnostic = Diagnostic::from(next.clone());
+            let start = text.position_to_offset(&diagnostic.range.start);
+            let end = text.position_to_offset(&diagnostic.range.end);
+            self.range(start..end.saturating_add(1))
+                .any(|existing| existing.range == (start..end) && existing.diagnostic == diagnostic)
+        })
+    }
+
+    pub fn retain_lines(&mut self, lines: &HashSet<u32>) -> bool {
+        let before = self.len();
+        let retained: Vec<_> = self
+            .diagnostics
+            .iter()
+            .filter(|entry| lines.contains(&entry.diagnostic.range.start.line))
+            .cloned()
+            .collect();
+        if retained.len() == before {
+            return false;
+        }
+        self.diagnostics = SumTree::from_iter(retained, &());
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub(in crate::input) fn adjust_for_edit(

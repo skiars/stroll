@@ -385,6 +385,10 @@ fn workspace_completion_requeries_deleted_members_in_language_packs() -> Result<
             visual.simulate_keystrokes("backspace backspace backspace backspace");
             wait(visual, "empty member", |visual| {
                 labels(visual, editor) == ["fragments"]
+                    && visual.update(|_, cx| {
+                        let state = editor.read(cx);
+                        state.completion_menu_state().origin().0 == state.document_revision()
+                    })
             })?;
             let requests = fs::read_to_string(fixture.path().join("requests"))?;
             assert_eq!(
@@ -1859,4 +1863,412 @@ fn lsp_hover_links_navigate_without_opening_another_hover() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn editor_anti_flicker_inlay_diagnostics_actions_and_completion() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let script = fixture.path().join("stability_server.py");
+    let completion_log = fixture.path().join("completion.log");
+    fs::write(
+        &script,
+        r#"import json
+from pathlib import Path
+import sys
+
+def receive():
+    header = sys.stdin.buffer.readline()
+    if not header:
+        return None
+    length = int(header.split(b":")[1])
+    assert sys.stdin.buffer.readline() == b"\r\n"
+    return json.loads(sys.stdin.buffer.read(length))
+
+def send(**message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+def utf16_offset_to_index(text, line, character):
+    lines = text.splitlines(keepends=True)
+    if line >= len(lines):
+        return len(text)
+    prefix = sum(len(l) for l in lines[:line])
+    target = lines[line].encode("utf-16-le")[: character * 2].decode("utf-16-le", errors="ignore")
+    return prefix + len(target)
+
+def apply_changes(text, changes):
+    for change in changes:
+        if "range" not in change:
+            text = change["text"]
+            continue
+        start = utf16_offset_to_index(text, change["range"]["start"]["line"], change["range"]["start"]["character"])
+        end = utf16_offset_to_index(text, change["range"]["end"]["line"], change["range"]["end"]["character"])
+        text = text[:start] + change["text"] + text[end:]
+    return text
+
+init = receive()
+assert init["method"] == "initialize"
+send(
+    id=init["id"],
+    result={
+        "capabilities": {
+            "textDocumentSync": 2,
+            "inlayHintProvider": True,
+            "codeActionProvider": True,
+            "documentFormattingProvider": True,
+            "completionProvider": {"triggerCharacters": [".", "<", ">", "\"", "'", "/", ":", "*"]},
+            "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [")", "}"]},
+        }
+    },
+)
+
+directory = Path(__file__).parent
+uri = None
+source = ""
+
+def publish():
+    diags = []
+    for idx, line in enumerate(source.split("\n")):
+        col = line.find("err_sym")
+        if col != -1:
+            diags.append({
+                "range": {"start": {"line": idx, "character": col}, "end": {"line": idx, "character": col + 7}},
+                "severity": 1,
+                "message": "use of undeclared identifier 'err_sym'",
+            })
+    send(method="textDocument/publishDiagnostics", params={"uri": uri, "diagnostics": diags})
+
+while (message := receive()) is not None:
+    method = message["method"]
+    params = message.get("params", {})
+    if method == "textDocument/didOpen":
+        uri = params["textDocument"]["uri"]
+        source = params["textDocument"]["text"]
+        publish()
+    elif method == "textDocument/didChange":
+        source = apply_changes(source, params["contentChanges"])
+        publish()
+    elif method == "textDocument/inlayHint":
+        hints = []
+        if "NO_HINTS" not in source:
+            for idx, line in enumerate(source.split("\n")):
+                col = line.find("auto b")
+                if col != -1:
+                    hints.append({
+                        "position": {"line": idx, "character": col + 6},
+                        "label": ": int",
+                        "kind": 1,
+                    })
+        send(id=message["id"], result=hints)
+    elif method == "textDocument/codeAction":
+        doc_uri = params.get("textDocument", {}).get("uri", uri)
+        send(
+            id=message["id"],
+            result=[{
+                "title": "Fix row",
+                "kind": "quickfix",
+                "edit": {
+                    "changes": {
+                        doc_uri: [{
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                            "newText": " ",
+                        }]
+                    }
+                },
+            }],
+        )
+    elif method == "textDocument/formatting":
+        edits = []
+        for idx, line in enumerate(source.split("\n")):
+            col = line.find("int  z=1;")
+            if col != -1:
+                edits.append({
+                    "range": {"start": {"line": idx, "character": col}, "end": {"line": idx, "character": col + len("int  z=1;")}},
+                    "newText": "int z = 1;",
+                })
+        send(id=message["id"], result=edits)
+    elif method == "textDocument/completion":
+        ctx = params.get("context", {})
+        pos = params["position"]
+        lines = source.split("\n")
+        line = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        prefix = line.encode("utf-16-le")[: pos["character"] * 2].decode("utf-16-le", errors="ignore")
+        with (directory / "completion.log").open("a") as log:
+            log.write(f"{ctx.get('triggerKind')} {ctx.get('triggerCharacter', '')} {prefix}\n")
+        if prefix.endswith("obj."):
+            result = {"isIncomplete": True, "items": [{"label": "alpha"}, {"label": "beta"}]}
+        elif prefix.endswith("obj.al"):
+            result = {"isIncomplete": False, "items": [{"label": "alpha"}]}
+        elif prefix.endswith("obj.a"):
+            result = {"isIncomplete": False, "items": [{"label": "alpha"}, {"label": "angle"}]}
+        else:
+            result = []
+        send(id=message["id"], result=result)
+    elif method == "textDocument/signatureHelp":
+        pos = params["position"]
+        lines = source.split("\n")
+        line = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        if "fn(" in line:
+            result = {
+                "signatures": [{"label": "void fn(int a)", "parameters": [{"label": "int a"}]}],
+                "activeSignature": 0,
+                "activeParameter": 0,
+            }
+        else:
+            result = None
+        send(id=message["id"], result=result)
+    elif "id" in message:
+        send(id=message["id"], result=None)
+"#,
+    )?;
+    let command = format!("python3 -u {}", script.display());
+    let source = concat!(
+        "int fn(int a) { return a; }\n",
+        "int main() {\n",
+        "  auto b = fn(1);\n",
+        "  int  z=1;\n",
+        "  // scratch\n",
+        "  obj;\n",
+        "  return 0;\n",
+        "}\n",
+    );
+    with_workspace_editor(
+        fixture.path(),
+        "main.cpp",
+        &format!("[editor]\ninlay_hints = true\n[lsp.clangd]\ncommand = '{command}'\n"),
+        source,
+        source.find("auto b").unwrap() + 6,
+        |visual, workspace, editor| {
+            // Module 1 & 5: wait for inlay hint and code action lightbulb on row 2.
+            wait(visual, "initial inlay hint", |visual| {
+                visual.update(|_, cx| editor.read(cx).has_removed_inlay_hints(&[2..3], &[]))
+            })?;
+            wait(visual, "initial lightbulb", |visual| {
+                visual.debug_bounds("code-action-lightbulb").is_some()
+            })?;
+
+            // Same-line edit after the hint anchor must preserve both the inlay hint and lightbulb.
+            let line2_end = source.find("fn(1);").unwrap() + "fn(1)".len();
+            visual.update(|_, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(line2_end..line2_end, cx);
+                });
+            });
+            visual.simulate_keystrokes("+ 2");
+            frame(visual);
+            visual.update(|_, cx| {
+                let state = editor.read(cx);
+                assert!(
+                    state.has_removed_inlay_hints(&[2..3], &[]),
+                    "inlay hint on row 2 should be remapped, not wiped on same-line edit"
+                );
+                assert!(
+                    state.code_action_indicator_bounds(px(22.)).is_some(),
+                    "lightbulb on row 2 should remain visible across same-row edit"
+                );
+            });
+
+            // Module 3: formatting applies refined edits and produces clean formatted text.
+            visual.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.format_document(&FormatDocument, window, cx);
+                });
+            });
+            wait(visual, "formatted document", |visual| {
+                visual.update(|_, cx| editor.read(cx).text().to_string().contains("int z = 1;"))
+            })?;
+
+            // Module 3: push diagnostics settle (~300ms) while actively typing on the same row,
+            // and clear immediately once the error is fixed.
+            visual.update(|_, cx| {
+                let text = editor.read(cx).text().to_string();
+                let end = text.find("// scratch").unwrap() + "// scratch".len();
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(end..end, cx);
+                });
+            });
+            visual.simulate_keystrokes("enter e r r _ s y m");
+            frame(visual);
+            frame(visual);
+            visual.update(|_, cx| {
+                assert!(
+                    editor.read(cx).diagnostics().is_none_or(|d| d.is_empty()),
+                    "transient push diagnostic should settle while actively typing on the row"
+                );
+            });
+            for _ in 0..16 {
+                frame(visual);
+            }
+            wait(visual, "settled push diagnostic", |visual| {
+                visual.update(|_, cx| {
+                    editor
+                        .read(cx)
+                        .diagnostics()
+                        .is_some_and(|d| d.iter().any(|item| item.message.contains("err_sym")))
+                })
+            })?;
+            visual.simulate_keystrokes(
+                " backspace backspace backspace backspace backspace backspace backspace",
+            );
+            wait(visual, "immediate diagnostic clear after fix", |visual| {
+                visual.update(|_, cx| editor.read(cx).diagnostics().is_none_or(|d| d.is_empty()))
+            })?;
+
+            // Module 5: typing 'obj.al' then Backspace keeps completion menu open.
+            visual.update(|_, cx| {
+                let text = editor.read(cx).text().to_string();
+                let pos = text.find("obj;").unwrap() + 3;
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(pos..pos, cx);
+                });
+            });
+            visual.simulate_keystrokes(".");
+            wait(visual, "dot candidates", |visual| {
+                labels(visual, editor) == ["alpha", "beta"]
+            })?;
+            visual.simulate_keystrokes("a l");
+            wait(visual, "alpha candidate", |visual| {
+                labels(visual, editor) == ["alpha"]
+            })?;
+            visual.simulate_keystrokes("backspace");
+            visual.update(|_, cx| {
+                assert!(
+                    editor.read(cx).completion_menu_state().open,
+                    "completion menu should stay open on Backspace"
+                );
+            });
+            wait(visual, "re-queried candidates after backspace", |visual| {
+                labels(visual, editor) == ["alpha", "angle"]
+            })?;
+            visual.simulate_keystrokes("escape");
+
+            // Module 5: signature help stays open across same-line cursor movement inside fn(...).
+            visual.update(|_, cx| {
+                let text = editor.read(cx).text().to_string();
+                let pos = text.find("fn(1").unwrap() + 4;
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(pos..pos, cx);
+                });
+            });
+            visual.simulate_keystrokes(",");
+            wait(visual, "signature help open", |visual| {
+                visual.debug_bounds("editor-signature-help").is_some()
+            })?;
+            visual.simulate_keystrokes("left");
+            frame(visual);
+            assert!(
+                visual.debug_bounds("editor-signature-help").is_some(),
+                "signature help should stay visible across same-line caret movement"
+            );
+
+            // Module 5: typing '<<' and '"' in code does not fire completion trigger requests.
+            visual.update(|_, cx| {
+                let text = editor.read(cx).text().to_string();
+                let end = text.find("// scratch").unwrap() + "// scratch".len();
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(end..end, cx);
+                });
+            });
+            visual.simulate_keystrokes("enter s t d space < < space \"");
+            for _ in 0..4 {
+                frame(visual);
+            }
+            let logged = fs::read_to_string(&completion_log).unwrap_or_default();
+            assert!(
+                !logged
+                    .lines()
+                    .any(|line| line.starts_with("2 < ") || line.starts_with("2 \" ")),
+                "unexpected noisy completion triggers: {logged}"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires clangd on PATH"]
+fn workspace_cpp_test_file_workflow_with_clangd() -> Result<()> {
+    use gpui::EntityInputHandler as _;
+
+    let fixture = tempfile::tempdir()?;
+    let source = concat!(
+        "#include <iostream>\n",
+        "\n",
+        "int main() {\n",
+        "  auto f = [] { return true; };\n",
+        "  bool b = (f());\n",
+        "  \n",
+        "  std::cout << \"Hello, World!\" << true << false << std::endl;\n",
+        "  return 0;\n",
+        "}\n",
+    );
+    let scratch_caret = source.find("  std::cout").unwrap() - 1;
+    with_source_editor(
+        fixture.path(),
+        "main.cpp",
+        "",
+        source,
+        scratch_caret,
+        |visual, editor| {
+            wait(
+                visual,
+                "initial clangd inlay hint settles cleanly",
+                |visual| {
+                    visual
+                        .update(|_, cx| editor.read(cx).diagnostics().is_none_or(|d| d.is_empty()))
+                },
+            )?;
+
+            // IME preedit and commit of a Chinese C++ identifier.
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ceshi", None, window, cx);
+                    assert!(state.is_composing());
+                });
+            });
+            frame(visual);
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "int 测试测试测试 = 1;", window, cx);
+                    assert!(!state.is_composing());
+                });
+            });
+            assert!(visual.update(|_, cx| {
+                editor
+                    .read(cx)
+                    .text()
+                    .to_string()
+                    .contains("int 测试测试测试 = 1;")
+            }));
+
+            // Introducing a broken identifier produces a clangd error, and fixing it clears diagnostics.
+            visual.simulate_keystrokes(" enter missing_var;");
+            for _ in 0..20 {
+                frame(visual);
+            }
+            wait(visual, "clangd diagnostic on broken identifier", |visual| {
+                visual.update(|_, cx| {
+                    editor
+                        .read(cx)
+                        .diagnostics()
+                        .is_some_and(|d| d.iter().any(|item| item.message.contains("missing_var")))
+                })
+            })?;
+
+            visual.update(|window, cx| {
+                let text = editor.read(cx).text().to_string();
+                let start = text.find("missing_var;").unwrap();
+                let end = start + "missing_var;".len();
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(start..end, cx);
+                    state.replace_text_in_range(None, "int missing_var = 0;", window, cx);
+                });
+            });
+            wait(visual, "clangd diagnostic clears after fix", |visual| {
+                visual.update(|_, cx| editor.read(cx).diagnostics().is_none_or(|d| d.is_empty()))
+            })?;
+            Ok(())
+        },
+    )
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -7,7 +8,9 @@ use instant::Duration;
 use lsp_types::{SemanticTokens, SemanticTokensLegend};
 use ropey::Rope;
 
-use crate::input::{EditorMode, HighlightStyleResolver, InputBaseState, Lsp, RopeExt};
+use crate::input::{
+    DiagnosticSeverity, EditorMode, HighlightStyleResolver, InputBaseState, Lsp, RopeExt,
+};
 
 /// A provider of semantic highlighting tokens, layered on top of the
 /// built-in tree-sitter [`SyntaxHighlighter`](crate::highlighter::SyntaxHighlighter).
@@ -79,6 +82,7 @@ impl Lsp {
             range.end = range.end.saturating_add_signed(delta);
             true
         });
+        adjust_dirty_ranges(&mut self.semantic_dirty_ranges, edited, inserted_len);
         self.semantic_revision = Some(revision.wrapping_add(1));
     }
 
@@ -161,7 +165,7 @@ impl Lsp {
             let task_result = cx
                 .update(|window, cx| {
                     (input_state.read(cx).document_revision == revision)
-                        .then(|| provider.semantic_tokens(&text, range, window, cx))
+                        .then(|| provider.semantic_tokens(&text, range.clone(), window, cx))
                 })
                 .ok()
                 .flatten();
@@ -169,7 +173,7 @@ impl Lsp {
             if let Some(task) = task_result {
                 if let Ok(tokens) = task.await {
                     let decoded = decode_semantic_tokens(&text, &tokens, &legend);
-                    let _ = input_state.update(cx, |input_state, cx| {
+                    let needs_confirm = input_state.update(cx, |input_state, cx| {
                         let lsp = &mut input_state.extras.lsp;
                         if input_state.document_revision != revision
                             || !lsp
@@ -177,18 +181,154 @@ impl Lsp {
                                 .as_ref()
                                 .is_some_and(|current| Rc::ptr_eq(current, &provider))
                         {
-                            return;
+                            return false;
                         }
-                        if decoded != lsp.semantic_tokens || lsp.semantic_revision != Some(revision) {
-                            lsp.semantic_tokens = decoded;
+                        let (next, needs_confirm) = reconcile_semantic_tokens(
+                            &text,
+                            &lsp.semantic_tokens,
+                            &decoded,
+                            &lsp.semantic_dirty_ranges,
+                        );
+                        if !needs_confirm {
+                            lsp.semantic_dirty_ranges.clear();
+                        }
+                        if next != lsp.semantic_tokens || lsp.semantic_revision != Some(revision) {
+                            lsp.semantic_tokens = next;
                             lsp.semantic_revision = Some(revision);
                             cx.notify();
                         }
+                        needs_confirm
                     });
+
+                    if needs_confirm {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let confirm_task = cx
+                            .update(|window, cx| {
+                                let state = input_state.read(cx);
+                                let has_errors = state.diagnostics().is_some_and(|set| {
+                                    set.iter().any(|d| d.severity == DiagnosticSeverity::Error)
+                                });
+                                (state.document_revision == revision
+                                    && !has_errors
+                                    && state
+                                        .extras
+                                        .lsp
+                                        .semantic_tokens_provider
+                                        .as_ref()
+                                        .is_some_and(|current| Rc::ptr_eq(current, &provider)))
+                                .then(|| provider.semantic_tokens(&text, range, window, cx))
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(confirm_task) = confirm_task
+                            && let Ok(confirmed) = confirm_task.await
+                        {
+                            let decoded = decode_semantic_tokens(&text, &confirmed, &legend);
+                            let _ = input_state.update(cx, |input_state, cx| {
+                                let lsp = &mut input_state.extras.lsp;
+                                if input_state.document_revision != revision
+                                    || !lsp
+                                        .semantic_tokens_provider
+                                        .as_ref()
+                                        .is_some_and(|current| Rc::ptr_eq(current, &provider))
+                                {
+                                    return;
+                                }
+                                lsp.semantic_dirty_ranges.clear();
+                                if decoded != lsp.semantic_tokens
+                                    || lsp.semantic_revision != Some(revision)
+                                {
+                                    lsp.semantic_tokens = decoded;
+                                    lsp.semantic_revision = Some(revision);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
                 }
             }
         });
     }
+}
+
+fn adjust_dirty_ranges(ranges: &mut Vec<Range<usize>>, edited: &Range<usize>, inserted_len: usize) {
+    let delta = inserted_len as isize - edited.len() as isize;
+    let new_edit = edited.start..edited.start + inserted_len;
+    for range in ranges.iter_mut() {
+        if range.end < edited.start {
+            continue;
+        }
+        if range.start > edited.end {
+            range.start = range.start.saturating_add_signed(delta);
+            range.end = range.end.saturating_add_signed(delta);
+        } else {
+            range.start = range.start.min(new_edit.start);
+            range.end = range.end.saturating_add_signed(delta).max(new_edit.end);
+        }
+    }
+    ranges.push(new_edit);
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    *ranges = merged;
+}
+
+fn reconcile_semantic_tokens(
+    text: &Rope,
+    previous: &[(Range<usize>, SharedString)],
+    decoded: &[(Range<usize>, SharedString)],
+    dirty_ranges: &[Range<usize>],
+) -> (Vec<(Range<usize>, SharedString)>, bool) {
+    if previous.is_empty() || dirty_ranges.is_empty() {
+        return (decoded.to_vec(), false);
+    }
+    let dirty_lines: Vec<Range<usize>> = dirty_ranges
+        .iter()
+        .map(|range| {
+            let start_row = text.offset_to_point(range.start.min(text.len())).row;
+            let end_row = text.offset_to_point(range.end.min(text.len())).row;
+            start_row..end_row + 1
+        })
+        .collect();
+    let is_dirty = |row: usize| dirty_lines.iter().any(|rows| rows.contains(&row));
+
+    let decoded_lines: HashSet<usize> = decoded
+        .iter()
+        .map(|(range, _)| text.offset_to_point(range.start.min(text.len())).row)
+        .collect();
+
+    let mut preserved = Vec::new();
+    for (range, name) in previous {
+        if range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        let row = text.offset_to_point(range.start).row;
+        if !is_dirty(row) && !decoded_lines.contains(&row) {
+            preserved.push((range.clone(), name.clone()));
+        }
+    }
+
+    if preserved.is_empty() {
+        return (decoded.to_vec(), false);
+    }
+
+    let mut merged = decoded.to_vec();
+    merged.extend(preserved);
+    merged.sort_by_key(|(range, _)| (range.start, range.end));
+    (merged, true)
 }
 
 /// Decode the LSP delta-encoding of `tokens` into absolute
@@ -361,12 +501,7 @@ mod tests {
 
         let mut lsp = Lsp::default();
         lsp.semantic_tokens = (0..100)
-            .map(|line| {
-                (
-                    line * 8..line * 8 + 3,
-                    SharedString::from("keyword"),
-                )
-            })
+            .map(|line| (line * 8..line * 8 + 3, SharedString::from("keyword")))
             .collect();
 
         // Only line 50 visible ("foo" at bytes 400..403). The binary-search
@@ -398,9 +533,33 @@ mod tests {
         // Insert a newline inside the middle token, then undo the insertion.
         lsp.adjust_semantic_tokens(5, &(5..5), 1);
         assert_eq!(lsp.semantic_revision, Some(6));
-        assert_eq!(lsp.semantic_tokens, [(0..3, "keyword".into()), (9..12, "keyword".into())]);
+        assert_eq!(
+            lsp.semantic_tokens,
+            [(0..3, "keyword".into()), (9..12, "keyword".into())]
+        );
         lsp.adjust_semantic_tokens(6, &(5..6), 0);
         assert_eq!(lsp.semantic_revision, Some(7));
-        assert_eq!(lsp.semantic_tokens, [(0..3, "keyword".into()), (8..11, "keyword".into())]);
+        assert_eq!(
+            lsp.semantic_tokens,
+            [(0..3, "keyword".into()), (8..11, "keyword".into())]
+        );
+    }
+
+    #[test]
+    fn broken_parse_preserves_untouched_line_semantic_tokens() {
+        let text = Rope::from("int a = 1;\nint b = 2;\nstd::cout << 1;\n");
+        let l1 = text.line_start_offset(1);
+        let l2 = text.line_start_offset(2);
+        let previous = vec![
+            (4..5, "variable".into()),
+            (l1 + 4..l1 + 5, "variable".into()),
+            (l2..l2 + 3, "namespace".into()),
+        ];
+        // Broken edit on line 0 caused server to return only line 0 tokens and drop lines 1 & 2.
+        let decoded = vec![(4..5, "variable".into())];
+        let (merged, needs_confirm) =
+            reconcile_semantic_tokens(&text, &previous, &decoded, &[0..1]);
+        assert!(needs_confirm);
+        assert_eq!(merged, previous);
     }
 }

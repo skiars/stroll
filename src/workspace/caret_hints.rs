@@ -296,7 +296,12 @@ impl Workspace {
         }
         let text = state.text().clone();
         let path = file.path.clone();
-        let typed = previous.is_some_and(|previous| previous.revision != snapshot.revision);
+        let typed = previous
+            .as_ref()
+            .is_some_and(|previous| previous.revision != snapshot.revision);
+        let same_line = previous.as_ref().is_some_and(|previous| {
+            text.offset_to_point(previous.caret).row == text.offset_to_point(snapshot.caret).row
+        });
         if moved {
             hints.highlights = Task::ready(());
             let target = symbol_target(&text, snapshot.caret);
@@ -369,9 +374,21 @@ impl Workspace {
         let trigger = preceding.filter(|ch| {
             let triggers = options.trigger_characters.as_ref().into_iter().flatten();
             let retriggers = options.retrigger_characters.as_ref().into_iter().flatten();
-            triggers
+            let allowed = triggers
                 .chain(retriggers.filter(|_| hints.signature_active))
-                .any(|trigger| trigger.chars().eq(std::iter::once(*ch)))
+                .any(|trigger| trigger.chars().eq(std::iter::once(*ch)));
+            if !allowed {
+                return false;
+            }
+            match *ch {
+                ')' | '}' | '>' | '{' if !hints.signature_active => false,
+                '<' => text
+                    .chars_at(snapshot.caret.saturating_sub(ch.len_utf8()))
+                    .reversed()
+                    .next()
+                    .is_some_and(|before| before.is_alphanumeric() || before == '_'),
+                _ => true,
+            }
         });
         if !manual && trigger.is_none() && !hints.signature_active {
             return;
@@ -388,7 +405,7 @@ impl Workspace {
             is_retrigger: hints.signature_active,
             active_signature_help: hints.signature.clone(),
         };
-        if moved && !typed {
+        if moved && !typed && !same_line {
             hints.signature = None;
             cx.notify();
         }

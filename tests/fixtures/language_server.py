@@ -50,8 +50,8 @@ change = expect("textDocument/didChange")["params"]
 assert change["textDocument"] == {"uri": uri, "version": 2}
 assert change["contentChanges"] == [
     {
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
-        "text": "😀 调用()\n",
+        "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}},
+        "text": "调用()",
     }
 ]
 hover = expect("textDocument/hover")
