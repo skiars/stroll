@@ -939,7 +939,7 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
             target
         });
         if !opposite_padding {
-            menu_click(visual, target, "up enter");
+            menu_click(visual, target, "down down enter");
             let source_path = if history && side == DiffSide::Original {
                 "old.txt"
             } else {

@@ -529,7 +529,7 @@ impl Workspace {
                     let workspace = workspace.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t!("tabs.reveal_in_tree"))
-                            .icon(IconName::FolderOpen)
+                            .icon(IconName::CircleDot)
                             .on_click(move |_, window, cx| {
                                 _ = workspace.update(cx, |this, cx| {
                                     this.reveal_in_file_tree(

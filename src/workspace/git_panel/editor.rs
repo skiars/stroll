@@ -2014,19 +2014,17 @@ impl ReviewEditor {
                             panel.openable_review_file(click.open.path()).is_some()
                         })
                         .unwrap_or(false);
-                    let menu = NativeMenu::new()
-                        .menu_with_icon_disabled(
-                            t!("git.open_in_editor"),
-                            IconName::FileInput,
-                            !can_open,
-                            Box::new(OpenDiffRowInEditor(click.open)),
-                        )
-                        .separator()
-                        .append(menu);
-                    match click.copy {
-                        Some(copy) => copy.menu(menu),
-                        None => menu,
-                    }
+                    let actions = NativeMenu::new().menu_with_icon_disabled(
+                        t!("git.open_in_editor"),
+                        IconName::FileInput,
+                        !can_open,
+                        Box::new(OpenDiffRowInEditor(click.open)),
+                    );
+                    let actions = match click.copy {
+                        Some(copy) => copy.menu(actions),
+                        None => actions,
+                    };
+                    actions.separator().append(menu)
                 })
         };
         let controls = canvas(

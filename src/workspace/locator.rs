@@ -3413,7 +3413,7 @@ impl Workspace {
                                 actions.child(
                                     icon_button(
                                         ("locator-result-reveal", index),
-                                        IconName::FolderOpen,
+                                        IconName::CircleDot,
                                         t!("locator.reveal_in_tree").into_owned(),
                                     )
                                     .debug_selector(move || {
@@ -3513,7 +3513,7 @@ impl Workspace {
                         icon_button(
                             "locator-preview-open",
                             if preview_is_dir {
-                                IconName::FolderOpen
+                                IconName::CircleDot
                             } else {
                                 IconName::LogIn
                             },

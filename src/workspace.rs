@@ -157,7 +157,7 @@ impl CopyPathAndLine {
     }
 
     fn menu(self, menu: NativeMenu) -> NativeMenu {
-        menu.separator().menu_with_icon(
+        menu.menu_with_icon(
             t!("editor.copy_path_and_line"),
             IconName::Link2,
             Box::new(self),
