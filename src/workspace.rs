@@ -949,6 +949,7 @@ pub struct Workspace {
     tree_clipboard: Option<tree_transfer::TreeClipboard>,
     system_files: system_files::SystemFiles,
     standalone: bool,
+    standalone_home: Option<PathBuf>,
     untitled_titles: HashMap<PathBuf, String>,
     standalone_watched_dirs: BTreeSet<PathBuf>,
     language_picker: language_picker::LanguagePicker,
@@ -1205,6 +1206,11 @@ impl Workspace {
             tree_clipboard: None,
             system_files: Default::default(),
             standalone,
+            standalone_home: standalone
+                .then(dirs::home_dir)
+                .flatten()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.canonicalize().unwrap_or(home)),
             untitled_titles: HashMap::new(),
             standalone_watched_dirs: BTreeSet::new(),
             language_picker: language_picker::LanguagePicker::new(cx),
@@ -2382,6 +2388,9 @@ impl Workspace {
         self.finish_tree_edit(window, cx);
         self.terminal_view_changed();
         self.view = view;
+        if self.standalone {
+            app_menu::sync_app_menus(cx);
+        }
         self.git_watch = Task::ready(());
         self.lsp_panel = None;
         self.open_files_list = false;
@@ -5378,7 +5387,9 @@ impl Workspace {
                 self.sync_standalone_watcher(window, cx);
                 if self.tabs.paths().is_empty() {
                     if self.session.document.is_some() {
+                        self.terminal_view_changed();
                         self.view = WorkspaceView::Docs;
+                        app_menu::sync_app_menus(cx);
                     } else if self.request_window_close(window, cx) {
                         window.remove_window();
                         return;
@@ -6723,15 +6734,15 @@ impl Workspace {
             .children(self.measure_vim_status(cx, status_size))
             .child(vim_status)
             .when_some(path, |bar, path| {
+                let label = if self.standalone && path.is_absolute() {
+                    paths::display_from_home(path, self.standalone_home.as_deref())
+                } else {
+                    self.display_file_path(path)
+                };
                 bar.child(
-                    baseline_aligned(
-                        cx,
-                        status_size,
-                        status_size,
-                        div().truncate().child(self.display_file_path(path)),
-                    )
-                    .min_w_0()
-                    .debug_selector(|| "status-file-path".into()),
+                    baseline_aligned(cx, status_size, status_size, div().truncate().child(label))
+                        .min_w_0()
+                        .debug_selector(|| "status-file-path".into()),
                 )
             })
             .children(

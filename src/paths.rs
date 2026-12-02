@@ -34,6 +34,22 @@ pub(crate) fn simplified(path: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "desktop")]
+pub(crate) fn display_from_home(path: &Path, home: Option<&Path>) -> String {
+    let path = simplified(path);
+    if let Some(relative) = home
+        .map(simplified)
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        return if relative.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            format!("~/{}", display(relative))
+        };
+    }
+    display(&path)
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn relative(path: &Path, directory: &Path) -> Option<PathBuf> {
     if path.has_root() != directory.has_root() {
         return None;
@@ -77,6 +93,23 @@ fn normalized(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn home_display_abbreviates_only_paths_under_home() {
+        let users = if cfg!(windows) {
+            Path::new(r"C:\Users")
+        } else {
+            Path::new("/home")
+        };
+        let home = users.join("sam");
+        let note = home.join("notes.txt");
+        let sibling = users.join("samuel").join("notes.txt");
+        assert_eq!(display_from_home(&home, Some(&home)), "~");
+        assert_eq!(display_from_home(&note, Some(&home)), "~/notes.txt");
+        assert_eq!(display_from_home(&sibling, Some(&home)), display(&sibling));
+        assert_eq!(display_from_home(&note, None), display(&note));
+    }
 
     #[test]
     fn verbatim_disk_prefix_is_removed() {

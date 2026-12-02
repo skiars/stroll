@@ -408,20 +408,7 @@ impl RepositoryUi {
     }
 
     fn path_label(&self, path: &Path) -> String {
-        let path = paths::simplified(path);
-        if let Some(relative) = self
-            .home
-            .as_deref()
-            .map(paths::simplified)
-            .and_then(|home| path.strip_prefix(&home).ok())
-        {
-            return if relative.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", paths::display(&relative))
-            };
-        }
-        paths::display(&path)
+        paths::display_from_home(path, self.home.as_deref())
     }
 
     fn repository_path_label(&self, root: &Path, common_dir: &Path, home: Option<&Path>) -> String {

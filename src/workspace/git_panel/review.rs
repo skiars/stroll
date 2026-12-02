@@ -3405,7 +3405,9 @@ impl GitPanel {
                 .child(
                     icon_control(
                         "git-diff-single-file",
-                        IconName::FileDiff,
+                        Icon::default()
+                            .data(include_bytes!("../icons/git-diff-single-file.svg"))
+                            .when(self.single_file, |icon| icon.text_color(colors.accent)),
                         t!("git.single_file_diff"),
                         self.single_file,
                     )

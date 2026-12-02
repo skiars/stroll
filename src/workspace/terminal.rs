@@ -76,6 +76,7 @@ pub(super) fn maximum_height(window: &Window) -> Pixels {
 
 pub(super) struct Terminals {
     panels: HashMap<Vec<u8>, Panel>,
+    standalone: Option<Panel>,
     height: Pixels,
     resizing: Option<Resize>,
     retired: Vec<Process>,
@@ -96,9 +97,9 @@ struct Panel {
 }
 
 impl Panel {
-    fn new(repo: &Repository, cx: &App) -> Self {
+    fn new(root: &Path, cx: &App) -> Self {
         Self {
-            root: repo.root.clone(),
+            root: root.to_owned(),
             saved: None,
             open: false,
             maximized: false,
@@ -163,9 +164,17 @@ impl Terminals {
             .filter(|value| value.is_finite());
         Self {
             panels: HashMap::new(),
+            standalone: None,
             height: px(height.unwrap_or(DEFAULT_HEIGHT).max(MIN_HEIGHT)),
             resizing: None,
             retired: Vec::new(),
+        }
+    }
+
+    fn panel_mut(&mut self, worktree: Option<&[u8]>) -> Option<&mut Panel> {
+        match worktree {
+            Some(key) => self.panels.get_mut(key),
+            None => self.standalone.as_mut(),
         }
     }
 }
@@ -212,16 +221,24 @@ impl Workspace {
         }
     }
 
+    pub(super) fn can_open_terminal(&self) -> bool {
+        self.repository.is_some() || (self.standalone && self.view == WorkspaceView::Editor)
+    }
+
+    fn terminal_worktree_key(&self) -> Option<&[u8]> {
+        self.repository.as_ref().map(|repo| repo.storage_key())
+    }
+
     fn current_terminal(&self) -> Option<&Panel> {
-        self.terminals
-            .panels
-            .get(self.repository.as_ref()?.storage_key())
+        match self.terminal_worktree_key() {
+            Some(key) => self.terminals.panels.get(key),
+            None => self.terminals.standalone.as_ref(),
+        }
     }
 
     fn current_terminal_mut(&mut self) -> Option<&mut Panel> {
         self.terminals
-            .panels
-            .get_mut(self.repository.as_ref()?.storage_key())
+            .panel_mut(self.repository.as_ref().map(|repo| repo.storage_key()))
     }
 
     fn visible_terminal(&self) -> Option<&Panel> {
@@ -287,7 +304,9 @@ impl Workspace {
     }
 
     pub(super) fn capture_terminal_session(&mut self, cx: &App) {
-        if let Some(panel) = self.current_terminal() {
+        if let Some(key) = self.terminal_worktree_key()
+            && let Some(panel) = self.terminals.panels.get(key)
+        {
             let terminal = panel.snapshot(self.config.current().terminal.restore_scrollback, cx);
             if self.session.terminal != terminal {
                 self.session.terminal = terminal;
@@ -297,9 +316,10 @@ impl Workspace {
     }
 
     pub(super) fn mark_terminal_session_saved(&mut self) {
-        let terminal = self.session.terminal.clone();
-        if let Some(panel) = self.current_terminal_mut() {
-            panel.saved = terminal;
+        if let Some(repo) = &self.repository
+            && let Some(panel) = self.terminals.panels.get_mut(repo.storage_key())
+        {
+            panel.saved = self.session.terminal.clone();
         }
     }
 
@@ -339,7 +359,7 @@ impl Workspace {
         let Some(saved) = self.session.terminal.clone() else {
             return;
         };
-        let mut panel = Panel::new(&repo, cx);
+        let mut panel = Panel::new(&repo.root, cx);
         panel.saved = Some(saved.clone());
         let mut numbers = HashSet::new();
         for mut tab in saved
@@ -352,7 +372,9 @@ impl Workspace {
                 tab.scrollback = Default::default();
             }
             panel.next_number = panel.next_number.max(tab.number.saturating_add(1));
-            panel.tabs.push(self.terminal_tab(&repo, tab, window, cx));
+            panel
+                .tabs
+                .push(self.terminal_tab(&repo.root, Some(&repo), tab, window, cx));
         }
         panel.active = panel
             .tabs
@@ -403,26 +425,36 @@ impl Workspace {
     }
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirming_close
+        if !self.can_open_terminal()
+            || self.confirming_close
             || self.repository_overlay_open()
             || self.repository_ui.opening.is_some()
         {
             return;
         }
-        let Some(repo) = self.repository.clone() else {
-            return;
-        };
         if self.view != WorkspaceView::Editor {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
         let previous_focus = window
             .focused(cx)
             .filter(|_| !self.terminal_focused(window, cx));
-        let panel = self
-            .terminals
-            .panels
-            .entry(repo.storage_key().to_vec())
-            .or_insert_with(|| Panel::new(&repo, cx));
+        let panel = if let Some(repo) = &self.repository {
+            self.terminals
+                .panels
+                .entry(repo.storage_key().to_vec())
+                .or_insert_with(|| Panel::new(&repo.root, cx))
+        } else {
+            self.terminals.standalone.get_or_insert_with(|| {
+                let directory = self
+                    .standalone_home
+                    .as_ref()
+                    .filter(|home| home.is_dir())
+                    .cloned()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                Panel::new(&directory, cx)
+            })
+        };
         if previous_focus.is_some() {
             panel.previous_focus = previous_focus;
         }
@@ -439,8 +471,9 @@ impl Workspace {
         self.terminals
             .retired
             .retain(|process| !process.is_finished());
-        let repo = self.repository.clone().unwrap();
-        let panel = self.terminals.panels.get(repo.storage_key()).unwrap();
+        let Some(panel) = self.current_terminal() else {
+            return;
+        };
         if panel.tabs.len() >= MAX_SESSIONS {
             return;
         }
@@ -449,7 +482,8 @@ impl Workspace {
             .find(|&number| panel.tabs.iter().all(|tab| tab.number != number))
             .unwrap();
         let tab = self.terminal_tab(
-            &repo,
+            &panel.root,
+            self.repository.as_deref(),
             TerminalTab {
                 number,
                 ..Default::default()
@@ -458,7 +492,7 @@ impl Workspace {
             cx,
         );
         focus_session(&tab.session, window, cx);
-        let panel = self.terminals.panels.get_mut(repo.storage_key()).unwrap();
+        let panel = self.current_terminal_mut().unwrap();
         panel.next_number = number.checked_add(1).unwrap_or(1);
         panel.active = panel.tabs.len();
         panel.tabs.push(tab);
@@ -468,7 +502,8 @@ impl Workspace {
 
     fn terminal_tab(
         &self,
-        repo: &Repository,
+        root: &Path,
+        repo: Option<&Repository>,
         tab: TerminalTab,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -480,35 +515,37 @@ impl Workspace {
         } else {
             shell.into()
         };
-        let ssh = repo.ssh.clone();
-        let session = cx.new(|cx| Session::new(tab, &repo.root, shell, ssh, window, cx));
-        let key = repo.storage_key().to_vec();
+        let ssh = repo.and_then(|repo| repo.ssh.clone());
+        let session = cx.new(|cx| Session::new(tab, root, shell, ssh, window, cx));
+        let worktree = repo.map(|repo| repo.storage_key().to_vec());
         let subscription = cx.subscribe_in(
             &session,
             window,
             move |this, session, event, window, cx| match event {
                 SessionEvent::Exited => {
-                    let current = this
-                        .repository
-                        .as_ref()
-                        .is_some_and(|repo| repo.storage_key() == key);
+                    let current = this.terminal_worktree_key() == worktree.as_deref();
                     let take_focus = current && this.terminal_focused(window, cx);
-                    this.close_terminal(&key, number, take_focus, window, cx);
+                    this.close_terminal(worktree.as_deref(), number, take_focus, window, cx);
                 }
                 SessionEvent::StatusChanged => cx.notify(),
                 SessionEvent::OpenFile { path, position } => {
-                    let Some(repo) = this.repository.as_ref().filter(|repo| {
-                        repo.storage_key() == key && this.view == WorkspaceView::Editor
-                    }) else {
-                        return;
-                    };
-                    if this.confirming_close
+                    if this.terminal_worktree_key() != worktree.as_deref()
+                        || this.view != WorkspaceView::Editor
+                        || this.confirming_close
                         || this.repository_ui.opening.is_some()
                         || this.repository_overlay_open()
                     {
                         return;
                     }
-                    match terminal_file_key(repo, path, session.read(cx)) {
+                    let session = session.read(cx);
+                    let path = match &this.repository {
+                        Some(repo) => terminal_file_key(repo, path, session),
+                        None => Self::resolve_standalone_path(
+                            &this.store,
+                            session.local_file_path(path),
+                        ),
+                    };
+                    match path {
                         Ok(path) => this.request_file(
                             path,
                             FileOpen::Select {
@@ -535,22 +572,20 @@ impl Workspace {
 
     fn close_terminal(
         &mut self,
-        key: &[u8],
+        worktree: Option<&[u8]>,
         number: u32,
         take_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = self.terminals.panels.get_mut(key) else {
+        let Some(panel) = self.terminals.panel_mut(worktree) else {
             return;
         };
         let Some(index) = panel.tabs.iter().position(|tab| tab.number == number) else {
             return;
         };
         let tab = panel.tabs.remove(index);
-        if let Some(process) = tab.session.update(cx, |session, _| session.terminate()) {
-            self.terminals.retired.push(process);
-        }
+        let process = tab.session.update(cx, |session, _| session.terminate());
         if panel.tabs.is_empty() {
             panel.open = false;
             panel.maximized = false;
@@ -572,6 +607,9 @@ impl Workspace {
                     .focus(window, cx);
             }
         }
+        if let Some(process) = process {
+            self.terminals.retired.push(process);
+        }
         self.terminals
             .retired
             .retain(|process| !process.is_finished());
@@ -579,10 +617,13 @@ impl Workspace {
     }
 
     fn close_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(panel) = self.current_terminal() {
-            let key = self.repository.as_ref().unwrap().storage_key().to_vec();
-            let number = panel.tabs[panel.active].number;
-            self.close_terminal(&key, number, true, window, cx);
+        if let Some(tab) = self
+            .current_terminal()
+            .and_then(|panel| panel.tabs.get(panel.active))
+        {
+            let number = tab.number;
+            let worktree = self.terminal_worktree_key().map(<[u8]>::to_vec);
+            self.close_terminal(worktree.as_deref(), number, true, window, cx);
         }
     }
 
@@ -600,8 +641,15 @@ impl Workspace {
 
     pub(super) fn shutdown_terminals(&mut self, cx: &mut Context<Self>) {
         // Request all stops first so process trees are cleaned up concurrently.
-        for (_, mut panel) in self.terminals.panels.drain() {
-            for tab in panel.tabs.drain(..) {
+        let standalone = self.terminals.standalone.take();
+        for panel in self
+            .terminals
+            .panels
+            .drain()
+            .map(|(_, panel)| panel)
+            .chain(standalone)
+        {
+            for tab in panel.tabs {
                 if let Some(process) = tab.session.update(cx, |session, _| session.terminate()) {
                     self.terminals.retired.push(process);
                 }
@@ -652,6 +700,7 @@ impl Workspace {
     ) {
         self.terminals.height = px(value.clamp(px(MIN_HEIGHT), maximum).as_f32().round());
         if save
+            && self.repository.is_some()
             && let Err(error) = self
                 .store
                 .save_terminal_height(self.terminals.height.as_f32())
@@ -953,7 +1002,7 @@ impl Workspace {
         let len = panel.tabs.len();
         let indicator_transition = Transition::new(Duration::from_millis(150))
             .easing(Easing::cubic_bezier(0.2, 0., 0., 1.).expect("valid tab easing"));
-        let key = self.repository.as_ref().unwrap().storage_key().to_vec();
+        let worktree = self.terminal_worktree_key().map(<[u8]>::to_vec);
         let status_error: Hsla = rgb(if cx.theme().mode == gpui_component::ThemeMode::Dark {
             0xe68a8c
         } else {
@@ -1010,7 +1059,7 @@ impl Workspace {
                 let number = tab.number;
                 let group: SharedString = format!("terminal-tab-{number}").into();
                 let label = tab.session.read(cx).label.clone();
-                let key = key.clone();
+                let worktree = worktree.clone();
                 let location = crate::paths::display(&panel.root);
                 let error = matches!(
                     tab.session.read(cx).status,
@@ -1075,7 +1124,7 @@ impl Workspace {
                                 el.opacity(0.).group_hover(group, |style| style.opacity(1.))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_terminal(&key, number, true, window, cx)
+                                this.close_terminal(worktree.as_deref(), number, true, window, cx)
                             })),
                     )
                     .child(
@@ -1113,11 +1162,7 @@ impl Workspace {
 
 fn terminal_file_key(repo: &Repository, path: &Path, session: &Session) -> anyhow::Result<PathBuf> {
     if repo.ssh.is_none() {
-        if path.is_absolute() {
-            return repo.local_file_key(path);
-        }
-        let directory = session.reported_directory();
-        return repo.local_file_key(&directory.as_deref().unwrap_or(&repo.root).join(path));
+        return repo.local_file_key(&session.local_file_path(path));
     }
     let root = SshTarget::parse(&repo.root)?
         .ok_or_else(|| anyhow::anyhow!(t!("ssh.absolute_repo_path")))?;

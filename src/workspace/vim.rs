@@ -733,7 +733,7 @@ impl Workspace {
                 consume(window, cx);
                 return;
             }
-            if ctrl_backslash(key) && self.repository.is_some() {
+            if ctrl_backslash(key) && self.can_open_terminal() {
                 if !event.is_held {
                     self.toggle_terminal_shortcut(&super::ToggleTerminal, window, cx);
                 }
@@ -1168,6 +1168,7 @@ impl Workspace {
         let source = self.vim_source(window, cx);
         match command {
             Command::Symbols => self.locator_symbols_available(cx),
+            Command::Terminal => self.can_open_terminal(),
             Command::Close => self.view == WorkspaceView::Editor && self.tabs.active().is_some(),
             Command::Comment => source.is_some_and(|file| !self.file_editor_locked(file)),
             Command::CodeActions => {

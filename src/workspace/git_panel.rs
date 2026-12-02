@@ -29,7 +29,7 @@ use std::{
 use anyhow::Result;
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt,
+    ActiveTheme, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt,
     button::{Button, ButtonVariants as _},
     diff::{
         DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffState, DiffViewportAnchor,
@@ -2410,7 +2410,7 @@ fn branch_name(reference: &str) -> &str {
 
 fn icon_control(
     id: &'static str,
-    glyph: IconName,
+    glyph: impl Into<Icon>,
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Button {

@@ -156,6 +156,7 @@ pub fn init(cx: &mut App) {
 struct ActiveMenuContext {
     has_window: bool,
     has_repository: bool,
+    can_open_terminal: bool,
     standalone: bool,
     in_editor: bool,
     has_active_file: bool,
@@ -193,6 +194,7 @@ impl ActiveMenuContext {
         Self {
             has_window: true,
             has_repository: ws.repository.is_some(),
+            can_open_terminal: ws.can_open_terminal(),
             standalone: ws.standalone,
             in_editor,
             has_active_file,
@@ -208,6 +210,7 @@ impl ActiveMenuContext {
             return Self {
                 has_window: false,
                 has_repository: false,
+                can_open_terminal: false,
                 standalone: false,
                 in_editor: false,
                 has_active_file: false,
@@ -346,8 +349,13 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
             )
             .checked(ctx.active_view == Some(WorkspaceView::Git)),
             MenuItem::separator(),
-            MenuItem::action(t!("menu.toggle_terminal").into_owned(), ToggleTerminal),
         ]);
+    }
+    if ctx.can_open_terminal {
+        view_items.push(MenuItem::action(
+            t!("menu.toggle_terminal").into_owned(),
+            ToggleTerminal,
+        ));
     }
     view_items.extend([
         MenuItem::action(t!("menu.select_language").into_owned(), SelectLanguage)

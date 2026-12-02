@@ -335,6 +335,17 @@ impl Session {
         self.process.as_ref().and_then(Process::working_directory)
     }
 
+    pub(super) fn local_file_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_owned()
+        } else {
+            self.reported_directory()
+                .as_deref()
+                .unwrap_or(&self.root)
+                .join(path)
+        }
+    }
+
     pub(super) fn snapshot_directory(&self) -> Option<PathBuf> {
         if self.ssh.is_some() {
             if let Some(path) = self.reported_directory() {
@@ -1878,6 +1889,174 @@ mod tests {
             assert!(panel.tabs[1].session.read(cx).pending.is_none());
         });
         assert!(visual.debug_bounds("terminal-toolbar").is_some());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn standalone_terminal_starts_at_home_and_ends_with_the_window() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("home");
+        let project = root.join("project");
+        fs::create_dir(&home)?;
+        fs::create_dir(&project)?;
+        let note = project.join("note.txt");
+        let linked = project.join("linked.txt");
+        fs::write(&note, "note\n")?;
+        fs::write(&linked, "first line\nsecond line\n")?;
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "[terminal]\nshell = '/bin/sh'\nrestore_scrollback = true\n[lsp]\nenabled = false\n",
+        )?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(root.join("state"))?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            Workspace::bind_terminal_keys(cx);
+        });
+        let open = |app: &mut TestAppContext| -> anyhow::Result<_> {
+            let handle = app.update(|cx| {
+                Workspace::open_standalone_files(
+                    store.clone(),
+                    config.clone(),
+                    vec![note.clone()],
+                    None,
+                    Some(WorkspaceView::Editor),
+                    true,
+                    cx,
+                )
+            })?;
+            app.run_until_parked();
+            let workspace = app.update_window(handle, |root, _, cx| {
+                root.downcast::<Root>()
+                    .unwrap()
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .unwrap()
+            })?;
+            Ok((workspace, VisualTestContext::from_window(handle, app)))
+        };
+        let wait_for_directory =
+            |visual: &mut VisualTestContext, terminal: &Entity<Session>, directory: &Path| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    visual.run_until_parked();
+                    if visual.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                        terminal.read(cx).reported_directory().as_deref() == Some(directory)
+                    }) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "Terminal did not enter {directory:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+
+        let (workspace, mut visual) = open(&mut app)?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |view, _| view.standalone_home = Some(home.clone()));
+            assert!(workspace.read(cx).repository.is_none());
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds("terminal-toolbar").is_none());
+        visual.simulate_keystrokes("ctrl-`");
+        let first = visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.terminal_focused(window, cx));
+            view.current_terminal().unwrap().tabs[0].session.clone()
+        });
+        wait_for_directory(&mut visual, &first, &home);
+        assert!(visual.debug_bounds("terminal-toolbar").is_some());
+        visual.update(|_, cx| {
+            first
+                .read(cx)
+                .commands
+                .send(Command::Input(b"cd ../project\n".to_vec()))
+        })?;
+        wait_for_directory(&mut visual, &first, &project);
+
+        visual.simulate_keystrokes("ctrl-`");
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(!view.terminal_open());
+            assert!(
+                view.active_file()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(first.read(cx).process.is_some());
+        });
+        visual.simulate_keystrokes("ctrl-`");
+        let second = visual.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                assert_eq!(view.current_terminal().unwrap().tabs[0].session, first);
+                view.create_terminal(window, cx);
+                view.current_terminal().unwrap().tabs[1].session.clone()
+            })
+        });
+        wait_for_directory(&mut visual, &second, &home);
+
+        visual.update(|_, cx| {
+            first.update(cx, |_, cx| {
+                cx.emit(super::SessionEvent::OpenFile {
+                    path: "linked.txt".into(),
+                    position: Some(lsp_types::Position::new(1, 0)),
+                });
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            let file = view.active_file().unwrap();
+            assert_eq!(file.path, linked);
+            let editor = file.editor.read(cx);
+            assert_eq!(editor.cursor(), "first line\n".len());
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+
+        assert!(visual.simulate_close());
+        visual.update(|window, cx| {
+            assert!(workspace.read(cx).current_terminal().is_none());
+            assert!(workspace.read(cx).session.terminal.is_none());
+            assert!(first.read(cx).process.is_none());
+            assert!(second.read(cx).process.is_none());
+            window.remove_window();
+        });
+        let (reopened, mut visual) = open(&mut app)?;
+        visual.update(|window, cx| {
+            reopened.update(cx, |view, _| {
+                assert!(view.current_terminal().is_none());
+                view.standalone_home = None;
+            });
+            window.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("ctrl-`");
+        let terminal = visual.update(|_, cx| {
+            reopened.read(cx).current_terminal().unwrap().tabs[0]
+                .session
+                .clone()
+        });
+        wait_for_directory(
+            &mut visual,
+            &terminal,
+            &std::env::current_dir()?.canonicalize()?,
+        );
+        assert!(visual.simulate_close());
+        Ok(())
     }
 
     #[test]
