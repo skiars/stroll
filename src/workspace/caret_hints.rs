@@ -108,6 +108,21 @@ impl CaretHints {
         }
     }
 
+    pub(super) fn signature_help_visible(&self) -> bool {
+        self.signature_active && self.signature.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_signature(&mut self, help: Option<SignatureHelp>) {
+        self.signature_active = true;
+        self.signature = help;
+    }
+
+    #[cfg(test)]
+    pub(super) fn signature_state(&self) -> (bool, bool) {
+        (self.signature_active, self.signature.is_some())
+    }
+
     fn dismiss_signature(&mut self) {
         self.signature_request = Task::ready(());
         self.signature = None;
@@ -215,11 +230,26 @@ impl Workspace {
             && !file.editor.read(cx).completion_menu_state().open
             && !file.editor.read(cx).code_action_menu_state().open
         {
+            let visible = file.caret_hints.signature_help_visible();
             file.caret_hints.dismiss_signature();
-            cx.notify();
-            return true;
+            if visible {
+                cx.notify();
+                return true;
+            }
         }
         false
+    }
+
+    pub(super) fn clear_active_signature(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.active()
+            && let Some(file) = self.files.get_mut(path)
+        {
+            let visible = file.caret_hints.signature_help_visible();
+            file.caret_hints.dismiss_signature();
+            if visible {
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn refresh_caret_hints(

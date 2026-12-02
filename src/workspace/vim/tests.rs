@@ -245,7 +245,7 @@ fn vim_insert_escape_closes_hover_and_returns_to_normal() -> anyhow::Result<()> 
             assert!(editor.read(cx).completion_menu_state().open);
         });
 
-        visual.simulate_keystrokes("escape");
+        visual.simulate_keystrokes("ctrl-e");
         draw(visual);
         assert!(visual.debug_bounds("status-vim-mode: INSERT").is_some());
         visual.update(|_, cx| {
@@ -253,10 +253,28 @@ fn vim_insert_escape_closes_hover_and_returns_to_normal() -> anyhow::Result<()> 
             assert!(!editor.read(cx).completion_menu_state().open);
         });
 
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.present_completion_items(
+                    0,
+                    "s",
+                    vec![CompletionItem::new_simple("symbol".into(), "Item".into())],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|_, cx| {
+            assert!(editor.read(cx).completion_menu_state().open);
+        });
+
         visual.simulate_keystrokes("escape");
         draw(visual);
         assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
-        visual.update(|_, cx| assert!(!editor.read(cx).has_language_hover()));
+        visual.update(|_, cx| {
+            assert!(!editor.read(cx).has_language_hover());
+            assert!(!editor.read(cx).completion_menu_state().open);
+        });
 
         visual.simulate_keystrokes("l");
         visual.update(|_, cx| {
@@ -2451,4 +2469,297 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             assert_tree(visual, doc_path.to_str().unwrap());
         },
     )
+}
+
+#[::core::prelude::v1::test]
+fn vim_insert_escape_closes_signature_and_completion_in_one_press() -> anyhow::Result<()> {
+    use gpui_component::input::CodeActionItem;
+    use lsp_types::{
+        CodeAction, CompletionItem, Hover, HoverContents, MarkedString, ParameterInformation,
+        ParameterLabel, SignatureHelp, SignatureInformation,
+    };
+
+    let sample_signature = || SignatureHelp {
+        signatures: vec![SignatureInformation {
+            label: "set(value: bool)".into(),
+            documentation: None,
+            parameters: Some(vec![ParameterInformation {
+                label: ParameterLabel::Simple("value: bool".into()),
+                documentation: None,
+            }]),
+            active_parameter: Some(0),
+        }],
+        active_signature: Some(0),
+        active_parameter: Some(0),
+    };
+
+    with_vim_workspace("let _ <- prompt_open.set(true);\n", |visual, workspace| {
+        let editor =
+            visual.update(|_, cx| workspace.read(cx).active_file().unwrap().editor.clone());
+
+        // Move inside `(true)` and run `ci(`.
+        visual.simulate_keystrokes("f t c i (");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: INSERT").is_some());
+        let expected_caret = "let _ <- prompt_open.set(".len();
+        visual.update(|_, cx| {
+            let ed = editor.read(cx);
+            assert_eq!(ed.text().to_string(), "let _ <- prompt_open.set();\n");
+            assert_eq!(ed.cursor(), expected_caret);
+        });
+
+        // In-flight signature request (signature_active = true, signature = None) must not swallow Escape.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.files
+                    .get_mut(this.tabs.active().unwrap())
+                    .unwrap()
+                    .caret_hints
+                    .set_test_signature(None);
+                cx.notify();
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+        visual.update(|_, cx| {
+            assert_eq!(
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .unwrap()
+                    .caret_hints
+                    .signature_state(),
+                (false, false)
+            );
+        });
+
+        // Re-enter Insert (`a` after `(`); Ctrl+e dismisses visible signature help without leaving Insert.
+        visual.simulate_keystrokes("a");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: INSERT").is_some());
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.files
+                    .get_mut(this.tabs.active().unwrap())
+                    .unwrap()
+                    .caret_hints
+                    .set_test_signature(Some(sample_signature()));
+                cx.notify();
+            });
+        });
+        draw(visual);
+        assert!(visual.debug_bounds("editor-signature-help").is_some());
+        visual.simulate_keystrokes("ctrl-e");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: INSERT").is_some());
+        assert!(visual.debug_bounds("editor-signature-help").is_none());
+
+        // With completion + signature help open in Insert, 1 Escape closes both and exits to Normal.
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.present_completion_items(
+                    expected_caret,
+                    "",
+                    vec![CompletionItem::new_simple("true".into(), "bool".into())],
+                    cx,
+                );
+            });
+            workspace.update(cx, |this, cx| {
+                this.files
+                    .get_mut(this.tabs.active().unwrap())
+                    .unwrap()
+                    .caret_hints
+                    .set_test_signature(Some(sample_signature()));
+                cx.notify();
+            });
+        });
+        draw(visual);
+        visual.update(|_, cx| assert!(editor.read(cx).completion_menu_state().open));
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+        visual.update(|_, cx| {
+            assert!(!editor.read(cx).completion_menu_state().open);
+            assert_eq!(
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .unwrap()
+                    .caret_hints
+                    .signature_state(),
+                (false, false)
+            );
+        });
+
+        // `Ctrl+[` behaves identically: 1 press closes completion + signature + hover and exits Insert.
+        visual.simulate_keystrokes("a");
+        draw(visual);
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.present_hover(
+                    0..3,
+                    Hover {
+                        contents: HoverContents::Scalar(MarkedString::String("Docs".into())),
+                        range: None,
+                    },
+                    cx,
+                );
+                editor.present_completion_items(
+                    expected_caret,
+                    "",
+                    vec![CompletionItem::new_simple("false".into(), "bool".into())],
+                    cx,
+                );
+            });
+            workspace.update(cx, |this, cx| {
+                this.files
+                    .get_mut(this.tabs.active().unwrap())
+                    .unwrap()
+                    .caret_hints
+                    .set_test_signature(Some(sample_signature()));
+                cx.notify();
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("ctrl-[");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+        visual.update(|_, cx| {
+            let ed = editor.read(cx);
+            assert!(!ed.completion_menu_state().open);
+            assert!(!ed.has_language_hover());
+            assert_eq!(
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .unwrap()
+                    .caret_hints
+                    .signature_state(),
+                (false, false)
+            );
+        });
+
+        // Explicit Code Actions menu stays modal: first Escape closes menu, second returns to Normal.
+        struct DummyCodeActions;
+
+        impl gpui_component::input::CodeActionProvider for DummyCodeActions {
+            fn id(&self) -> SharedString {
+                "test".into()
+            }
+
+            fn code_actions(
+                &self,
+                _: Entity<gpui_component::input::EditorState>,
+                _: std::ops::Range<usize>,
+                _: &mut Window,
+                _: &mut App,
+            ) -> gpui::Task<anyhow::Result<Vec<CodeAction>>> {
+                gpui::Task::ready(Ok(vec![CodeAction {
+                    title: "Fix".into(),
+                    ..Default::default()
+                }]))
+            }
+
+            fn perform_code_action(
+                &self,
+                _: Entity<gpui_component::input::EditorState>,
+                _: CodeAction,
+                _: bool,
+                _: &mut Window,
+                _: &mut App,
+            ) -> gpui::Task<anyhow::Result<()>> {
+                gpui::Task::ready(Ok(()))
+            }
+        }
+
+        visual.simulate_keystrokes("a");
+        draw(visual);
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .lsp_mut()
+                    .code_action_providers
+                    .push(std::rc::Rc::new(DummyCodeActions));
+                editor.present_code_actions(
+                    vec![CodeActionItem {
+                        provider_id: "test".into(),
+                        action: CodeAction {
+                            title: "Fix".into(),
+                            ..Default::default()
+                        },
+                    }],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|_, cx| assert!(editor.read(cx).code_action_menu_state().open));
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: INSERT").is_some());
+        visual.update(|_, cx| assert!(!editor.read(cx).code_action_menu_state().open));
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+
+        // Normal mode keeps layered Escape for visible popups (closes signature help before clearing state).
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.files
+                    .get_mut(this.tabs.active().unwrap())
+                    .unwrap()
+                    .caret_hints
+                    .set_test_signature(Some(sample_signature()));
+                cx.notify();
+            });
+        });
+        draw(visual);
+        assert!(visual.debug_bounds("editor-signature-help").is_some());
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds("editor-signature-help").is_none());
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_replace_ctrl_bracket_and_escape_dismiss_overlays_in_one_press() -> anyhow::Result<()> {
+    use lsp_types::{CompletionItem, Hover, HoverContents, MarkedString};
+
+    with_vim_workspace("symbol next\n", |visual, workspace| {
+        let editor =
+            visual.update(|_, cx| workspace.read(cx).active_file().unwrap().editor.clone());
+        visual.simulate_keystrokes("R");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: REPLACE").is_some());
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.present_hover(
+                    0..6,
+                    Hover {
+                        contents: HoverContents::Scalar(MarkedString::String("Symbol docs".into())),
+                        range: None,
+                    },
+                    cx,
+                );
+                editor.present_completion_items(
+                    0,
+                    "s",
+                    vec![CompletionItem::new_simple("symbol".into(), "Item".into())],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("ctrl-[");
+        draw(visual);
+        assert!(visual.debug_bounds("status-vim-mode: NORMAL").is_some());
+        visual.update(|_, cx| {
+            let ed = editor.read(cx);
+            assert!(!ed.has_language_hover());
+            assert!(!ed.completion_menu_state().open);
+        });
+    })
 }

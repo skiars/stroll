@@ -521,13 +521,12 @@ impl Source {
         if self.insert_register_pending {
             return plain_key(stroke).is_some();
         }
-        ctrl_bracket(stroke)
-            || (stroke.modifiers
-                == (Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                })
-                && matches!(stroke.key.as_str(), "w" | "u" | "h" | "t" | "d" | "o" | "r"))
+        stroke.modifiers
+            == (Modifiers {
+                control: true,
+                ..Modifiers::default()
+            })
+            && matches!(stroke.key.as_str(), "w" | "u" | "h" | "t" | "d" | "o" | "r")
     }
 
     pub(in crate::workspace) fn clear_pending(&mut self) -> bool {

@@ -410,11 +410,26 @@ impl GitPanel {
         let Some(column) = self.focused_diff_column(window, cx) else {
             return false;
         };
+        let mode = self.diff_vim.columns[column as usize].mode();
+        let input_mode = matches!(mode, Mode::Insert | Mode::Replace);
+        let is_escape = crate::workspace::vim::is_escape_key(key);
+        let dismiss_completion_ctrl_e = mode == Mode::Insert
+            && key.modifiers
+                == (Modifiers {
+                    control: true,
+                    ..Modifiers::none()
+                })
+            && key.key == "e";
         let state = editor.read(cx);
-        if state.is_composing()
-            || state.completion_menu_state().open
-            || state.code_action_menu_state().open
-            || (key.key == "escape" && !key.modifiers.modified() && state.has_language_hover())
+        if state.is_composing() || state.code_action_menu_state().open {
+            return false;
+        }
+        if dismiss_completion_ctrl_e && state.completion_menu_state().open {
+            editor.update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
+            return true;
+        }
+        if (!(input_mode && is_escape) && state.completion_menu_state().open)
+            || (!input_mode && is_escape && state.has_language_hover())
         {
             return false;
         }
@@ -427,8 +442,13 @@ impl GitPanel {
                 .review
                 .as_ref()
                 .is_none_or(|review| !has_live_target(&review.detail.comparison));
-        let vim = &mut self.diff_vim.columns[column as usize];
-        let handled = if key.key == "escape" && !key.modifiers.modified() {
+        let handled = if is_escape {
+            if input_mode {
+                editor.update(cx, |editor, cx| {
+                    crate::workspace::vim::dismiss_insert_overlays(editor, window, cx);
+                });
+            }
+            let vim = &mut self.diff_vim.columns[column as usize];
             let insert = vim.mode() == Mode::Insert;
             let escaped =
                 self.diff_vim.hunk_prefix.take().is_some() || vim.escape(&editor, window, cx);
@@ -440,9 +460,10 @@ impl GitPanel {
                 cx.defer(move |cx| source.update(cx, |editor, _| editor.end_edit_transaction()));
             }
             escaped
-        } else if vim.mode() == Mode::Insert {
+        } else if self.diff_vim.columns[column as usize].mode() == Mode::Insert {
             false
         } else {
+            let vim = &mut self.diff_vim.columns[column as usize];
             let previous = self.diff_vim.hunk_prefix.take();
             match (previous, plain_key(key)) {
                 (None, Some(prefix @ ('[' | ']')))

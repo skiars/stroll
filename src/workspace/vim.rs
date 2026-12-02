@@ -356,6 +356,21 @@ fn consume(window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+pub(super) fn dismiss_insert_overlays(
+    editor: &mut input::EditorState,
+    window: &mut Window,
+    cx: &mut Context<input::EditorState>,
+) {
+    editor.dismiss_lsp_overlays(cx);
+    EditorMode::dismiss_hover(editor, window, cx);
+    editor.clear_diagnostic_popover(cx);
+    EditorMode::clear_inline_completion(editor, cx);
+}
+
+pub(super) fn is_escape_key(key: &Keystroke) -> bool {
+    (!key.modifiers.modified() && key.key == "escape") || ctrl_bracket(key)
+}
+
 impl Workspace {
     pub(super) fn intercept_vim_keys(window: &Window, cx: &mut Context<Self>) -> Subscription {
         let workspace = cx.weak_entity();
@@ -487,12 +502,45 @@ impl Workspace {
                     | "pagedown"
             );
         if let Some(file) = self.vim_source(window, cx) {
+            let mode = file.vim.mode();
+            let input_mode = matches!(mode, source::Mode::Insert | source::Mode::Replace);
+            let editor = file.editor.read(cx);
+            let blocked_by_modal = editor.is_composing() || editor.code_action_menu_state().open;
+            if input_mode && !blocked_by_modal && is_escape_key(key) {
+                self.vim_escape(window, cx);
+                return;
+            }
+            let completion_open = editor.completion_menu_state().open;
             let wants_insert = file.vim.wants_insert_key(key);
-            let is_replace = file.vim.mode() == source::Mode::Replace;
+            let path = file.path.clone();
+            if mode == source::Mode::Insert
+                && !blocked_by_modal
+                && key.modifiers
+                    == (Modifiers {
+                        control: true,
+                        ..Modifiers::none()
+                    })
+                && key.key == "e"
+            {
+                if completion_open {
+                    self.files
+                        .get_mut(&path)
+                        .unwrap()
+                        .editor
+                        .update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
+                    consume(window, cx);
+                    cx.notify();
+                    return;
+                }
+                if self.dismiss_active_signature(cx) {
+                    consume(window, cx);
+                    return;
+                }
+            }
+            let is_replace = mode == source::Mode::Replace;
             let should_dispatch = wants_insert
-                || (file.vim.mode() != source::Mode::Insert
+                || (mode != source::Mode::Insert
                     && (special
-                        || ctrl_bracket(key)
                         || (control
                             && matches!(
                                 key.key.as_str(),
@@ -501,7 +549,7 @@ impl Workspace {
                         || (is_replace && plain_key(key).is_some())));
             if should_dispatch {
                 let origin = self.source_location(cx);
-                let path = file.path.clone();
+                let file = self.files.get(&path).unwrap();
                 let locked = self.file_editor_locked(file);
                 let file = self.files.get_mut(&path).unwrap();
                 let editor = file.editor.read(cx);
@@ -860,21 +908,37 @@ impl Workspace {
         {
             return;
         }
-        let (path, dismiss_hover) = if let Some(file) = self.vim_source(window, cx) {
+        let (path, input_mode) = if let Some(file) = self.vim_source(window, cx) {
             let editor = file.editor.read(cx);
-            let hover = editor.has_language_hover();
+            let input_mode = matches!(
+                file.vim.mode(),
+                source::Mode::Insert | source::Mode::Replace
+            );
             if editor.is_composing()
-                || editor.completion_menu_state().open
                 || editor.code_action_menu_state().open
-                || (hover && file.vim.mode() != source::Mode::Insert)
+                || (!input_mode
+                    && (editor.completion_menu_state().open || editor.has_language_hover()))
             {
                 return;
             }
-            (Some(file.path.clone()), hover)
+            (Some(file.path.clone()), input_mode)
         } else {
             (None, false)
         };
-        if self
+        if input_mode {
+            self.clear_active_signature(cx);
+            if let Some(path) = path
+                && let Some(file) = self.files.get_mut(&path)
+            {
+                file.editor.update(cx, |editor, cx| {
+                    dismiss_insert_overlays(editor, window, cx);
+                });
+                if file.vim.escape(&file.editor, window, cx) {
+                    consume(window, cx);
+                    cx.notify();
+                }
+            }
+        } else if self
             .vim
             .hint
             .as_ref()
@@ -882,22 +946,16 @@ impl Workspace {
         {
             self.cancel_vim_keys(cx);
             consume(window, cx);
-        } else if !dismiss_hover && path.is_some() && self.dismiss_active_signature(cx) {
+        } else if path.is_some() && self.dismiss_active_signature(cx) {
             consume(window, cx);
         } else if std::mem::take(&mut self.vim.tree_g_prefix) {
             consume(window, cx);
         } else if let Some(path) = path
             && let Some(file) = self.files.get_mut(&path)
+            && file.vim.escape(&file.editor, window, cx)
         {
-            if dismiss_hover {
-                file.editor.update(cx, |editor, cx| {
-                    EditorMode::dismiss_hover(editor, window, cx);
-                });
-            }
-            if file.vim.escape(&file.editor, window, cx) {
-                consume(window, cx);
-                cx.notify();
-            }
+            consume(window, cx);
+            cx.notify();
         }
     }
 

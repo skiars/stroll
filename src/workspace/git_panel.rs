@@ -3550,6 +3550,84 @@ mod tests {
             assert_eq!(file.editor.read(cx).value(), modified);
         });
 
+        // Diff editor Insert mode: Ctrl+e dismisses completion staying in Insert;
+        // Escape / Ctrl+[ closes completion + hover and returns to command mode in one press.
+        visual.simulate_keystrokes("i");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(!panel.read(cx).vim_diff_command_mode(window, cx));
+            right.update(cx, |editor, cx| {
+                editor.present_hover(
+                    0..3,
+                    lsp_types::Hover {
+                        contents: lsp_types::HoverContents::Scalar(
+                            lsp_types::MarkedString::String("Diff hover".into()),
+                        ),
+                        range: None,
+                    },
+                    cx,
+                );
+                editor.present_completion_items(
+                    0,
+                    "",
+                    vec![lsp_types::CompletionItem::new_simple(
+                        "new".into(),
+                        "Word".into(),
+                    )],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("ctrl-e");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(!panel.read(cx).vim_diff_command_mode(window, cx));
+            assert!(!right.read(cx).completion_menu_state().open);
+            assert!(right.read(cx).has_language_hover());
+            right.update(cx, |editor, cx| {
+                editor.present_completion_items(
+                    0,
+                    "",
+                    vec![lsp_types::CompletionItem::new_simple(
+                        "new".into(),
+                        "Word".into(),
+                    )],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(panel.read(cx).vim_diff_command_mode(window, cx));
+            assert!(!right.read(cx).completion_menu_state().open);
+            assert!(!right.read(cx).has_language_hover());
+        });
+        visual.simulate_keystrokes("i");
+        draw(visual);
+        visual.update(|_, cx| {
+            right.update(cx, |editor, cx| {
+                editor.present_completion_items(
+                    0,
+                    "",
+                    vec![lsp_types::CompletionItem::new_simple(
+                        "new".into(),
+                        "Word".into(),
+                    )],
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.simulate_keystrokes("ctrl-[");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(panel.read(cx).vim_diff_command_mode(window, cx));
+            assert!(!right.read(cx).completion_menu_state().open);
+        });
+
         visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
                 let commit = panel.commits.first().unwrap().oid.to_string();
