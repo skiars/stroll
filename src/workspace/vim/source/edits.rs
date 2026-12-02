@@ -1,14 +1,72 @@
+use gpui::Keystroke;
 use gpui_component::input::RopeExt as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
-    App, BLOCKWISE, Block, Change, ClipboardItem, Context, EditorState, Indent, IndentTarget,
-    InsertSession, LINEWISE, Mode, Motion, Range, Register, Rope, Row, SelectionShape, Source,
-    SurroundEdit, Target, Window, block, first_non_blank, last_row, line, line_end, move_cursor,
-    next, previous, row_boundary, selection_motion, selection_range,
+    App, BLOCKWISE, Block, CaseOp, CaseTarget, Change, ClipboardItem, Context, EditorState, Indent,
+    IndentTarget, InsertSession, LINEWISE, Mode, Motion, Range, Register, ReplaceSession, Rope,
+    Row, SelectionShape, Source, SubstituteCommand, SurroundEdit, Target, Window, block,
+    first_non_blank, last_row, line, line_end, move_cursor, next, previous, row_boundary,
+    selection_motion, selection_range, surround,
 };
 
 impl Source {
+    fn apply_edits(
+        &mut self,
+        editor: &mut EditorState,
+        edits: &[(Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let first_start = edits[0].0.start;
+        let last_end_after = edits.iter().fold(0isize, |delta, (r, s)| {
+            delta + s.len() as isize - r.len() as isize
+        });
+        let raw_last_end = edits.last().unwrap().0.end;
+        editor.edit_ranges(edits, window, cx);
+        let new_len = editor.text().len();
+        self.adjust_positions(edits, new_len);
+        let end_after = raw_last_end
+            .saturating_add_signed(last_end_after)
+            .min(new_len);
+        self.last_change_pos = Some(first_start.min(new_len));
+        self.last_change_span = Some((
+            first_start.min(new_len),
+            previous(editor.text(), end_after).max(first_start.min(new_len)),
+        ));
+    }
+
+    fn adjust_positions(&mut self, edits: &[(Range<usize>, String)], new_len: usize) {
+        let adjust = |offset: &mut usize| {
+            *offset = adjust_offset(*offset, edits, new_len);
+        };
+        for mark in &mut self.marks {
+            if let Some(pos) = mark {
+                adjust(pos);
+            }
+        }
+        if let Some(pos) = &mut self.last_jump {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.last_insert {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.last_change_pos {
+            adjust(pos);
+        }
+        if let Some((start, end)) = &mut self.last_change_span {
+            adjust(start);
+            adjust(end);
+        }
+        if let Some(last) = &mut self.last_visual {
+            adjust(&mut last.anchor);
+            adjust(&mut last.head);
+        }
+    }
+
     pub(super) fn finish_insert(
         &mut self,
         editor: &mut EditorState,
@@ -17,6 +75,7 @@ impl Source {
     ) -> usize {
         let at = editor.cursor();
         let Some(session) = self.insert.take() else {
+            self.last_insert = Some(at);
             return previous(editor.text(), at).max(line(editor.text(), at).start);
         };
         let block = session.block.map(|(block, _)| block);
@@ -33,6 +92,15 @@ impl Source {
         });
         let mut at = at;
         if let Some(text) = entered {
+            if self.replaying_macro == 0
+                && let Some((_, keys)) = &mut self.recording_macro
+            {
+                for ch in text.chars() {
+                    if let Some(stroke) = char_to_keystroke(ch) {
+                        keys.push(stroke);
+                    }
+                }
+            }
             if let Some((block, insert)) = session.block {
                 if !text.contains('\n') {
                     if !text.is_empty() {
@@ -48,7 +116,7 @@ impl Source {
                             edits.insert(0, (range.start..range.end + text.len(), replacement));
                             at += correction;
                         }
-                        editor.edit_ranges(&edits, window, cx);
+                        self.apply_edits(editor, &edits, window, cx);
                     }
                     if !text.is_empty() || session.key == 'c' {
                         self.last_change = Some(Change::BlockEdit {
@@ -71,15 +139,21 @@ impl Source {
                             .to_string();
                         let extra = format!("\n{body}").repeat(session.count - 1);
                         let end = session.start + text.len();
-                        editor.edit_ranges(&[(end..end, extra.clone())], window, cx);
+                        self.apply_edits(editor, &[(end..end, extra.clone())], window, cx);
                         at = end + extra.len();
                     } else {
                         let extra = text.repeat(session.count - 1);
                         let end = session.start + text.len();
-                        editor.edit_ranges(&[(end..end, extra.clone())], window, cx);
+                        self.apply_edits(editor, &[(end..end, extra.clone())], window, cx);
                         at = end + extra.len();
                     }
                 }
+                self.last_change_pos = Some(session.start.min(editor.text().len()));
+                self.last_change_span = Some((
+                    session.start.min(editor.text().len()),
+                    previous(editor.text(), at.min(editor.text().len()))
+                        .max(session.start.min(editor.text().len())),
+                ));
                 self.last_change = Some(Change::Insert {
                     key: session.key,
                     motion: session.motion,
@@ -88,6 +162,7 @@ impl Source {
                 });
             }
         }
+        self.last_insert = Some(at.min(editor.text().len()));
         editor.end_edit_transaction();
         if let Some(block) = block {
             Row::new(editor.text(), block.first, editor.tab_width()).offset(block.left)
@@ -120,19 +195,270 @@ impl Source {
         });
     }
 
+    pub(super) fn start_replace(
+        &mut self,
+        editor: &mut EditorState,
+        count: usize,
+        cx: &mut Context<EditorState>,
+    ) {
+        let start = editor.cursor();
+        editor.begin_edit_transaction();
+        editor.set_selected_range(start..start, cx);
+        editor.set_modal_editing(false, cx);
+        self.mode = Mode::Replace;
+        self.clear_selection();
+        self.goal_column = None;
+        self.replace = Some(ReplaceSession {
+            count: count.max(1),
+            entered: String::new(),
+            overwritten: Vec::new(),
+        });
+    }
+
+    pub(super) fn replace_type_char(
+        &mut self,
+        editor: &mut EditorState,
+        ch: char,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let text = editor.text();
+        let end = line_end(text, at);
+        let (range, original) = if ch != '\n' && at < end {
+            let g_end = next(text, at);
+            (at..g_end, Some(text.slice(at..g_end).to_string()))
+        } else {
+            (at..at, None)
+        };
+        if !self.allows_edit(std::slice::from_ref(&range), cx) {
+            return;
+        }
+        let rep = ch.to_string();
+        let next_at = range.start + rep.len();
+        self.apply_edits(editor, &[(range, rep)], window, cx);
+        editor.set_selected_range(next_at..next_at, cx);
+        if let Some(session) = &mut self.replace {
+            session.entered.push(ch);
+            session.overwritten.push(original);
+        }
+    }
+
+    pub(super) fn replace_backspace(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let Some(original) = self.replace.as_mut().and_then(|session| {
+            let item = session.overwritten.pop()?;
+            session.entered.pop();
+            Some(item)
+        }) else {
+            return;
+        };
+        let at = editor.cursor();
+        if at == 0 {
+            return;
+        }
+        let prev = previous(editor.text(), at);
+        let range = prev..at;
+        if !self.allows_edit(std::slice::from_ref(&range), cx) {
+            return;
+        }
+        let rep = original.unwrap_or_default();
+        self.apply_edits(editor, &[(range, rep)], window, cx);
+        editor.set_selected_range(prev..prev, cx);
+    }
+
+    pub(super) fn finish_replace(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> usize {
+        let mut at = editor.cursor();
+        if let Some(session) = self.replace.take() {
+            if session.count > 1 && !session.entered.is_empty() {
+                for _ in 1..session.count {
+                    at = self.apply_replace_str(editor, at, &session.entered, window, cx);
+                }
+            }
+            if !session.entered.is_empty() {
+                self.last_change = Some(Change::ReplaceMode {
+                    count: session.count,
+                    text: session.entered,
+                });
+            }
+        }
+        self.last_insert = Some(at.min(editor.text().len()));
+        editor.end_edit_transaction();
+        previous(editor.text(), at).max(line(editor.text(), at).start)
+    }
+
+    fn apply_replace_str(
+        &mut self,
+        editor: &mut EditorState,
+        mut at: usize,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> usize {
+        for ch in value.chars() {
+            let text = editor.text();
+            let end = line_end(text, at);
+            let range = if ch != '\n' && at < end {
+                at..next(text, at)
+            } else {
+                at..at
+            };
+            if !self.allows_edit(std::slice::from_ref(&range), cx) {
+                break;
+            }
+            let rep = ch.to_string();
+            let next_at = range.start + rep.len();
+            self.apply_edits(editor, &[(range, rep)], window, cx);
+            at = next_at;
+        }
+        at
+    }
+
+    pub(super) fn insert_delete_word(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        if at == 0 {
+            return;
+        }
+        let text = editor.text();
+        let row_start = line(text, at).start;
+        let del_start = if at == row_start {
+            previous(text, at)
+        } else {
+            let mut pos = at;
+            while pos > row_start && matches!(text.char_at(previous(text, pos)), Some(' ' | '\t')) {
+                pos = previous(text, pos);
+            }
+            if pos > row_start {
+                let target_class = insert_word_class(text.char_at(previous(text, pos)));
+                while pos > row_start
+                    && insert_word_class(text.char_at(previous(text, pos))) == target_class
+                {
+                    pos = previous(text, pos);
+                }
+            }
+            pos
+        };
+        let range = del_start..at;
+        if self.allows_edit(std::slice::from_ref(&range), cx) {
+            self.apply_edits(editor, &[(range, String::new())], window, cx);
+            editor.set_selected_range(del_start..del_start, cx);
+        }
+    }
+
+    pub(super) fn insert_delete_to_line_start(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let text = editor.text();
+        let row_start = line(text, at).start;
+        let fnb = first_non_blank(text, at);
+        let del_start = if at > fnb {
+            fnb
+        } else if at > row_start {
+            row_start
+        } else {
+            return;
+        };
+        let range = del_start..at;
+        if self.allows_edit(std::slice::from_ref(&range), cx) {
+            self.apply_edits(editor, &[(range, String::new())], window, cx);
+            editor.set_selected_range(del_start..del_start, cx);
+        }
+    }
+
+    pub(super) fn insert_delete_char_back(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        if at == 0 {
+            return;
+        }
+        let prev = previous(editor.text(), at);
+        let range = prev..at;
+        if self.allows_edit(std::slice::from_ref(&range), cx) {
+            self.apply_edits(editor, &[(range, String::new())], window, cx);
+            editor.set_selected_range(prev..prev, cx);
+        }
+    }
+
+    pub(super) fn insert_indent_line(
+        &mut self,
+        editor: &mut EditorState,
+        right: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let text = editor.text();
+        let tab = editor.tab_settings();
+        let row = text.offset_to_point(at).row;
+        let start = text.line_start_offset(row);
+        let end = line_end(text, start);
+        let line_slice = text.slice(start..end);
+        let whitespace = line_slice
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let current = tab.indent_count(&line_slice);
+        let shifted = if right {
+            current.saturating_add(tab.tab_size)
+        } else {
+            current.saturating_sub(tab.tab_size)
+        };
+        if shifted == current {
+            return;
+        }
+        let replacement = block::indent_text(tab, 0, shifted);
+        let delta = replacement.len() as isize - whitespace as isize;
+        let range = start..start + whitespace;
+        if self.allows_edit(std::slice::from_ref(&range), cx) {
+            self.apply_edits(editor, &[(range, replacement)], window, cx);
+            let next_at = if at < start + whitespace {
+                start + (whitespace as isize + delta).max(0) as usize
+            } else {
+                at.saturating_add_signed(delta)
+            }
+            .min(editor.text().len());
+            editor.set_selected_range(next_at..next_at, cx);
+        }
+    }
+
     pub(super) fn run_operator(
         &mut self,
         editor: &mut EditorState,
         operator: char,
         motion: Motion,
+        reg: Option<char>,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        if let Some((range, linewise)) = motion.range(editor.text(), editor.cursor()) {
-            self.operate(editor, operator, range, linewise, motion, window, cx);
+        let at = editor.cursor();
+        if let Some((range, linewise)) = self.resolve_motion_range(editor, motion, at, cx) {
+            self.operate(editor, operator, range, linewise, motion, reg, window, cx);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn operate(
         &mut self,
         editor: &mut EditorState,
@@ -140,6 +466,7 @@ impl Source {
         range: Range<usize>,
         linewise: bool,
         motion: Motion,
+        reg: Option<char>,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
@@ -163,12 +490,14 @@ impl Source {
             return;
         }
         let value = editor.text().slice(range.clone()).to_string();
-        write_register(
+        self.write_register(
             if linewise {
                 Register::Lines(value)
             } else {
                 Register::Characters(value)
             },
+            reg,
+            operator == 'y',
             cx,
         );
         let at = editor.cursor();
@@ -176,12 +505,12 @@ impl Source {
             let edit = edit.unwrap();
             let start = edit.0.start;
             editor.begin_edit_transaction();
-            editor.edit_ranges(&[edit], window, cx);
+            self.apply_edits(editor, &[edit], window, cx);
             self.start_insert(editor, start, 'i', Some(motion), 1, cx);
         } else if operator == 'd' {
             let edit = edit.unwrap();
             let start = edit.0.start;
-            editor.edit_ranges(&[edit], window, cx);
+            self.apply_edits(editor, &[edit], window, cx);
             let at = if linewise {
                 let text = editor.text();
                 let row = text.offset_to_point(start).row.min(last_row(text));
@@ -190,7 +519,7 @@ impl Source {
                 start
             };
             self.leave_visual(editor, at, cx);
-            self.last_change = Some(Change::Delete(motion));
+            self.last_change = Some(Change::Delete(motion, reg));
         } else {
             let head = if self.mode.visual() { range.start } else { at };
             self.leave_visual(editor, head, cx);
@@ -243,14 +572,14 @@ impl Source {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        let text = editor.text();
         let tab = editor.tab_settings();
         let columns = indent.levels.saturating_mul(tab.tab_size);
         let (row, column, edits) = match indent.target {
             IndentTarget::Motion(motion) => {
-                let Some((range, _)) = motion.range(text, at) else {
+                let Some((range, _)) = self.resolve_motion_range(editor, motion, at, cx) else {
                     return;
                 };
+                let text = editor.text();
                 let first = text.offset_to_point(range.start).row;
                 let last = text
                     .offset_to_point(previous(text, range.end).max(range.start))
@@ -284,6 +613,7 @@ impl Source {
                 (first, None, edits)
             }
             IndentTarget::Block(shape) => {
+                let text = editor.text();
                 let row = text.offset_to_point(at).row;
                 let column = if self.mode == Mode::VisualBlock {
                     self.block(editor).map_or(0, |block| block.left)
@@ -304,18 +634,12 @@ impl Source {
                 (row, Some(column), edits)
             }
         };
-        if !self.allows_edit(
-            &edits
-                .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Vec<_>>(),
-            cx,
-        ) {
+        if !self.allows_edits(&edits, cx) {
             return;
         }
         if !edits.is_empty() {
             let revision = editor.document_revision();
-            editor.edit_ranges(&edits, window, cx);
+            self.apply_edits(editor, &edits, window, cx);
             if editor.document_revision() != revision {
                 self.last_change = Some(Change::Indent(indent));
             }
@@ -328,12 +652,14 @@ impl Source {
         self.leave_visual(editor, head, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn block_edit(
         &mut self,
         editor: &mut EditorState,
         span: Block,
         key: char,
         replacement: Option<&str>,
+        reg: Option<char>,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
@@ -353,11 +679,13 @@ impl Source {
             } else {
                 Vec::new()
             };
-            write_register(
+            self.write_register(
                 Register::Block(
                     slices.iter().map(|slice| slice.selected.clone()).collect(),
                     span.right.map(|right| right - span.left),
                 ),
+                reg,
+                key == 'y',
                 cx,
             );
             if key == 'y' {
@@ -367,7 +695,7 @@ impl Source {
                 editor.begin_edit_transaction();
             }
             if !edits.is_empty() {
-                editor.edit_ranges(&edits, window, cx);
+                self.apply_edits(editor, &edits, window, cx);
             }
         }
         let shape = span.shape();
@@ -389,7 +717,7 @@ impl Source {
             let start = row.offset(column);
             if let Some(text) = replacement {
                 let edits = insertion.edits(editor.text(), insertion.first, tab, text);
-                editor.edit_ranges(&edits, window, cx);
+                self.apply_edits(editor, &edits, window, cx);
                 let at = Row::new(editor.text(), span.first, tab).offset(span.left);
                 self.leave_visual(editor, at, cx);
                 editor.end_edit_transaction();
@@ -446,7 +774,7 @@ impl Source {
                     at - range.len() + value.len()
                 });
             let at = at.max(first.start);
-            editor.edit_ranges(&edits, window, cx);
+            self.apply_edits(editor, &edits, window, cx);
             self.leave_visual(editor, at, cx);
             self.last_change = Some(Change::Join(count, spaced));
         }
@@ -464,21 +792,8 @@ impl Source {
             if key == '\n' {
                 return;
             }
-            let edits = block
-                .slices(editor.text(), editor.tab_width())
-                .filter(|slice| !slice.range.is_empty())
-                .map(|slice| {
-                    let value = key
-                        .to_string()
-                        .repeat(slice.selected.graphemes(true).count());
-                    slice.edit(&value)
-                })
-                .collect::<Vec<_>>();
-            let at = Row::new(editor.text(), block.first, editor.tab_width()).offset(block.left);
-            if self.allows_edits(&edits, cx) {
-                editor.edit_ranges(&edits, window, cx);
-                self.leave_visual(editor, at, cx);
-            }
+            let shape = block.shape();
+            self.replace_block(editor, block, key, shape, window, cx);
         } else {
             let motion = if self.mode.visual() {
                 selection_motion(editor, self.mode)
@@ -513,6 +828,34 @@ impl Source {
         }
     }
 
+    fn replace_block(
+        &mut self,
+        editor: &mut EditorState,
+        block: Block,
+        key: char,
+        shape: block::Shape,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let tab = editor.tab_width();
+        let edits = block
+            .slices(editor.text(), tab)
+            .filter(|slice| !slice.range.is_empty())
+            .map(|slice| {
+                let value = key
+                    .to_string()
+                    .repeat(slice.selected.graphemes(true).count());
+                slice.edit(&value)
+            })
+            .collect::<Vec<_>>();
+        let at = Row::new(editor.text(), block.first, tab).offset(block.left);
+        if self.allows_edits(&edits, cx) {
+            self.apply_edits(editor, &edits, window, cx);
+            self.leave_visual(editor, at, cx);
+            self.last_change = Some(Change::BlockReplace(shape, key));
+        }
+    }
+
     pub(super) fn toggle_case(
         &mut self,
         editor: &mut EditorState,
@@ -533,22 +876,310 @@ impl Source {
         }
 
         let value = editor.text().slice(range.clone()).to_string();
-        let mut replacement = String::with_capacity(value.len());
-        for glyph in value.graphemes(true) {
-            let mut chars = glyph.chars();
-            let ch = chars.next().unwrap();
-            if ch.is_uppercase() {
-                replacement.extend(ch.to_lowercase());
-            } else {
-                replacement.extend(ch.to_uppercase());
-            }
-            replacement.push_str(chars.as_str());
-        }
+        let replacement = transform_case(&value, CaseOp::Toggle);
         let head = range.start + replacement.len();
         if value != replacement {
-            editor.edit_ranges(&[(range, replacement)], window, cx);
+            self.apply_edits(editor, &[(range, replacement)], window, cx);
         }
         self.last_change = Some(Change::ToggleCase(count));
+        self.leave_visual(editor, head, cx);
+    }
+
+    pub(super) fn case_selection(
+        &mut self,
+        editor: &mut EditorState,
+        op: CaseOp,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if let Some(block) = self.block(editor) {
+            let shape = block.shape();
+            self.apply_case_block(editor, op, block, shape, window, cx);
+        } else {
+            let motion = selection_motion(editor, self.mode);
+            let range = editor.selected_range();
+            self.apply_case_range(editor, op, range, CaseTarget::Motion(motion), window, cx);
+        }
+    }
+
+    pub(super) fn case_motion(
+        &mut self,
+        editor: &mut EditorState,
+        op: CaseOp,
+        motion: Motion,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let Some((range, _)) = self.resolve_motion_range(editor, motion, at, cx) else {
+            return;
+        };
+        self.apply_case_range(editor, op, range, CaseTarget::Motion(motion), window, cx);
+    }
+
+    fn apply_case_range(
+        &mut self,
+        editor: &mut EditorState,
+        op: CaseOp,
+        range: Range<usize>,
+        target: CaseTarget,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if range.is_empty() || !self.allows_edit(std::slice::from_ref(&range), cx) {
+            self.leave_visual(editor, range.start, cx);
+            return;
+        }
+        let value = editor.text().slice(range.clone()).to_string();
+        let replacement = transform_case(&value, op);
+        let start = range.start;
+        if value != replacement {
+            self.apply_edits(editor, &[(range, replacement)], window, cx);
+        }
+        self.last_change = Some(Change::Case(op, target));
+        self.leave_visual(editor, start, cx);
+    }
+
+    fn apply_case_block(
+        &mut self,
+        editor: &mut EditorState,
+        op: CaseOp,
+        block: Block,
+        shape: block::Shape,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let tab = editor.tab_width();
+        let edits = block
+            .slices(editor.text(), tab)
+            .filter(|slice| !slice.range.is_empty())
+            .map(|slice| slice.edit(&transform_case(&slice.selected, op)))
+            .collect::<Vec<_>>();
+        let at = Row::new(editor.text(), block.first, tab).offset(block.left);
+        if self.allows_edits(&edits, cx) {
+            self.apply_edits(editor, &edits, window, cx);
+            self.leave_visual(editor, at, cx);
+            self.last_change = Some(Change::Case(op, CaseTarget::Block(shape)));
+        }
+    }
+
+    pub(super) fn comment_selection(
+        &mut self,
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let text = editor.text();
+        let (first, last) = if let Some(block) = self.block(editor) {
+            (block.first, block.last)
+        } else if let Some((anchor, head)) = self.selection {
+            (
+                text.offset_to_point(anchor.min(head)).row,
+                text.offset_to_point(anchor.max(head)).row,
+            )
+        } else {
+            let row = text.offset_to_point(editor.cursor()).row;
+            (row, row)
+        };
+        let motion = Motion {
+            target: Target::Lines,
+            count: last - first + 1,
+            explicit: true,
+        };
+        let start = text.line_start_offset(first);
+        let end = row_boundary(text, last + 1);
+        self.comment_range(editor, start..end, motion, window, cx);
+    }
+
+    pub(super) fn comment_motion(
+        &mut self,
+        editor: &mut EditorState,
+        motion: Motion,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let Some((range, _)) = self.resolve_motion_range(editor, motion, at, cx) else {
+            return;
+        };
+        let text = editor.text();
+        let first = text.offset_to_point(range.start).row;
+        let last = text
+            .offset_to_point(previous(text, range.end).max(range.start))
+            .row;
+        let start = text.line_start_offset(first);
+        let end = row_boundary(text, last + 1);
+        self.comment_range(editor, start..end, motion, window, cx);
+    }
+
+    fn comment_range(
+        &mut self,
+        editor: &mut EditorState,
+        range: Range<usize>,
+        motion: Motion,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if !self.allows_edit(std::slice::from_ref(&range), cx) {
+            return;
+        }
+        let first_row = editor.text().offset_to_point(range.start).row;
+        let revision = editor.document_revision();
+        editor.set_selected_range(range, cx);
+        editor.toggle_line_comment(window, cx);
+        if editor.document_revision() != revision {
+            self.last_change = Some(Change::Comment(motion));
+        }
+        let text = editor.text();
+        let head = first_non_blank(text, text.line_start_offset(first_row.min(last_row(text))));
+        self.leave_visual(editor, head, cx);
+    }
+
+    pub(super) fn increment_number(
+        &mut self,
+        editor: &mut EditorState,
+        sign: i64,
+        count: usize,
+        progressive: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let delta = sign.saturating_mul(count as i64);
+        if self.mode.visual() {
+            let (shape, is_block) = if let Some(block) = self.block(editor) {
+                (SelectionShape::Lines(block.last - block.first + 1), true)
+            } else {
+                let Target::Selection(shape) = selection_motion(editor, self.mode).target else {
+                    unreachable!()
+                };
+                (shape, false)
+            };
+            self.apply_increment_visual(editor, delta, shape, is_block, progressive, window, cx);
+            return;
+        }
+        self.apply_increment_normal(editor, delta, window, cx);
+    }
+
+    fn apply_increment_normal(
+        &mut self,
+        editor: &mut EditorState,
+        delta: i64,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let text = editor.text();
+        let row_start = line(text, at).start;
+        let row_end = line_end(text, at);
+        let slice = text.slice(row_start..row_end).to_string();
+        let Some((local_range, replacement, cursor_local)) =
+            increment_number_in_slice(&slice, at - row_start, delta)
+        else {
+            return;
+        };
+        let range = row_start + local_range.start..row_start + local_range.end;
+        if !self.allows_edit(std::slice::from_ref(&range), cx) {
+            return;
+        }
+        let head = row_start + cursor_local;
+        self.apply_edits(editor, &[(range, replacement)], window, cx);
+        move_cursor(editor, head, cx);
+        self.last_change = Some(Change::Increment {
+            delta,
+            shape: None,
+            progressive: false,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_increment_visual(
+        &mut self,
+        editor: &mut EditorState,
+        delta: i64,
+        shape: SelectionShape,
+        is_block: bool,
+        progressive: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let text = editor.text();
+        let mut edits = Vec::new();
+        let mut step = 1i64;
+        let head;
+        if is_block && let Some(block) = self.block(editor) {
+            let tab = editor.tab_width();
+            head = Row::new(text, block.first, tab).offset(block.left);
+            for slice in block.slices(text, tab) {
+                if slice.range.is_empty() {
+                    continue;
+                }
+                let d = if progressive {
+                    delta.saturating_mul(step)
+                } else {
+                    delta
+                };
+                if let Some((local_range, replacement, _)) =
+                    increment_number_in_slice(&slice.selected, 0, d)
+                {
+                    let mut updated = slice.selected.clone();
+                    updated.replace_range(local_range, &replacement);
+                    edits.push(slice.edit(&updated));
+                    step += 1;
+                }
+            }
+        } else {
+            let range = if self.mode.visual() {
+                editor.selected_range()
+            } else if let Some((r, _)) = selection_range(text, editor.cursor(), shape) {
+                r
+            } else {
+                return;
+            };
+            head = range.start;
+            let first_row = text.offset_to_point(range.start).row;
+            let last_row_ix = text
+                .offset_to_point(previous(text, range.end).max(range.start))
+                .row;
+            for row in first_row..=last_row_ix {
+                let row_start = text.line_start_offset(row);
+                let row_end = line_end(text, row_start);
+                let seg_start = if row == first_row {
+                    range.start.max(row_start)
+                } else {
+                    row_start
+                };
+                let seg_end = if row == last_row_ix {
+                    range.end.min(row_end)
+                } else {
+                    row_end
+                };
+                if seg_start >= seg_end {
+                    continue;
+                }
+                let slice = text.slice(seg_start..seg_end).to_string();
+                let d = if progressive {
+                    delta.saturating_mul(step)
+                } else {
+                    delta
+                };
+                if let Some((local_range, replacement, _)) = increment_number_in_slice(&slice, 0, d)
+                {
+                    edits.push((
+                        seg_start + local_range.start..seg_start + local_range.end,
+                        replacement,
+                    ));
+                    step += 1;
+                }
+            }
+        }
+        if !edits.is_empty() && self.allows_edits(&edits, cx) {
+            self.apply_edits(editor, &edits, window, cx);
+            self.last_change = Some(Change::Increment {
+                delta,
+                shape: Some((shape, is_block)),
+                progressive,
+            });
+        }
         self.leave_visual(editor, head, cx);
     }
 
@@ -559,19 +1190,30 @@ impl Source {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        let text = editor.text();
         let origin = editor.cursor();
         let tab = editor.tab_width();
+        let tab_settings = editor.tab_settings();
+        let line_ending = surround::buffer_line_ending(editor.text());
         let (edits, at) = match &edit {
-            SurroundEdit::Add(motion, pair, visual_lines) => {
+            SurroundEdit::Add {
+                motion,
+                spec,
+                visual_lines,
+                multiline,
+            } => {
                 let Some((mut range, linewise)) = (if self.mode.visual() {
                     Some((editor.selected_range(), *visual_lines))
                 } else {
-                    motion.range(text, origin)
+                    self.resolve_motion_range(editor, *motion, origin, cx)
                 }) else {
                     return;
                 };
-                if linewise && !visual_lines {
+                let text = editor.text();
+                let row_start = line(text, range.start).start;
+                let line_indent = text
+                    .slice(row_start..first_non_blank(text, row_start))
+                    .to_string();
+                if linewise && !*multiline {
                     range.start = first_non_blank(text, range.start);
                     range.end = line_end(text, previous(text, range.end));
                 }
@@ -579,24 +1221,60 @@ impl Source {
                     return;
                 }
                 let value = text.slice(range.clone()).to_string();
-                let result = if *visual_lines {
-                    pair.wrap_lines(&value)
+                let result = if *multiline || *visual_lines {
+                    spec.wrap_lines(
+                        &value,
+                        "",
+                        &line_indent,
+                        tab_settings,
+                        line_ending,
+                        linewise,
+                    )
                 } else {
-                    pair.wrap(&value)
+                    spec.wrap(&value, "")
                 };
                 let at = range.start;
                 (vec![(range, result)], at)
             }
-            SurroundEdit::Existing { from, to, count } => {
-                let Some(range) = from.enclosing(text, origin, *count) else {
+            SurroundEdit::Existing {
+                from,
+                to,
+                count,
+                multiline,
+            } => {
+                let text = editor.text();
+                let Some(matched) = from.find(text, origin, *count) else {
                     return;
                 };
-                let value = from.body(text, range.clone());
-                let value = to.map_or_else(|| value.clone(), |pair| pair.wrap(&value));
-                let at = range.start;
-                (vec![(range, value)], at)
+                let raw_inner = text.slice(matched.inner.clone()).to_string();
+                let body = if matched.trim_padding {
+                    raw_inner.trim_matches([' ', '\t']).to_owned()
+                } else {
+                    raw_inner
+                };
+                let value = match to {
+                    None => body,
+                    Some(spec) if *multiline => {
+                        let row_start = line(text, matched.outer.start).start;
+                        let line_indent = text
+                            .slice(row_start..first_non_blank(text, row_start))
+                            .to_string();
+                        spec.wrap_lines(
+                            &body,
+                            &matched.attrs,
+                            &line_indent,
+                            tab_settings,
+                            line_ending,
+                            false,
+                        )
+                    }
+                    Some(spec) => spec.wrap(&body, &matched.attrs),
+                };
+                let at = matched.outer.start;
+                (vec![(matched.outer, value)], at)
             }
-            SurroundEdit::Block(shape, pair) => {
+            SurroundEdit::Block { shape, spec } => {
+                let text = editor.text();
                 let block = self.block(editor).unwrap_or_else(|| {
                     let row = text.offset_to_point(origin).row;
                     shape.at(row, Row::new(text, row, tab).column(origin), text)
@@ -604,7 +1282,7 @@ impl Source {
                 let edits = block
                     .slices(text, tab)
                     .filter(|slice| !slice.range.is_empty())
-                    .map(|slice| slice.edit(&pair.wrap(&slice.selected)))
+                    .map(|slice| slice.edit(&spec.wrap(&slice.selected, "")))
                     .collect::<Vec<_>>();
                 let at = edits.first().map_or(origin, |(range, _)| range.start);
                 (edits, at)
@@ -613,7 +1291,7 @@ impl Source {
         if !self.allows_edits(&edits, cx) {
             return;
         }
-        editor.edit_ranges(&edits, window, cx);
+        self.apply_edits(editor, &edits, window, cx);
         self.leave_visual(editor, at, cx);
         self.last_change = Some(Change::Surround(edit));
     }
@@ -621,6 +1299,7 @@ impl Source {
     pub(super) fn repeat(
         &mut self,
         editor: &mut EditorState,
+        override_count: Option<usize>,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
@@ -630,16 +1309,42 @@ impl Source {
         let at = editor.cursor();
         self.goal_column = None;
         match change {
-            Change::Delete(motion) => self.run_operator(editor, 'd', motion, window, cx),
-            Change::Indent(indent) => self.indent(editor, indent, editor.cursor(), window, cx),
+            Change::Delete(mut motion, reg) => {
+                if let Some(c) = override_count {
+                    motion.count = c;
+                    motion.explicit = true;
+                }
+                self.run_operator(editor, 'd', motion, reg, window, cx);
+            }
+            Change::Indent(mut indent) => {
+                if let Some(c) = override_count {
+                    match &mut indent.target {
+                        IndentTarget::Motion(motion) => {
+                            motion.count = c;
+                            motion.explicit = true;
+                        }
+                        IndentTarget::Block(_) => indent.levels = c,
+                    }
+                }
+                self.indent(editor, indent, editor.cursor(), window, cx);
+            }
             Change::Insert {
                 key,
-                motion,
-                count,
+                mut motion,
+                mut count,
                 text,
             } => {
+                if let Some(c) = override_count {
+                    if let Some(m) = &mut motion {
+                        m.count = c;
+                        m.explicit = true;
+                    } else {
+                        count = c;
+                    }
+                }
                 let edit = if let Some(motion) = motion {
-                    let Some((range, linewise)) = motion.range(editor.text(), at) else {
+                    let Some((range, linewise)) = self.resolve_motion_range(editor, motion, at, cx)
+                    else {
                         return;
                     };
                     let edit = change_edit(editor.text(), range, linewise, &text);
@@ -653,7 +1358,7 @@ impl Source {
                 editor.begin_edit_transaction();
                 let head = if let Some(edit) = edit {
                     let head = edit.0.start + text.len();
-                    editor.edit_ranges(&[edit], window, cx);
+                    self.apply_edits(editor, &[edit], window, cx);
                     head
                 } else {
                     let start = insert_point(editor, key, window, cx);
@@ -667,7 +1372,7 @@ impl Source {
                         text.repeat(count)
                     };
                     let end = start + value.len();
-                    editor.edit_ranges(&[(start..start, value)], window, cx);
+                    self.apply_edits(editor, &[(start..start, value)], window, cx);
                     end
                 };
                 editor.end_edit_transaction();
@@ -677,8 +1382,40 @@ impl Source {
                     cx,
                 );
             }
-            Change::Put(register, after, count) => {
-                self.put(editor, register, after, count, window, cx)
+            Change::ReplaceMode { count, text } => {
+                let count = override_count.unwrap_or(count);
+                editor.begin_edit_transaction();
+                let mut cur = at;
+                for _ in 0..count.max(1) {
+                    cur = self.apply_replace_str(editor, cur, &text, window, cx);
+                }
+                editor.end_edit_transaction();
+                move_cursor(
+                    editor,
+                    previous(editor.text(), cur).max(line(editor.text(), cur).start),
+                    cx,
+                );
+            }
+            Change::Put(register, after, count, stay_after) => {
+                self.put(
+                    editor,
+                    register,
+                    after,
+                    override_count.unwrap_or(count),
+                    stay_after,
+                    window,
+                    cx,
+                );
+            }
+            Change::IndentedPut(register, after, count) => {
+                self.put_indented(
+                    editor,
+                    register,
+                    after,
+                    override_count.unwrap_or(count),
+                    window,
+                    cx,
+                );
             }
             Change::VisualPut(register, shape) => {
                 if let Some((range, linewise)) = selection_range(editor.text(), at, shape) {
@@ -689,16 +1426,41 @@ impl Source {
                 let row = editor.text().offset_to_point(at).row;
                 let col = Row::new(editor.text(), row, editor.tab_width()).column(at);
                 let block = shape.at(row, col, editor.text());
-                self.put_block(editor, register, block, count, window, cx);
+                self.put_block(
+                    editor,
+                    register,
+                    block,
+                    override_count.unwrap_or(count),
+                    window,
+                    cx,
+                );
             }
             Change::BlockEdit { shape, key, text } => {
                 let row = editor.text().offset_to_point(at).row;
                 let col = Row::new(editor.text(), row, editor.tab_width()).column(at);
                 let block = shape.at(row, col, editor.text());
-                self.block_edit(editor, block, key, Some(&text), window, cx);
+                self.block_edit(editor, block, key, Some(&text), None, window, cx);
             }
-            Change::Join(count, spaced) => self.join(editor, count, spaced, window, cx),
-            Change::Replace(key, motion) => {
+            Change::BlockReplace(shape, key) => {
+                let row = editor.text().offset_to_point(at).row;
+                let col = Row::new(editor.text(), row, editor.tab_width()).column(at);
+                let block = shape.at(row, col, editor.text());
+                self.replace_block(editor, block, key, shape, window, cx);
+            }
+            Change::Join(count, spaced) => {
+                self.join(
+                    editor,
+                    override_count.map_or(count, |c| c.max(2)),
+                    spaced,
+                    window,
+                    cx,
+                );
+            }
+            Change::Replace(key, mut motion) => {
+                if let Some(c) = override_count {
+                    motion.count = c;
+                    motion.explicit = true;
+                }
                 if let Some((range, _)) = motion.range(editor.text(), at)
                     && (!matches!(motion.target, Target::Key('l'))
                         || editor
@@ -721,8 +1483,163 @@ impl Source {
                     move_cursor(editor, at, cx);
                 }
             }
-            Change::ToggleCase(count) => self.toggle_case(editor, count, window, cx),
-            Change::Surround(edit) => self.surround(editor, edit, window, cx),
+            Change::ToggleCase(count) => {
+                self.toggle_case(editor, override_count.unwrap_or(count), window, cx);
+            }
+            Change::Case(op, target) => match target {
+                CaseTarget::Motion(mut motion) => {
+                    if let Some(c) = override_count {
+                        motion.count = c;
+                        motion.explicit = true;
+                    }
+                    self.case_motion(editor, op, motion, window, cx);
+                }
+                CaseTarget::Block(shape) => {
+                    let row = editor.text().offset_to_point(at).row;
+                    let col = Row::new(editor.text(), row, editor.tab_width()).column(at);
+                    let block = shape.at(row, col, editor.text());
+                    self.apply_case_block(editor, op, block, shape, window, cx);
+                }
+            },
+            Change::Comment(mut motion) => {
+                if let Some(c) = override_count {
+                    motion.count = c;
+                    motion.explicit = true;
+                }
+                self.comment_motion(editor, motion, window, cx);
+            }
+            Change::Increment {
+                delta,
+                shape,
+                progressive,
+            } => {
+                let delta = override_count.map_or(delta, |c| delta.signum() * c as i64);
+                if let Some((shape, is_block)) = shape {
+                    self.apply_increment_visual(
+                        editor,
+                        delta,
+                        shape,
+                        is_block,
+                        progressive,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.apply_increment_normal(editor, delta, window, cx);
+                }
+            }
+            Change::Surround(mut edit) => {
+                if let Some(c) = override_count {
+                    match &mut edit {
+                        SurroundEdit::Add { motion, .. } => {
+                            motion.count = c;
+                            motion.explicit = true;
+                        }
+                        SurroundEdit::Existing { count, .. } => *count = c,
+                        SurroundEdit::Block { .. } => {}
+                    }
+                }
+                self.surround(editor, edit, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn run_substitute(
+        &mut self,
+        editor: &mut EditorState,
+        sub: SubstituteCommand,
+        visual_rows: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let pattern_str = if sub.pattern.is_empty() {
+            editor.search_session().query.clone()
+        } else {
+            sub.pattern.clone()
+        };
+        if pattern_str.is_empty() {
+            return;
+        }
+        let case_insensitive = sub
+            .case_insensitive
+            .unwrap_or_else(|| editor.search_session().case_insensitive);
+        let text = editor.text();
+        let (first_row, last_row_ix) = if sub.all_lines {
+            (0, last_row(text))
+        } else if let Some((r1, r2)) = visual_rows {
+            (r1.min(last_row(text)), r2.min(last_row(text)))
+        } else {
+            let row = text.offset_to_point(editor.cursor()).row;
+            (row, row)
+        };
+        let Some(edits) = compute_substitute_edits(
+            text,
+            first_row..=last_row_ix,
+            &pattern_str,
+            &sub.replacement,
+            sub.global,
+            case_insensitive,
+        ) else {
+            return;
+        };
+        if edits.is_empty() || !self.allows_edits(&edits, cx) {
+            return;
+        }
+        let last_edit_row = text.offset_to_point(edits.last().unwrap().0.start).row;
+        self.apply_edits(editor, &edits, window, cx);
+        let text = editor.text();
+        let head = first_non_blank(
+            text,
+            text.line_start_offset(last_edit_row.min(last_row(text))),
+        );
+        self.leave_visual(editor, head, cx);
+    }
+
+    pub(super) fn read_register(&self, reg: Option<char>, cx: &App) -> Option<Register> {
+        match reg {
+            Some('_') => None,
+            Some('0') => self.registers.yank.clone(),
+            Some(c @ ('a'..='z' | 'A'..='Z')) => {
+                let idx = (c.to_ascii_lowercase() as u8 - b'a') as usize;
+                self.registers.named[idx].clone()
+            }
+            Some('+' | '*') => read_clipboard_register(cx),
+            None | Some('"') => {
+                read_clipboard_register(cx).or_else(|| self.registers.unnamed.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn write_register(&mut self, value: Register, reg: Option<char>, is_yank: bool, cx: &App) {
+        match reg {
+            Some('_') => {}
+            Some(c @ 'a'..='z') => {
+                let idx = (c as u8 - b'a') as usize;
+                self.registers.named[idx] = Some(value.clone());
+                self.registers.unnamed = Some(value);
+            }
+            Some(c @ 'A'..='Z') => {
+                let idx = (c as u8 - b'A') as usize;
+                let merged = match self.registers.named[idx].take() {
+                    Some(existing) => append_register(existing, value),
+                    None => value,
+                };
+                self.registers.named[idx] = Some(merged.clone());
+                self.registers.unnamed = Some(merged);
+            }
+            Some('+' | '*') => {
+                write_clipboard_register(&value, cx);
+                self.registers.unnamed = Some(value);
+            }
+            None | Some('"') => {
+                if is_yank {
+                    self.registers.yank = Some(value.clone());
+                }
+                write_clipboard_register(&value, cx);
+                self.registers.unnamed = Some(value);
+            }
+            _ => {}
         }
     }
 }
@@ -734,6 +1651,7 @@ impl Source {
         register: Register,
         after: bool,
         count: usize,
+        stay_after: bool,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
@@ -768,14 +1686,21 @@ impl Source {
             return;
         }
         match &register {
-            Register::Characters(value) => {
-                paste(editor, &value.repeat(count), false, after, window, cx)
-            }
-            Register::Lines(value) => paste(
+            Register::Characters(value) => self.paste(
+                editor,
+                &value.repeat(count),
+                false,
+                after,
+                stay_after,
+                window,
+                cx,
+            ),
+            Register::Lines(value) => self.paste(
                 editor,
                 &linewise_value(value, count),
                 true,
                 after,
+                stay_after,
                 window,
                 cx,
             ),
@@ -795,11 +1720,93 @@ impl Source {
                     after,
                     editor.tab_width(),
                 );
-                editor.edit_ranges(&edits, window, cx);
-                move_cursor(editor, head, cx);
+                if self.allows_edits(&edits, cx) {
+                    self.apply_edits(editor, &edits, window, cx);
+                    move_cursor(editor, head, cx);
+                }
             }
         }
-        self.last_change = Some(Change::Put(register, after, count));
+        self.last_change = Some(Change::Put(register, after, count, stay_after));
+    }
+
+    pub(super) fn put_indented(
+        &mut self,
+        editor: &mut EditorState,
+        register: Register,
+        after: bool,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let text = editor.text();
+        let at = editor.cursor();
+        let row_start = line(text, at).start;
+        let target_indent = text
+            .slice(row_start..first_non_blank(text, row_start))
+            .to_string();
+        let raw = match &register {
+            Register::Characters(s) | Register::Lines(s) => s.clone(),
+            Register::Block(rows, _) => rows.join("\n"),
+        };
+        let reindented = reindent_lines(&raw, &target_indent);
+        let value = linewise_value(&reindented, count);
+        self.paste(editor, &value, true, after, false, window, cx);
+        let head = first_non_blank(editor.text(), editor.cursor());
+        move_cursor(editor, head, cx);
+        self.last_change = Some(Change::IndentedPut(register, after, count));
+    }
+
+    fn paste(
+        &mut self,
+        editor: &mut EditorState,
+        value: &str,
+        linewise: bool,
+        after: bool,
+        stay_after: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let at = editor.cursor();
+        let text = editor.text();
+        let row = line(text, at);
+        let (offset, inserted, head, after_end) = if linewise {
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            if after && line_end(text, at) == text.len() {
+                let ins = format!("\n{value}");
+                let end = row.end + ins.len();
+                (row.end, ins, row.end + 1, end)
+            } else {
+                let offset = if after { row.end } else { row.start };
+                let ins = format!("{value}\n");
+                let end = offset + ins.len();
+                (offset, ins, offset, end)
+            }
+        } else {
+            let offset = if after {
+                next(text, at).min(line_end(text, at))
+            } else {
+                at
+            };
+            let end = offset + value.len();
+            (offset, value.to_owned(), end, end)
+        };
+        let edit = (offset..offset, inserted);
+        if !self.allows_edit(std::slice::from_ref(&edit.0), cx) {
+            return;
+        }
+        self.apply_edits(editor, &[edit], window, cx);
+        let target = if stay_after {
+            if linewise {
+                after_end.min(editor.text().len())
+            } else {
+                after_end.min(line_end(editor.text(), after_end))
+            }
+        } else if linewise {
+            head
+        } else {
+            previous(editor.text(), head)
+        };
+        move_cursor(editor, target, cx);
     }
 
     fn put_visual(
@@ -820,7 +1827,7 @@ impl Source {
             && !linewise
         {
             editor.begin_edit_transaction();
-            editor.edit_ranges(&[(range, String::new())], window, cx);
+            self.apply_edits(editor, &[(range, String::new())], window, cx);
             let edits = block::put(
                 editor.text(),
                 at,
@@ -830,7 +1837,7 @@ impl Source {
                 false,
                 editor.tab_width(),
             );
-            editor.edit_ranges(&edits, window, cx);
+            self.apply_edits(editor, &edits, window, cx);
             editor.end_edit_transaction();
             self.leave_visual(editor, at, cx);
         } else {
@@ -856,7 +1863,7 @@ impl Source {
                 value
             };
             let head = at + value.len();
-            editor.edit_ranges(&[(range, value)], window, cx);
+            self.apply_edits(editor, &[(range, value)], window, cx);
             self.leave_visual(
                 editor,
                 if is_lines {
@@ -945,11 +1952,286 @@ impl Source {
         if !self.allows_edits(&edits, cx) {
             return;
         }
-        editor.edit_ranges(&edits, window, cx);
+        self.apply_edits(editor, &edits, window, cx);
         let at = Row::new(editor.text(), span.first, tab).offset(span.left);
         self.leave_visual(editor, at, cx);
         self.last_change = Some(Change::BlockPut(register, span.shape(), count));
     }
+}
+
+fn adjust_offset(mut offset: usize, edits: &[(Range<usize>, String)], new_len: usize) -> usize {
+    let mut delta = 0isize;
+    for (range, replacement) in edits {
+        let start = range.start.saturating_add_signed(delta);
+        let end = range.end.saturating_add_signed(delta);
+        let diff = replacement.len() as isize - range.len() as isize;
+        if offset >= end {
+            offset = offset.saturating_add_signed(diff);
+        } else if offset > start {
+            offset = start + replacement.len().min(offset - start);
+        }
+        delta += diff;
+    }
+    offset.min(new_len)
+}
+
+fn append_register(existing: Register, added: Register) -> Register {
+    match (existing, added) {
+        (Register::Lines(mut a), Register::Lines(b)) => {
+            if !a.ends_with('\n') {
+                a.push('\n');
+            }
+            a.push_str(&b);
+            Register::Lines(a)
+        }
+        (Register::Lines(mut a), Register::Characters(b)) => {
+            if !a.ends_with('\n') {
+                a.push('\n');
+            }
+            a.push_str(&b);
+            Register::Lines(a)
+        }
+        (Register::Characters(mut a), Register::Lines(b)) => {
+            if !a.ends_with('\n') {
+                a.push('\n');
+            }
+            a.push_str(&b);
+            Register::Lines(a)
+        }
+        (Register::Characters(mut a), Register::Characters(b)) => {
+            a.push_str(&b);
+            Register::Characters(a)
+        }
+        (Register::Block(mut a, wa), Register::Block(b, wb)) => {
+            a.extend(b);
+            Register::Block(a, wa.zip(wb).map(|(x, y)| x.max(y)))
+        }
+        (a, b) => {
+            let mut s = super::register_as_text(&a);
+            s.push_str(&super::register_as_text(&b));
+            Register::Characters(s)
+        }
+    }
+}
+
+fn char_to_keystroke(ch: char) -> Option<Keystroke> {
+    if ch == '\n' {
+        return Keystroke::parse("enter").ok();
+    }
+    if ch == ' ' {
+        return Keystroke::parse("space").ok();
+    }
+    Some(Keystroke {
+        key: ch.to_lowercase().to_string(),
+        key_char: Some(ch.to_string()),
+        modifiers: gpui::Modifiers {
+            shift: ch.is_ascii_uppercase(),
+            ..Default::default()
+        },
+    })
+}
+
+fn insert_word_class(ch: Option<char>) -> u8 {
+    match ch {
+        None => 0,
+        Some(ch) if ch.is_whitespace() => 0,
+        Some(ch) if ch.is_alphanumeric() || ch == '_' => 1,
+        Some(_) => 2,
+    }
+}
+
+fn transform_case(value: &str, op: CaseOp) -> String {
+    let mut replacement = String::with_capacity(value.len());
+    for glyph in value.graphemes(true) {
+        let mut chars = glyph.chars();
+        let ch = chars.next().unwrap();
+        match op {
+            CaseOp::Lower => replacement.extend(ch.to_lowercase()),
+            CaseOp::Upper => replacement.extend(ch.to_uppercase()),
+            CaseOp::Toggle => {
+                if ch.is_uppercase() {
+                    replacement.extend(ch.to_lowercase());
+                } else {
+                    replacement.extend(ch.to_uppercase());
+                }
+            }
+        }
+        replacement.push_str(chars.as_str());
+    }
+    replacement
+}
+
+fn reindent_lines(value: &str, target_indent: &str) -> String {
+    let stripped = value.strip_suffix('\n').unwrap_or(value);
+    let lines: Vec<&str> = stripped.split('\n').collect();
+    let min_indent = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{target_indent}{}", &line[min_indent.min(line.len())..])
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Finds the first number at or after `col_byte` in `slice`, adds `delta`, and
+/// returns `(byte_range, formatted_replacement, cursor_byte_offset_on_last_digit)`.
+pub(super) fn increment_number_in_slice(
+    slice: &str,
+    col_byte: usize,
+    delta: i64,
+) -> Option<(Range<usize>, String, usize)> {
+    let bytes = slice.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Check hex 0x / 0X
+        if bytes[i] == b'0'
+            && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            let prefix = &slice[i..i + 2];
+            let digits_start = i + 2;
+            let mut end = digits_start;
+            while end < len && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > col_byte {
+                let digits = &slice[digits_start..end];
+                let val = u64::from_str_radix(digits, 16).ok()?;
+                let next_val = (val as i128 + delta as i128).rem_euclid(1i128 << 64) as u64;
+                let upper = digits.bytes().any(|b| b.is_ascii_uppercase());
+                let pad_width = if digits.starts_with('0') && digits.len() > 1 {
+                    digits.len()
+                } else {
+                    0
+                };
+                let formatted = if upper {
+                    if pad_width > 0 {
+                        format!("{prefix}{next_val:0pad_width$X}")
+                    } else {
+                        format!("{prefix}{next_val:X}")
+                    }
+                } else if pad_width > 0 {
+                    format!("{prefix}{next_val:0pad_width$x}")
+                } else {
+                    format!("{prefix}{next_val:x}")
+                };
+                let cursor = i + formatted.len().saturating_sub(1);
+                return Some((i..end, formatted, cursor));
+            }
+            i = end;
+            continue;
+        }
+        // Check binary 0b / 0B
+        if bytes[i] == b'0'
+            && matches!(bytes.get(i + 1), Some(b'b' | b'B'))
+            && bytes.get(i + 2).is_some_and(|b| matches!(b, b'0' | b'1'))
+        {
+            let prefix = &slice[i..i + 2];
+            let digits_start = i + 2;
+            let mut end = digits_start;
+            while end < len && matches!(bytes[end], b'0' | b'1') {
+                end += 1;
+            }
+            if end > col_byte {
+                let digits = &slice[digits_start..end];
+                let val = u64::from_str_radix(digits, 2).ok()?;
+                let next_val = (val as i128 + delta as i128).rem_euclid(1i128 << 64) as u64;
+                let pad_width = if digits.starts_with('0') && digits.len() > 1 {
+                    digits.len()
+                } else {
+                    0
+                };
+                let formatted = if pad_width > 0 {
+                    format!("{prefix}{next_val:0pad_width$b}")
+                } else {
+                    format!("{prefix}{next_val:b}")
+                };
+                let cursor = i + formatted.len().saturating_sub(1);
+                return Some((i..end, formatted, cursor));
+            }
+            i = end;
+            continue;
+        }
+        // Check decimal (optional leading '-')
+        let signed_start = if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            Some((i, i + 1))
+        } else if bytes[i].is_ascii_digit() {
+            Some((i, i))
+        } else {
+            None
+        };
+        if let Some((start, digits_start)) = signed_start {
+            let mut end = digits_start;
+            while end < len && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > col_byte {
+                let digits = &slice[digits_start..end];
+                let parsed = slice[start..end].parse::<i128>().ok()?;
+                let next_val = parsed + delta as i128;
+                let pad_width = if digits.starts_with('0') && digits.len() > 1 {
+                    digits.len()
+                } else {
+                    0
+                };
+                let formatted = if pad_width > 0 {
+                    if next_val < 0 {
+                        format!("-{:0pad_width$}", next_val.unsigned_abs())
+                    } else {
+                        format!("{:0pad_width$}", next_val)
+                    }
+                } else {
+                    format!("{next_val}")
+                };
+                let cursor = start + formatted.len().saturating_sub(1);
+                return Some((start..end, formatted, cursor));
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn compute_substitute_edits(
+    text: &Rope,
+    rows: std::ops::RangeInclusive<usize>,
+    pattern: &str,
+    replacement: &str,
+    global: bool,
+    case_insensitive: bool,
+) -> Option<Vec<(Range<usize>, String)>> {
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()?;
+    let mut edits = Vec::new();
+    for row in rows {
+        let start = text.line_start_offset(row);
+        let end = line_end(text, start);
+        let content = text.slice(start..end).to_string();
+        let replaced = if global {
+            regex.replace_all(&content, replacement)
+        } else {
+            regex.replace(&content, replacement)
+        };
+        if replaced != content {
+            edits.push((start..end, replaced.into_owned()));
+        }
+    }
+    Some(edits)
 }
 
 fn linewise_value(value: &str, count: usize) -> String {
@@ -960,7 +2242,7 @@ fn linewise_value(value: &str, count: usize) -> String {
     }
 }
 
-pub(super) fn read_register(cx: &App) -> Option<Register> {
+pub(super) fn read_clipboard_register(cx: &App) -> Option<Register> {
     let item = cx.read_from_clipboard()?;
     let value = item.text()?;
     Some(match item.metadata().map(String::as_str) {
@@ -973,10 +2255,12 @@ pub(super) fn read_register(cx: &App) -> Option<Register> {
     })
 }
 
-fn write_register(register: Register, cx: &App) {
+fn write_clipboard_register(register: &Register, cx: &App) {
     let item = match register {
-        Register::Characters(value) => ClipboardItem::new_string(value),
-        Register::Lines(value) => ClipboardItem::new_string_with_metadata(value, LINEWISE.into()),
+        Register::Characters(value) => ClipboardItem::new_string(value.clone()),
+        Register::Lines(value) => {
+            ClipboardItem::new_string_with_metadata(value.clone(), LINEWISE.into())
+        }
         Register::Block(rows, width) => {
             let width = width.map_or_else(String::new, |width| width.to_string());
             ClipboardItem::new_string_with_metadata(rows.join("\n"), format!("{BLOCKWISE}{width}"))
@@ -1071,7 +2355,7 @@ fn join_edits(text: &Rope, row: usize, count: usize, spaced: bool) -> Vec<(Range
 }
 
 fn replace(
-    vim: &Source,
+    vim: &mut Source,
     editor: &mut EditorState,
     key: char,
     range: Range<usize>,
@@ -1103,7 +2387,7 @@ fn replace(
     };
     let start = range.start;
     let end = start + replacement.len();
-    editor.edit_ranges(&[(range, replacement)], window, cx);
+    vim.apply_edits(editor, &[(range, replacement)], window, cx);
     Some(if visual {
         start
     } else if key == '\n' {
@@ -1143,40 +2427,4 @@ pub(super) fn insert_point(
         }
         _ => at,
     }
-}
-
-fn paste(
-    editor: &mut EditorState,
-    value: &str,
-    linewise: bool,
-    after: bool,
-    window: &mut Window,
-    cx: &mut Context<EditorState>,
-) {
-    let at = editor.cursor();
-    let text = editor.text();
-    let row = line(text, at);
-    let (offset, text, head) = if linewise {
-        let value = value.strip_suffix('\n').unwrap_or(value);
-        if after && line_end(text, at) == text.len() {
-            (row.end, format!("\n{value}"), row.end + 1)
-        } else {
-            let offset = if after { row.end } else { row.start };
-            (offset, format!("{value}\n"), offset)
-        }
-    } else {
-        let offset = if after {
-            next(text, at).min(line_end(text, at))
-        } else {
-            at
-        };
-        (offset, value.to_owned(), offset + value.len())
-    };
-    editor.edit_ranges(&[(offset..offset, text)], window, cx);
-    let head = if linewise {
-        head
-    } else {
-        previous(editor.text(), head)
-    };
-    move_cursor(editor, head, cx);
 }

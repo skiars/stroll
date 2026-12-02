@@ -888,6 +888,71 @@ impl Workspace {
         }
     }
 
+    pub(super) fn vim_navigate_editor_hunk(
+        &mut self,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.tabs.active().map(Path::to_owned) else {
+            return;
+        };
+        let origin = self.source_location(cx);
+        let Some(file) = self.files.get_mut(&path) else {
+            return;
+        };
+        let Some(changes) = file.git.changes.as_ref() else {
+            return;
+        };
+        let mut lines: Vec<usize> = editor_hunks(changes)
+            .filter_map(|(patch, block)| {
+                let row = hunk_line(changes, patch.layer, block);
+                (row != usize::MAX).then_some(row)
+            })
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        let target_row = file.editor.update(cx, |editor, cx| {
+            use gpui_component::input::RopeExt as _;
+            let text = editor.text();
+            let current_row = text.offset_to_point(editor.cursor()).row;
+            let row = if next {
+                lines
+                    .iter()
+                    .copied()
+                    .find(|&row| row > current_row)
+                    .unwrap_or(lines[0])
+            } else {
+                lines
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&row| row < current_row)
+                    .unwrap_or(*lines.last().unwrap())
+            };
+            let clamped = row.min(text.lines_len().saturating_sub(1));
+            let line_start = text.line_start_offset(clamped);
+            let line_end = if clamped + 1 < text.lines_len() {
+                text.line_start_offset(clamped + 1)
+            } else {
+                text.len()
+            };
+            let offset = (line_start..line_end)
+                .find(|&i| !matches!(text.char_at(i), Some(' ' | '\t' | '\n' | '\r')))
+                .unwrap_or(line_start);
+            file.vim.jump_head(editor, offset, cx);
+            Some(clamped)
+        });
+        if target_row.is_some() {
+            self.record_source_jump(origin, cx);
+            let _ = window;
+            cx.notify();
+        }
+    }
+
     fn reveal_git_hunk(
         &mut self,
         path: &Path,

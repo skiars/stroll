@@ -1478,15 +1478,20 @@ impl DocReader {
                 control: true,
                 ..Default::default()
             })
-            && matches!(stroke.key.as_str(), "d" | "u")
+            && matches!(stroke.key.as_str(), "d" | "u" | "f" | "b")
         {
             let list = self.text.read(cx).list_state();
-            let direction = if stroke.key == "d" { 0.5 } else { -0.5 };
+            let direction = match stroke.key.as_str() {
+                "d" => 0.5,
+                "u" => -0.5,
+                "f" => 0.9,
+                _ => -0.9,
+            };
             list.navigate_by(list.viewport_bounds().size.height * direction);
         } else {
             match key {
                 Some('G') => self.text.read(cx).list_state().scroll_to_end(),
-                Some('/') => {
+                Some('/' | '?') => {
                     if modal {
                         let query = self.search.read(cx).retained_query().to_owned();
                         let top = self.text.read(cx).list_state().logical_scroll_top();

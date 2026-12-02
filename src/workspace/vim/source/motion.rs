@@ -2,7 +2,7 @@ use gpui_component::input::RopeExt as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
-    Context, EditorState, GraphemeCursor, GraphemeIncomplete, Mode, Motion, Pair, Range, Rope,
+    Context, EditorState, GraphemeCursor, GraphemeIncomplete, Mode, Motion, Range, Rope,
     SelectionShape, Target, surround,
 };
 
@@ -77,6 +77,33 @@ pub(super) fn first_non_blank(text: &Rope, at: usize) -> usize {
         .unwrap_or(start)
 }
 
+pub(super) fn last_non_blank(text: &Rope, at: usize) -> usize {
+    let start = line(text, at).start;
+    let end = line_end(text, at);
+    let mut pos = end;
+    while pos > start {
+        let prev = previous(text, pos);
+        if !matches!(text.char_at(prev), Some(' ' | '\t')) {
+            return prev;
+        }
+        pos = prev;
+    }
+    start
+}
+
+fn is_empty_line(text: &Rope, at: usize) -> bool {
+    let start = line(text, at).start;
+    start == line_end(text, start)
+}
+
+fn is_blank_row(text: &Rope, row: usize) -> bool {
+    let start = text.line_start_offset(row);
+    let end = line_end(text, start);
+    text.slice(start..end)
+        .chars()
+        .all(|ch| matches!(ch, ' ' | '\t'))
+}
+
 pub(super) fn move_cursor(editor: &mut EditorState, at: usize, cx: &mut Context<EditorState>) {
     let text = editor.text();
     let at = at.min(text.len());
@@ -105,6 +132,20 @@ pub(super) fn motion(
         Target::FirstLine | Target::Key('G') => {
             first_non_blank(text, row_start(count.saturating_sub(1)))
         }
+        Target::LastNonBlank => {
+            return Some((
+                last_non_blank(text, row_start(row.saturating_add(count.saturating_sub(1)))),
+                true,
+            ));
+        }
+        Target::BackwardWordEnd(big) => {
+            return Some((backward_word_end(text, at, big, steps), true));
+        }
+        Target::Unmatched {
+            open,
+            close,
+            forward,
+        } => surround::unmatched_bracket(text, open, close, forward, at, count)?,
         Target::Key('j' | 'k') => {
             let to = if matches!(target, Target::Key('j')) {
                 row.saturating_add(count)
@@ -144,10 +185,46 @@ pub(super) fn motion(
             };
             first_non_blank(text, row_start(dest))
         }
-        Target::ChangeWord => return Some((word_motion(text, at, 'w', steps), false)),
+        Target::Key('{') => {
+            let mut r = row.min(last_row);
+            for _ in 0..count {
+                while r > 0 && is_blank_row(text, r) {
+                    r -= 1;
+                }
+                while r > 0 && !is_blank_row(text, r - 1) {
+                    r -= 1;
+                }
+                if r > 0 && is_blank_row(text, r - 1) {
+                    r -= 1;
+                }
+            }
+            text.line_start_offset(r)
+        }
+        Target::Key('}') => {
+            let max_row = text.lines_len().saturating_sub(1);
+            let mut r = row.min(max_row);
+            for _ in 0..count {
+                while r < max_row && is_blank_row(text, r) {
+                    r += 1;
+                }
+                while r < max_row && !is_blank_row(text, r) {
+                    r += 1;
+                }
+            }
+            if r == max_row && !is_blank_row(text, r) {
+                text.len()
+            } else {
+                text.line_start_offset(r)
+            }
+        }
+        Target::ChangeWord(big) => return Some((word_motion(text, at, 'w', big, steps), false)),
         Target::Key('$') => line_end(text, row_start(row.saturating_add(count.saturating_sub(1)))),
         Target::Key(key @ ('w' | 'b' | 'e')) => {
-            return Some((word_motion(text, at, key, steps), key == 'e'));
+            return Some((word_motion(text, at, key, false, steps), key == 'e'));
+        }
+        Target::Key(key @ ('W' | 'B' | 'E')) => {
+            let kind = key.to_ascii_lowercase();
+            return Some((word_motion(text, at, kind, true, steps), kind == 'e'));
         }
         Target::Find(kind, ch, repeat) => {
             let content = text.slice(start..end).to_string();
@@ -187,26 +264,36 @@ pub(super) fn motion(
     Some((to, false))
 }
 
-fn word_class(ch: Option<char>) -> u8 {
+fn word_class(ch: Option<char>, big: bool) -> u8 {
     match ch {
         None => 0,
         Some(ch) if ch.is_whitespace() => 0,
+        Some(_) if big => 1,
         Some(ch) if ch.is_alphanumeric() || ch == '_' => 1,
         Some(_) => 2,
     }
 }
 
-fn word_motion(text: &Rope, mut at: usize, key: char, count: usize) -> usize {
-    let class = |at| word_class(text.char_at(at));
+fn word_motion(text: &Rope, mut at: usize, key: char, big: bool, count: usize) -> usize {
+    let class = |at| word_class(text.char_at(at), big);
     for _ in 0..count {
         let from = at;
         if key == 'b' {
             at = previous(text, at);
-            while at > 0 && class(at) == 0 {
-                at = previous(text, at);
-            }
-            while at > 0 && class(previous(text, at)) == class(at) {
-                at = previous(text, at);
+            if !is_empty_line(text, at) {
+                while at > 0 && class(at) == 0 {
+                    let prev = previous(text, at);
+                    if is_empty_line(text, prev) {
+                        at = prev;
+                        break;
+                    }
+                    at = prev;
+                }
+                if !is_empty_line(text, at) {
+                    while at > 0 && class(previous(text, at)) == class(at) {
+                        at = previous(text, at);
+                    }
+                }
             }
         } else if key == 'w' {
             let initial = class(at);
@@ -214,7 +301,12 @@ fn word_motion(text: &Rope, mut at: usize, key: char, count: usize) -> usize {
                 at = next(text, at);
             }
             while at < text.len() && class(at) == 0 {
-                at = next(text, at);
+                let stepped = next(text, at);
+                let after_nl = text.char_at(at) == Some('\n') && is_empty_line(text, stepped);
+                at = stepped;
+                if after_nl {
+                    break;
+                }
             }
         } else {
             at = next(text, at);
@@ -232,12 +324,70 @@ fn word_motion(text: &Rope, mut at: usize, key: char, count: usize) -> usize {
     at
 }
 
+fn backward_word_end(text: &Rope, mut at: usize, big: bool, count: usize) -> usize {
+    let class = |at| word_class(text.char_at(at), big);
+    for _ in 0..count {
+        let from = at;
+        if at == 0 {
+            break;
+        }
+        let c = class(at);
+        if c != 0 {
+            while at > 0 && class(previous(text, at)) == c {
+                at = previous(text, at);
+            }
+        }
+        if at > 0 {
+            at = previous(text, at);
+            while at > 0 && class(at) == 0 {
+                at = previous(text, at);
+            }
+        }
+        if at == from {
+            break;
+        }
+    }
+    at
+}
+
 pub(super) fn parse_target(keys: &str, last_find: Option<(char, char)>) -> Option<Target> {
     let mut keys = keys.chars();
     let key = keys.next()?;
     let second = keys.next();
+    if keys.next().is_some() {
+        return None;
+    }
     Some(match (key, second) {
         ('g', Some('g')) => Target::FirstLine,
+        ('g', Some('_')) => Target::LastNonBlank,
+        ('g', Some('e')) => Target::BackwardWordEnd(false),
+        ('g', Some('E')) => Target::BackwardWordEnd(true),
+        ('g', Some('n')) => Target::SearchMatch { backward: false },
+        ('g', Some('N')) => Target::SearchMatch { backward: true },
+        ('[', Some('{')) => Target::Unmatched {
+            open: '{',
+            close: '}',
+            forward: false,
+        },
+        (']', Some('}')) => Target::Unmatched {
+            open: '{',
+            close: '}',
+            forward: true,
+        },
+        ('[', Some('(')) => Target::Unmatched {
+            open: '(',
+            close: ')',
+            forward: false,
+        },
+        (']', Some(')')) => Target::Unmatched {
+            open: '(',
+            close: ')',
+            forward: true,
+        },
+        ('\'' | '`', Some(name)) => Target::Mark {
+            name,
+            linewise: key == '\'',
+        },
         ('f' | 'F' | 't' | 'T', Some(ch)) => Target::Find(key, ch, false),
         ('i' | 'a', Some(ch)) => Target::Object(ch, key == 'a'),
         (';' | ',', None) => {
@@ -253,7 +403,8 @@ pub(super) fn parse_target(keys: &str, last_find: Option<(char, char)>) -> Optio
             Target::Find(kind, ch, true)
         }
         (
-            'h' | 'j' | 'k' | 'l' | 'w' | 'b' | 'e' | '0' | '^' | '$' | 'G' | '%' | '+' | '-' | '_',
+            'h' | 'j' | 'k' | 'l' | 'w' | 'W' | 'b' | 'B' | 'e' | 'E' | '0' | '^' | '$' | 'G' | '%'
+            | '+' | '-' | '_' | '{' | '}',
             None,
         ) => Target::Key(key),
         _ => return None,
@@ -273,17 +424,20 @@ impl Motion {
             Target::Lines => return selection_range(text, at, SelectionShape::Lines(count)),
             Target::Selection(shape) => return selection_range(text, at, shape),
             Target::Object(key, around) => {
-                return text_object(text, at, key, around, count).map(|range| (range, false));
+                let linewise = key == 'p';
+                return text_object(text, at, key, around, count).map(|range| (range, linewise));
             }
-            Target::ChangeWord if word_class(text.char_at(at)) != 0 => {
-                let end =
-                    if word_class(text.char_at(next(text, at))) == word_class(text.char_at(at)) {
-                        word_motion(text, at, 'e', count)
-                    } else if count > 1 {
-                        word_motion(text, at, 'e', count - 1)
-                    } else {
-                        at
-                    };
+            Target::ChangeWord(big) if word_class(text.char_at(at), big) != 0 => {
+                let kind = 'e';
+                let end = if word_class(text.char_at(next(text, at)), big)
+                    == word_class(text.char_at(at), big)
+                {
+                    word_motion(text, at, kind, big, count)
+                } else if count > 1 {
+                    word_motion(text, at, kind, big, count - 1)
+                } else {
+                    at
+                };
                 return Some((at..next(text, end), false));
             }
             _ => {}
@@ -308,11 +462,19 @@ impl Motion {
                 true,
             ));
         }
-        if matches!(target, Target::Key('w') | Target::ChangeWord)
+        if matches!(target, Target::Key('{' | '}'))
+            && line(text, at).start == at
+            && (to == text.len() || line(text, to).start == to)
+            && at != to
+        {
+            return Some((at.min(to)..at.max(to), true));
+        }
+        if matches!(target, Target::Key('w' | 'W') | Target::ChangeWord(_))
             && to > at
             && text.offset_to_point(to).row > row
         {
-            let step = word_motion(text, at, 'w', count.saturating_sub(1));
+            let big = matches!(target, Target::Key('W') | Target::ChangeWord(true));
+            let step = word_motion(text, at, 'w', big, count.saturating_sub(1));
             if text.offset_to_point(step).row < text.offset_to_point(to).row {
                 to = line_end(text, step);
             }
@@ -402,6 +564,29 @@ fn advance(text: &Rope, mut at: usize, count: usize) -> usize {
     at
 }
 
+pub(super) fn text_object_expanding(
+    text: &Rope,
+    current_selection: Option<Range<usize>>,
+    at: usize,
+    key: char,
+    around: bool,
+    count: usize,
+) -> Option<Range<usize>> {
+    let Some(cur) = current_selection.filter(|r| !r.is_empty()) else {
+        return text_object(text, at, key, around, count);
+    };
+    for extra in 0..16 {
+        let range = text_object(text, at, key, around, count.saturating_add(extra))?;
+        if range.start < cur.start || range.end > cur.end {
+            return Some(range);
+        }
+        if matches!(key, 'w' | 'W' | 'p') {
+            return Some(range);
+        }
+    }
+    text_object(text, at, key, around, count)
+}
+
 pub(super) fn text_object(
     text: &Rope,
     at: usize,
@@ -409,29 +594,59 @@ pub(super) fn text_object(
     around: bool,
     count: usize,
 ) -> Option<Range<usize>> {
-    if key != 'w' {
-        let range = Pair::for_key(key)?.enclosing(text, at, count)?;
-        return Some(if around {
-            range
-        } else {
-            range.start + 1..range.end - 1
-        });
+    match key {
+        'w' | 'W' => word_text_object(text, at, key == 'W', around, count),
+        'p' => paragraph_text_object(text, at, around, count),
+        _ => {
+            let target = surround::SurroundTarget::for_key(key)?;
+            let matched = target.find(text, at, count)?;
+            let mut range = if around { matched.outer } else { matched.inner };
+            if around && matches!(key, '"' | '\'' | '`' | 'q') {
+                let row_end = line_end(text, range.end);
+                let mut end = range.end;
+                while end < row_end && matches!(text.char_at(end), Some(' ' | '\t')) {
+                    end = next(text, end);
+                }
+                if end > range.end {
+                    range.end = end;
+                } else {
+                    let row_start = line(text, range.start).start;
+                    let mut start = range.start;
+                    while start > row_start
+                        && matches!(text.char_at(previous(text, start)), Some(' ' | '\t'))
+                    {
+                        start = previous(text, start);
+                    }
+                    range.start = start;
+                }
+            }
+            Some(range)
+        }
     }
-    let class = word_class(text.char_at(at));
+}
+
+fn word_text_object(
+    text: &Rope,
+    at: usize,
+    big: bool,
+    around: bool,
+    count: usize,
+) -> Option<Range<usize>> {
+    let class = word_class(text.char_at(at), big);
     let bounds = line(text, at);
     let mut start = at;
-    while start > bounds.start && word_class(text.char_at(previous(text, start))) == class {
+    while start > bounds.start && word_class(text.char_at(previous(text, start)), big) == class {
         start = previous(text, start);
     }
     let mut end = at;
     for index in 0..count {
         if around && index != 0 {
-            while end < text.len() && word_class(text.char_at(end)) == 0 {
+            while end < text.len() && word_class(text.char_at(end), big) == 0 {
                 end = next(text, end);
             }
         }
-        let class = word_class(text.char_at(end));
-        while end < text.len() && word_class(text.char_at(end)) == class {
+        let class = word_class(text.char_at(end), big);
+        while end < text.len() && word_class(text.char_at(end), big) == class {
             if class == 0 && text.char_at(end) == Some('\n') {
                 if at != end {
                     end = next(text, end);
@@ -456,4 +671,55 @@ pub(super) fn text_object(
         }
     }
     Some(start..end)
+}
+
+fn paragraph_text_object(
+    text: &Rope,
+    at: usize,
+    around: bool,
+    count: usize,
+) -> Option<Range<usize>> {
+    if text.len() == 0 {
+        return None;
+    }
+    let max_row = last_row(text);
+    let row = text.offset_to_point(at.min(text.len())).row.min(max_row);
+    let start_blank = is_blank_row(text, row);
+    let mut first = row;
+    while first > 0 && is_blank_row(text, first - 1) == start_blank {
+        first -= 1;
+    }
+    let mut last = row;
+    while last < max_row && is_blank_row(text, last + 1) == start_blank {
+        last += 1;
+    }
+    if !around {
+        for _ in 1..count {
+            if last >= max_row {
+                break;
+            }
+            last += 1;
+            let b = is_blank_row(text, last);
+            while last < max_row && is_blank_row(text, last + 1) == b {
+                last += 1;
+            }
+        }
+    } else {
+        for _ in 0..count {
+            if last < max_row {
+                let next_blank = is_blank_row(text, last + 1);
+                if next_blank == !start_blank {
+                    last += 1;
+                    while last < max_row && is_blank_row(text, last + 1) == next_blank {
+                        last += 1;
+                    }
+                }
+            } else if count == 1 && !start_blank && first > 0 && is_blank_row(text, first - 1) {
+                while first > 0 && is_blank_row(text, first - 1) {
+                    first -= 1;
+                }
+            }
+        }
+    }
+    Some(text.line_start_offset(first)..row_boundary(text, last + 1))
 }

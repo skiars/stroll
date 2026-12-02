@@ -59,9 +59,12 @@ impl Workspace {
                                 .as_ref()
                                 .is_some_and(|server| server.document.supports_references())
                     }
-                    GoCommand::Comment | GoCommand::Join => {
-                        !self.file_editor_locked(file) && editor.is_editable()
+                    GoCommand::Comment => {
+                        !file.vim.mode().visual()
+                            && !self.file_editor_locked(file)
+                            && editor.is_editable()
                     }
+                    GoCommand::Join => !self.file_editor_locked(file) && editor.is_editable(),
                     _ => false,
                 }
             }),
@@ -137,6 +140,7 @@ impl Workspace {
                 let Some(file) = self.vim_source(window, cx) else {
                     return;
                 };
+                let origin = self.source_location(cx);
                 let path = file.path.clone();
                 let locked = self.file_editor_locked(file);
                 let file = self.files.get_mut(&path).unwrap();
@@ -147,15 +151,25 @@ impl Workspace {
                     &prefix[..1]
                 };
                 let keys = prefix.iter().map(|key| Keystroke::parse(key).unwrap());
+                let mut pending_action = None;
+                let mut jumped = false;
                 for key in keys.chain(std::iter::once(stroke.clone())) {
                     if let Some(action) =
                         file.vim
                             .key_down(&file.editor, locked, &key, file.wrap, window, cx)
-                        && !matches!(action, super::source::Action::Handled)
                     {
-                        self.vim_source_action(action, window, cx);
-                        break;
+                        jumped |= file.vim.take_recorded_jump().is_some();
+                        if !matches!(action, super::source::Action::Handled) {
+                            pending_action = Some(action);
+                            break;
+                        }
                     }
+                }
+                if let Some(action) = pending_action {
+                    self.vim_source_action(action, window, cx);
+                }
+                if jumped {
+                    self.record_source_jump(origin, cx);
                 }
             }
             (GoScope::Diff, _) => {

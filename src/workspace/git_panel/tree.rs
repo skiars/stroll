@@ -466,18 +466,92 @@ impl GitPanel {
             _ => None,
         };
         if let Some(index) = target {
-            let row = &rows[index];
-            let path = path(row);
-            self.vim_tree_path = Some(path.clone());
-            self.tree_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
-            if matches!(row, Row::File { .. }) {
-                self.reveal_tree_file(&path, window, cx);
-            }
-            App::notify(cx, self.tree_pane.entity_id());
-            cx.notify();
+            let entry_path = path(&rows[index]);
+            let is_file = matches!(rows[index], Row::File { .. });
+            self.select_vim_tree_index(entry_path, is_file, index, window, cx);
         }
         true
+    }
+
+    pub(super) fn vim_tree_half_page(&self) -> usize {
+        let h = self.tree_scroll.0.borrow().base_handle.bounds().size.height;
+        ((h / px(24.)) / 2.).max(1.) as usize
+    }
+
+    pub(super) fn vim_move_tree_edge(
+        &mut self,
+        end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(review) = &self.review else {
+            return true;
+        };
+        let rows = TreeRows::build(review, &self.filter).rows;
+        if let Some(index) = (!rows.is_empty()).then(|| if end { rows.len() - 1 } else { 0 }) {
+            let (entry_path, is_file) = match &rows[index] {
+                Row::Folder { path, .. } => (path.clone(), false),
+                Row::File { ix, .. } => (review.detail.files[*ix].path.clone(), true),
+            };
+            self.select_vim_tree_index(entry_path, is_file, index, window, cx);
+        }
+        true
+    }
+
+    pub(super) fn vim_move_tree_rows(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(review) = &self.review else {
+            return true;
+        };
+        let rows = TreeRows::build(review, &self.filter).rows;
+        if rows.is_empty() {
+            return true;
+        }
+        let current = self.vim_tree_path.as_deref().or_else(|| {
+            self.active_file(cx)
+                .map(|ix| review.detail.files[ix].path.as_str())
+        });
+        let index = rows
+            .iter()
+            .position(|row| {
+                let row_path = match row {
+                    Row::Folder { path, .. } => path.as_str(),
+                    Row::File { ix, .. } => review.detail.files[*ix].path.as_str(),
+                };
+                Some(row_path) == current
+            })
+            .unwrap_or(0);
+        let next = index
+            .saturating_add_signed(delta)
+            .min(rows.len().saturating_sub(1));
+        let (entry_path, is_file) = match &rows[next] {
+            Row::Folder { path, .. } => (path.clone(), false),
+            Row::File { ix, .. } => (review.detail.files[*ix].path.clone(), true),
+        };
+        self.select_vim_tree_index(entry_path, is_file, next, window, cx);
+        true
+    }
+
+    fn select_vim_tree_index(
+        &mut self,
+        path: String,
+        is_file: bool,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.vim_tree_path = Some(path.clone());
+        self.tree_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        if is_file {
+            self.reveal_tree_file(&path, window, cx);
+        }
+        App::notify(cx, self.tree_pane.entity_id());
+        cx.notify();
     }
 
     pub(super) fn file_tree_toggle(&self, visible: bool, cx: &Context<Self>) -> Button {

@@ -341,6 +341,10 @@ pub(super) enum NavigateTree {
     Down,
     Left,
     Right,
+    First,
+    Last,
+    HalfPageUp,
+    HalfPageDown,
 }
 
 impl TreeAction {
@@ -801,29 +805,41 @@ impl Workspace {
             return;
         }
 
+        let viewport = self.tree_scroll.0.borrow().base_handle.bounds();
+        let row_height = self.tree_motion.borrow().row_height();
+        let half_page = ((viewport.size.height / row_height) / 2.).max(1.) as usize;
         let mut visible_path = self
             .tree_keyboard_path
             .ancestors()
             .filter_map(|path| self.rows.iter().position(|row| row.entry.path == path));
-        let target = match visible_path.next() {
-            Some(index) if self.rows[index].entry.path == self.tree_keyboard_path => {
-                let row = &self.rows[index];
-                match direction {
-                    NavigateTree::Up => index.checked_sub(1),
-                    NavigateTree::Down => (index + 1 < self.rows.len()).then_some(index + 1),
-                    NavigateTree::Left if row.expanded => {
-                        self.toggle_tree_directory(row.entry.path.clone(), window, cx);
-                        Some(index)
+        let target = match direction {
+            NavigateTree::First => Some(0),
+            NavigateTree::Last => Some(self.rows.len() - 1),
+            _ => match visible_path.next() {
+                Some(index) if self.rows[index].entry.path == self.tree_keyboard_path => {
+                    let row = &self.rows[index];
+                    match direction {
+                        NavigateTree::Up => index.checked_sub(1),
+                        NavigateTree::Down => (index + 1 < self.rows.len()).then_some(index + 1),
+                        NavigateTree::HalfPageUp => Some(index.saturating_sub(half_page)),
+                        NavigateTree::HalfPageDown => {
+                            Some((index + half_page).min(self.rows.len() - 1))
+                        }
+                        NavigateTree::Left if row.expanded => {
+                            self.toggle_tree_directory(row.entry.path.clone(), window, cx);
+                            Some(index)
+                        }
+                        NavigateTree::Left => row.parent,
+                        NavigateTree::Right if row.entry.directory && !row.expanded => {
+                            self.toggle_tree_directory(row.entry.path.clone(), window, cx);
+                            Some(index)
+                        }
+                        NavigateTree::Right => (index + 1 < row.subtree_end).then_some(index + 1),
+                        NavigateTree::First | NavigateTree::Last => unreachable!(),
                     }
-                    NavigateTree::Left => row.parent,
-                    NavigateTree::Right if row.entry.directory && !row.expanded => {
-                        self.toggle_tree_directory(row.entry.path.clone(), window, cx);
-                        Some(index)
-                    }
-                    NavigateTree::Right => (index + 1 < row.subtree_end).then_some(index + 1),
                 }
-            }
-            ancestor => Some(ancestor.unwrap_or(0)),
+                ancestor => Some(ancestor.unwrap_or(0)),
+            },
         };
         if let Some(index) = target {
             self.scroll_tree_row_into_view(index);

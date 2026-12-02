@@ -400,6 +400,7 @@ pub(super) struct GitPanel {
     vim_tree_focus: FocusHandle,
     vim_tree_path: Option<String>,
     vim_tree_return: Option<FocusHandle>,
+    vim_g_prefix: bool,
     diff_vim: vim::DiffVim,
     tree_scroll: UniformListScrollHandle,
     tree_before_filter: Option<tree::TreeScrollAnchor>,
@@ -677,6 +678,7 @@ impl GitPanel {
             vim_tree_focus: cx.focus_handle(),
             vim_tree_path: None,
             vim_tree_return: None,
+            vim_g_prefix: false,
             diff_vim: vim::DiffVim::new(editor.vim_edit_guard(workspace.clone())),
             tree_scroll: UniformListScrollHandle::new(),
             tree_before_filter: None,
@@ -1501,11 +1503,91 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let control = event.keystroke.modifiers
+            == (Modifiers {
+                control: true,
+                ..Default::default()
+            });
         if self.vim_tree_focus.is_focused(window) {
+            if control && matches!(event.keystroke.key.as_str(), "d" | "u") {
+                self.vim_g_prefix = false;
+                let step = self.vim_tree_half_page();
+                return self.vim_move_tree_rows(
+                    if event.keystroke.key == "d" {
+                        step as isize
+                    } else {
+                        -(step as isize)
+                    },
+                    window,
+                    cx,
+                );
+            }
+            if key == Some('g') {
+                if std::mem::take(&mut self.vim_g_prefix) {
+                    return self.vim_move_tree_edge(false, window, cx);
+                }
+                self.vim_g_prefix = true;
+                return true;
+            }
+            self.vim_g_prefix = false;
+            if key == Some('G') {
+                return self.vim_move_tree_edge(true, window, cx);
+            }
             return key.is_some_and(|key| self.vim_move_tree(key, window, cx));
         }
         if self.history_focus.is_focused(window) {
+            if control && matches!(event.keystroke.key.as_str(), "d" | "u") {
+                self.vim_g_prefix = false;
+                let down = event.keystroke.key == "d";
+                let target = if down {
+                    self.commits.last().map(|row| row.oid.clone())
+                } else {
+                    self.commits.first().map(|row| row.oid.clone())
+                };
+                let cur_ix = self
+                    .selection
+                    .as_ref()
+                    .and_then(Selection::target_commit)
+                    .and_then(|oid| self.commits.iter().position(|row| row.oid.as_str() == oid));
+                let step = 8usize;
+                let next_ix = match (cur_ix, down) {
+                    (Some(i), true) => (i + step).min(self.commits.len().saturating_sub(1)),
+                    (Some(i), false) => i.saturating_sub(step),
+                    (None, true) => step.min(self.commits.len().saturating_sub(1)),
+                    (None, false) => 0,
+                };
+                if let Some(oid) = self
+                    .commits
+                    .get(next_ix)
+                    .map(|row| row.oid.clone())
+                    .or(target)
+                {
+                    self.pick_commit(&oid, Modifiers::none(), false, window, cx);
+                    self.vim_history(window, cx);
+                }
+                return true;
+            }
+            if key == Some('g') {
+                if std::mem::take(&mut self.vim_g_prefix) {
+                    if self.show_worktree_history_row() {
+                        self.select_worktree(window, cx);
+                    } else if let Some(oid) = self.commits.first().map(|row| row.oid.clone()) {
+                        self.pick_commit(&oid, Modifiers::none(), false, window, cx);
+                    }
+                    self.vim_history(window, cx);
+                } else {
+                    self.vim_g_prefix = true;
+                }
+                return true;
+            }
+            self.vim_g_prefix = false;
             match key {
+                Some('G') => {
+                    if let Some(oid) = self.commits.last().map(|row| row.oid.clone()) {
+                        self.pick_commit(&oid, Modifiers::none(), false, window, cx);
+                        self.vim_history(window, cx);
+                    }
+                }
                 Some('k')
                     if self.show_worktree_history_row()
                         && self.selection.as_ref().and_then(Selection::target_commit)

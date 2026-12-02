@@ -32,6 +32,7 @@ pub(super) struct WorkspaceState {
     hint: Option<KeyHint>,
     return_from_tree: Option<FocusHandle>,
     reader_prefix: bool,
+    tree_g_prefix: bool,
     preview_command: Option<PreviewCommand>,
     wide_status: bool,
     search: Option<source::Find>,
@@ -134,6 +135,11 @@ const LEADER_BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "ss",
+        command: Command::Symbols,
+        label: "locator.symbols",
+    },
+    Binding {
+        keys: "sS",
         command: Command::Symbols,
         label: "locator.symbols",
     },
@@ -424,11 +430,26 @@ impl Workspace {
             .is_some_and(|hint| hint.focus.is_focused(window))
             && plain_key(key).is_none()
             && key.key != "escape"
+            && !ctrl_bracket(key)
             && !key.is_modifier_key()
         {
-            self.cancel_vim_keys(cx);
-            consume(window, cx);
-            return;
+            let keep_for_visual_go = matches!(
+                self.vim.hint.as_ref().map(|h| h.kind),
+                Some(HintKind::Go(GoScope::Source))
+            ) && key.modifiers
+                == (Modifiers {
+                    control: true,
+                    ..Modifiers::none()
+                })
+                && matches!(key.key.as_str(), "a" | "x")
+                && self
+                    .vim_source(window, cx)
+                    .is_some_and(|file| file.vim.mode().visual());
+            if !keep_for_visual_go {
+                self.cancel_vim_keys(cx);
+                consume(window, cx);
+                return;
+            }
         }
         if key.modifiers
             == (Modifiers {
@@ -465,29 +486,45 @@ impl Workspace {
                     | "pageup"
                     | "pagedown"
             );
-        if (special || control && matches!(key.key.as_str(), "v" | "d" | "u" | "b" | "f" | "r"))
-            && let Some(file) = self.vim_source(window, cx)
-        {
-            let path = file.path.clone();
-            let locked = self.file_editor_locked(file);
-            let file = self.files.get_mut(&path).unwrap();
-            let editor = file.editor.read(cx);
-            if file.vim.mode() == source::Mode::Insert
-                || editor.is_composing()
-                || editor.completion_menu_state().open
-                || editor.code_action_menu_state().open
-            {
-                return;
-            }
-            if let Some(action) =
-                file.vim
-                    .key_down(&file.editor, locked, key, file.wrap, window, cx)
-            {
-                self.vim_source_action(action, window, cx);
-                cx.notify();
-                consume(window, cx);
-            } else if special {
-                consume(window, cx);
+        if let Some(file) = self.vim_source(window, cx) {
+            let wants_insert = file.vim.wants_insert_key(key);
+            let is_replace = file.vim.mode() == source::Mode::Replace;
+            let should_dispatch = wants_insert
+                || (file.vim.mode() != source::Mode::Insert
+                    && (special
+                        || ctrl_bracket(key)
+                        || (control
+                            && matches!(
+                                key.key.as_str(),
+                                "v" | "d" | "u" | "b" | "f" | "r" | "a" | "x" | "e" | "y"
+                            ))
+                        || (is_replace && plain_key(key).is_some())));
+            if should_dispatch {
+                let origin = self.source_location(cx);
+                let path = file.path.clone();
+                let locked = self.file_editor_locked(file);
+                let file = self.files.get_mut(&path).unwrap();
+                let editor = file.editor.read(cx);
+                if editor.is_composing()
+                    || editor.completion_menu_state().open
+                    || editor.code_action_menu_state().open
+                {
+                    return;
+                }
+                let action = file
+                    .vim
+                    .key_down(&file.editor, locked, key, file.wrap, window, cx);
+                let jumped = file.vim.take_recorded_jump().is_some();
+                if let Some(action) = action {
+                    self.vim_source_action(action, window, cx);
+                    if jumped {
+                        self.record_source_jump(origin, cx);
+                    }
+                    cx.notify();
+                    consume(window, cx);
+                } else if special && !is_replace && !wants_insert {
+                    consume(window, cx);
+                }
             }
         }
     }
@@ -511,6 +548,7 @@ impl Workspace {
     pub(super) fn cancel_vim_keys(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.vim.hint.take().is_some();
         changed |= std::mem::take(&mut self.vim.reader_prefix);
+        changed |= std::mem::take(&mut self.vim.tree_g_prefix);
         changed |= self.vim.preview_command.take().is_some();
         if let Some(file) = self.tabs.active().and_then(|path| self.files.get_mut(path)) {
             changed |= file.vim.clear_pending();
@@ -611,7 +649,7 @@ impl Workspace {
             self.cancel_vim_keys(cx);
             return;
         }
-        if key.key == "escape" && !key.modifiers.modified() {
+        if (key.key == "escape" && !key.modifiers.modified()) || ctrl_bracket(key) {
             self.vim_escape(window, cx);
             return;
         }
@@ -664,18 +702,11 @@ impl Workspace {
             consume(window, cx);
             return;
         }
-        if self.vim_tree_key(plain, window, cx) {
+        if self.vim_tree_key(key, plain, window, cx) {
             return;
         }
         if let Some(file) = self.vim_source(window, cx) {
-            let origin = if file.vim.mode() == source::Mode::Normal
-                && matches!(plain, Some('*' | '#'))
-                && file.vim.pending().chars().all(|key| key.is_ascii_digit())
-            {
-                self.source_location(cx)
-            } else {
-                None
-            };
+            let origin = self.source_location(cx);
             let path = file.path.clone();
             let locked = self.file_editor_locked(file);
             let file = self.files.get_mut(&path).unwrap();
@@ -708,9 +739,10 @@ impl Workspace {
             let action = file
                 .vim
                 .key_down(&file.editor, locked, key, file.wrap, window, cx);
+            let jumped = file.vim.take_recorded_jump().is_some();
             if let Some(action) = action {
                 self.vim_source_action(action, window, cx);
-                if origin.is_some() {
+                if jumped {
                     self.record_source_jump(origin, cx);
                 }
                 consume(window, cx);
@@ -852,6 +884,8 @@ impl Workspace {
             consume(window, cx);
         } else if !dismiss_hover && path.is_some() && self.dismiss_active_signature(cx) {
             consume(window, cx);
+        } else if std::mem::take(&mut self.vim.tree_g_prefix) {
+            consume(window, cx);
         } else if let Some(path) = path
             && let Some(file) = self.files.get_mut(&path)
         {
@@ -869,6 +903,7 @@ impl Workspace {
 
     fn vim_tree_key(
         &mut self,
+        stroke: &Keystroke,
         key: Option<char>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -876,7 +911,37 @@ impl Workspace {
         if !self.tree_focus.is_focused(window) || self.tree_edit.is_some() {
             return false;
         }
+        let control = stroke.modifiers
+            == (Modifiers {
+                control: true,
+                ..Default::default()
+            });
+        if control && matches!(stroke.key.as_str(), "d" | "u") {
+            self.vim.tree_g_prefix = false;
+            self.navigate_tree(
+                if stroke.key == "d" {
+                    NavigateTree::HalfPageDown
+                } else {
+                    NavigateTree::HalfPageUp
+                },
+                window,
+                cx,
+            );
+            consume(window, cx);
+            return true;
+        }
+        if key == Some('g') {
+            if std::mem::take(&mut self.vim.tree_g_prefix) {
+                self.navigate_tree(NavigateTree::First, window, cx);
+            } else {
+                self.vim.tree_g_prefix = true;
+            }
+            consume(window, cx);
+            return true;
+        }
+        self.vim.tree_g_prefix = false;
         match key {
+            Some('G') => self.navigate_tree(NavigateTree::Last, window, cx),
             Some('h') => self.navigate_tree(NavigateTree::Left, window, cx),
             Some('j') => self.navigate_tree(NavigateTree::Down, window, cx),
             Some('k') => self.navigate_tree(NavigateTree::Up, window, cx),
@@ -900,6 +965,7 @@ impl Workspace {
             return;
         };
         self.vim.reader_prefix = false;
+        self.vim.tree_g_prefix = false;
         let focus_out = cx.on_focus_out(&focus, window, |this, _, _, cx| this.cancel_vim_keys(cx));
         self.vim.hint = Some(KeyHint {
             kind,
@@ -958,7 +1024,68 @@ impl Workspace {
                     self.vim.hint = Some(hint);
                     self.schedule_vim_hint(window, cx);
                 }
+                cx.notify();
+                return;
             }
+        }
+        match hint.kind {
+            HintKind::Go(GoScope::Source) => {
+                if let Some(file) = self.vim_source(window, cx) {
+                    let origin = self.source_location(cx);
+                    let path = file.path.clone();
+                    let locked = self.file_editor_locked(file);
+                    let file = self.files.get_mut(&path).unwrap();
+                    let mut strokes: Vec<Keystroke> = std::iter::once('g')
+                        .chain(hint.prefix.chars())
+                        .filter_map(replay_char_keystroke)
+                        .collect();
+                    if key.is_none() {
+                        strokes.push(stroke.clone());
+                    }
+                    let mut final_action = None;
+                    let mut jumped = false;
+                    for replay in &strokes {
+                        if let Some(action) =
+                            file.vim
+                                .key_down(&file.editor, locked, replay, file.wrap, window, cx)
+                        {
+                            jumped |= file.vim.take_recorded_jump().is_some();
+                            if !matches!(action, source::Action::Handled) {
+                                final_action = Some(action);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(action) = final_action {
+                        self.vim_source_action(action, window, cx);
+                    }
+                    if jumped {
+                        self.record_source_jump(origin, cx);
+                    }
+                }
+            }
+            HintKind::Go(GoScope::Diff) => {
+                if let Some(panel) = self.git.clone() {
+                    let focus = window.focused(cx);
+                    let mut strokes: Vec<Keystroke> = std::iter::once('g')
+                        .chain(hint.prefix.chars())
+                        .filter_map(replay_char_keystroke)
+                        .collect();
+                    if key.is_none() {
+                        strokes.push(stroke.clone());
+                    }
+                    window.defer(cx, move |window, cx| {
+                        if window.focused(cx) == focus {
+                            panel.update(cx, |panel, cx| {
+                                for replay in &strokes {
+                                    panel.vim_diff_key(replay, window, cx);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -1438,6 +1565,8 @@ fn mode_colors(mode: source::Mode, dark: bool) -> (Rgba, Rgba) {
         (source::Mode::Normal, true) => (0x363940, 0xe1e4ea),
         (source::Mode::Insert, false) => (0xe1f2e8, 0x0b6747),
         (source::Mode::Insert, true) => (0x2b4239, 0xc0e1cf),
+        (source::Mode::Replace, false) => (0xfce8e6, 0xb3261e),
+        (source::Mode::Replace, true) => (0x4c2d2d, 0xf2b8b5),
         (_, false) => (0xf1e6fc, 0x7225b9),
         (_, true) => (0x41374d, 0xe2d3ef),
     };
@@ -1479,6 +1608,29 @@ fn ctrl_backslash(key: &Keystroke) -> bool {
             ..Default::default()
         }
         && matches!(key.key.as_str(), "\\" | "backslash")
+}
+
+fn ctrl_bracket(key: &Keystroke) -> bool {
+    key.modifiers
+        == Modifiers {
+            control: true,
+            ..Default::default()
+        }
+        && matches!(key.key.as_str(), "[" | "bracketleft")
+}
+
+fn replay_char_keystroke(ch: char) -> Option<Keystroke> {
+    if ch == ' ' {
+        return Keystroke::parse("space").ok();
+    }
+    Some(Keystroke {
+        key: ch.to_lowercase().to_string(),
+        key_char: Some(ch.to_string()),
+        modifiers: Modifiers {
+            shift: ch.is_ascii_uppercase(),
+            ..Default::default()
+        },
+    })
 }
 
 #[cfg(test)]
