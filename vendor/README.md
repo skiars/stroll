@@ -162,6 +162,11 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Vim indentation uses the editor's tab width and hard-tab setting for logical
   lines and display columns in Visual Block. The workspace Vim tests exercise
   counts, motions, undo, and repeat.
+- The editor exposes logical-line indentation for Vim open-line actions and
+  shares the Markdown newline continuation with both Enter and Vim `o`.
+  Vim macro and dot replay use the editor's Enter action to recompute the
+  continuation at the target. Run `cargo test --release --locked --lib workspace::vim`
+  for indentation, list continuation, undo, and replay coverage.
 - The source editor opts into advanced Find through a pattern compiler shared
   with Locator. The shared Find panel retains match options and a tracked
   selection scope, and uses multiline query and replacement fields for opted-in

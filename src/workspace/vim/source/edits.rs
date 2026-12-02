@@ -1,13 +1,13 @@
-use gpui::Keystroke;
-use gpui_component::input::RopeExt as _;
+use gpui_component::input::{Enter, RopeExt as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
     App, BLOCKWISE, Block, CaseOp, CaseTarget, Change, ClipboardItem, Context, EditorState, Indent,
-    IndentTarget, InsertSession, LINEWISE, Mode, Motion, Range, Register, ReplaceSession, Rope,
-    Row, SelectionShape, Source, SubstituteCommand, SurroundEdit, Target, Window, block,
-    first_non_blank, last_row, line, line_end, move_cursor, next, previous, row_boundary,
-    selection_motion, selection_range, surround,
+    IndentTarget, InsertRecording, InsertReplay, InsertSession, InsertStep, LINEWISE, MacroStep,
+    Mode, Motion, Range, Register, ReplaceSession, Rope, Row, SelectionShape, Source,
+    SubstituteCommand, SurroundEdit, Target, Window, block, first_non_blank, last_row, line,
+    line_end, move_cursor, next, previous, row_boundary, selection_motion, selection_range,
+    surround,
 };
 
 impl Source {
@@ -81,28 +81,32 @@ impl Source {
         let block = session.block.map(|(block, _)| block);
         let suffix = session.baseline.len() - session.start;
         let text = editor.text();
-        let entered = text.len().checked_sub(suffix).and_then(|end| {
-            // Editing the surrounding text can invalidate the inferred insertion bounds.
-            (end >= session.start
-                && text.is_char_boundary(session.start)
-                && text.is_char_boundary(end)
-                && text.slice(..session.start) == session.baseline.slice(..session.start)
-                && text.slice(end..) == session.baseline.slice(session.start..))
-            .then(|| text.slice(session.start..end).to_string())
-        });
+        let open_line = matches!(session.key, 'o' | 'O');
+        let input = if let Some(mut recording) = session.newlines {
+            recording.record_edit(editor);
+            Some(InsertReplay::Steps(recording.steps))
+        } else {
+            if let Some(range) = inserted_range(&session.baseline, session.start, text) {
+                Some(InsertReplay::Text(text.slice(range).to_string()))
+            } else if open_line {
+                let mut recording = InsertRecording::new(&session);
+                recording.record_edit(editor);
+                Some(InsertReplay::Steps(recording.steps))
+            } else {
+                None
+            }
+        };
         let mut at = at;
-        if let Some(text) = entered {
+        if let Some(input) = input {
             if self.replaying_macro == 0
                 && let Some((_, keys)) = &mut self.recording_macro
             {
-                for ch in text.chars() {
-                    if let Some(stroke) = char_to_keystroke(ch) {
-                        keys.push(stroke);
-                    }
-                }
+                keys.push(MacroStep::Insert(input.clone()));
             }
             if let Some((block, insert)) = session.block {
-                if !text.contains('\n') {
+                if let InsertReplay::Text(text) = input
+                    && !text.contains('\n')
+                {
                     if !text.is_empty() {
                         let tab = editor.tab_width();
                         let mut edits = insert.edits(editor.text(), insert.first + 1, tab, &text);
@@ -126,26 +130,36 @@ impl Source {
                         });
                     }
                 }
-            } else if !text.is_empty()
+            } else if !matches!(&input, InsertReplay::Text(text) if text.is_empty())
                 || session.motion.is_some()
-                || matches!(session.key, 'o' | 'O')
+                || open_line
             {
                 if session.count > 1 {
-                    if matches!(session.key, 'o' | 'O') {
-                        let start = line(editor.text(), session.start).start;
-                        let body = editor
-                            .text()
-                            .slice(start..session.start + text.len())
-                            .to_string();
-                        let extra = format!("\n{body}").repeat(session.count - 1);
-                        let end = session.start + text.len();
-                        self.apply_edits(editor, &[(end..end, extra.clone())], window, cx);
-                        at = end + extra.len();
-                    } else {
+                    if open_line {
+                        let first_line = line(&session.baseline, session.start).start;
+                        let indent = leading_indent(&session.baseline, first_line);
+                        let continue_markup = session.start > first_line + indent.len();
+                        let end = editor.text().len().saturating_sub(suffix).max(at);
+                        editor.set_selected_range(end..end, cx);
+                        at = self.repeat_open_lines(
+                            editor,
+                            &input,
+                            continue_markup,
+                            session.count - 1,
+                            &indent,
+                            window,
+                            cx,
+                        );
+                    } else if let InsertReplay::Text(text) = &input {
                         let extra = text.repeat(session.count - 1);
                         let end = session.start + text.len();
-                        self.apply_edits(editor, &[(end..end, extra.clone())], window, cx);
                         at = end + extra.len();
+                        self.apply_edits(editor, &[(end..end, extra)], window, cx);
+                    } else {
+                        for _ in 1..session.count.min(10_000) {
+                            self.replay_insert(editor, &input, window, cx);
+                        }
+                        at = editor.cursor();
                     }
                 }
                 self.last_change_pos = Some(session.start.min(editor.text().len()));
@@ -158,7 +172,7 @@ impl Source {
                     key: session.key,
                     motion: session.motion,
                     count: session.count,
-                    text,
+                    input,
                 });
             }
         }
@@ -188,11 +202,219 @@ impl Source {
         self.insert = Some(InsertSession {
             baseline: editor.text().clone(),
             start,
+            revision: editor.document_revision(),
             key,
             motion,
             count,
             block: None,
+            newlines: None,
         });
+    }
+
+    pub(super) fn insert_newline(
+        &mut self,
+        editor: &mut EditorState,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if !editor.is_editable() || !self.allows_edit(&[editor.selected_range()], cx) {
+            return;
+        }
+        let mut recording = self
+            .insert
+            .as_mut()
+            .filter(|session| session.block.is_none())
+            .map(|session| {
+                session
+                    .newlines
+                    .take()
+                    .unwrap_or_else(|| InsertRecording::new(session))
+            });
+        if let Some(recording) = &mut recording {
+            recording.record_edit(editor);
+        }
+        let revision = editor.document_revision();
+        editor.enter(
+            &Enter {
+                secondary: false,
+                shift,
+            },
+            window,
+            cx,
+        );
+        if let Some(mut recording) = recording {
+            if editor.document_revision() != revision {
+                recording.steps.push(InsertStep::Newline { shift });
+            }
+            recording.baseline = editor.text().clone();
+            recording.start = editor.cursor();
+            recording.revision = editor.document_revision();
+            self.insert.as_mut().unwrap().newlines = Some(recording);
+        }
+    }
+
+    pub(super) fn replay_insert(
+        &mut self,
+        editor: &mut EditorState,
+        input: &InsertReplay,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if !editor.is_editable() {
+            return;
+        }
+        match input {
+            InsertReplay::Text(value) => {
+                let at = editor.cursor();
+                if !value.is_empty() && self.allows_edit(&[at..at], cx) {
+                    self.apply_edits(editor, &[(at..at, value.clone())], window, cx);
+                }
+            }
+            InsertReplay::Steps(steps) => {
+                for step in steps {
+                    match step {
+                        InsertStep::Newline { shift } => {
+                            self.insert_newline(editor, *shift, window, cx);
+                        }
+                        InsertStep::Edit {
+                            range,
+                            value,
+                            selection,
+                            reversed,
+                        } => {
+                            let text = editor.text();
+                            let anchor = text.byte_to_char_idx(editor.cursor());
+                            let Some(start) = anchor.checked_add_signed(range.start) else {
+                                break;
+                            };
+                            let Some(end) = anchor.checked_add_signed(range.end) else {
+                                break;
+                            };
+                            if end > text.len_chars() {
+                                break;
+                            }
+                            let range = text.char_to_byte_idx(start)..text.char_to_byte_idx(end);
+                            if !self.allows_edit(std::slice::from_ref(&range), cx) {
+                                break;
+                            }
+                            if !range.is_empty() || !value.is_empty() {
+                                self.apply_edits(editor, &[(range, value.clone())], window, cx);
+                            }
+                            let text = editor.text();
+                            let byte = |delta| {
+                                text.char_to_byte_idx(
+                                    start.saturating_add_signed(delta).min(text.len_chars()),
+                                )
+                            };
+                            editor.set_selected_range_with_direction(
+                                byte(selection.start)..byte(selection.end),
+                                *reversed,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn insert_point(
+        &mut self,
+        editor: &mut EditorState,
+        key: char,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> Option<usize> {
+        let text = editor.text();
+        let at = editor.cursor();
+        Some(match key {
+            'a' => next(text, at).min(line_end(text, at)),
+            'I' => first_non_blank(text, at),
+            'A' => line_end(text, at),
+            'o' | 'O' => {
+                let above = key == 'O';
+                let offset = if above {
+                    line(text, at).start
+                } else {
+                    line_end(text, at)
+                };
+                let prefix = if !above
+                    && let Some(edit) = editor.newline_edit_at(offset)
+                    && edit.empty_marker.is_none()
+                {
+                    edit.continuation
+                } else {
+                    editor.open_line_indent(offset, above, cx)
+                };
+                self.open_line(editor, offset, above, &prefix, window, cx)?
+            }
+            _ => at,
+        })
+    }
+
+    fn open_line(
+        &mut self,
+        editor: &mut EditorState,
+        offset: usize,
+        above: bool,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> Option<usize> {
+        let range = offset..offset;
+        if !self.allows_edit(std::slice::from_ref(&range), cx) {
+            return None;
+        }
+        let value = if above {
+            format!("{prefix}\n")
+        } else {
+            format!("\n{prefix}")
+        };
+        let revision = editor.document_revision();
+        self.apply_edits(editor, &[(range, value)], window, cx);
+        if editor.document_revision() == revision {
+            return None;
+        }
+        Some(if above {
+            offset + prefix.len()
+        } else {
+            editor.cursor()
+        })
+    }
+
+    fn repeat_open_lines(
+        &mut self,
+        editor: &mut EditorState,
+        input: &InsertReplay,
+        continue_markup: bool,
+        additional: usize,
+        indent: &str,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> usize {
+        let mut head = editor.cursor();
+        let mut end = head;
+        for _ in 0..additional.min(9_999) {
+            let offset = line_end(editor.text(), end);
+            // These lines already belong to the counted open, even if the
+            // repeated input leaves an empty marker on the preceding line.
+            let continuation = continue_markup
+                .then(|| editor.newline_edit_at(offset))
+                .flatten();
+            let prefix = continuation
+                .as_ref()
+                .map_or(indent, |edit| &edit.continuation);
+            let Some(start) = self.open_line(editor, offset, false, prefix, window, cx) else {
+                break;
+            };
+            editor.set_selected_range(start..start, cx);
+            let suffix = editor.text().len() - start;
+            self.replay_insert(editor, input, window, cx);
+            head = editor.cursor();
+            end = editor.text().len().saturating_sub(suffix).max(head);
+        }
+        head
     }
 
     pub(super) fn start_replace(
@@ -1332,7 +1554,7 @@ impl Source {
                 key,
                 mut motion,
                 mut count,
-                text,
+                input,
             } => {
                 if let Some(c) = override_count {
                     if let Some(m) = &mut motion {
@@ -1347,7 +1569,11 @@ impl Source {
                     else {
                         return;
                     };
-                    let edit = change_edit(editor.text(), range, linewise, &text);
+                    let insert = match &input {
+                        InsertReplay::Text(text) => text,
+                        InsertReplay::Steps(_) => "",
+                    };
+                    let edit = change_edit(editor.text(), range, linewise, insert);
                     if !self.allows_edit(std::slice::from_ref(&edit.0), cx) {
                         return;
                     }
@@ -1357,23 +1583,60 @@ impl Source {
                 };
                 editor.begin_edit_transaction();
                 let head = if let Some(edit) = edit {
-                    let head = edit.0.start + text.len();
+                    let start = edit.0.start;
                     self.apply_edits(editor, &[edit], window, cx);
-                    head
-                } else {
-                    let start = insert_point(editor, key, window, cx);
-                    let value = if count > 1 && matches!(key, 'o' | 'O') {
-                        let indent = editor
-                            .text()
-                            .slice(line(editor.text(), start).start..start)
-                            .to_string();
-                        format!("{text}{}", format!("\n{indent}{text}").repeat(count - 1))
+                    match &input {
+                        InsertReplay::Text(text) => start + text.len(),
+                        InsertReplay::Steps(_) => {
+                            editor.set_selected_range(start..start, cx);
+                            self.replay_insert(editor, &input, window, cx);
+                            editor.cursor()
+                        }
+                    }
+                } else if let Some(start) = self.insert_point(editor, key, window, cx) {
+                    editor.set_selected_range(start..start, cx);
+                    if matches!(key, 'o' | 'O') {
+                        let first_line = line(editor.text(), start).start;
+                        let indent = leading_indent(editor.text(), first_line);
+                        let continue_markup = start > first_line + indent.len();
+                        let suffix = editor.text().len() - start;
+                        self.replay_insert(editor, &input, window, cx);
+                        if count <= 1 {
+                            editor.cursor()
+                        } else {
+                            let end = editor
+                                .text()
+                                .len()
+                                .saturating_sub(suffix)
+                                .max(editor.cursor());
+                            editor.set_selected_range(end..end, cx);
+                            self.repeat_open_lines(
+                                editor,
+                                &input,
+                                continue_markup,
+                                count - 1,
+                                &indent,
+                                window,
+                                cx,
+                            )
+                        }
+                    } else if let InsertReplay::Text(text) = &input {
+                        let value = text.repeat(count);
+                        let end = start + value.len();
+                        if self.allows_edit(&[start..start], cx) {
+                            self.apply_edits(editor, &[(start..start, value)], window, cx);
+                            end
+                        } else {
+                            start
+                        }
                     } else {
-                        text.repeat(count)
-                    };
-                    let end = start + value.len();
-                    self.apply_edits(editor, &[(start..start, value)], window, cx);
-                    end
+                        for _ in 0..count.min(10_000) {
+                            self.replay_insert(editor, &input, window, cx);
+                        }
+                        editor.cursor()
+                    }
+                } else {
+                    at
                 };
                 editor.end_edit_transaction();
                 move_cursor(
@@ -2014,21 +2277,76 @@ fn append_register(existing: Register, added: Register) -> Register {
     }
 }
 
-fn char_to_keystroke(ch: char) -> Option<Keystroke> {
-    if ch == '\n' {
-        return Keystroke::parse("enter").ok();
+impl InsertRecording {
+    fn new(session: &InsertSession) -> Self {
+        Self {
+            steps: Vec::new(),
+            baseline: session.baseline.clone(),
+            start: session.start,
+            revision: session.revision,
+        }
     }
-    if ch == ' ' {
-        return Keystroke::parse("space").ok();
+
+    fn record_edit(&mut self, editor: &EditorState) {
+        let current = editor.text();
+        let selection = editor.selected_range();
+        let anchor = self.baseline.byte_to_char_idx(self.start);
+        let (prefix, suffix) = if editor.document_revision() == self.revision {
+            if selection == (self.start..self.start) {
+                return;
+            }
+            (anchor, self.baseline.len_chars() - anchor)
+        } else if inserted_range(&self.baseline, self.start, current).is_some() {
+            (anchor, self.baseline.len_chars() - anchor)
+        } else {
+            // Keep the common text on both sides of the insertion anchor when
+            // possible. A deletion of auto-generated markup can start before it.
+            let prefix = self
+                .baseline
+                .slice(..self.start)
+                .chars()
+                .zip(current.chars())
+                .take_while(|(before, after)| before == after)
+                .count();
+            let suffix = self
+                .baseline
+                .chars_at(self.baseline.len())
+                .reversed()
+                .zip(current.chars_at(current.len()).reversed())
+                .take((self.baseline.len_chars() - anchor).min(current.len_chars() - prefix))
+                .take_while(|(before, after)| before == after)
+                .count();
+            (prefix, suffix)
+        };
+        let before_end = self.baseline.len_chars() - suffix;
+        let after_end = current.len_chars() - suffix;
+        let relative = |offset| current.byte_to_char_idx(offset) as isize - prefix as isize;
+        self.steps.push(InsertStep::Edit {
+            range: (prefix as isize - anchor as isize)..(before_end as isize - anchor as isize),
+            value: current
+                .slice(current.char_to_byte_idx(prefix)..current.char_to_byte_idx(after_end))
+                .to_string(),
+            selection: relative(selection.start)..relative(selection.end),
+            reversed: editor.is_selection_reversed(),
+        });
     }
-    Some(Keystroke {
-        key: ch.to_lowercase().to_string(),
-        key_char: Some(ch.to_string()),
-        modifiers: gpui::Modifiers {
-            shift: ch.is_ascii_uppercase(),
-            ..Default::default()
-        },
-    })
+}
+
+fn inserted_range(baseline: &Rope, start: usize, text: &Rope) -> Option<Range<usize>> {
+    let end = text.len().checked_sub(baseline.len() - start)?;
+    (end >= start
+        && text.is_char_boundary(start)
+        && text.is_char_boundary(end)
+        && text.slice(..start) == baseline.slice(..start)
+        && text.slice(end..) == baseline.slice(start..))
+    .then_some(start..end)
+}
+
+fn leading_indent(text: &Rope, start: usize) -> String {
+    text.slice(start..)
+        .chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .collect()
 }
 
 fn insert_word_class(ch: Option<char>) -> u8 {
@@ -2395,36 +2713,4 @@ fn replace(
     } else {
         previous(editor.text(), end)
     })
-}
-
-pub(super) fn insert_point(
-    editor: &mut EditorState,
-    key: char,
-    window: &mut Window,
-    cx: &mut Context<EditorState>,
-) -> usize {
-    let text = editor.text();
-    let at = editor.cursor();
-    match key {
-        'a' => next(text, at).min(line_end(text, at)),
-        'I' => first_non_blank(text, at),
-        'A' => line_end(text, at),
-        'o' | 'O' => {
-            let start = line(text, at).start;
-            let indent = text.slice(start..first_non_blank(text, at)).to_string();
-            let offset = if key == 'o' {
-                line_end(text, at)
-            } else {
-                start
-            };
-            let value = if key == 'o' {
-                format!("\n{indent}")
-            } else {
-                format!("{indent}\n")
-            };
-            editor.edit_ranges(&[(offset..offset, value)], window, cx);
-            offset + indent.len() + usize::from(key == 'o')
-        }
-        _ => at,
-    }
 }

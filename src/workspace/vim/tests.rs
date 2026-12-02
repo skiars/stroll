@@ -492,6 +492,147 @@ fn assert_source(
 }
 
 #[::core::prelude::v1::test]
+fn vim_markdown_open_line_continues_markup_and_repeats_at_the_target() -> anyhow::Result<()> {
+    let source = "1. alpha\n\n9. beta";
+    with_vim_repository("list.md", source, &[], |visual, workspace| {
+        for (before, keys, position, after) in [
+            ("- alpha\n", "o", (1, 2), "- alpha\n- \n"),
+            ("+ alpha", "o x escape", (1, 2), "+ alpha\n+ x"),
+            (
+                "> - [X] done",
+                "o x escape",
+                (1, 8),
+                "> - [X] done\n> - [ ] x",
+            ),
+            ("> quote", "o x escape", (1, 2), "> quote\n> x"),
+            ("- ", "o x escape", (1, 0), "- \nx"),
+            (
+                "paragraph",
+                "3 o - space x escape",
+                (3, 2),
+                "paragraph\n- x\n- x\n- x",
+            ),
+            ("- alpha", "shift-o x escape", (0, 0), "x\n- alpha"),
+            (
+                "009. first\n011. existing",
+                "3 o x escape",
+                (3, 5),
+                "009. first\n010. x\n011. x\n012. x\n011. existing",
+            ),
+            (
+                "9. alpha",
+                "3 o escape",
+                (3, 3),
+                "9. alpha\n10. \n11. \n12. ",
+            ),
+            ("9. alpha", "3 o x escape u", (0, 0), "9. alpha"),
+            (
+                "```\n- code\n```",
+                "j o x escape",
+                (2, 0),
+                "```\n- code\nx\n```",
+            ),
+            (
+                source,
+                "o x escape shift-g .",
+                (4, 4),
+                "1. alpha\n2. x\n\n9. beta\n10. x",
+            ),
+            (
+                source,
+                "q a o x escape q shift-g @ a",
+                (4, 4),
+                "1. alpha\n2. x\n\n9. beta\n10. x",
+            ),
+        ] {
+            reset_editor(visual, workspace, before);
+            assert_source(visual, workspace, keys, &[], position, after);
+        }
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_insert_newline_replays_the_markdown_action() -> anyhow::Result<()> {
+    let numbered = "1. alpha\n\n9. beta";
+    let empty_items = "- \n\n- ";
+    with_vim_repository("list.md", numbered, &[], |visual, workspace| {
+        for (before, keys, position, after) in [
+            (
+                numbered,
+                "shift-a y enter x escape shift-g .",
+                (4, 4),
+                "1. alphay\n2. x\n\n9. betay\n10. x",
+            ),
+            (
+                numbered,
+                "q a shift-a enter x escape q shift-g @ a",
+                (4, 4),
+                "1. alpha\n2. x\n\n9. beta\n10. x",
+            ),
+            (
+                empty_items,
+                "shift-a enter x escape shift-g .",
+                (2, 0),
+                "x\n\nx",
+            ),
+            (
+                empty_items,
+                "q a shift-a enter x escape q shift-g @ a",
+                (2, 0),
+                "x\n\nx",
+            ),
+            (
+                numbered,
+                "shift-a shift-enter x escape shift-g .",
+                (4, 0),
+                "1. alpha\nx\n\n9. beta\nx",
+            ),
+            (
+                "alpha X\n\nbeta Y",
+                "shift-a shift-left enter z escape shift-g .",
+                (4, 0),
+                "alpha \nz\n\nbeta \nz",
+            ),
+        ] {
+            reset_editor(visual, workspace, before);
+            assert_source(visual, workspace, keys, &[], position, after);
+        }
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_code_open_line_uses_the_indentation_of_the_new_line() -> anyhow::Result<()> {
+    let code = "function f() {\n\n}\n";
+    with_vim_repository("main.ts", code, &[], |visual, workspace| {
+        let width = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .unwrap()
+                .editor
+                .read(cx)
+                .tab_width()
+        });
+        let indent = " ".repeat(width);
+        for (keys, row, output) in [
+            (
+                "o x escape",
+                1,
+                format!("function f() {{\n{indent}x\n\n}}\n"),
+            ),
+            (
+                "2 j shift-o x escape",
+                2,
+                format!("function f() {{\n\n{indent}x\n}}\n"),
+            ),
+        ] {
+            reset_editor(visual, workspace, code);
+            assert_source(visual, workspace, keys, &[], (row, width as u32), &output);
+        }
+    })
+}
+
+#[::core::prelude::v1::test]
 fn vim_cold_end_jump_with_held_k() -> anyhow::Result<()> {
     let wide_line = format!("    int wide_line = {}b;\n", "a + ".repeat(60));
     let mut text = wide_line.repeat(8_000);

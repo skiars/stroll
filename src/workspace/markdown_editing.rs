@@ -1,9 +1,10 @@
 use std::{
     cell::RefCell,
-    ops::{ControlFlow, Range},
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
+use gpui_base::input::NewlineEdit;
 use gpui_component::{
     highlighter::LanguageRegistry,
     input::{Rope, RopeExt},
@@ -12,8 +13,7 @@ use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 const HORIZONTAL_SPACE: [char; 2] = [' ', '\t'];
 
-pub(super) fn newline_edit_handler()
--> Option<impl Fn(&Rope, usize) -> Option<(Range<usize>, String)>> {
+pub(super) fn newline_edit_handler() -> Option<impl Fn(&Rope, usize) -> Option<NewlineEdit>> {
     let grammar = LanguageRegistry::singleton()
         .language("markdown")?
         .language?;
@@ -50,7 +50,7 @@ fn parse(parser: &mut Parser, text: &Rope) -> Option<Tree> {
     tree
 }
 
-fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<(Range<usize>, String)> {
+fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<NewlineEdit> {
     let point = text.offset_to_point(offset);
     let line = text.slice_line(point.row);
     let line_end =
@@ -95,7 +95,7 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<(Rang
 
     let mut list_markers = list_markers.into_iter().rev().peekable();
     let mut cursor = 0;
-    let mut prefix = "\n".to_owned();
+    let mut prefix = String::new();
     let mut last = None;
     while cursor < line.len() {
         let rest = line[cursor..].trim_start_matches(HORIZONTAL_SPACE);
@@ -137,11 +137,14 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<(Rang
     }
 
     let (marker_start, prefix_end, continuation) = last?;
-    if line[prefix_end..].trim_matches(HORIZONTAL_SPACE).is_empty() {
-        Some((start + marker_start..offset, String::new()))
-    } else {
-        Some((offset..offset, continuation))
-    }
+    let empty_marker = line[prefix_end..]
+        .trim_matches(HORIZONTAL_SPACE)
+        .is_empty()
+        .then_some(start + marker_start..offset);
+    Some(NewlineEdit {
+        continuation,
+        empty_marker,
+    })
 }
 
 fn list_prefix(line: &str, start: usize, end: usize, marker: Node<'_>) -> (usize, String) {

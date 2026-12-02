@@ -534,7 +534,15 @@ type HistoryHandler = std::rc::Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type SourceEditor = std::rc::Rc<dyn Fn(usize, &App) -> Option<(Entity<super::EditorState>, usize)>>;
 
 type EditGuard = std::rc::Rc<dyn Fn(&[Range<usize>], &App) -> bool>;
-type NewlineEditHandler = Box<dyn Fn(&Rope, usize) -> Option<(Range<usize>, String)>>;
+type NewlineEditHandler = Box<dyn Fn(&Rope, usize) -> Option<NewlineEdit>>;
+
+/// A language-specific newline continuation and the marker to clear on Enter, if empty.
+pub struct NewlineEdit {
+    /// Prefix to insert on the new line.
+    pub continuation: String,
+    /// An empty marker removed by Enter, in place of opening a new line.
+    pub empty_marker: Option<Range<usize>>,
+}
 
 pub struct InputBaseState<M: InputModeKind> {
     /// State only this mode needs. See [`InputModeKind::Extras`].
@@ -2295,6 +2303,69 @@ impl<M: InputModeKind> InputBaseState<M> {
         )
     }
 
+    /// Indent a whole line opened above or below the logical line at `offset`.
+    pub fn open_line_indent(&self, offset: usize, above: bool, cx: &App) -> String {
+        if let Some((source, offset)) = self.projected_source_editor(offset, cx) {
+            return source.read(cx).open_line_indent(offset, above, cx);
+        }
+
+        let text = &self.text;
+        let row = text.offset_to_point(offset).row;
+        let start = text.line_start_offset(row);
+        let end = text.line_end_offset(row);
+        let indent_after = |row| {
+            let end = text.line_end_offset(row);
+            Self::indent_after(
+                text,
+                end,
+                text.line_start_offset(row),
+                end,
+                &self.mode,
+                || M::editing_syntax_context(self, end),
+            )
+        };
+        if !above {
+            return indent_after(row);
+        }
+
+        let current: String = text
+            .slice(start..end)
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect();
+        if row > 0
+            && self.mode.is_smart_indent()
+            && M::editing_syntax_context(self, start + current.len())
+                == crate::input::SyntaxContext::Code
+            && let Some(config) = self.mode.language_config()
+            && {
+                let line = text.slice(start..end).to_string();
+                config.closes_indent(&line)
+                    || config.brackets.iter().any(|pair| {
+                        pair.open != pair.close
+                            && !pair.close.is_empty()
+                            && line.trim_start().starts_with(pair.close.as_ref())
+                    })
+            }
+        {
+            let previous = text
+                .lines_at(row, ropey::LineType::LF)
+                .reversed()
+                .zip((0..row).rev())
+                .find(|(line, _)| line.chars().any(|ch| !ch.is_whitespace()));
+            if let Some((_, row)) = previous {
+                let inner = indent_after(row);
+                let tab = self.mode.tab_size();
+                if tab.indent_count(&Rope::from(inner.as_str()).slice(..))
+                    > tab.indent_count(&text.slice(start..start + current.len()))
+                {
+                    return inner;
+                }
+            }
+        }
+        current
+    }
+
     fn indent_after(
         text: &Rope,
         offset: usize,
@@ -2703,7 +2774,20 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    pub(super) fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+    /// Query the same language-specific edit used by a primary Enter action.
+    pub fn newline_edit_at(&self, offset: usize) -> Option<NewlineEdit> {
+        if self.source_editor.is_some()
+            || self.ime_marked_range.is_some()
+            || !self.is_editable()
+            || !self.mode.is_smart_indent()
+        {
+            return None;
+        }
+        self.newline_edit_handler.as_ref()?(&self.text, offset)
+    }
+
+    /// Run the regular Enter action, including editor history and language handling.
+    pub fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         let revision = self.document_revision;
         if M::handle_context_menu_action(self, Box::new(action.clone()), window, cx) {
             self.reveal_after_interactive_edit(revision);
@@ -2745,14 +2829,15 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.pause_blink_cursor(cx);
             } else if !action.shift
                 && !action.secondary
-                && self.source_editor.is_none()
-                && self.ime_marked_range.is_none()
-                && self.is_editable()
                 && self.active_selection().is_empty()
-                && self.mode.is_smart_indent()
-                && let Some(handler) = &self.newline_edit_handler
-                && let Some(edit) = handler(&self.text, self.cursor())
+                && let Some(edit) = self.newline_edit_at(self.cursor())
             {
+                let edit = if let Some(marker) = edit.empty_marker {
+                    (marker, String::new())
+                } else {
+                    let cursor = self.cursor();
+                    (cursor..cursor, format!("\n{}", edit.continuation))
+                };
                 self.replace_text_in_ranges(&[edit], window, cx);
                 self.pause_blink_cursor(cx);
             } else {
@@ -14235,7 +14320,7 @@ impl InputBaseState<crate::input::EditorMode> {
     /// uses pre-edit byte offsets and places the caret after the replacement.
     pub fn set_newline_edit_handler(
         &mut self,
-        handler: impl Fn(&Rope, usize) -> Option<(Range<usize>, String)> + 'static,
+        handler: impl Fn(&Rope, usize) -> Option<NewlineEdit> + 'static,
     ) {
         self.newline_edit_handler = Some(Box::new(handler));
     }

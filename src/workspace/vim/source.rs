@@ -18,7 +18,6 @@ mod motion;
 mod surround;
 
 use block::{Block, Row};
-use edits::insert_point;
 use motion::{
     count_prefix, first_non_blank, last_row, line, line_end, motion, move_cursor, next,
     parse_target, previous, row_boundary, selection_motion, selection_range, text_object_expanding,
@@ -298,7 +297,7 @@ enum Change {
         key: char,
         motion: Option<Motion>,
         count: usize,
-        text: String,
+        input: InsertReplay,
     },
     ReplaceMode {
         count: usize,
@@ -325,6 +324,31 @@ enum Change {
         progressive: bool,
     },
     Surround(SurroundEdit),
+}
+
+#[derive(Clone)]
+enum InsertReplay {
+    Text(String),
+    Steps(Vec<InsertStep>),
+}
+
+#[derive(Clone)]
+enum InsertStep {
+    Edit {
+        range: Range<isize>,
+        value: String,
+        selection: Range<isize>,
+        reversed: bool,
+    },
+    Newline {
+        shift: bool,
+    },
+}
+
+#[derive(Clone)]
+enum MacroStep {
+    Key(Keystroke),
+    Insert(InsertReplay),
 }
 
 #[derive(Clone, Copy)]
@@ -396,10 +420,19 @@ struct PendingTag {
 struct InsertSession {
     baseline: Rope,
     start: usize,
+    revision: u64,
     key: char,
     motion: Option<Motion>,
     count: usize,
     block: Option<(Block, block::Insertion)>,
+    newlines: Option<InsertRecording>,
+}
+
+struct InsertRecording {
+    steps: Vec<InsertStep>,
+    baseline: Rope,
+    start: usize,
+    revision: u64,
 }
 
 struct ReplaceSession {
@@ -448,11 +481,11 @@ pub(in crate::workspace) struct Source {
     last_change_span: Option<(usize, usize)>,
     last_visual: Option<LastVisual>,
     pending_jump: Option<usize>,
-    macros: [Vec<Keystroke>; 26],
-    recording_macro: Option<(char, Vec<Keystroke>)>,
+    macros: [Vec<MacroStep>; 26],
+    recording_macro: Option<(char, Vec<MacroStep>)>,
     last_macro: Option<char>,
     replaying_macro: usize,
-    pending_macro_queue: Vec<(Vec<Keystroke>, usize)>,
+    pending_macro_queue: Vec<(Vec<MacroStep>, usize)>,
     insert: Option<InsertSession>,
     replace: Option<ReplaceSession>,
     edit_guard: Option<EditGuard>,
@@ -521,12 +554,13 @@ impl Source {
         if self.insert_register_pending {
             return plain_key(stroke).is_some();
         }
-        stroke.modifiers
-            == (Modifiers {
-                control: true,
-                ..Modifiers::default()
-            })
-            && matches!(stroke.key.as_str(), "w" | "u" | "h" | "t" | "d" | "o" | "r")
+        insert_enter(stroke)
+            || stroke.modifiers
+                == (Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                })
+                && matches!(stroke.key.as_str(), "w" | "u" | "h" | "t" | "d" | "o" | "r")
     }
 
     pub(in crate::workspace) fn clear_pending(&mut self) -> bool {
@@ -635,7 +669,7 @@ impl Source {
             && self.replaying_macro == 0
             && let Some((_, keys)) = &mut self.recording_macro
         {
-            keys.push(Keystroke::parse("escape").unwrap());
+            keys.push(MacroStep::Key(Keystroke::parse("escape").unwrap()));
         }
         result
     }
@@ -710,7 +744,10 @@ impl Source {
         let was_oneshot = self.oneshot_normal;
         let record_stroke = self.recording_macro.is_some()
             && self.replaying_macro == 0
-            && !stroke.is_modifier_key();
+            && !stroke.is_modifier_key()
+            // The Insert session records text and newlines in edit order.
+            && (self.mode != Mode::Insert
+                || (stroke.modifiers.control && stroke.key == "o" && !self.insert_register_pending));
         let should_stop_macro = record_stroke
             && self.mode == Mode::Normal
             && self.accepts_leader()
@@ -720,7 +757,7 @@ impl Source {
 
         if record_stroke && !should_stop_macro && result.is_some() {
             if let Some((_, keys)) = &mut self.recording_macro {
-                keys.push(stroke.clone());
+                keys.push(MacroStep::Key(stroke.clone()));
             }
         }
         if !self.pending_macro_queue.is_empty() && self.replaying_macro < MAX_MACRO_DEPTH {
@@ -728,8 +765,18 @@ impl Source {
             self.replaying_macro += 1;
             for (keys, repeat_count) in queued {
                 for _ in 0..repeat_count.min(10_000) {
-                    for macro_key in &keys {
-                        let _ = self.key_down(state, locked, macro_key, soft_wrap, window, cx);
+                    for step in &keys {
+                        match step {
+                            MacroStep::Key(key) => {
+                                let _ = self.key_down(state, locked, key, soft_wrap, window, cx);
+                            }
+                            MacroStep::Insert(input) if !locked && self.mode == Mode::Insert => {
+                                state.update(cx, |editor, cx| {
+                                    self.replay_insert(editor, input, window, cx);
+                                });
+                            }
+                            MacroStep::Insert(_) => {}
+                        }
                     }
                 }
             }
@@ -1055,6 +1102,13 @@ impl Source {
             return Some(Action::Handled);
         }
 
+        if insert_enter(stroke) && editable {
+            state.update(cx, |editor, cx| {
+                self.insert_newline(editor, stroke.modifiers.shift, window, cx);
+            });
+            return Some(Action::Handled);
+        }
+
         let control = stroke.modifiers.control
             && !stroke.modifiers.alt
             && !stroke.modifiers.platform
@@ -1099,30 +1153,6 @@ impl Source {
                     return Some(Action::Handled);
                 }
                 _ => {}
-            }
-        }
-
-        if self.replaying_macro > 0 && editable {
-            let text_to_insert = match stroke.key.as_str() {
-                "enter" => Some("\n".to_owned()),
-                "backspace" => {
-                    state.update(cx, |editor, cx| {
-                        self.insert_delete_char_back(editor, window, cx)
-                    });
-                    return Some(Action::Handled);
-                }
-                _ => key.map(|ch| ch.to_string()),
-            };
-            if let Some(inserted) = text_to_insert {
-                state.update(cx, |editor, cx| {
-                    let at = editor.cursor();
-                    if self.allows_edit(&[at..at], cx) {
-                        editor.edit_ranges(&[(at..at, inserted.clone())], window, cx);
-                        let end = at + inserted.len();
-                        editor.set_selected_range(end..end, cx);
-                    }
-                });
-                return Some(Action::Handled);
             }
         }
 
@@ -1321,7 +1351,7 @@ impl Source {
                 None
             };
             if let Some(reg) = target {
-                self.replay_macro(editor, reg, count, editable, soft_wrap, window, cx);
+                self.queue_macro(reg, count);
             }
             return handled;
         }
@@ -1626,8 +1656,11 @@ impl Source {
                 self.pending_register = None;
                 if editable {
                     editor.begin_edit_transaction();
-                    let start = insert_point(editor, key, window, cx);
-                    self.start_insert(editor, start, key, None, count, cx);
+                    if let Some(start) = self.insert_point(editor, key, window, cx) {
+                        self.start_insert(editor, start, key, None, count, cx);
+                    } else {
+                        editor.end_edit_transaction();
+                    }
                 }
                 return handled;
             }
@@ -2501,32 +2534,25 @@ impl Source {
         self.select(editor, anchor, head, cx);
     }
 
-    fn replay_macro(
-        &mut self,
-        editor: &mut EditorState,
-        reg: char,
-        count: usize,
-        editable: bool,
-        soft_wrap: bool,
-        window: &mut Window,
-        cx: &mut Context<EditorState>,
-    ) {
+    fn queue_macro(&mut self, reg: char, count: usize) {
         if self.replaying_macro >= MAX_MACRO_DEPTH {
             return;
         }
         let idx = (reg.to_ascii_lowercase() as u8 - b'a') as usize;
-        let keys = self.macros[idx].clone();
-        if keys.is_empty() {
-            return;
+        let steps = &self.macros[idx];
+        if !steps.is_empty() {
+            self.pending_macro_queue.push((steps.clone(), count));
         }
-        // Temporarily re-wrap `editor`? Wait: `replay_macro` is called inside `edit_key` where `editor` is borrowed!
-        // We store a pending replay request or pass `Entity<EditorState>`?
-        // Actually `edit_key` was invoked from `key_down_inner` which has `state: &Entity<EditorState>`.
-        // So let's store `pending_macro_replay: Option<(char, usize)>` or handle `@` in `key_down_inner`?
-        // Even cleaner: store `pending_macro: Option<(Vec<Keystroke>, usize)>` and execute it in `key_down` right after `edit_key` releases `state.update`!
-        self.pending_macro_queue.push((keys, count));
-        let _ = (editor, editable, soft_wrap, window, cx);
     }
+}
+
+fn insert_enter(stroke: &Keystroke) -> bool {
+    stroke.key == "enter"
+        && stroke.modifiers
+            == (Modifiers {
+                shift: stroke.modifiers.shift,
+                ..Modifiers::default()
+            })
 }
 
 fn split_count_and_register(prefix: &str) -> (usize, &str) {
