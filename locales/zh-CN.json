@@ -194,7 +194,7 @@
   "git.comparison_target": "目标版本",
   "git.copy_commit": "复制提交",
   "git.commit_id": "完整提交 ID",
-  "git.short_commit_id": "短提交 ID",
+  "git.short_commit_id": "短提交 ID (%{id})",
   "git.commit_subject": "提交标题",
   "git.full_commit_message": "完整提交信息",
   "git.copy_commit_id": "复制完整提交标识",

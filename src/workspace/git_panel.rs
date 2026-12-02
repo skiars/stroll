@@ -151,7 +151,7 @@ impl CommitRow {
             for (label, icon, value) in [
                 (t!("git.commit_id"), IconName::Hash, self.oid.clone()),
                 (
-                    t!("git.short_commit_id"),
+                    t!("git.short_commit_id", id = self.short.as_str()),
                     IconName::Hash,
                     self.short.clone(),
                 ),

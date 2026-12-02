@@ -194,7 +194,7 @@
   "git.comparison_target": "Target revision",
   "git.copy_commit": "Copy Commit",
   "git.commit_id": "Full Commit ID",
-  "git.short_commit_id": "Short Commit ID",
+  "git.short_commit_id": "Short Commit ID (%{id})",
   "git.commit_subject": "Commit Title",
   "git.full_commit_message": "Full Commit Message",
   "git.copy_commit_id": "Copy full commit ID",
