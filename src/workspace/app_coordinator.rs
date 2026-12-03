@@ -644,13 +644,6 @@ impl AppCoordinator {
         wait: Option<WaitToken>,
         cx: &mut App,
     ) -> Result<()> {
-        let (store, config) = {
-            let state = cx
-                .try_global::<Self>()
-                .ok_or_else(|| anyhow::anyhow!("AppCoordinator not initialized"))?;
-            (state.store.clone(), state.config.clone())
-        };
-
         if let Some((host, path)) = request.ssh {
             let root = PathBuf::from(format!("ssh://{host}{path}"));
             let (loc, directory) = resolve_repository_location(root, request.repo_file, cx);
@@ -669,26 +662,13 @@ impl AppCoordinator {
         }
 
         if request.paths.is_empty() {
-            if request.new_window {
-                let handle = Self::open_repository_window(None, request.view, true, false, cx)?;
-                if let Some(token) = wait {
-                    Self::attach_wait_token(handle, token, cx);
-                }
-                return Ok(());
-            }
-            if let Some((handle, _)) = Self::active_workspace_and_window(cx) {
-                _ = handle.update(cx, |_, window, _| window.activate_window());
-                if let Some(token) = wait {
-                    Self::attach_wait_token(handle, token, cx);
-                }
-                cx.activate(true);
-                return Ok(());
-            }
-            let handles = Self::restore_app_session(store, config, request.view, cx)?;
-            if let Some(token) = wait
-                && let Some(first) = handles.into_iter().next()
-            {
-                Self::attach_wait_token(first, token, cx);
+            let handle = if request.new_window {
+                Self::open_repository_window(None, request.view, true, false, cx)?
+            } else {
+                Self::open_startup_repository_window(request.view, cx)?
+            };
+            if let Some(token) = wait {
+                Self::attach_wait_token(handle, token, cx);
             }
             return Ok(());
         }
@@ -737,30 +717,60 @@ impl AppCoordinator {
         Ok(())
     }
 
-    pub fn restore_app_session(
+    fn open_startup_repository_window(
+        view: Option<WorkspaceView>,
+        cx: &mut App,
+    ) -> Result<AnyWindowHandle> {
+        let windows = Self::windows_by_recency(cx);
+        let handle =
+            if let Some((handle, _)) = windows.iter().find(|(_, ws)| !ws.read(cx).standalone) {
+                *handle
+            } else {
+                let state = cx
+                    .try_global::<Self>()
+                    .ok_or_else(|| anyhow::anyhow!("AppCoordinator not initialized"))?;
+                let (store, config) = (state.store.clone(), state.config.clone());
+                if windows.is_empty() {
+                    Self::restore_app_session(store, config, view, cx)?
+                } else {
+                    Self::spawn_repository_window(store, config, None, None, view, true, cx)?
+                }
+            };
+        _ = handle.update(cx, |_, window, _| window.activate_window());
+        cx.activate(true);
+        Ok(handle)
+    }
+
+    fn restore_app_session(
         store: Arc<Store>,
         config: ConfigFile,
         view_override: Option<WorkspaceView>,
         cx: &mut App,
-    ) -> Result<Vec<AnyWindowHandle>> {
-        let mut restored = Vec::new();
+    ) -> Result<AnyWindowHandle> {
         if let Ok(Some(session)) = store.app_session()
             && !session.windows.is_empty()
         {
             let _ = store.clear_app_session();
-            let active_idx = session.active_index;
+            let mut active_repository = None;
+            let mut last_repository = None;
             for (index, saved) in session.windows.into_iter().enumerate() {
-                let handle = match saved {
-                    SavedWindow::Repository { root, view } => Self::spawn_repository_window(
-                        store.clone(),
-                        config.clone(),
-                        Some(Location { root, file: None }),
-                        None,
-                        view_override.or(view),
-                        false,
-                        cx,
-                    )
-                    .ok(),
+                match saved {
+                    SavedWindow::Repository { root, view } => {
+                        if let Ok(handle) = Self::spawn_repository_window(
+                            store.clone(),
+                            config.clone(),
+                            Some(Location { root, file: None }),
+                            None,
+                            view_override.or(view),
+                            false,
+                            cx,
+                        ) {
+                            if session.active_index == Some(index) {
+                                active_repository = Some(handle);
+                            }
+                            last_repository = Some(handle);
+                        }
+                    }
                     SavedWindow::Standalone {
                         paths,
                         active,
@@ -773,10 +783,8 @@ impl AppCoordinator {
                                     || store.editor_draft(None, path).ok().flatten().is_some()
                             })
                             .collect();
-                        if existing.is_empty() {
-                            None
-                        } else {
-                            Workspace::open_standalone_files(
+                        if !existing.is_empty()
+                            && let Ok(handle) = Workspace::open_standalone_files(
                                 store.clone(),
                                 config.clone(),
                                 existing,
@@ -785,54 +793,31 @@ impl AppCoordinator {
                                 false,
                                 cx,
                             )
-                            .ok()
-                            .inspect(|handle| {
-                                if let Some(active) = active {
-                                    _ = handle.update(cx, |root, window, cx| {
-                                        if let Ok(root) = root.downcast::<Root>()
-                                            && let Ok(ws) =
-                                                root.read(cx).view().clone().downcast::<Workspace>()
-                                        {
-                                            ws.update(cx, |this, cx| {
-                                                this.focus_standalone_path(active, window, cx);
-                                            });
-                                        }
+                            && let Some(active) = active
+                        {
+                            _ = handle.update(cx, |root, window, cx| {
+                                if let Ok(root) = root.downcast::<Root>()
+                                    && let Ok(ws) =
+                                        root.read(cx).view().clone().downcast::<Workspace>()
+                                {
+                                    ws.update(cx, |this, cx| {
+                                        this.focus_standalone_path(active, window, cx);
                                     });
                                 }
-                            })
+                            });
                         }
                     }
-                };
-                if let Some(handle) = handle {
-                    if active_idx == Some(index) {
-                        _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                    restored.push(handle);
                 }
             }
-            if !restored.is_empty() {
-                cx.activate(true);
-                return Ok(restored);
+            if let Some(handle) = active_repository.or(last_repository) {
+                return Ok(handle);
             }
         }
-        let handle =
-            Self::spawn_repository_window(store, config, None, None, view_override, true, cx)?;
-        Ok(vec![handle])
+        Self::spawn_repository_window(store, config, None, None, view_override, true, cx)
     }
 
     pub fn handle_reopen(cx: &mut App) {
-        if let Some((handle, _)) = Self::active_workspace_and_window(cx) {
-            _ = handle.update(cx, |_, window, _| window.activate_window());
-            cx.activate(true);
-            return;
-        }
-        let Some((store, config)) = cx
-            .try_global::<Self>()
-            .map(|state| (state.store.clone(), state.config.clone()))
-        else {
-            return;
-        };
-        let _ = Self::restore_app_session(store, config, None, cx);
+        let _ = Self::open_startup_repository_window(None, cx);
     }
 
     pub fn handle_open_urls(urls: Vec<String>, cx: &mut App) {
@@ -1338,6 +1323,124 @@ mod tests {
             assert!(managed.iter().all(|(_, _, _, _, active)| !*active));
         });
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn launch_without_paths_opens_and_reuses_a_repository_while_standalone_is_open() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let repo = root.join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "Standalone notes\n")?;
+        let store = Arc::new(Store::new(root.join("state"))?);
+        store.remember_repository(&crate::repository::Repository::open(&repo)?)?;
+        let config = ConfigFile::load(Some(root.join("config.toml")));
+        let app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+
+        let standalone = app.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store, config, cx);
+            app_menu::init(cx);
+            AppCoordinator::handle_launch_request(
+                LaunchRequest {
+                    paths: vec![notes],
+                    standalone: true,
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )?;
+            assert_eq!(cx.windows().len(), 1);
+            Ok::<_, anyhow::Error>(AppCoordinator::find_standalone_window(cx).unwrap())
+        })?;
+        let repository = app.update(|cx| {
+            AppCoordinator::handle_launch_request(LaunchRequest::default(), None, cx)?;
+            assert_eq!(cx.windows().len(), 2);
+            assert_eq!(AppCoordinator::find_standalone_window(cx), Some(standalone));
+            let handle = cx.active_window().unwrap();
+            assert_ne!(handle, standalone);
+            Ok::<_, anyhow::Error>(handle)
+        })?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.run_until_parked();
+            if app.read(|cx| {
+                AppCoordinator::find_repository_window(&repo, cx)
+                    .is_some_and(|(handle, _)| handle == repository)
+            }) {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "recent repo did not open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        app.update(|cx| standalone.update(cx, |_, window, _| window.activate_window()))?;
+        app.run_until_parked();
+        app.update(|cx| {
+            assert_eq!(cx.active_window(), Some(standalone));
+            AppCoordinator::handle_launch_request(LaunchRequest::default(), None, cx)?;
+            assert_eq!(cx.active_window(), Some(repository));
+            assert_eq!(cx.windows().len(), 2);
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn launch_without_paths_opens_repository_start_after_restoring_standalone_session() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "Standalone notes\n")?;
+        let store = Arc::new(Store::new(root.join("state"))?);
+        store.save_app_session(&AppSession {
+            windows: vec![SavedWindow::Standalone {
+                paths: vec![notes.clone()],
+                active: Some(notes.clone()),
+                view: Some(WorkspaceView::Editor),
+            }],
+            active_index: Some(0),
+        })?;
+        let config = ConfigFile::load(Some(root.join("config.toml")));
+        let app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store, config, cx);
+            app_menu::init(cx);
+            AppCoordinator::handle_launch_request(LaunchRequest::default(), None, cx)?;
+
+            let coord = cx.global::<AppCoordinator>();
+            assert_eq!(coord.windows.len(), 2);
+            let standalone = coord.windows.iter().find(|item| item.standalone).unwrap();
+            let workspace = standalone.workspace.upgrade().unwrap();
+            assert_eq!(
+                workspace.read(cx).standalone_active_path(),
+                Some(notes.as_path())
+            );
+            let repository = coord.windows.iter().find(|item| !item.standalone).unwrap();
+            assert!(repository.repo_root.is_none());
+            assert_eq!(cx.active_window(), Some(repository.handle));
+            Ok(())
+        })
     }
 
     #[::core::prelude::v1::test]

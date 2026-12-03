@@ -5300,7 +5300,7 @@ impl Workspace {
                 .update(cx, |editor, cx| editor.focus(window, cx));
         } else if self.tabs.active().is_some_and(|path| {
             self.images.contains_key(path)
-                || (reading && PreviewKind::for_path(path) == Some(PreviewKind::Svg))
+                || (reading && self.preview_kind_for(path) == Some(PreviewKind::Svg))
         }) {
             self.image_viewer_focus.focus(window, cx);
         } else if reading && let Some(doc) = self.active_markdown_preview() {

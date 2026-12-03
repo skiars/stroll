@@ -187,6 +187,7 @@ impl Workspace {
         };
         self.set_file_language(&path, next, window, cx);
         self.set_language_picker_open(false, window, cx);
+        self.focus_workspace_content(None, window, cx);
     }
 
     fn confirm_language_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,12 +413,16 @@ mod tests {
     use std::{fs, path::PathBuf, process::Command, sync::Arc};
 
     use anyhow::Result;
-    use gpui::{AppContext as _, Modifiers, TestAppContext, TestDispatcher, VisualTestContext};
+    use gpui::{
+        AppContext as _, Focusable as _, Modifiers, TestAppContext, TestDispatcher,
+        VisualTestContext,
+    };
     use gpui_component::Root;
 
     use crate::{
         config::ConfigFile,
         repository::{Location, Store},
+        session::EditorPreviewMode,
         workspace::{
             Workspace, WorkspaceView, app_coordinator::AppCoordinator, app_menu,
             editor_preview::PreviewKind,
@@ -474,7 +479,7 @@ mod tests {
             .unwrap()
         };
 
-        // 1. Repository file (.txt -> markdown via UI click -> back to Auto Detect)
+        // Repository file: select Markdown with the mouse, then Auto Detect with Enter.
         let repo_handle = app.update(|cx| {
             AppCoordinator::open_repository_window(
                 Some(Location {
@@ -495,48 +500,68 @@ mod tests {
             assert_eq!(ws.effective_language_display(file), "Plain Text");
             assert!(!ws.is_effective_markdown(&file.path));
         });
-        {
-            let mut repo_visual = VisualTestContext::from_window(repo_handle, &app);
-            let trigger_bounds = repo_visual
-                .debug_bounds("status-file-language")
-                .expect("status-file-language should render");
-            repo_visual.simulate_click(trigger_bounds.center(), Modifiers::none());
-            repo_visual.run_until_parked();
-            repo_visual.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-        }
+        let mut repo_visual = VisualTestContext::from_window(repo_handle, &app);
+        let click = |visual: &mut VisualTestContext, selector| {
+            let bounds = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} should render"));
+            visual.simulate_click(bounds.center(), Modifiers::none());
+        };
+        click(&mut repo_visual, "status-file-language");
         draw(&mut app, repo_handle);
         app.update(|cx| assert!(repo_ws.read(cx).language_picker.open));
-        app.update_window(repo_handle, |_, window, cx| {
-            repo_ws.update(cx, |this, cx| {
-                this.set_file_language(
-                    std::path::Path::new("notes.txt"),
-                    Some("markdown".into()),
-                    window,
-                    cx,
-                );
-            });
-        })?;
+        repo_visual.simulate_input("markdown");
         draw(&mut app, repo_handle);
-        app.update(|cx| {
+        click(&mut repo_visual, "language-option:markdown");
+        draw(&mut app, repo_handle);
+        repo_visual.update(|window, cx| {
             let ws = repo_ws.read(cx);
             let file = ws.active_file().unwrap();
             assert_eq!(ws.effective_language_display(file), "markdown");
             assert!(ws.is_effective_markdown(&file.path));
             assert_eq!(ws.preview_kind_for(&file.path), Some(PreviewKind::Markdown));
+            assert!(!ws.language_picker.open);
+            assert!(
+                file.editor.read(cx).focus_handle(cx).is_focused(window),
+                "mouse selection should focus the editor"
+            );
         });
-        app.update_window(repo_handle, |_, window, cx| {
+        repo_visual.update(|_, cx| {
             repo_ws.update(cx, |this, cx| {
-                this.set_file_language(std::path::Path::new("notes.txt"), None, window, cx);
+                this.set_editor_preview_mode(
+                    std::path::Path::new("notes.txt"),
+                    EditorPreviewMode::Full,
+                );
+                cx.notify();
             });
-        })?;
-        app.update(|cx| {
+        });
+        draw(&mut app, repo_handle);
+        assert!(repo_visual.debug_bounds("editor-preview-full").is_some());
+        click(&mut repo_visual, "status-file-language");
+        draw(&mut app, repo_handle);
+        repo_visual.simulate_keystrokes("enter");
+        draw(&mut app, repo_handle);
+        repo_visual.update(|window, cx| {
             let ws = repo_ws.read(cx);
             let file = ws.active_file().unwrap();
             assert_eq!(ws.effective_language_display(file), "Plain Text");
             assert!(!ws.is_effective_markdown(&file.path));
+            assert!(!ws.language_picker.open);
+            assert!(
+                file.editor.read(cx).focus_handle(cx).is_focused(window),
+                "keyboard selection should focus the editor"
+            );
+        });
+        repo_visual.simulate_input("Typed after selection");
+        app.update(|cx| {
+            let file = repo_ws.read(cx).active_file().unwrap();
+            assert!(
+                file.editor
+                    .read(cx)
+                    .text()
+                    .to_string()
+                    .contains("Typed after selection")
+            );
         });
 
         // 2. Shared standalone file & 3. Untitled file

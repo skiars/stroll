@@ -230,6 +230,7 @@ impl Workspace {
     pub(super) fn active_editor_preview_mode(&self) -> EditorPreviewMode {
         self.tabs
             .active()
+            .filter(|path| self.preview_kind_for(path).is_some())
             .map_or(EditorPreviewMode::Source, |path| {
                 self.editor_preview_mode(path)
             })

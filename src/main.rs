@@ -194,13 +194,12 @@ fn launch() -> Result<()> {
     });
 
     let ipc_rx = server.receiver().clone();
-    let initial_request = request;
     app.run(move |cx| {
         gpui_component::init(cx);
         Workspace::bind_terminal_keys(cx);
         Workspace::bind_ui_scale_keys(cx);
         bind_workspace_keys(cx);
-        AppCoordinator::init(store.clone(), config.clone(), cx);
+        AppCoordinator::init(store, config, cx);
         app_menu::init(cx);
 
         cx.on_window_closed(|cx, id| {
@@ -231,23 +230,7 @@ fn launch() -> Result<()> {
         })
         .detach();
 
-        let opened = if initial_request.paths.is_empty()
-            && initial_request.ssh.is_none()
-            && !initial_request.new_window
-        {
-            match AppCoordinator::restore_app_session(store, config, initial_request.view, cx) {
-                Ok(handles) if !handles.is_empty() => Ok(()),
-                Ok(_) => AppCoordinator::handle_launch_request(initial_request, None, cx),
-                Err(error) => {
-                    eprintln!("Could not restore session: {error:#}");
-                    AppCoordinator::handle_launch_request(initial_request, None, cx)
-                }
-            }
-        } else {
-            AppCoordinator::handle_launch_request(initial_request, None, cx)
-        };
-
-        if let Err(error) = opened {
+        if let Err(error) = AppCoordinator::handle_launch_request(request, None, cx) {
             eprintln!("{error:#}");
             cx.quit();
             return;
