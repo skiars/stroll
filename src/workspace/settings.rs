@@ -192,7 +192,7 @@ pub(super) struct SettingsPage {
 #[derive(Clone)]
 struct FontChoice {
     family: SharedString,
-    default_key: &'static str,
+    default_key: Option<&'static str>,
 }
 
 const FONT_CHOICE_SIZE: Pixels = px(13.5);
@@ -201,8 +201,8 @@ impl SelectItem for FontChoice {
     type Value = SharedString;
 
     fn title(&self) -> SharedString {
-        if self.family.is_empty() {
-            crate::locale::text(self.default_key).into()
+        if let Some(key) = self.default_key {
+            crate::locale::text(key).into()
         } else {
             self.family.clone()
         }
@@ -232,7 +232,11 @@ impl FontPicker {
     fn menu_width(&mut self, window: &Window, cx: &App) -> Pixels {
         let mut font = gpui::font(cx.theme().font_family.clone());
         font.fallbacks = cx.theme().font_fallbacks.clone();
-        let default_label = self.choices[0].title();
+        let default_label = self
+            .choices
+            .first()
+            .map(SelectItem::title)
+            .unwrap_or_default();
         let width = match &self.label_width {
             Some((cached_font, cached_default_label, width))
                 if *cached_font == font && *cached_default_label == default_label =>
@@ -585,6 +589,10 @@ impl Workspace {
         installed_font(&config.editor.font_family, cx)
     }
 
+    pub(super) fn configured_terminal_font(config: &Config, cx: &App) -> Option<SharedString> {
+        installed_font(&config.terminal.font_family, cx)
+    }
+
     pub(super) fn apply_appearance(&self, window: &Window, cx: &mut App) {
         let config = self.config.current();
         let appearance = &config.appearance;
@@ -697,6 +705,17 @@ impl Workspace {
             // Documents and the LSP popovers take their code font from the
             // same setting, so the theme has to be re-applied with it.
             self.apply_appearance(window, cx);
+        }
+        if previous.editor.font_family != config.editor.font_family
+            || previous.editor.ligatures != config.editor.ligatures
+        {
+            let font = self.source_font(cx);
+            for view in self.large_files.values() {
+                view.update(cx, |view, cx| view.set_font(font.clone(), cx));
+            }
+        }
+        if previous.terminal.font_family != config.terminal.font_family {
+            self.terminal_font = Self::configured_terminal_font(config, cx);
         }
         if previous.editor.line_height != config.editor.line_height
             && let Some(panel) = &self.git
@@ -1302,7 +1321,7 @@ impl SettingsPage {
                 self.font_picker(
                     "ui-font-picker",
                     t!("settings.ui_font_family"),
-                    "settings.system_ui_font_family",
+                    Some("settings.system_ui_font_family"),
                     |c| &mut c.appearance.ui_font_family,
                 ),
             )
@@ -1322,7 +1341,7 @@ impl SettingsPage {
                 self.font_picker(
                     "fallback-font-picker",
                     t!("settings.fallback_font_family"),
-                    "settings.system_fallback",
+                    Some("settings.system_fallback"),
                     |c| &mut c.appearance.fallback_font_family,
                 ),
             )
@@ -1421,7 +1440,7 @@ impl SettingsPage {
                 self.font_picker(
                     "editor-font-picker",
                     t!("settings.code_font_family"),
-                    "settings.system_monospace_font",
+                    Some("settings.system_monospace_font"),
                     |c| &mut c.editor.font_family,
                 ),
             )
@@ -1430,6 +1449,11 @@ impl SettingsPage {
                 t!("settings.code_font_size"),
                 self.size(default.editor.font_size, |c| &mut c.editor.font_size),
             ),
+            setting_item(
+                t!("settings.editor_ligatures"),
+                self.switch(default.editor.ligatures, |c| &mut c.editor.ligatures),
+            )
+            .description(t!("settings.editor_ligatures_description").into_owned()),
             setting_item(
                 t!("settings.editor_line_height"),
                 self.number_in(
@@ -1495,7 +1519,38 @@ impl SettingsPage {
                 }),
             ),
         ]);
+        let terminal_font_description = if workspace.is_some_and(|workspace| {
+            !workspace.config.current().terminal.font_family.is_empty()
+                && workspace.terminal_font.is_none()
+        }) {
+            t!("settings.missing_terminal_font")
+        } else {
+            t!("settings.terminal_font_family_description")
+        };
         let terminal = SettingGroup::new()
+            .item(
+                setting_item(
+                    t!("settings.terminal_font_family"),
+                    self.font_picker(
+                        "terminal-font-picker",
+                        t!("settings.terminal_font_family"),
+                        None,
+                        |c| &mut c.terminal.font_family,
+                    ),
+                )
+                .description(terminal_font_description.into_owned()),
+            )
+            .item(setting_item(
+                t!("settings.terminal_font_size"),
+                self.size(default.terminal.font_size, |c| &mut c.terminal.font_size),
+            ))
+            .item(
+                setting_item(
+                    t!("settings.terminal_ligatures"),
+                    self.switch(default.terminal.ligatures, |c| &mut c.terminal.ligatures),
+                )
+                .description(t!("settings.terminal_ligatures_description").into_owned()),
+            )
             .item(
                 setting_item(
                     t!("settings.default_shell"),
@@ -1518,13 +1573,6 @@ impl SettingsPage {
                     }),
                 )
                 .description(t!("settings.terminal_restore_scrollback_description").into_owned()),
-            )
-            .item(
-                setting_item(
-                    t!("settings.terminal_ligatures"),
-                    self.switch(default.terminal.ligatures, |c| &mut c.terminal.ligatures),
-                )
-                .description(t!("settings.terminal_ligatures_description").into_owned()),
             );
         let mut lsp = SettingGroup::new().item(setting_item(
             t!("settings.enable_lsp"),
@@ -1596,7 +1644,9 @@ impl SettingsPage {
             SettingPage::new(t!("common.editor"))
                 .description(t!("settings.font_size_units"))
                 .group(editor),
-            SettingPage::new(t!("common.terminal")).group(terminal),
+            SettingPage::new(t!("common.terminal"))
+                .description(t!("settings.font_size_units"))
+                .group(terminal),
             SettingPage::new("Git").group(git),
             SettingPage::new(t!("common.language_server"))
                 .description(t!("settings.lsp_description"))
@@ -2005,7 +2055,7 @@ impl SettingsPage {
         &self,
         id: &'static str,
         label: Cow<'static, str>,
-        default_key: &'static str,
+        default_key: Option<&'static str>,
         field: fn(&mut Config) -> &mut String,
     ) -> SettingField<SharedString> {
         let (read, write) = self.field(field);
@@ -2016,14 +2066,17 @@ impl SettingsPage {
         SettingField::render(move |options, window, cx| {
             let family: SharedString = read(cx).into();
             let picker = window.use_keyed_state(id, cx, |window, cx| {
-                let mut fonts = vec![FontChoice {
-                    family: SharedString::default(),
-                    default_key,
-                }];
+                let mut fonts: Vec<_> = default_key
+                    .map(|default_key| FontChoice {
+                        family: SharedString::default(),
+                        default_key: Some(default_key),
+                    })
+                    .into_iter()
+                    .collect();
                 fonts.extend(cx.text_system().all_font_names().into_iter().map(|name| {
                     FontChoice {
                         family: name.into(),
-                        default_key,
+                        default_key: None,
                     }
                 }));
                 let selected = fonts.iter().position(|font| font.family == family);
@@ -2053,16 +2106,28 @@ impl SettingsPage {
             let menu_width = picker.update(cx, |picker, cx| picker.menu_width(window, cx));
             let state = picker.read(cx).select.clone();
             let selected = state.read(cx).selected_value();
-            if selected != Some(&family) && (selected.is_some() || family.is_empty()) {
+            if selected != Some(&family)
+                && (selected.is_some()
+                    || picker
+                        .read(cx)
+                        .choices
+                        .iter()
+                        .any(|font| font.family == family))
+            {
                 state.update(cx, |state, cx| {
                     state.set_selected_value(&family, window, cx)
                 });
             }
+            let placeholder = if family.is_empty() && default_key.is_none() {
+                t!("settings.no_font_selected").into()
+            } else {
+                family
+            };
             Select::new(&state)
                 .accessibility_label(label.clone())
                 .label_tooltip_on_overflow()
                 .menu_min_width(menu_width)
-                .placeholder(family)
+                .placeholder(placeholder)
                 .search_placeholder(t!("settings.search_fonts"))
                 .with_size(options.size())
                 .text_size(options.font_size())

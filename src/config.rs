@@ -260,6 +260,7 @@ impl Default for Docs {
 #[serde(default)]
 pub(crate) struct Editor {
     pub font_family: String,
+    pub ligatures: bool,
     pub font_size: f64,
     pub line_height: f64,
     pub line_numbers: bool,
@@ -272,6 +273,7 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             font_family: String::new(),
+            ligatures: false,
             font_size: 13.5,
             line_height: 1.5,
             line_numbers: true,
@@ -308,12 +310,26 @@ pub(crate) enum DiffLayout {
     Split,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct Terminal {
     pub shell: String,
+    pub font_family: String,
+    pub font_size: f64,
     pub restore_scrollback: bool,
     pub ligatures: bool,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self {
+            shell: String::new(),
+            font_family: String::new(),
+            font_size: 13.,
+            restore_scrollback: false,
+            ligatures: false,
+        }
+    }
 }
 
 impl Terminal {
@@ -417,6 +433,12 @@ impl Config {
                 FONT_SIZE_MIN,
                 FONT_SIZE_MAX,
             ),
+            (
+                "terminal.font_size",
+                self.terminal.font_size,
+                FONT_SIZE_MIN,
+                FONT_SIZE_MAX,
+            ),
         ] {
             ensure!(
                 (min..=max).contains(&size),
@@ -438,6 +460,7 @@ impl Config {
                 &self.appearance.fallback_font_family,
             ),
             ("editor.font_family", &self.editor.font_family),
+            ("terminal.font_family", &self.terminal.font_family),
         ] {
             ensure!(
                 !family.contains(char::is_control),
@@ -913,7 +936,13 @@ mod tests {
         }
         .into();
         assert!(!config.terminal.ligatures);
+        assert!(config.terminal.font_family.is_empty());
+        assert_eq!(config.terminal.font_size, 13.);
+        assert!(!config.editor.ligatures);
+        config.editor.ligatures = true;
         config.terminal.ligatures = true;
+        config.terminal.font_family = "JetBrains Mono".into();
+        config.terminal.font_size = 16.5;
         config.lsp.rust.command = "custom-rust-analyzer".into();
         config.lsp.python.command = "custom-pylsp --check-parent-process".into();
         config.lsp.typescript.command = "tsc --lsp --stdio".into();
@@ -938,6 +967,8 @@ mod tests {
             "line_height = 2.2",
             "inlay_hints = true",
             "ligatures = true",
+            "font_family = \"JetBrains Mono\"",
+            "font_size = 16.5",
             "extra = true",
             "tsc --lsp --stdio",
             "[unknown]",
@@ -1027,6 +1058,7 @@ mod tests {
             "version = 2",
             "[editor\n",
             "[editor]\nfont_size = nan",
+            "[terminal]\nfont_size = 0",
             "[terminal]\nshell = './relative'",
             "[lsp.typescript]\ncommand = 'tsc \"--lsp --stdio'",
         ] {

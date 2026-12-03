@@ -14,8 +14,8 @@ use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Element, ElementId, Entity, FocusHandle,
     Focusable, GlobalElementId, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement,
     KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
-    Pixels, Point, Render, ScrollEvent, ShapedLine, SharedString, Styled as _, Subscription, Task,
-    TextAlign, TextRun, Window, div, fill, point, prelude::*, px, size,
+    Pixels, Point, Render, ScrollEvent, ShapedLine, Styled as _, Subscription, Task, TextAlign,
+    TextRun, Window, div, fill, point, prelude::*, px, size,
 };
 use gpui_base::input::HighlightStyleResolver;
 use gpui_component::{
@@ -754,7 +754,7 @@ pub(crate) struct LargeFileView {
     anchor: Option<(u64, usize)>,
     selecting: bool,
     vim_pending_g: bool,
-    font_family: SharedString,
+    font: gpui::Font,
     font_size: f32,
     line_height_multiplier: f32,
     layout: Arc<RwLock<ViewLayout>>,
@@ -799,7 +799,7 @@ impl LargeFileView {
         engine: Arc<PagedFileEngine>,
         file_size: u64,
         readonly: bool,
-        font_family: SharedString,
+        font: gpui::Font,
         font_size: f32,
         line_height_multiplier: f32,
         window: &mut Window,
@@ -866,7 +866,7 @@ impl LargeFileView {
             anchor: None,
             selecting: false,
             vim_pending_g: false,
-            font_family,
+            font,
             font_size,
             line_height_multiplier,
             layout: Arc::default(),
@@ -892,6 +892,11 @@ impl LargeFileView {
         };
         view.start_indexing(cx);
         view
+    }
+
+    pub(super) fn set_font(&mut self, font: gpui::Font, cx: &mut Context<Self>) {
+        self.font = font;
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -1372,7 +1377,7 @@ impl Element for LargeFileViewportElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
-        let font = gpui::font(view.font_family.clone());
+        let font = &view.font;
         let font_size = px(view.font_size);
         let line_height = (font_size * view.line_height_multiplier).max(px(16.));
         let char_width = {

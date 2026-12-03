@@ -718,6 +718,12 @@ impl Workspace {
         }
     }
 
+    fn terminal_font_family(&self, cx: &App) -> SharedString {
+        self.terminal_font
+            .clone()
+            .unwrap_or_else(|| self.editor_font_family(cx))
+    }
+
     pub(super) fn terminal_panel(
         &self,
         maximum: Pixels,
@@ -936,11 +942,11 @@ impl Workspace {
                         .min_h_0()
                         .w_full()
                         .pt(px(2.))
-                        .font_family(self.editor_font_family(cx))
-                        .font_features(surface::font_features(
+                        .font_family(self.terminal_font_family(cx))
+                        .font_features(super::code_font_features(
                             self.config.current().terminal.ligatures,
                         ))
-                        .text_size(px(self.config.current().editor.font_size as f32))
+                        .text_size(px(self.config.current().terminal.font_size as f32))
                         .child(active.session.clone()),
                 )
                 .when(!panel.maximized, |el| el.child(resizer))

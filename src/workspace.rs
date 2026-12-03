@@ -516,6 +516,14 @@ pub(crate) fn ui_code_font(cx: &App) -> SharedString {
         .unwrap_or_else(|| cx.theme().mono_font_family.clone())
 }
 
+fn code_font_features(ligatures: bool) -> FontFeatures {
+    FontFeatures(Arc::new(
+        ["calt", "liga", "clig"]
+            .map(|tag| (tag.into(), u32::from(ligatures)))
+            .into(),
+    ))
+}
+
 fn apply_theme_with_fonts(
     mode: ThemeMode,
     ui_font_size: Pixels,
@@ -954,6 +962,7 @@ pub struct Workspace {
     startup_lsp: Lsp,
     lsp_window: AnyWindowHandle,
     editor_font: Option<SharedString>,
+    terminal_font: Option<SharedString>,
     repository: Option<Arc<Repository>>,
     // Refresh the tree without replacing the active repository's identity for in-flight work.
     repository_snapshot: Option<Arc<Repository>>,
@@ -1196,6 +1205,7 @@ impl Workspace {
         let config = config_watch::subscribe(config, window, cx);
         ui_scale::apply(config.current().appearance.ui_scale_percent, window, cx);
         let editor_font = Self::configured_editor_font(config.current(), cx);
+        let terminal_font = Self::configured_terminal_font(config.current(), cx);
         let startup_lsp = config.current().lsp.clone();
         let ai = store.ai(&config);
         let vim_key_interceptor = Self::intercept_vim_keys(window, cx);
@@ -1212,6 +1222,7 @@ impl Workspace {
             startup_lsp,
             lsp_window: window.window_handle(),
             editor_font,
+            terminal_font,
             repository: None,
             repository_snapshot: None,
             recent_ssh_repositories: VecDeque::new(),
@@ -3563,7 +3574,7 @@ impl Workspace {
         self.file_information.remove(path);
         self.files.remove(path);
         Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), file_icons::KnownFormat::Text);
-        let font_family = self.editor_font_family(cx);
+        let font = self.source_font(cx);
         let font_size = self.config.current().editor.font_size as f32;
         let line_height = self.config.current().editor.line_height as f32;
         match large_file::PagedFileEngine::open(&target.resolved_path) {
@@ -3575,7 +3586,7 @@ impl Workspace {
                         engine,
                         target.size,
                         target.readonly,
-                        font_family,
+                        font,
                         font_size,
                         line_height,
                         window,
@@ -6437,6 +6448,12 @@ impl Workspace {
             .unwrap_or_else(|| cx.theme().mono_font_family.clone())
     }
 
+    fn source_font(&self, cx: &App) -> Font {
+        let mut font = gpui::font(self.editor_font_family(cx));
+        font.features = code_font_features(self.config.current().editor.ligatures);
+        font
+    }
+
     fn content(
         &self,
         window: &Window,
@@ -6522,6 +6539,9 @@ impl Workspace {
                             .text_size(px(self.config.current().editor.font_size as f32))
                             .line_height(relative(self.config.current().editor.line_height as f32))
                             .font_family(self.editor_font_family(cx))
+                            .font_features(code_font_features(
+                                self.config.current().editor.ligatures,
+                            ))
                             .appearance(false)
                             .bordered(false)
                             .readonly(locked)
