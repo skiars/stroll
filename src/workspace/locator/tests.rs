@@ -43,7 +43,7 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
     for index in 0..256 {
         fs::write(root.join(format!("middle-{index:03}.txt")), "unrelated\n")?;
     }
-    fs::write(root.join("target.txt"), "needlenew\n")?;
+    fs::write(root.join("target.txt"), "needlenewer\n")?;
     let repository = Arc::new(Repository::open(&root)?);
     let store = Arc::new(Store::new(temp.path().join("state"))?);
     let config = ConfigFile::load(Some(temp.path().join("config.toml")));
@@ -90,14 +90,16 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
             let workspace = workspace.read(cx);
             let locator = &workspace.locator;
             assert!(locator.open);
-            assert!(locator.status.visible_since.is_none());
+            let Some(Preview::File(preview)) = &locator.preview else {
+                panic!("preview disappeared between queries");
+            };
+            assert_eq!(
+                preview.entry.path,
+                locator.items[workspace.locator_tab().selected].path
+            );
             assert!(
                 !locator.items.is_empty(),
                 "matches disappeared between queries"
-            );
-            assert!(
-                locator.preview.is_some(),
-                "preview disappeared between queries"
             );
         });
         assert_eq!(visual.debug_bounds("locator-panel"), Some(panel));
@@ -137,11 +139,31 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
         assert_eq!(workspace.locator.items.len(), 1);
         assert_eq!(workspace.locator_status_text(), t!("locator.matches_one"));
     });
+    let preview_editor = visual.update(|_, cx| {
+        let Some(Preview::File(preview)) = &workspace.read(cx).locator.preview else {
+            panic!("expected a file preview");
+        };
+        preview.editor.entity_id()
+    });
+    visual.simulate_input("er");
+    wait_for(visual, "same file with a new match range", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            locator.results_current && !locator.streaming
+                && matches!(&locator.preview, Some(Preview::File(preview)) if preview.range == Some(0..11))
+        })
+    })?;
+    visual.update(|_, cx| {
+        let Some(Preview::File(preview)) = &workspace.read(cx).locator.preview else {
+            panic!("expected a file preview");
+        };
+        assert_eq!(preview.editor.entity_id(), preview_editor);
+    });
     visual.simulate_input("x");
     wait_for(visual, "no matches for the latest query", |visual| {
         visual.update(|_, cx| {
             let locator = &workspace.read(cx).locator;
-            !locator.busy && !locator.streaming
+            locator.results_current && !locator.streaming
         })
     })?;
     visual.update(|_, cx| {
@@ -278,7 +300,7 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                     let locator = &workspace.read(cx).locator;
                     let ready = !locator.busy
                         && !locator.streaming
-                        && !locator.preview_busy
+                        && locator.pending.is_none()
                         && locator.preview.is_some();
                     if ready && mode == Mode::Symbols {
                         let paths: Vec<_> = locator.items.iter().map(|item| &item.path).collect();
@@ -364,7 +386,7 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
             visual.update(|_, cx| {
                 let this = workspace.read(cx);
                 let locator = &this.locator;
-                if locator.busy || locator.streaming || locator.preview_busy {
+                if locator.busy || locator.streaming || locator.pending.is_some() {
                     return false;
                 }
                 assert_eq!(locator.items.len(), 2);
@@ -558,7 +580,7 @@ fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
                 let locator = &workspace.read(cx).locator;
                 locator.open
                     && !locator.busy
-                    && !locator.preview_busy
+                    && locator.pending.is_none()
                     && locator.items.len() == count
             })
         })
@@ -867,7 +889,7 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
         visual.update(|_, cx| {
             let locator = &workspace.read(cx).locator;
             !locator.busy
-                && !locator.preview_busy
+                && locator.pending.is_none()
                 && locator
                     .items
                     .first()
@@ -904,7 +926,7 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
         visual.update(|_, cx| {
             let locator = &workspace.read(cx).locator;
             !locator.busy
-                && !locator.preview_busy
+                && locator.pending.is_none()
                 && matches!(
                     locator.preview.as_ref(),
                     Some(Preview::Directory(dir)) if dir.path == Path::new("empty_dir") && dir.entries.is_empty()

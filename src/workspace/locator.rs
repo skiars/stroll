@@ -56,8 +56,6 @@ const LOCATOR_MARGIN: Pixels = px(12.);
 const DEFAULT_SPLIT: f32 = 0.43;
 const MIN_RESULTS_WIDTH: Pixels = px(220.);
 const MIN_PREVIEW_WIDTH: Pixels = px(300.);
-const SEARCH_STATUS_DELAY: Duration = Duration::from_millis(200);
-const SEARCH_STATUS_MIN_VISIBLE: Duration = Duration::from_millis(250);
 
 struct LocatorGeometry {
     bounds: Bounds<Pixels>,
@@ -201,7 +199,7 @@ impl Default for Tab {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultRow {
     Heading(usize),
     Entry(usize),
@@ -324,6 +322,30 @@ impl Entry {
             .or_else(|| self.symbol.as_ref()?.position.map(|range| range.start.line))
     }
 
+    fn same_result(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.directory == other.directory
+            && self.hit.as_ref().map(|hit| hit.range.start)
+                == other.hit.as_ref().map(|hit| hit.range.start)
+            && self.symbol == other.symbol
+            && self.reference.as_ref().map(|reference| reference.range)
+                == other.reference.as_ref().map(|reference| reference.range)
+    }
+
+    fn same_preview(&self, other: &Self) -> bool {
+        self.same_result(other)
+            && self.hit.as_ref().map(|hit| (&hit.range, hit.fingerprint))
+                == other.hit.as_ref().map(|hit| (&hit.range, hit.fingerprint))
+            && self
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.text.as_ref())
+                == other
+                    .reference
+                    .as_ref()
+                    .and_then(|reference| reference.text.as_ref())
+    }
+
     fn range(&self, text: &Rope) -> Option<Range<usize>> {
         if let Some(hit) = &self.hit {
             return (hit.range.end <= text.len()).then(|| hit.range.clone());
@@ -344,13 +366,23 @@ enum Preview {
     Directory(DirectoryPreview),
 }
 
+enum LoadedPreview {
+    File {
+        entry: Entry,
+        text: Rope,
+        range: Option<Range<usize>>,
+        stale: bool,
+    },
+    Directory(DirectoryPreview),
+}
+
 struct FilePreview {
     entry: Entry,
     text: Rope,
     range: Option<Range<usize>>,
     stale: bool,
     editor: Entity<EditorState>,
-    _decoration: RangeDecorationCollection,
+    decoration: RangeDecorationCollection,
 }
 
 struct DirectoryPreview {
@@ -493,45 +525,27 @@ struct LocatorInputs {
     _events: [Subscription; 3],
 }
 
+#[derive(Default)]
 struct SearchSummary {
     matches: usize,
     truncated: bool,
     skipped: usize,
+    needs_query: bool,
 }
 
-#[derive(Default)]
-struct SearchStatus {
-    summary: Option<SearchSummary>,
-    started: Option<Instant>,
-    visible_since: Option<Instant>,
-    deadline: Option<Instant>,
-    wake: Option<Task<()>>,
+// A replacement list and its selected preview become visible together.
+struct Presentation {
+    items: Option<Vec<Entry>>,
+    selected: usize,
+    reveal: bool,
+    reset_scroll: bool,
+    error: Option<String>,
 }
 
-impl SearchStatus {
-    fn deadline(&mut self, pending: bool, now: Instant) -> Option<Instant> {
-        if pending {
-            if self.visible_since.is_none()
-                && let Some(started) = self.started
-            {
-                let show_at = started + SEARCH_STATUS_DELAY;
-                if now < show_at {
-                    return Some(show_at);
-                }
-                self.visible_since = Some(now);
-            }
-        } else {
-            self.started = None;
-            if let Some(shown) = self.visible_since {
-                let hide_at = shown + SEARCH_STATUS_MIN_VISIBLE;
-                if now < hide_at {
-                    return Some(hide_at);
-                }
-                self.visible_since = None;
-            }
-        }
-        None
-    }
+struct PendingPresentation {
+    target: Entry,
+    next: Presentation,
+    open: bool,
 }
 
 pub(super) struct Locator {
@@ -556,10 +570,12 @@ pub(super) struct Locator {
     error: Option<String>,
     truncated: bool,
     skipped: usize,
-    status: SearchStatus,
+    summary: Option<SearchSummary>,
+    results_current: bool,
+    pending: Option<PendingPresentation>,
+    preview_target: Option<Entry>,
     preview: Option<Preview>,
-    open_after_preview: bool,
-    preview_busy: bool,
+    line_jump_pending: bool,
     preview_error: Option<String>,
     search_task: Task<()>,
     search_cancel: Option<CancelSearch>,
@@ -651,10 +667,12 @@ impl Locator {
             error: None,
             truncated: false,
             skipped: 0,
-            status: SearchStatus::default(),
+            summary: None,
+            results_current: false,
+            pending: None,
+            preview_target: None,
             preview: None,
-            open_after_preview: false,
-            preview_busy: false,
+            line_jump_pending: false,
             preview_error: None,
             search_task: Task::ready(()),
             search_cancel: None,
@@ -740,15 +758,16 @@ impl Locator {
     }
 
     fn reset_preview(&mut self) {
-        self.preview = None;
         self.cancel_preview();
+        self.preview = None;
+        self.preview_target = None;
+        self.preview_error = None;
     }
 
     fn cancel_preview(&mut self) {
         self.preview_task = Task::ready(());
-        self.preview_error = None;
-        self.preview_busy = false;
-        self.open_after_preview = false;
+        self.line_jump_pending = false;
+        self.pending = None;
     }
 
     fn line_command(&self, tab: &Tab) -> bool {
@@ -757,50 +776,29 @@ impl Locator {
 }
 
 impl Workspace {
-    fn notify_locator(&mut self, cx: &mut Context<Self>) {
-        self.update_locator_status(cx);
+    fn notify_locator(&self, cx: &mut Context<Self>) {
         App::notify(cx, self.locator.popup().entity_id());
         cx.notify();
     }
 
-    fn update_locator_status(&mut self, cx: &mut Context<Self>) {
-        let locator = &self.locator;
-        if !locator.open
-            || locator.error.is_some()
-            || locator.line_command(self.locator_tab())
-            || (locator.mode == Mode::Text && self.locator_tab().query.query.is_empty())
-        {
-            self.locator.status = SearchStatus::default();
-            return;
-        }
-
-        let now = cx.background_executor().now();
+    fn locator_update_summary(&mut self) {
+        let needs_query =
+            self.locator.mode.has_scope() && self.locator_tab().query.query.is_empty();
         let locator = &mut self.locator;
-        let pending = locator.busy || locator.streaming;
-        let status = &mut locator.status;
-        let deadline = status.deadline(pending, now);
-        if !pending && deadline.is_none() {
-            status.summary = Some(SearchSummary {
+        if locator.results_current
+            && !locator.streaming
+            && !locator
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.next.items.is_some())
+        {
+            locator.summary = Some(SearchSummary {
                 matches: locator.items.len(),
                 truncated: locator.truncated,
                 skipped: locator.skipped,
+                needs_query,
             });
         }
-        if deadline != status.deadline {
-            status.deadline = deadline;
-            status.wake = deadline.map(|deadline| {
-                let timer = cx.background_executor().timer(deadline - now);
-                cx.spawn(async move |this, cx| {
-                    timer.await;
-                    _ = this.update(cx, |this, cx| this.notify_locator(cx));
-                })
-            });
-        }
-    }
-
-    fn locator_search_started(&mut self, cx: &mut Context<Self>) {
-        self.locator.status.started = Some(cx.background_executor().now());
-        self.update_locator_status(cx);
     }
 
     pub(super) fn locator_visit(&mut self, path: &Path) {
@@ -1006,7 +1004,7 @@ impl Workspace {
                         })
                     })
                     .await;
-                if cancel.load(Ordering::Relaxed) || built.is_err() {
+                if cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -1030,7 +1028,25 @@ impl Workspace {
                         && this.locator.mode == Mode::Files
                         && this.view != WorkspaceView::Docs
                     {
-                        this.locator_search_with_selection(true, window, cx);
+                        match built {
+                            Ok(_) => this.locator_search_with_selection(true, window, cx),
+                            Err(error) if !this.locator.busy && this.locator.streaming => {
+                                this.locator.streaming = false;
+                                if this.locator.results_current || this.locator.pending.is_some() {
+                                    this.locator_update_summary();
+                                    this.notify_locator(cx);
+                                } else {
+                                    this.locator_apply_search_page(
+                                        Err(error),
+                                        true,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(_) => {}
+                        }
                     }
                 });
             } else {
@@ -1163,6 +1179,8 @@ impl Workspace {
         }
         self.locator.mode = mode;
         self.locator.references = None;
+        self.locator.summary = None;
+        self.locator.error = None;
         self.locator.position = None;
         self.locator.layout = self.store.locator_layout().unwrap_or_else(|error| {
             eprintln!("Could not load Locator layout: {error:#}");
@@ -1206,7 +1224,7 @@ impl Workspace {
         self.locator.search_cancel = None;
         self.locator.streaming = false;
         self.locator.search_task = Task::ready(());
-        self.locator.preview_task = Task::ready(());
+        self.locator.cancel_preview();
         if let Some(motion) = &mut self.locator.motion {
             motion.retarget(false, cx.background_executor().now());
         }
@@ -1269,7 +1287,8 @@ impl Workspace {
         self.locator.rows.clear();
         self.locator.entry_rows.clear();
         self.locator.reset_preview();
-        self.locator.status = SearchStatus::default();
+        self.locator.summary = None;
+        self.locator.error = None;
         self.locator.mode = mode;
         let query = self.locator_tab().query.clone();
         self.locator.inputs().query.update(cx, |input, cx| {
@@ -1285,6 +1304,17 @@ impl Workspace {
             input.set_value(query.scope.exclude, window, cx)
         });
         self.locator_search(window, cx);
+    }
+
+    fn locator_activate_tab(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator.mode == mode {
+            self.locator.inputs().query.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        } else {
+            self.locator_mode(mode, window, cx);
+        }
     }
 
     fn locator_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1305,12 +1335,6 @@ impl Workspace {
         tab.query.query = query;
         tab.query.scope.include = include;
         tab.query.scope.exclude = exclude;
-        if mode != Mode::Text || tab.query.query.is_empty() {
-            tab.selected = 0;
-        }
-        if mode == Mode::Symbols {
-            self.locator_set_items(Vec::new());
-        }
         self.locator_search_with_selection(false, window, cx);
     }
 
@@ -1326,9 +1350,8 @@ impl Workspace {
     ) {
         self.locator.search_task = Task::ready(());
         self.locator.search_cancel = None;
-        self.locator.status.started = None;
+        self.locator.results_current = false;
         self.locator.streaming = false;
-        self.locator.error = None;
         self.locator.truncated = false;
         self.locator.skipped = 0;
         self.locator.busy = false;
@@ -1337,13 +1360,16 @@ impl Workspace {
         let query = tab.query.clone();
         let skip_search =
             self.locator.line_command(tab) || (mode == Mode::Text && query.query.is_empty());
-        if mode == Mode::Text && !skip_search {
-            self.locator.cancel_preview();
-        } else {
-            self.locator.reset_preview();
-        }
+        self.locator.cancel_preview();
         if skip_search {
+            self.locator.reset_preview();
             self.locator_set_items(Vec::new());
+            self.locator_tab_mut().selected = 0;
+            self.locator.summary = (mode == Mode::Text).then_some(SearchSummary {
+                needs_query: true,
+                ..SearchSummary::default()
+            });
+            self.locator.error = None;
             self.notify_locator(cx);
             return;
         }
@@ -1431,13 +1457,7 @@ impl Workspace {
             if cancelled.load(Ordering::SeqCst) {
                 return;
             }
-            if this
-                .update_in(cx, |this, _, cx| this.locator_search_started(cx))
-                .is_err()
-            {
-                return;
-            }
-            let mut result = if let Some((search, targets)) = references {
+            let result = if let Some((search, targets)) = references {
                 async {
                     let targets = targets?;
                     let locations = search
@@ -1598,26 +1618,6 @@ impl Workspace {
             } else {
                 Err(anyhow::anyhow!(t!("locator.unavailable")))
             };
-            // Keep the previous matches displayed until a text batch has matches or the search ends.
-            let mut skipped = 0;
-            while mode == Mode::Text
-                && let Ok(page) = &result
-                && page.items.is_empty()
-                && let Some(search) = continuation.take()
-            {
-                skipped += page.skipped;
-                let cancelled = cancelled.clone();
-                result = cx
-                    .background_spawn(async move {
-                        search.next_page(|| cancelled.load(Ordering::Relaxed))
-                    })
-                    .await
-                    .map(|(_, page, more)| {
-                        continuation = more;
-                        page
-                    });
-            }
-            let has_more = continuation.is_some() || wait_for_background;
             let updated = this.update_in(cx, |this, window, cx| {
                 let result = if mode == Mode::References && !this.reference_source_is_current(cx) {
                     Err(anyhow::anyhow!(t!("lsp.references_source_changed")))
@@ -1625,52 +1625,17 @@ impl Workspace {
                     result
                 };
                 this.locator.busy = false;
-                this.locator.streaming = has_more;
-                this.locator.skipped = skipped;
+                let waiting = wait_for_background
+                    && if docs_view {
+                        !this.docs_tree_complete
+                    } else {
+                        this.locator.warm_revision.is_some()
+                    };
+                this.locator.streaming = continuation.is_some() || waiting;
                 if continuation.is_none() {
                     this.locator_disarm_remote_cancel();
                 }
-                let mut selected = this.locator_tab().selected;
-                if mode == Mode::Text && !preserve_selection {
-                    selected = 0;
-                    this.locator_tab().scroll.scroll_to(ListOffset::default());
-                }
-                let previous = preserve_selection
-                    .then(|| this.locator.items.get(selected))
-                    .flatten();
-                match result {
-                    Ok(result) => {
-                        if let Some(old) = previous {
-                            selected = result
-                                .items
-                                .iter()
-                                .position(|item| {
-                                    item.path == old.path
-                                        && item.line() == old.line()
-                                        && item.hit.as_ref().map(|hit| hit.range.start)
-                                            == old.hit.as_ref().map(|hit| hit.range.start)
-                                        && item.symbol.as_ref().map(|symbol| &symbol.name)
-                                            == old.symbol.as_ref().map(|symbol| &symbol.name)
-                                        && item.reference.as_ref().map(|reference| reference.range)
-                                            == old
-                                                .reference
-                                                .as_ref()
-                                                .map(|reference| reference.range)
-                                })
-                                .unwrap_or(selected);
-                        }
-                        this.warm_markdown_titles_from_locator(&result.items);
-                        this.locator_set_items(result.items);
-                        this.locator.truncated =
-                            result.truncated && (mode == Mode::Files || !has_more);
-                        this.locator.skipped += result.skipped;
-                    }
-                    Err(error) => {
-                        this.locator_set_items(Vec::new());
-                        this.locator.error = Some(error.to_string());
-                    }
-                }
-                this.locator_select(selected, false, window, cx);
+                this.locator_apply_search_page(result, true, preserve_selection, window, cx);
             });
             if updated.is_err() {
                 return;
@@ -1702,33 +1667,7 @@ impl Workspace {
                         if continuation.is_none() {
                             this.locator_disarm_remote_cancel();
                         }
-                        match result {
-                            Ok(result) => {
-                                this.warm_markdown_titles_from_locator(&result.items);
-                                if replace {
-                                    let mut selected = this.locator_tab().selected;
-                                    if let Some(old) = this.locator.items.get(selected) {
-                                        selected = result
-                                            .items
-                                            .iter()
-                                            .position(|item| item.path == old.path)
-                                            .unwrap_or(selected);
-                                    }
-                                    this.locator_set_items(result.items);
-                                    this.locator.truncated = result.truncated;
-                                    this.locator_select(selected, false, window, cx);
-                                } else {
-                                    let was_empty = this.locator.items.is_empty();
-                                    this.locator.skipped += result.skipped;
-                                    this.locator_append_items(result.items);
-                                    if was_empty && !this.locator.items.is_empty() {
-                                        this.locator_select(0, false, window, cx);
-                                    }
-                                }
-                            }
-                            Err(error) => this.locator.error = Some(error.to_string()),
-                        }
-                        this.notify_locator(cx);
+                        this.locator_apply_search_page(result, replace, true, window, cx);
                     })
                     .is_err()
                 {
@@ -1737,6 +1676,82 @@ impl Workspace {
             }
         });
         self.notify_locator(cx);
+    }
+
+    fn locator_apply_search_page(
+        &mut self,
+        result: Result<Results<Entry>>,
+        replace: bool,
+        preserve_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let message = error.to_string();
+                if let Some(pending) = &mut self.locator.pending
+                    && pending.next.items.is_some()
+                {
+                    pending.next.error = Some(message);
+                } else {
+                    self.locator.error = Some(message);
+                }
+                self.locator_update_summary();
+                self.notify_locator(cx);
+                return;
+            }
+        };
+        self.warm_markdown_titles_from_locator(&result.items);
+        self.locator.skipped += result.skipped;
+        self.locator.truncated =
+            result.truncated && (self.locator.mode == Mode::Files || !self.locator.streaming);
+        if !replace {
+            if let Some(items) = self
+                .locator
+                .pending
+                .as_mut()
+                .and_then(|pending| pending.next.items.as_mut())
+            {
+                items.extend(result.items);
+                return;
+            }
+            if self.locator.results_current {
+                self.locator_append_items(result.items);
+                self.locator_update_summary();
+                self.notify_locator(cx);
+                return;
+            }
+        }
+        if result.items.is_empty() && self.locator.streaming {
+            return;
+        }
+        let preserve_selection = preserve_selection
+            || (result.items.len() == self.locator.items.len()
+                && result
+                    .items
+                    .iter()
+                    .zip(&self.locator.items)
+                    .all(|(new, old)| new.same_result(old)));
+        let old_index = self.locator_requested_index();
+        let selected = if preserve_selection {
+            self.locator_requested_entry()
+                .and_then(|old| result.items.iter().position(|entry| entry.same_result(old)))
+                .unwrap_or(old_index)
+        } else {
+            0
+        };
+        self.locator_present(
+            Presentation {
+                items: Some(result.items),
+                selected,
+                reveal: preserve_selection && selected != old_index,
+                reset_scroll: !preserve_selection,
+                error: None,
+            },
+            window,
+            cx,
+        );
     }
 
     fn warm_markdown_titles_from_locator(&mut self, items: &[Entry]) {
@@ -1863,7 +1878,6 @@ impl Workspace {
             } else {
                 t!("locator.needs_file").into_owned()
             });
-            self.locator_set_items(Vec::new());
             self.notify_locator(cx);
             return;
         };
@@ -1878,7 +1892,6 @@ impl Workspace {
             } else {
                 t!("locator.unavailable").into_owned()
             });
-            self.locator_set_items(Vec::new());
             self.notify_locator(cx);
             return;
         }
@@ -1892,12 +1905,6 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
-            }
-            if this
-                .update_in(cx, |this, _, cx| this.locator_search_started(cx))
-                .is_err()
-            {
-                return;
             }
             let (send, receive) = async_channel::unbounded();
             let tasks =
@@ -1946,8 +1953,10 @@ impl Workspace {
                         this.locator.streaming = pending > 0;
                         if pending == 0 && !succeeded {
                             this.locator.error = error.take();
+                            this.notify_locator(cx);
+                        } else if pending == 0 || !items.is_empty() {
+                            this.locator_apply_symbols(items, previous.as_ref(), window, cx);
                         }
-                        this.locator_apply_symbols(items, previous.as_ref(), window, cx);
                     })
                     .is_err()
                 {
@@ -1967,52 +1976,46 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         const LIMIT: usize = 500;
-        let old_index = self.locator_tab().selected;
-        let old = self.locator.items.get(old_index);
+        let old_index = self.locator_requested_index();
         let wanted = if self.locator.symbol_selected {
-            old
+            self.locator_requested_entry()
         } else {
             previous
         };
         let mut selected = wanted
             .and_then(|wanted| items.iter().position(|item| same_symbol(item, wanted)))
             .unwrap_or(0);
+        let reset_scroll = !self.locator.results_current && wanted.is_none();
         self.locator.truncated = items.len() > LIMIT;
         if selected >= LIMIT {
             items.swap(LIMIT - 1, selected);
             selected = LIMIT - 1;
         }
         items.truncate(LIMIT);
-        let keep_preview = old
-            .zip(items.get(selected))
-            .is_some_and(|(old, new)| old.path == new.path && old.symbol == new.symbol)
-            && (self.locator.preview.is_some()
-                || self.locator.preview_busy
-                || self.locator.preview_error.is_some());
-        self.locator_set_items(items);
-        if keep_preview {
-            let row = self.locator.entry_rows.get(selected).copied();
-            let tab = self.locator_tab_mut();
-            tab.selected = selected;
-            if let Some(row) = row.filter(|_| old_index != selected) {
-                tab.scroll.scroll_to_reveal_item(row);
-            }
-            self.notify_locator(cx);
-        } else {
-            let open_after_preview = self.locator.open_after_preview;
-            self.locator_select(selected, old_index != selected, window, cx);
-            self.locator.open_after_preview = open_after_preview && self.locator.preview_busy;
-        }
+        self.locator_present(
+            Presentation {
+                items: Some(items),
+                selected,
+                reveal: old_index != selected,
+                reset_scroll,
+                error: None,
+            },
+            window,
+            cx,
+        );
     }
 
     fn locator_set_items(&mut self, items: Vec<Entry>) {
         let locator = &mut self.locator;
-        locator.rows.clear();
+        let old_rows = std::mem::take(&mut locator.rows);
         locator.entry_rows.clear();
         locator.items.clear();
         self.locator_push_rows(items);
 
         let scroll = &self.locator_tab().scroll;
+        if old_rows == self.locator.rows && scroll.item_count() == old_rows.len() {
+            return;
+        }
         let anchor = scroll.logical_scroll_top();
         scroll.splice_with_height_hints(
             0..scroll.item_count(),
@@ -2027,102 +2030,163 @@ impl Workspace {
         }
     }
 
+    fn locator_requested_index(&self) -> usize {
+        let selected = self.locator_tab().selected;
+        self.locator
+            .pending
+            .as_ref()
+            .map_or(selected, |pending| pending.next.selected)
+    }
+
+    fn locator_requested_entry(&self) -> Option<&Entry> {
+        self.locator
+            .pending
+            .as_ref()
+            .map(|pending| &pending.target)
+            .or_else(|| self.locator.items.get(self.locator_tab().selected))
+    }
+
     fn locator_select(
         &mut self,
         index: usize,
-        show: bool,
+        reveal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let index = index.min(self.locator.items.len().saturating_sub(1));
-        let row = self.locator.entry_rows.get(index).copied();
-        let tab = self.locator_tab_mut();
-        tab.selected = index;
-        if let Some(row) = row.filter(|_| show) {
-            tab.scroll.scroll_to_reveal_item(row);
+        let mut next = Presentation {
+            items: None,
+            selected: index,
+            reveal,
+            reset_scroll: false,
+            error: None,
+        };
+        if let Some(pending) = &mut self.locator.pending
+            && let Some(items) = &pending.next.items
+        {
+            let Some(selected) = self.locator.items.get(index).and_then(|entry| {
+                items
+                    .iter()
+                    .position(|candidate| candidate.same_result(entry))
+            }) else {
+                return;
+            };
+            next.selected = selected;
+            next.items = pending.next.items.take();
+            next.error = pending.next.error.take();
         }
-        self.locator_preview(window, cx);
+        self.locator_present(next, window, cx);
     }
 
     fn locator_choose(
         &mut self,
         index: usize,
-        show: bool,
+        reveal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locator.mode == Mode::Text && self.locator.busy {
+        if !self.locator.results_current {
             return;
         }
         if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
             self.locator.symbol_selected = true;
         }
-        self.locator_select(index, show, window, cx);
+        self.locator_select(index, reveal, window, cx);
     }
 
-    fn locator_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut entry) = self.locator.items.get(self.locator_tab().selected).cloned() else {
+    fn locator_navigation_index(&self) -> usize {
+        self.locator
+            .pending
+            .as_ref()
+            .filter(|pending| pending.next.items.is_none())
+            .map_or(self.locator_tab().selected, |pending| pending.next.selected)
+    }
+
+    fn locator_present(
+        &mut self,
+        mut next: Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = next.items.as_ref().unwrap_or(&self.locator.items);
+        next.selected = next.selected.min(items.len().saturating_sub(1));
+        let Some(mut entry) = items.get(next.selected).cloned() else {
+            if self.locator_preview_focused(window, cx) {
+                self.locator
+                    .inputs()
+                    .query
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
             self.locator.reset_preview();
-            self.notify_locator(cx);
+            self.locator_commit(next, cx);
             return;
         };
-        if self.locator.busy {
+        if let Some(pending) = &mut self.locator.pending {
+            next.reset_scroll |= pending.next.reset_scroll;
+            if pending.target.same_preview(&entry) {
+                pending.next = next;
+                return;
+            }
+        }
+        self.locator.cancel_preview();
+        if self.locator.results_current
+            && self.locator.preview.is_some()
+            && self
+                .locator
+                .preview_target
+                .as_ref()
+                .is_some_and(|old| old.same_preview(&entry))
+        {
+            self.locator_commit(next, cx);
             return;
         }
-        if self.locator.mode == Mode::Text {
-            self.locator.cancel_preview();
-        } else {
-            self.locator.reset_preview();
-        }
+        self.locator.pending = Some(PendingPresentation {
+            target: entry.clone(),
+            next,
+            open: false,
+        });
         let repo = self.repository.clone();
         if entry.directory {
             let Some(repo) = repo else {
-                self.notify_locator(cx);
+                self.locator_finish_preview(
+                    Err(anyhow::anyhow!(t!("locator.unavailable"))),
+                    window,
+                    cx,
+                );
                 return;
             };
             if let Some(entries) = repo.children.get(&entry.path).cloned() {
-                self.locator.preview = Some(Preview::Directory(DirectoryPreview::from_entries(
-                    entry.path, entries,
-                )));
-                self.notify_locator(cx);
+                let preview = DirectoryPreview::from_entries(entry.path, entries);
+                self.locator_finish_preview(Ok(LoadedPreview::Directory(preview)), window, cx);
                 return;
             }
             let dir_path = entry.path;
-            self.locator.preview_busy = true;
             self.locator.preview_task = cx.spawn_in(window, async move |this, cx| {
-                let target = dir_path.clone();
                 let result = cx
                     .background_spawn(async move {
                         let mut listing = if let Some(ssh) = &repo.ssh {
                             ssh.call::<std::collections::BTreeMap<
                                     PathBuf,
                                     Vec<crate::repository::Entry>,
-                                >>(Request::TreeDirectories(
-                                    vec![target.clone()],
-                                ))?
+                                >>(Request::TreeDirectories(vec![dir_path.clone()]))?
                         } else {
                             crate::repository::files::scan_directories(
                                 &repo.root,
-                                vec![target.clone()],
+                                vec![dir_path.clone()],
                             )?
                         };
-                        Ok::<_, anyhow::Error>(listing.remove(&target).unwrap_or_default())
+                        let entries = listing.remove(&dir_path).unwrap_or_default();
+                        Ok(LoadedPreview::Directory(DirectoryPreview::from_entries(
+                            dir_path, entries,
+                        )))
                     })
                     .await;
-                _ = this.update_in(cx, |this, _, cx| {
-                    this.locator.preview_busy = false;
-                    match result {
-                        Ok(entries) => {
-                            this.locator.preview = Some(Preview::Directory(
-                                DirectoryPreview::from_entries(dir_path, entries),
-                            ));
-                        }
-                        Err(error) => this.locator.preview_error = Some(error.to_string()),
-                    }
-                    this.notify_locator(cx);
+                _ = this.update_in(cx, |this, window, cx| {
+                    this.locator_finish_preview(result, window, cx)
                 });
             });
-            self.notify_locator(cx);
             return;
         }
         let store = self.store.clone();
@@ -2144,7 +2208,6 @@ impl Workspace {
                     file.editor.read(cx).text().clone(),
                 ))
             });
-        self.locator.preview_busy = true;
         self.locator.preview_task = cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 if let Some(symbol) = &mut entry.symbol
@@ -2198,74 +2261,159 @@ impl Workspace {
                     if entry.line().is_some() && !stale {
                         anyhow::ensure!(range.is_some(), t!("locator.stale"));
                     }
-                    Ok((entry, text, range, stale))
+                    Ok(LoadedPreview::File {
+                        entry,
+                        text,
+                        range,
+                        stale,
+                    })
                 })
                 .await
             }
             .await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.locator.preview_busy = false;
-                match result {
-                    Ok((entry, text, range, stale)) => {
-                        let language = if text.len() <= 300_000 {
-                            this.source_language(&entry.path, &text)
-                        } else {
-                            "text".into()
-                        };
-                        let editor = cx.new(|cx| {
-                            EditorState::new(window, cx)
-                                .language(language)
-                                .line_number(true)
-                                .folding(false)
-                                .searchable(false)
-                                .soft_wrap(false)
-                                .default_file_text(text.clone())
-                        });
-                        let accent = cx.theme().accent;
-                        let decoration = editor.update(cx, |editor, cx| {
-                            editor.create_range_decorations_collection(Vec::new(), cx)
-                        });
-                        if let Some(range) = &range {
-                            decoration.set(
-                                vec![
-                                    RangeDecoration::new(range.clone())
-                                        .with_style(RangeDecorationStyle::Fill)
-                                        .with_color(accent.alpha(0.22)),
-                                ],
-                                cx,
-                            );
-                            if let Some(line) = entry.line() {
-                                editor.update(cx, |editor, cx| {
-                                    editor.set_scroll_offset(
-                                        point(
-                                            px(0.),
-                                            px(-((line.saturating_sub(5)) as f32) * 22.1),
-                                        ),
-                                        cx,
-                                    );
-                                });
-                            }
-                        }
-                        this.locator.preview = Some(Preview::File(FilePreview {
-                            entry,
-                            text,
-                            range,
-                            stale,
-                            editor,
-                            _decoration: decoration,
-                        }));
-                    }
-                    Err(error) => {
-                        this.locator.preview = None;
-                        this.locator.preview_error = Some(error.to_string());
-                    }
-                }
-                if std::mem::take(&mut this.locator.open_after_preview) {
-                    this.locator_accept(window, cx);
-                }
-                this.notify_locator(cx);
+                this.locator_finish_preview(result, window, cx)
             });
         });
+    }
+
+    fn locator_finish_preview(
+        &mut self,
+        result: Result<LoadedPreview>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.locator.pending.take() else {
+            return;
+        };
+        let preview_focused = self.locator_preview_focused(window, cx);
+        self.locator.preview_target = Some(pending.target);
+        self.locator.preview_error = None;
+        match result {
+            Ok(LoadedPreview::File {
+                entry,
+                text,
+                range,
+                stale,
+            }) => {
+                self.locator_show_file_preview(entry, text, range, stale, window, cx);
+            }
+            Ok(LoadedPreview::Directory(preview)) => {
+                self.locator.preview = Some(Preview::Directory(preview));
+            }
+            Err(error) => {
+                self.locator.preview = None;
+                self.locator.preview_error = Some(error.to_string());
+            }
+        }
+        if preview_focused && !self.locator_preview_focused(window, cx) {
+            let focus = match &self.locator.preview {
+                Some(Preview::File(preview)) => preview.editor.read(cx).focus_handle(cx),
+                _ => self.locator.inputs().query.read(cx).focus_handle(cx),
+            };
+            focus.focus(window, cx);
+        }
+        self.locator_commit(pending.next, cx);
+        if pending.open {
+            self.locator_accept(window, cx);
+        }
+    }
+
+    fn locator_show_file_preview(
+        &mut self,
+        entry: Entry,
+        text: Rope,
+        range: Option<Range<usize>>,
+        stale: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = range.as_ref().and_then(|_| entry.line());
+        let color = cx.theme().accent.alpha(0.22);
+        let decorations = || {
+            range
+                .clone()
+                .map(|range| {
+                    RangeDecoration::new(range)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(color)
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        if let Some(Preview::File(preview)) = &mut self.locator.preview
+            && preview.entry.path == entry.path
+            && preview.text == text
+        {
+            if preview.range != range {
+                preview.decoration.set(decorations(), cx);
+                if let Some(line) = line {
+                    preview.editor.update(cx, |editor, cx| {
+                        if editor
+                            .visible_row_range()
+                            .is_none_or(|rows| !rows.contains(&(line as usize)))
+                        {
+                            editor.scroll_to_projected_line(
+                                line.saturating_sub(5) as usize,
+                                px(0.),
+                                cx,
+                            );
+                        }
+                    });
+                }
+            }
+            preview.entry = entry;
+            preview.range = range;
+            preview.stale = stale;
+            return;
+        }
+        let language = if text.len() <= 300_000 {
+            self.source_language(&entry.path, &text)
+        } else {
+            "text".into()
+        };
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .folding(false)
+                .searchable(false)
+                .soft_wrap(false)
+                .default_file_text(text.clone())
+        });
+        let decoration = editor.update(cx, |editor, cx| {
+            if let Some(line) = line {
+                editor.scroll_to_projected_line(line.saturating_sub(5) as usize, px(0.), cx);
+            }
+            editor.create_range_decorations_collection(decorations(), cx)
+        });
+        self.locator.preview = Some(Preview::File(FilePreview {
+            entry,
+            text,
+            range,
+            stale,
+            editor,
+            decoration,
+        }));
+    }
+
+    fn locator_commit(&mut self, next: Presentation, cx: &mut Context<Self>) {
+        if let Some(items) = next.items {
+            self.locator_set_items(items);
+            self.locator.results_current = true;
+            self.locator.error = next.error;
+        }
+        let row = self.locator.entry_rows.get(next.selected).copied();
+        let tab = self.locator_tab_mut();
+        tab.selected = next.selected;
+        if next.reset_scroll {
+            tab.scroll.scroll_to(ListOffset::default());
+        } else if next.reveal
+            && let Some(row) = row
+        {
+            tab.scroll.scroll_to_reveal_item(row);
+        }
+        self.locator_update_summary();
         self.notify_locator(cx);
     }
 
@@ -2280,11 +2428,17 @@ impl Workspace {
             self.locator_goto_line(&query, window, cx);
             return;
         }
-        if self.locator.busy {
+        if !self.locator.results_current {
             return;
         }
         if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
             self.locator.symbol_selected = true;
+        }
+        if let Some(pending) = &mut self.locator.pending {
+            if pending.next.items.is_none() {
+                pending.open = true;
+            }
+            return;
         }
         if self.locator.mode == Mode::Files {
             let selected = self.locator_tab().selected;
@@ -2295,10 +2449,6 @@ impl Workspace {
                     self.locator_open_target(entry.path, None, window, cx);
                 }
             }
-            return;
-        }
-        if self.locator.preview_busy {
-            self.locator.open_after_preview = true;
             return;
         }
         let Some(Preview::File(preview)) = &self.locator.preview else {
@@ -2333,9 +2483,9 @@ impl Workspace {
             } else {
                 self.locator_line_error(cx);
             }
-        } else if self.view == WorkspaceView::Docs && !self.locator.preview_busy {
+        } else if self.view == WorkspaceView::Docs && !self.locator.line_jump_pending {
             let repo = self.repository.as_ref().unwrap().clone();
-            self.locator.preview_busy = true;
+            self.locator.line_jump_pending = true;
             self.locator.preview_task = cx.spawn_in(window, async move |this, cx| {
                 let (path, target) = cx
                     .background_spawn(async move {
@@ -2346,7 +2496,7 @@ impl Workspace {
                     })
                     .await;
                 _ = this.update_in(cx, |this, window, cx| {
-                    this.locator.preview_busy = false;
+                    this.locator.line_jump_pending = false;
                     if let Some(target) = target {
                         this.locator_open_target(path, Some(target), window, cx);
                     } else {
@@ -2768,9 +2918,9 @@ impl Workspace {
                 })
                 .hover(|style| style.bg(colors.hover))
                 .child(value.label())
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.locator_mode(value, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.locator_activate_tab(value, window, cx)
+                }))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     let delta = match event.keystroke.key.as_str() {
                         "left" => modes.len() - 1,
@@ -2780,7 +2930,11 @@ impl Workspace {
                     };
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.locator_mode(modes[(value as usize + delta) % modes.len()], window, cx);
+                    this.locator_activate_tab(
+                        modes[(value as usize + delta) % modes.len()],
+                        window,
+                        cx,
+                    );
                 }))
         };
         let tabs = if stacked_tabs {
@@ -2851,8 +3005,10 @@ impl Workspace {
                     t!("locator.refresh").into_owned(),
                 )
                 .with_size(px(16.))
-                .disabled(locator.busy)
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.locator.busy {
+                        return;
+                    }
                     if this.locator.mode.has_scope() {
                         this.invalidate_locator_paths();
                     }
@@ -2927,7 +3083,7 @@ impl Workspace {
                     {
                         return;
                     }
-                    let index = this.locator_tab().selected.saturating_add(1);
+                    let index = this.locator_navigation_index().saturating_add(1);
                     this.locator_choose(index, true, window, cx);
                     cx.stop_propagation();
                 }),
@@ -2939,13 +3095,13 @@ impl Workspace {
                     {
                         return;
                     }
-                    let index = this.locator_tab().selected.saturating_sub(1);
+                    let index = this.locator_navigation_index().saturating_sub(1);
                     this.locator_choose(index, true, window, cx);
                     cx.stop_propagation();
                 }),
             )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.locator_composing(window, cx) || this.locator.busy {
+                if this.locator_composing(window, cx) || !this.locator.results_current {
                     return;
                 }
                 if !this.standalone
@@ -2972,7 +3128,7 @@ impl Workspace {
                 if this.locator_composing(window, cx) {
                     return;
                 }
-                let index = this.locator_tab().selected;
+                let index = this.locator_navigation_index();
                 match event.keystroke.key.as_str() {
                     "escape" => this.close_locator(true, window, cx),
                     "enter"
@@ -3182,12 +3338,9 @@ impl Workspace {
                 .map(paths::display)
                 .unwrap_or_else(|| t!("locator.needs_file").into_owned());
         }
-        if locator.status.visible_since.is_some() {
-            return t!("locator.searching").into_owned();
-        }
         let needs_query =
             !matches!(locator.mode, Mode::Symbols | Mode::References) && tab.query.query.is_empty();
-        let Some(summary) = &locator.status.summary else {
+        let Some(summary) = &locator.summary else {
             return if needs_query {
                 t!("locator.query_required").into_owned()
             } else {
@@ -3195,7 +3348,7 @@ impl Workspace {
             };
         };
         let mut text = match summary.matches {
-            0 if needs_query => t!("locator.query_required").into_owned(),
+            0 if summary.needs_query => t!("locator.query_required").into_owned(),
             0 => t!("locator.empty").into_owned(),
             1 => t!("locator.matches_one").into_owned(),
             count => t!("locator.matches_other", count = count).into_owned(),
@@ -3644,7 +3797,6 @@ impl Workspace {
                                     })
                                     .with_size(px(16.))
                                     .tab_stop(selected)
-                                    .disabled(self.locator.busy)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
@@ -3664,7 +3816,6 @@ impl Workspace {
                                     )
                                     .with_size(px(16.))
                                     .tab_stop(selected)
-                                    .disabled(self.locator.busy)
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             this.locator_open_row(index, window, cx)
@@ -3676,9 +3827,10 @@ impl Workspace {
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.click_count() >= 2 {
                             this.locator_open_row(index, window, cx);
-                        } else if index != this.locator_tab().selected {
+                        } else if index != this.locator_navigation_index() {
                             this.locator_choose(index, false, window, cx);
-                        } else if this.locator.mode == Mode::Symbols {
+                        } else if this.locator.results_current && this.locator.mode == Mode::Symbols
+                        {
                             this.locator.symbol_selected = true;
                         }
                     }))
@@ -3747,10 +3899,12 @@ impl Workspace {
                             },
                         )
                         .with_size(px(16.))
-                        .disabled(locator.busy || locator.preview_busy || locator.preview.is_none())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.locator_accept(window, cx)),
-                        ),
+                        .disabled(locator.preview.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.locator.pending.is_none() {
+                                this.locator_accept(window, cx);
+                            }
+                        })),
                     ),
             )
             .when_some(locator.preview.as_ref(), |panel, preview| match preview {
@@ -3839,14 +3993,12 @@ impl Workspace {
                         .py_1()
                         .text_size(px(12.))
                         .text_color(colors.muted)
-                        .child(if locator.preview_busy {
-                            t!("locator.preview_loading").into_owned()
-                        } else {
+                        .child(
                             locator
                                 .preview_error
                                 .clone()
-                                .unwrap_or_else(|| t!("locator.preview_hint").into_owned())
-                        }),
+                                .unwrap_or_else(|| t!("locator.preview_hint").into_owned()),
+                        ),
                 )
             })
     }
@@ -3878,7 +4030,7 @@ impl Workspace {
     }
 
     fn locator_reveal_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locator.busy {
+        if !self.locator.results_current {
             return;
         }
         let Some(entry) = self.locator.items.get(index).cloned() else {
@@ -3899,11 +4051,17 @@ impl Workspace {
     }
 
     fn locator_open_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locator.busy || index >= self.locator.items.len() {
+        if !self.locator.results_current || index >= self.locator.items.len() {
             return;
         }
-        if index != self.locator_tab().selected {
+        if index != self.locator_tab().selected || self.locator.pending.is_some() {
             self.locator_select(index, false, window, cx);
+            if let Some(pending) = &mut self.locator.pending {
+                if pending.target.same_result(&self.locator.items[index]) {
+                    pending.open = true;
+                }
+                return;
+            }
         }
         self.locator_accept(window, cx);
     }

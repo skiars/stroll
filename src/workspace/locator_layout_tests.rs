@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use gpui::{
@@ -8,9 +8,7 @@ use gpui::{
 use gpui_component::Root;
 use rust_i18n::t;
 
-use super::{
-    LocatorLayout, SEARCH_STATUS_DELAY, SEARCH_STATUS_MIN_VISIBLE, Workspace, WorkspaceView,
-};
+use super::{Entry, LocatorLayout, Preview, Results, Workspace, WorkspaceView};
 use crate::{
     config::ConfigFile,
     repository::{Repository, Store},
@@ -253,65 +251,165 @@ fn locator_text_search_places_options_in_the_field_and_help_in_the_footer() -> R
 }
 
 #[test]
-fn locator_status_waits_and_holds_across_batches_and_restarts() -> Result<()> {
+fn locator_keeps_the_rendered_frame_until_the_latest_preview_is_ready() -> Result<()> {
     let cx = &mut test_app();
     let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
+    for path in ["first.txt", "second.txt", "third.txt", "fourth.txt"] {
+        std::fs::write(repository.root.join(path), "sample")?;
+    }
     let (workspace, visual) = workspace_window(
         cx,
         Arc::new(Store::new(temp.path().join("state"))?),
         ConfigFile::load(Some(temp.path().join("config.toml"))),
-        test_repository(temp.path())?,
+        repository,
     );
+    let page = |path: &str| {
+        Ok(Results {
+            items: vec![Entry::file(path.into())],
+            ..Results::default()
+        })
+    };
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
             this.open_text_locator(window, cx);
             this.locator_tab_mut().query.query = "test".into();
-            this.locator.busy = true;
-            this.locator_search_started(cx);
-        });
+            this.locator_apply_search_page(page("first.txt"), true, false, window, cx);
+        })
     });
-    let status = |visual: &mut VisualTestContext| {
-        visual.update(|_, cx| workspace.read(cx).locator_status_text())
+    visual.run_until_parked();
+    redraw(visual);
+    let footer = bounds(visual, "locator-footer");
+    let assert_frame = |visual: &mut VisualTestContext, path: &str, count| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(matches!(&this.locator.preview, Some(Preview::File(preview)) if preview.entry.path == Path::new(path)));
+            assert_eq!(this.locator.items[this.locator_tab().selected].path, Path::new(path));
+            assert_eq!(this.locator_status_text(), count);
+        });
+        assert_eq!(visual.debug_bounds("locator-footer"), Some(footer));
     };
-    let executor = visual.executor();
-    let advance = |duration| {
-        executor.advance_clock(duration);
-        while executor.tick() {}
-    };
-    let step = Duration::from_millis(1);
-    advance(SEARCH_STATUS_DELAY - step);
-    assert_eq!(status(visual), "");
-    advance(step);
-    assert_eq!(status(visual), t!("locator.searching"));
+    assert_frame(visual, "first.txt", t!("locator.matches_one"));
 
-    visual.update(|_, cx| {
+    visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            this.locator.busy = false;
+            this.locator.results_current = false;
             this.locator.streaming = true;
-            this.locator_set_items(vec![super::Entry::file("first.txt".into())]);
-            this.notify_locator(cx);
-        });
+            this.locator_apply_search_page(page("second.txt"), true, false, window, cx);
+            this.locator_accept(window, cx);
+            assert!(this.locator.open);
+            assert!(!this.locator.pending.as_ref().unwrap().open);
+        })
     });
-    assert_eq!(status(visual), t!("locator.searching"));
-    visual.update(|_, cx| {
+    redraw(visual);
+    assert_frame(visual, "first.txt", t!("locator.matches_one"));
+
+    visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
+            this.locator.cancel_preview();
+            this.locator_apply_search_page(page("third.txt"), true, false, window, cx);
             this.locator.streaming = false;
-            this.notify_locator(cx);
-            this.locator.busy = true;
-            this.locator.status.started = None;
-            this.notify_locator(cx);
-        });
+            this.locator_apply_search_page(page("fourth.txt"), false, true, window, cx);
+        })
     });
-    advance(SEARCH_STATUS_MIN_VISIBLE - step);
-    assert_eq!(status(visual), t!("locator.searching"));
-    visual.update(|_, cx| {
+    redraw(visual);
+    assert_frame(visual, "first.txt", t!("locator.matches_one"));
+    visual.run_until_parked();
+    redraw(visual);
+    assert_frame(visual, "third.txt", t!("locator.matches_other", count = 2));
+
+    visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            this.locator.busy = false;
-            this.notify_locator(cx);
-        });
+            this.locator_choose(1, true, window, cx);
+            assert_eq!(this.locator_navigation_index(), 1);
+        })
     });
-    assert_eq!(status(visual), t!("locator.searching"));
-    advance(step);
-    assert_eq!(status(visual), t!("locator.matches_one"));
+    redraw(visual);
+    assert_frame(visual, "third.txt", t!("locator.matches_other", count = 2));
+    visual.run_until_parked();
+    redraw(visual);
+    assert_frame(visual, "fourth.txt", t!("locator.matches_other", count = 2));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn locator_keeps_the_results_and_preview_pixels_while_replacing_a_file_query() -> Result<()> {
+    use gpui::HeadlessAppContext;
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
+    std::fs::write(repository.root.join("first.rs"), "fn old() {}\n")?;
+    std::fs::write(repository.root.join("second.rs"), "fn replacement() {}\n")?;
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    let config = ConfigFile::load(Some(temp.path().join("config.toml")));
+    let mut app = HeadlessAppContext::with_platform(
+        crate::test_support::text_system(true),
+        Arc::new(gpui_kit_assets::AllAssets),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let viewport = size(px(960.), px(620.));
+    let mut workspace = None;
+    let window = app
+        .open_window(viewport, |window, cx| {
+            let view = cx.new(|cx| {
+                let mut this =
+                    Workspace::with_config(store, config, WorkspaceView::Editor, window, cx);
+                this.repository = Some(repository);
+                this
+            });
+            workspace = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })?
+        .into();
+    let workspace = workspace.unwrap();
+    let apply = |app: &mut HeadlessAppContext, path: &str| {
+        app.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                if !this.locator.open {
+                    assert!(this.show_locator(super::Mode::Files, window, cx));
+                }
+                this.locator.results_current = false;
+                this.locator_tab_mut().query.query = path.into();
+                let page = Results {
+                    items: vec![Entry::file(path.into())],
+                    ..Results::default()
+                };
+                this.locator_apply_search_page(Ok(page), true, false, window, cx);
+            })
+        })
+    };
+    let geometry = super::LocatorGeometry::new(viewport, LocatorLayout::default(), None).bounds;
+    let frame = |app: &mut HeadlessAppContext| -> Result<_> {
+        app.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })?;
+        let image = app.capture_screenshot(window)?;
+        let x = (geometry.left() + px(8.)).as_f32() as u32;
+        let y = (geometry.top() + px(88.)).as_f32() as u32;
+        let width = (geometry.size.width - px(16.)).as_f32() as u32;
+        let height = (geometry.size.height - px(94.)).as_f32() as u32;
+        Ok(image::imageops::crop_imm(&image, x, y, width, height).to_image())
+    };
+
+    apply(&mut app, "first.rs")?;
+    app.run_until_parked();
+    let before = frame(&mut app)?;
+    apply(&mut app, "second.rs")?;
+    assert!(
+        frame(&mut app)? == before,
+        "the published panes changed while the preview was pending"
+    );
+    app.run_until_parked();
+    assert!(
+        frame(&mut app)? != before,
+        "the ready replacement should be painted"
+    );
     Ok(())
 }
