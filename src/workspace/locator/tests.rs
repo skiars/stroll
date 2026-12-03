@@ -27,6 +27,116 @@ fn wait_for(
     }
 }
 
+#[::core::prelude::v1::test]
+fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    fs::write(root.join("first.txt"), "needle\n")?;
+    for index in 0..256 {
+        fs::write(root.join(format!("middle-{index:03}.txt")), "unrelated\n")?;
+    }
+    fs::write(root.join("target.txt"), "needlenew\n")?;
+    let repository = Arc::new(Repository::open(&root)?);
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    let config = ConfigFile::load(Some(temp.path().join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut this = Workspace::with_config(store, config, WorkspaceView::Editor, window, cx);
+            this.repository = Some(repository);
+            this
+        });
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_text_locator(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    visual.simulate_input("needle");
+    wait_for(visual, "initial text search preview", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.streaming && locator.items.len() == 2 && locator.preview.is_some()
+        })
+    })?;
+    let panel = visual.debug_bounds("locator-panel").unwrap();
+    let dispatch_key = |visual: &mut VisualTestContext, key| {
+        visual.update(|window, cx| {
+            let key = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+            window.dispatch_keystroke(key, cx);
+        });
+    };
+    let assert_continuous_frame = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let locator = &workspace.read(cx).locator;
+            assert!(locator.open);
+            assert!(
+                !locator.items.is_empty(),
+                "matches disappeared between queries"
+            );
+            assert!(
+                locator.preview.is_some(),
+                "preview disappeared between queries"
+            );
+        });
+        assert_eq!(visual.debug_bounds("locator-panel"), Some(panel));
+    };
+
+    let executor = visual.executor();
+    for key in ["n", "e", "w"] {
+        dispatch_key(visual, key);
+        while executor.tick() {}
+        assert_continuous_frame(visual);
+    }
+    visual.update(|_, cx| assert!(workspace.read(cx).locator.busy));
+    dispatch_key(visual, "enter");
+    assert_continuous_frame(visual);
+
+    executor.advance_clock(Duration::from_millis(180));
+    while executor.tick() {
+        assert_continuous_frame(visual);
+    }
+    wait_for(visual, "replacement text search preview", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            matches!(&locator.preview, Some(Preview::File(preview)) if preview.entry.path == Path::new("target.txt"))
+                && !locator.streaming
+        })
+    })?;
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).locator.items.len(), 1));
+    visual.simulate_input("x");
+    wait_for(visual, "no matches for the latest query", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy && !locator.streaming
+        })
+    })?;
+    visual.update(|_, cx| {
+        let locator = &workspace.read(cx).locator;
+        assert!(locator.open);
+        assert!(locator.items.is_empty() && locator.preview.is_none());
+    });
+    Ok(())
+}
+
 fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?.join("repository");

@@ -684,8 +684,12 @@ impl Locator {
     }
 
     fn reset_preview(&mut self) {
-        self.preview_task = Task::ready(());
         self.preview = None;
+        self.cancel_preview();
+    }
+
+    fn cancel_preview(&mut self) {
+        self.preview_task = Task::ready(());
         self.preview_error = None;
         self.preview_busy = false;
         self.open_after_preview = false;
@@ -1167,6 +1171,7 @@ impl Workspace {
         self.locator.items.clear();
         self.locator.rows.clear();
         self.locator.entry_rows.clear();
+        self.locator.reset_preview();
         self.locator.mode = mode;
         let query = self.locator_tab().query.clone();
         self.locator.inputs().query.update(cx, |input, cx| {
@@ -1185,7 +1190,8 @@ impl Workspace {
     }
 
     fn locator_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locator.mode == Mode::References {
+        let mode = self.locator.mode;
+        if mode == Mode::References {
             return;
         }
         let query = self.locator.inputs().query.read(cx).value().to_string();
@@ -1201,8 +1207,10 @@ impl Workspace {
         tab.query.query = query;
         tab.query.scope.include = include;
         tab.query.scope.exclude = exclude;
-        tab.selected = 0;
-        if self.locator.mode != Mode::Files {
+        if mode != Mode::Text || tab.query.query.is_empty() {
+            tab.selected = 0;
+        }
+        if mode == Mode::Symbols {
             self.locator_set_items(Vec::new());
         }
         self.locator_search_with_selection(false, window, cx);
@@ -1221,7 +1229,6 @@ impl Workspace {
         self.locator.search_task = Task::ready(());
         self.locator.search_cancel = None;
         self.locator.streaming = false;
-        self.locator.reset_preview();
         self.locator.error = None;
         self.locator.truncated = false;
         self.locator.skipped = 0;
@@ -1229,7 +1236,14 @@ impl Workspace {
         let tab = self.locator_tab();
         let mode = self.locator.mode;
         let query = tab.query.clone();
-        if self.locator.line_command(tab) || (mode == Mode::Text && query.query.is_empty()) {
+        let skip_search =
+            self.locator.line_command(tab) || (mode == Mode::Text && query.query.is_empty());
+        if mode == Mode::Text && !skip_search {
+            self.locator.cancel_preview();
+        } else {
+            self.locator.reset_preview();
+        }
+        if skip_search {
             self.locator_set_items(Vec::new());
             self.notify_locator(cx);
             return;
@@ -1318,7 +1332,7 @@ impl Workspace {
             if cancelled.load(Ordering::SeqCst) {
                 return;
             }
-            let result = if let Some((search, targets)) = references {
+            let mut result = if let Some((search, targets)) = references {
                 async {
                     let targets = targets?;
                     let locations = search
@@ -1479,6 +1493,25 @@ impl Workspace {
             } else {
                 Err(anyhow::anyhow!(t!("locator.unavailable")))
             };
+            // Keep the previous matches displayed until a text batch has matches or the search ends.
+            let mut skipped = 0;
+            while mode == Mode::Text
+                && let Ok(page) = &result
+                && page.items.is_empty()
+                && let Some(search) = continuation.take()
+            {
+                skipped += page.skipped;
+                let cancelled = cancelled.clone();
+                result = cx
+                    .background_spawn(async move {
+                        search.next_page(|| cancelled.load(Ordering::Relaxed))
+                    })
+                    .await
+                    .map(|(_, page, more)| {
+                        continuation = more;
+                        page
+                    });
+            }
             let has_more = continuation.is_some() || wait_for_background;
             let updated = this.update_in(cx, |this, window, cx| {
                 let result = if mode == Mode::References && !this.reference_source_is_current(cx) {
@@ -1488,10 +1521,15 @@ impl Workspace {
                 };
                 this.locator.busy = false;
                 this.locator.streaming = has_more;
+                this.locator.skipped = skipped;
                 if continuation.is_none() {
                     this.locator_disarm_remote_cancel();
                 }
                 let mut selected = this.locator_tab().selected;
+                if mode == Mode::Text && !preserve_selection {
+                    selected = 0;
+                    this.locator_tab().scroll.scroll_to(ListOffset::default());
+                }
                 let previous = preserve_selection
                     .then(|| this.locator.items.get(selected))
                     .flatten();
@@ -1520,7 +1558,7 @@ impl Workspace {
                         this.locator_set_items(result.items);
                         this.locator.truncated =
                             result.truncated && (mode == Mode::Files || !has_more);
-                        this.locator.skipped = result.skipped;
+                        this.locator.skipped += result.skipped;
                     }
                     Err(error) => {
                         this.locator_set_items(Vec::new());
@@ -1902,6 +1940,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locator.mode == Mode::Text && self.locator.busy {
+            return;
+        }
         if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
             self.locator.symbol_selected = true;
         }
@@ -1909,13 +1950,18 @@ impl Workspace {
     }
 
     fn locator_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.locator.reset_preview();
         let Some(mut entry) = self.locator.items.get(self.locator_tab().selected).cloned() else {
+            self.locator.reset_preview();
             self.notify_locator(cx);
             return;
         };
         if self.locator.busy {
             return;
+        }
+        if self.locator.mode == Mode::Text {
+            self.locator.cancel_preview();
+        } else {
+            self.locator.reset_preview();
         }
         let repo = self.repository.clone();
         if entry.directory {
@@ -2098,7 +2144,10 @@ impl Workspace {
                             _decoration: decoration,
                         }));
                     }
-                    Err(error) => this.locator.preview_error = Some(error.to_string()),
+                    Err(error) => {
+                        this.locator.preview = None;
+                        this.locator.preview_error = Some(error.to_string());
+                    }
                 }
                 if std::mem::take(&mut this.locator.open_after_preview) {
                     this.locator_accept(window, cx);
@@ -2585,7 +2634,7 @@ impl Workspace {
         let status = if let Some(error) = &locator.error {
             error.clone()
         } else if locator.busy || locator.streaming {
-            if locator.items.is_empty() {
+            if locator.items.is_empty() || (mode == Mode::Text && locator.busy) {
                 t!("locator.searching").into_owned()
             } else {
                 format!("{} · {}", t!("locator.searching"), locator.items.len())
@@ -3524,7 +3573,7 @@ impl Workspace {
                             },
                         )
                         .with_size(px(16.))
-                        .disabled(locator.preview.is_none())
+                        .disabled(locator.busy || locator.preview_busy || locator.preview.is_none())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.locator_accept(window, cx)),
                         ),
@@ -3655,6 +3704,9 @@ impl Workspace {
     }
 
     fn locator_reveal_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator.busy {
+            return;
+        }
         let Some(entry) = self.locator.items.get(index).cloned() else {
             return;
         };
