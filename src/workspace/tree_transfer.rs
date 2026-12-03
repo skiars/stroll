@@ -106,6 +106,15 @@ impl Workspace {
         let context = Some("WorkspaceFileTree && !Input");
         let navigation = Some("FileTree && !Input");
         cx.bind_keys([
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "alt-cmd-shift-c"
+                } else {
+                    "ctrl-shift-c"
+                },
+                file_tree::CopyTreeRelativePath,
+                navigation,
+            ),
             KeyBinding::new("up", file_tree::NavigateTree::Up, navigation),
             KeyBinding::new("down", file_tree::NavigateTree::Down, navigation),
             KeyBinding::new("left", file_tree::NavigateTree::Left, navigation),

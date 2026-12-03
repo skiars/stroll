@@ -156,3 +156,115 @@ fn vim_block_caret_uses_shaped_cells_and_inverts_the_glyph() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[test]
+fn file_find_outlines_the_current_match_without_painting_a_selection() -> anyhow::Result<()> {
+    const QUERY: &str = "h   t";
+    const TEXT: &str = "first h   t\nsecond h   t\n";
+
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit_assets::AllAssets),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let starts = TEXT.match_indices(QUERY).map(|(offset, _)| offset);
+    let matches = starts
+        .map(|start| start..start + QUERY.len())
+        .collect::<Vec<_>>();
+
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        app.update(|cx| stroll::workspace::apply_theme(theme, cx));
+        let mut editor = None;
+        let window = app
+            .open_window(size(px(430.), px(260.)), |window, cx| {
+                let state = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
+                editor = Some(state.clone());
+                let view = cx.new(|_| SourceEditor(state));
+                cx.new(|cx| Root::new(view, window, cx))
+            })?
+            .into();
+        let editor = editor.unwrap();
+        app.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                editor.set_modal_editing(true, cx);
+                editor.set_find_query(QUERY, false, Default::default(), cx);
+            });
+        })?;
+        let capture = |app: &mut HeadlessAppContext| -> anyhow::Result<_> {
+            app.run_until_parked();
+            let (bounds, scale) = app.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                (
+                    matches
+                        .iter()
+                        .map(|range| editor.read(cx).visible_text_range_bounds(range).unwrap())
+                        .collect::<Vec<_>>(),
+                    window.scale_factor(),
+                )
+            })?;
+            let screenshot = app.capture_screenshot(window)?;
+            Ok(bounds
+                .iter()
+                .map(|bounds| {
+                    let x = (bounds.center().x.as_f32() * scale) as u32;
+                    let y = (bounds.center().y.as_f32() * scale) as u32;
+                    let top = (bounds.top().as_f32() * scale).round() as u32;
+                    let bottom = (bounds.bottom().as_f32() * scale).round() as u32;
+                    let edges = [top - 1, top, top + 1, bottom - 1, bottom, bottom + 1]
+                        .map(|y| screenshot.get_pixel(x, y).0);
+                    (screenshot.get_pixel(x, y).0, edges)
+                })
+                .collect::<Vec<_>>())
+        };
+
+        let mut origin = 0;
+        let mut frames = Vec::new();
+        for range in &matches {
+            app.update_window(window, |_, _, cx| {
+                editor.update(cx, |editor, cx| {
+                    let at = editor.modal_search_match(origin, false, 1, cx).unwrap();
+                    assert_eq!(at, range.start);
+                    editor.set_modal_selection(&[(at, at)], at, cx);
+                    assert!(editor.selected_range().is_empty());
+                    origin = at;
+                });
+            })?;
+            frames.push(capture(&mut app)?);
+        }
+        let match_fill = frames[0][0].0;
+        assert!(match_fill[0] > match_fill[1] && match_fill[1] > match_fill[2]);
+        for (index, (first, second)) in frames[0].iter().zip(&frames[1]).enumerate() {
+            assert_eq!(first.0, match_fill);
+            assert_eq!(second.0, match_fill);
+            let (active, passive) = if index == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert!(
+                active.1.iter().zip(passive.1).any(|(outline, fill)| {
+                    outline[0] > outline[1]
+                        && outline[1] > outline[2]
+                        && outline[0].abs_diff(fill[0]) > 40
+                }),
+                "{theme:?} match {index}: active {active:?}, passive {passive:?}"
+            );
+        }
+
+        app.update_window(window, |_, _, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_modal_editing(false, cx);
+                assert_eq!(editor.next_search_match(cx), Some(matches[0].clone()));
+                assert_eq!(editor.selected_range(), matches[0]);
+            });
+        })?;
+        assert_ne!(capture(&mut app)?[0].0, match_fill);
+    }
+    Ok(())
+}

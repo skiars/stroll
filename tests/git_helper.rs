@@ -684,7 +684,13 @@ fn workspace_locator_searches_ignored_files_and_resumes_with_the_same_scope() {
     fs::create_dir(root.join("build")).unwrap();
     fs::write(root.join("build/guide.MDX"), "locator_marker\n").unwrap();
     fs::write(root.join("guide.MDX.rs"), "locator_marker\n".repeat(501)).unwrap();
-    git(root, &["add", "guide.MDX.rs"]);
+    let large = "z".repeat(8 * 1024 * 1024);
+    fs::write(
+        root.join("a-large.log"),
+        format!("\u{feff}{large}\r\nlocator_marker\r\n{large}\r\nlocator_marker\n"),
+    )
+    .unwrap();
+    git(root, &["add", "a-large.log", "guide.MDX.rs"]);
     let mut helper = Helper::start();
     assert_eq!(helper.ok(json!({"Hello": 30})), 30);
     assert_eq!(helper.ok(json!({"Hello": 31})), 31);
@@ -724,9 +730,19 @@ fn workspace_locator_searches_ignored_files_and_resumes_with_the_same_scope() {
     assert_eq!(first["truncated"], true);
     assert_eq!(first["items"][499]["line"], 499);
     let next = helper.ok(json!({"ContinueWorkspaceSearch": 3}));
-    assert_eq!(next["truncated"], false);
+    assert_eq!(next["truncated"], true);
+    assert_eq!(next["items"].as_array().unwrap().len(), 2);
     assert_eq!(next["items"][0]["line"], 500);
     assert_eq!(next["items"][1]["path"], "build/guide.MDX");
+    let deferred = helper.ok(json!({"ContinueWorkspaceSearch": 3}));
+    assert_eq!(deferred["truncated"], false);
+    assert_eq!(deferred["items"].as_array().unwrap().len(), 2);
+    assert_eq!(deferred["items"][0]["path"], "a-large.log");
+    assert_eq!(deferred["items"][0]["line"], 1);
+    assert_eq!(deferred["items"][0]["range"]["start"], large.len() + 1);
+    assert_eq!(deferred["items"][1]["path"], "a-large.log");
+    assert_eq!(deferred["items"][1]["line"], 3);
+    assert_eq!(deferred["items"][1]["snippet"], "locator_marker");
     helper.ok(json!({"CancelWorkspaceSearch": 3}));
     assert!(
         helper
@@ -734,6 +750,18 @@ fn workspace_locator_searches_ignored_files_and_resumes_with_the_same_scope() {
             .get("Err")
             .is_some()
     );
+
+    let regex = helper.ok(json!({"SearchWorkspaceText": {
+        "id": 4, "revision": 0, "file_type": "All", "query": {
+            "query": r"(?<=z\n)locator_marker\nz",
+            "scope": { "include": "./a-large.log", "exclude": "" },
+            "case_sensitive": false, "whole_word": false, "regex": true
+        }
+    }}));
+    assert_eq!(regex["truncated"], false);
+    assert_eq!(regex["items"].as_array().unwrap().len(), 1);
+    assert_eq!(regex["items"][0]["path"], "a-large.log");
+    assert_eq!(regex["items"][0]["line"], 1);
 }
 
 #[test]

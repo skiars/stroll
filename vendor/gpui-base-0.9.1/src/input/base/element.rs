@@ -1974,16 +1974,22 @@ impl<M: InputModeKind> TextElement<M> {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
     ) -> Option<Path<Pixels>> {
-        let corners = Self::layout_range_corners(&range, last_layout)?;
-        let points = frame_outline_points(&corners);
+        let points = Self::layout_range_outline(&range, last_layout, bounds)?;
+        closed_outline_path(gpui::PathBuilder::fill(), points)
+    }
+
+    fn layout_range_outline(
+        range: &Range<usize>,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<Vec<Point<Pixels>>> {
+        let corners = Self::layout_range_corners(range, last_layout)?;
         let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
-        let mut builder = gpui::PathBuilder::fill();
-        builder.move_to(origin + *points.first()?);
-        for point in points.iter().skip(1) {
-            builder.line_to(origin + *point);
+        let mut points = frame_outline_points(&corners);
+        for point in &mut points {
+            *point = origin + *point;
         }
-        builder.close();
-        builder.build().ok()
+        Some(points)
     }
 
     /// Project a buffer range through the visible (non-folded) shaped lines.
@@ -2144,16 +2150,9 @@ impl<M: InputModeKind> TextElement<M> {
                     let (stroke_width, points) =
                         snap_frame_outline(&points, px(1.), window.scale_factor());
                     let points = clamp_frame_to_content_mask(points, stroke_width, content_mask);
-                    let Some(first) = points.first().copied() else {
-                        continue;
-                    };
-                    let mut builder = gpui::PathBuilder::stroke(stroke_width);
-                    builder.move_to(first);
-                    for point in points.iter().skip(1) {
-                        builder.line_to(*point);
-                    }
-                    builder.close();
-                    if let Ok(path) = builder.build() {
+                    if let Some(path) =
+                        closed_outline_path(gpui::PathBuilder::stroke(stroke_width), points)
+                    {
                         frames.push((path, color));
                     }
                 }
@@ -2166,11 +2165,12 @@ impl<M: InputModeKind> TextElement<M> {
         &self,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-        cx: &mut App,
-    ) -> Vec<(Path<Pixels>, bool)> {
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<Path<Pixels>>, Option<Path<Pixels>>) {
         let state = self.state.read(cx);
         if !state.search_session.is_active() {
-            return vec![];
+            return (Vec::new(), None);
         }
         let ranges = state.search_session.matcher.matched_ranges();
         let current_match_ix = state.search_session.matcher.current_match_index();
@@ -2180,18 +2180,24 @@ impl<M: InputModeKind> TextElement<M> {
         let visible_range = &last_layout.visible_range_offset;
         let first = ranges.partition_point(|range| range.end <= visible_range.start);
         let mut paths = Vec::new();
+        let mut active_outline = None;
         for (index, range) in ranges
             .iter()
             .enumerate()
             .skip(first)
             .take_while(|(_, range)| range.start < visible_range.end)
         {
-            if let Some(path) = Self::layout_match_range(range.clone(), last_layout, bounds) {
-                paths.push((path, current_match_ix == index));
+            let Some(points) = Self::layout_range_outline(range, last_layout, bounds) else {
+                continue;
+            };
+            if index == current_match_ix {
+                let (width, outline) = snap_frame_outline(&points, px(1.), window.scale_factor());
+                active_outline = closed_outline_path(gpui::PathBuilder::stroke(width), outline);
             }
+            paths.extend(closed_outline_path(gpui::PathBuilder::fill(), points));
         }
 
-        paths
+        (paths, active_outline)
     }
 
     fn layout_hover_highlight(
@@ -4856,7 +4862,8 @@ pub(super) struct PrepaintState {
     current_row: Option<usize>,
     selection_paths: Vec<Path<Pixels>>,
     hover_highlight_path: Option<Path<Pixels>>,
-    search_match_paths: Vec<(Path<Pixels>, bool)>,
+    search_match_paths: Vec<Path<Pixels>>,
+    active_search_outline: Option<Path<Pixels>>,
     document_color_paths: Vec<(Path<Pixels>, Hsla)>,
     range_decoration_fills: Vec<(Path<Pixels>, Hsla)>,
     range_decoration_frames: Vec<(Path<Pixels>, Hsla)>,
@@ -4981,6 +4988,19 @@ fn frame_outline_points(corners: &[Corners<Point<Pixels>>]) -> Vec<Point<Pixels>
         points.push(points[0]);
     }
     points
+}
+
+fn closed_outline_path(
+    mut builder: gpui::PathBuilder,
+    points: Vec<Point<Pixels>>,
+) -> Option<Path<Pixels>> {
+    let mut points = points.into_iter();
+    builder.move_to(points.next()?);
+    for point in points {
+        builder.line_to(point);
+    }
+    builder.close();
+    builder.build().ok()
 }
 
 fn pad_frame_corners(
@@ -5786,7 +5806,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.prepaint_caret_geometry = caret_geometry;
         });
 
-        let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
+        let (search_match_paths, active_search_outline) =
+            self.layout_search_matches(&last_layout, &bounds, window, cx);
         let selection_paths = self.layout_selections(&last_layout, &mut bounds, window, cx);
         let hover_highlight_path = self.layout_hover_highlight(&last_layout, &mut bounds, cx);
         let document_color_paths =
@@ -6082,6 +6103,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             current_row,
             selection_paths,
             search_match_paths,
+            active_search_outline,
             hover_highlight_path,
             hover_definition_hitbox,
             document_color_paths,
@@ -6269,12 +6291,17 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let search_background = editor_style
                 .editor_search_match_background
                 .unwrap_or(secondary_selection);
-            for (path, is_active) in prepaint.search_match_paths.iter() {
-                window.paint_path(path.clone(), search_background);
-
-                if *is_active {
-                    window.paint_path(path.clone(), editor_style.selection);
-                }
+            for path in prepaint.search_match_paths.drain(..) {
+                window.paint_path(path, search_background);
+            }
+            if let Some(outline) = prepaint.active_search_outline.take() {
+                let fill = editor_style.background.blend(search_background);
+                let outline_color = Hsla {
+                    l: if fill.l < 0.5 { 0.70 } else { 0.30 },
+                    a: 1.,
+                    ..search_background
+                };
+                window.paint_path(outline, outline_color);
             }
 
             for path in prepaint.selection_paths.drain(..) {

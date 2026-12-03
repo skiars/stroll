@@ -7483,6 +7483,7 @@ dependencies = [
  "lsp-types",
  "markdown",
  "memchr",
+ "memmap2",
  "merman",
  "notify",
  "objc2 0.6.5",

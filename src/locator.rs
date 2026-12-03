@@ -1,6 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
+    fs::File,
     ops::Range,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -14,7 +15,10 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::repository::{Document, Repository, is_markdown};
+use crate::repository::{
+    Document, FileReadIssue, MAX_FILE_BYTES, Repository, is_markdown, read_document_bytes,
+    searchable_snapshot,
+};
 
 mod cache;
 mod probe;
@@ -1084,19 +1088,25 @@ pub(crate) fn search_visible_text(
         return Ok(Results::default());
     }
     let paths = visible_candidates(crate::repository::worktree_paths(&repo.root)?);
-    TextSearch::new(paths.into(), query, FileType::All, || false)?.page(repo, || false, 5000)
+    TextSearch::new(paths.into(), query, FileType::All, || false)?.page(repo, || false, 5000, false)
 }
 
 struct FileMatches<'a> {
+    text: &'a str,
     hits: Matches<'a, 'a>,
-    lines: std::iter::Peekable<std::str::MatchIndices<'a, char>>,
+    lines: std::iter::Peekable<memchr::Memchr<'a>>,
     line: u32,
     line_start: usize,
 }
 
+enum SearchText {
+    Buffered(String),
+    Snapshot(memmap2::Mmap),
+}
+
 self_cell::self_cell! {
     struct SearchFile {
-        owner: (Arc<Regex>, String),
+        owner: (Arc<Regex>, SearchText),
 
         #[not_covariant]
         dependent: FileMatches,
@@ -1110,17 +1120,25 @@ enum MatchStep {
 }
 
 impl SearchFile {
-    fn open(pattern: Arc<Regex>, text: String) -> Self {
-        Self::new((pattern, text), |(pattern, text)| FileMatches {
-            hits: pattern.find_iter(text),
-            lines: text.match_indices('\n').peekable(),
-            line: 0,
-            line_start: 0,
+    fn open(pattern: Arc<Regex>, text: SearchText) -> Result<Self> {
+        Self::try_new((pattern, text), |(pattern, text)| {
+            let text = match text {
+                SearchText::Buffered(text) => text,
+                SearchText::Snapshot(snapshot) => std::str::from_utf8(snapshot)?,
+            };
+            Ok(FileMatches {
+                text,
+                hits: pattern.find_iter(text),
+                lines: memchr::memchr_iter(b'\n', text.as_bytes()).peekable(),
+                line: 0,
+                line_start: 0,
+            })
         })
     }
 
     fn next_hit(&mut self, path: &Path, hash: &mut Option<[u8; 32]>) -> Result<MatchStep> {
-        self.with_dependent_mut(|(_, text), file| {
+        self.with_dependent_mut(|_, file| {
+            let text = file.text;
             let Some(hit) = file.hits.next() else {
                 return Ok(MatchStep::End);
             };
@@ -1130,11 +1148,11 @@ impl SearchFile {
             if hit.start() == hit.end() {
                 return Ok(MatchStep::Empty);
             }
-            while let Some((offset, _)) = file.lines.next_if(|(offset, _)| *offset < hit.start()) {
+            while let Some(offset) = file.lines.next_if(|offset| *offset < hit.start()) {
                 file.line_start = offset + 1;
-                file.line += 1;
+                file.line = file.line.saturating_add(1);
             }
-            let line_end = file.lines.peek().map_or(text.len(), |(offset, _)| *offset);
+            let line_end = file.lines.peek().copied().unwrap_or(text.len());
             let left =
                 text.ceil_char_boundary(file.line_start.max(hit.start().saturating_sub(100)));
             let right = text.floor_char_boundary(line_end.min(hit.start() + 400));
@@ -1155,6 +1173,7 @@ pub(crate) struct TextSearch {
     pattern: Arc<Regex>,
     paths: Catalog,
     matching: std::vec::IntoIter<usize>,
+    deferred: VecDeque<usize>,
     current: Option<(usize, SearchFile, Option<[u8; 32]>)>,
 }
 
@@ -1183,6 +1202,7 @@ impl TextSearch {
             pattern,
             paths,
             matching: matching.into_iter(),
+            deferred: VecDeque::new(),
             current: None,
         })
     }
@@ -1192,7 +1212,7 @@ impl TextSearch {
         repo: &Repository,
         cancelled: impl Fn() -> bool,
     ) -> Result<Results<TextHit>> {
-        self.page(repo, cancelled, 256)
+        self.page(repo, cancelled, 256, true)
     }
 
     fn page(
@@ -1200,15 +1220,16 @@ impl TextSearch {
         repo: &Repository,
         cancelled: impl Fn() -> bool,
         file_batch: usize,
+        yield_before_large: bool,
     ) -> Result<Results<TextHit>> {
         let mut result = Results::default();
         let mut files = 0;
-        let mut bytes = 0;
+        let mut bytes = 0u64;
         loop {
             if cancelled() {
                 break;
             }
-            if self.current.is_none() && self.matching.len() == 0 {
+            if self.current.is_none() && self.matching.len() == 0 && self.deferred.is_empty() {
                 break;
             }
             if result.items.len() == 500 {
@@ -1223,19 +1244,55 @@ impl TextSearch {
                 }
             } else {
                 // Yield between batches so the client can show results and cancel the search.
-                if files >= file_batch || bytes >= 32 * 1024 * 1024 {
+                let large = self.matching.len() == 0;
+                if files >= file_batch
+                    || bytes >= 32 * 1024 * 1024
+                    || (large && yield_before_large && !result.items.is_empty())
+                {
                     result.truncated = true;
                     break;
                 }
-                let index = self.matching.next().unwrap();
+                let index = if large {
+                    self.deferred.pop_front().unwrap()
+                } else {
+                    self.matching.next().unwrap()
+                };
                 files += 1;
-                let Ok(document) = Document::read(repo, &self.paths[index].path) else {
+                let path = &self.paths[index].path;
+                let Ok((file, size)) = repo.resolve(path).and_then(|path| {
+                    let file = File::open(path)?;
+                    let size = file.metadata()?.len();
+                    Ok((file, size))
+                }) else {
                     result.skipped += 1;
                     continue;
                 };
-                let text = document.into_text();
-                bytes += text.len();
-                self.current = Some((index, SearchFile::open(self.pattern.clone(), text), None));
+                if !large && size > MAX_FILE_BYTES {
+                    self.deferred.push_back(index);
+                    continue;
+                }
+                bytes = bytes.saturating_add(size);
+                let text = if size > MAX_FILE_BYTES {
+                    match searchable_snapshot(file, size, &cancelled) {
+                        Ok(Some(snapshot)) => Ok(SearchText::Snapshot(snapshot)),
+                        Ok(None) => continue,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    read_document_bytes(file)
+                        .and_then(Document::decode)
+                        .map(|document| SearchText::Buffered(document.into_text()))
+                };
+                match text.and_then(|text| SearchFile::open(self.pattern.clone(), text)) {
+                    Ok(file) => self.current = Some((index, file, None)),
+                    Err(error)
+                        if !large
+                            && matches!(error.downcast_ref(), Some(FileReadIssue::TooLarge(_))) =>
+                    {
+                        self.deferred.push_back(index);
+                    }
+                    Err(_) => result.skipped += 1,
+                }
             }
         }
         Ok(result)

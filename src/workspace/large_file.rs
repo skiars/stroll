@@ -747,6 +747,7 @@ pub(crate) struct LargeFileView {
     focus_handle: FocusHandle,
     index_cancel: Arc<AtomicBool>,
     _index_task: Task<()>,
+    pending_locate_line: Option<u64>,
     top_line: u64,
     sub_line_px: f32,
     scroll_x: f64,
@@ -859,6 +860,7 @@ impl LargeFileView {
             focus_handle,
             index_cancel,
             _index_task: Task::ready(()),
+            pending_locate_line: None,
             top_line: 0,
             sub_line_px: 0.0,
             scroll_x: 0.0,
@@ -942,7 +944,10 @@ impl LargeFileView {
         self._index_task = cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
                 if this
-                    .update(cx, |_, cx| {
+                    .update(cx, |this, cx| {
+                        if let Some(line) = this.pending_locate_line {
+                            this.locate_line(line, cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -982,6 +987,7 @@ impl LargeFileView {
     }
 
     pub(crate) fn jump_to_line(&mut self, line_1based: u64, cx: &mut Context<Self>) {
+        self.pending_locate_line = None;
         let total = self.engine.snapshot().total_lines.max(1);
         let target = line_1based.saturating_sub(1).min(total - 1);
         self.top_line = target.saturating_sub(2);
@@ -990,6 +996,15 @@ impl LargeFileView {
         self.anchor = None;
         self.scroll_x = 0.0;
         cx.notify();
+    }
+
+    pub(super) fn locate_line(&mut self, line: u64, cx: &mut Context<Self>) {
+        let index = self.engine.snapshot();
+        if index.indexing && line > index.total_lines {
+            self.pending_locate_line = Some(line);
+        } else {
+            self.jump_to_line(line, cx);
+        }
     }
 
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {

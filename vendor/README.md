@@ -164,6 +164,10 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   the active match and count independently of the caret's selection. In the
   Markdown reader, Vim Find returns focus to the body while the panel stays
   visible. The workspace Vim tests cover both paths.
+- Editor Find fills every visible match with the theme's search color and adds
+  a thin, contrasting outline to the active match. Text selections use their
+  own background. Run `cargo test --release --locked --test vim_caret` for the
+  offscreen rendering checks in light and dark themes.
 - Vim indentation uses the editor's tab width and hard-tab setting for logical
   lines and display columns in Visual Block. The workspace Vim tests exercise
   counts, motions, undo, and repeat.

@@ -2064,7 +2064,7 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     read_document_bytes(open_document_file(path)?)
 }
 
-fn read_document_bytes(file: File) -> Result<Vec<u8>> {
+pub(crate) fn read_document_bytes(file: File) -> Result<Vec<u8>> {
     let size = file.metadata()?.len();
     if size > MAX_FILE_BYTES {
         return Err(FileReadIssue::TooLarge(size).into());
@@ -2075,6 +2075,75 @@ fn read_document_bytes(file: File) -> Result<Vec<u8>> {
         return Err(FileReadIssue::TooLarge(file.metadata()?.len().max(bytes.len() as u64)).into());
     }
     Ok(bytes)
+}
+
+pub(crate) fn searchable_snapshot(
+    file: File,
+    size: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<memmap2::Mmap>> {
+    let mut source = file.take(size);
+    let mut header = Vec::with_capacity(8192);
+    (&mut source).take(8192).read_to_end(&mut header)?;
+    if let Some(issue) = unicode_encoding(&header) {
+        return Err(issue.into());
+    }
+    if has_binary_signature(&header) {
+        return Err(FileReadIssue::Binary.into());
+    }
+    let body = header.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&header);
+    let bom_len = (header.len() - body.len()) as u64;
+    let mut source = body.chain(source);
+    let mut snapshot = tempfile::tempfile()?;
+    let mut buffer = vec![0; 64 * 1024 + 4];
+    let mut carry = 0;
+    let mut total = bom_len;
+    let mut nuls = 0;
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        let n = match source.read(&mut buffer[carry..]) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        total += n as u64;
+        nuls += count_nuls(&buffer[carry..carry + n]);
+        if has_dense_nuls(nuls, if n == 0 { total } else { size }) {
+            return Err(FileReadIssue::Binary.into());
+        }
+        let end = carry + n;
+        let text = match std::str::from_utf8(&buffer[..end]) {
+            Ok(text) => text,
+            Err(error) if n != 0 && error.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..error.valid_up_to()])?
+            }
+            Err(_) => return Err(FileReadIssue::UnsupportedEncoding.into()),
+        };
+        // Keep a trailing CR until the next read determines whether it starts a CRLF.
+        let text = if n != 0 {
+            text.strip_suffix('\r').unwrap_or(text)
+        } else {
+            text
+        };
+        if text.contains('\r') {
+            snapshot.write_all(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes())?;
+        } else {
+            snapshot.write_all(text.as_bytes())?;
+        }
+        if n == 0 {
+            break;
+        }
+        let len = text.len();
+        carry = end - len;
+        buffer.copy_within(len..end, 0);
+    }
+    if total == bom_len || cancelled() {
+        return Ok(None);
+    }
+    // SAFETY: The mapping covers an unnamed temporary file written exclusively above.
+    // No handles used to change its contents or truncate it are retained after mapping.
+    Ok(Some(unsafe { memmap2::MmapOptions::new().map(&snapshot)? }))
 }
 
 pub(crate) fn local_file_identity(path: &Path) -> Option<LocalFileIdentity> {

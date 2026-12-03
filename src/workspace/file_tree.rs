@@ -326,7 +326,15 @@ pub(super) enum TreeAction {
     Collapse,
 }
 
-actions!(workspace, [RenameTreeEntry, DeleteTreeEntry, RefreshTree]);
+actions!(
+    workspace,
+    [
+        CopyTreeRelativePath,
+        RenameTreeEntry,
+        DeleteTreeEntry,
+        RefreshTree
+    ]
+);
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = workspace, no_json)]
@@ -350,6 +358,7 @@ pub(super) enum NavigateTree {
 impl TreeAction {
     fn shortcut_action(self) -> Option<Box<dyn Action>> {
         match self {
+            Self::CopyPath(false) => Some(Box::new(CopyTreeRelativePath)),
             Self::CopyEntry(false) => Some(Box::new(tree_transfer::CopyTreeEntry)),
             Self::CopyEntry(true) => Some(Box::new(tree_transfer::CutTreeEntry)),
             Self::PasteEntry => Some(Box::new(tree_transfer::PasteTreeEntry)),
@@ -552,8 +561,12 @@ pub(super) fn document_tree_menu(
 ) -> AnyElement {
     element
         .context_menu(move |menu, _, cx| {
-            let Some(repo) = workspace
-                .read_with(cx, |this, _| this.repository.clone())
+            let Some((repo, focus)) = workspace
+                .read_with(cx, |this, _| {
+                    this.repository
+                        .clone()
+                        .map(|repo| (repo, this.tree_focus.clone()))
+                })
                 .ok()
                 .flatten()
             else {
@@ -576,7 +589,7 @@ pub(super) fn document_tree_menu(
             );
             let menu = system_menu_for_entry(menu, entry.as_ref(), &workspace, cx);
             if entry.is_some() {
-                path_copy_menu(menu.separator(), &item)
+                path_copy_menu(menu.action_context(focus).separator(), &item)
             } else {
                 menu
             }
@@ -844,6 +857,24 @@ impl Workspace {
         if let Some(index) = target {
             self.scroll_tree_row_into_view(index);
             self.focus_tree(self.rows[index].entry.path.clone(), window, cx);
+        }
+    }
+
+    pub(super) fn copy_tree_relative_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tree_focus.is_focused(window) || self.tree_edit.is_some() {
+            return;
+        }
+        if let Some(row) = self
+            .rows
+            .iter()
+            .find(|row| row.entry.path == self.tree_keyboard_path)
+        {
+            self.tree_action(
+                TreeAction::CopyPath(false),
+                Some(row.entry.clone()),
+                window,
+                cx,
+            );
         }
     }
 
@@ -1845,6 +1876,17 @@ impl TreeStatus {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    const COPY_RELATIVE_PATH_KEY: &str = if cfg!(target_os = "macos") {
+        "alt-cmd-shift-c"
+    } else {
+        "ctrl-shift-c"
+    };
+    const COPY_RELATIVE_PATH_HINT: &str = if cfg!(target_os = "macos") {
+        "kbd:alt-cmd-shift-c"
+    } else {
+        "kbd:ctrl-shift-c"
+    };
 
     #[::core::prelude::v1::test]
     fn tree_directories_use_added_color_when_all_changes_are_additions() {
@@ -3094,6 +3136,18 @@ mod tests {
         settle(visual, &workspace, |this| {
             this.rows.iter().any(|row| row.entry.path == source)
         });
+        let position = visual
+            .debug_bounds("workspace-tree-row:guide.md")
+            .unwrap()
+            .center();
+        visual.simulate_click(position, Modifiers::default());
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some("guide.md".into()),
+        );
+
         let open_docs_menu = |visual: &mut VisualTestContext| {
             let position = visual
                 .debug_bounds("workspace-tree-row:other.md")
@@ -3102,6 +3156,7 @@ mod tests {
             visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
             visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
             settle(visual, &workspace, |_| true);
+            assert!(visual.debug_bounds(COPY_RELATIVE_PATH_HINT).is_some());
         };
         for (keys, expected) in [
             ("up enter", absolute_source.as_str()),
@@ -4455,6 +4510,9 @@ mod tests {
                 .success()
         );
         fs::write(root.join("original.txt"), "original\n")?;
+        let child = Path::new("nested").join("child.txt");
+        fs::create_dir(root.join("nested"))?;
+        fs::write(root.join(&child), "child\n")?;
         let mut cx = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
             None,
@@ -4499,17 +4557,39 @@ mod tests {
         visual.simulate_mouse_down(original, MouseButton::Right, Modifiers::default());
         visual.simulate_mouse_up(original, MouseButton::Right, Modifiers::default());
         settle(visual, &workspace, |_| true);
-        for shortcut in if cfg!(target_os = "macos") {
+        let shortcuts = if cfg!(target_os = "macos") {
             ["kbd:cmd-c", "kbd:cmd-x", "kbd:enter", "kbd:cmd-backspace"]
         } else {
             ["kbd:ctrl-c", "kbd:ctrl-x", "kbd:f2", "kbd:delete"]
-        } {
+        };
+        for shortcut in shortcuts.into_iter().chain([COPY_RELATIVE_PATH_HINT]) {
             assert!(
                 visual.debug_bounds(shortcut).is_some(),
                 "file context menu must paint {shortcut}"
             );
         }
         visual.simulate_keystrokes("escape");
+        let directory = visual
+            .debug_bounds("workspace-tree-row:nested")
+            .unwrap()
+            .center();
+        visual.simulate_click(directory, Modifiers::default());
+        settle(visual, &workspace, |this| {
+            this.rows.iter().any(|row| row.entry.path == child)
+        });
+        visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some("nested".into()),
+        );
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
+        let copied_child = paths::display(&child);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some(copied_child.clone()),
+        );
+
         visual.update(|window, cx| {
             workspace.update(cx, |this, cx| {
                 this.focus_tree("original.txt".into(), window, cx);
@@ -4522,6 +4602,11 @@ mod tests {
             "f2"
         });
         settle(visual, &workspace, |this| this.tree_edit.is_some());
+        visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some(copied_child),
+        );
         visual.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-a"
         } else {

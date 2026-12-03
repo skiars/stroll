@@ -174,6 +174,94 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
     Ok(())
 }
 
+#[::core::prelude::v1::test]
+fn locator_previews_and_opens_a_match_beyond_the_editable_file_limit() -> Result<()> {
+    use std::io::Write as _;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let large = Path::new("a-large.log");
+    let regular = Path::new("z-regular.log");
+    fs::write(root.join(regular), "needle\n")?;
+    let tail_line = crate::repository::MAX_EDITABLE_LOCAL_FILE_BYTES / 4096 + 1;
+    {
+        let mut file = fs::File::create(root.join(large))?;
+        let line = format!("{}\n", "x".repeat(4095));
+        let block = line.repeat(256);
+        for _ in 0..(tail_line - 1) / 256 {
+            file.write_all(block.as_bytes())?;
+        }
+        writeln!(file, "tail needle")?;
+    }
+    let repository = Arc::new(Repository::open(&root)?);
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    let config = ConfigFile::load(Some(temp.path().join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut this = Workspace::with_config(store, config, WorkspaceView::Editor, window, cx);
+            this.repository = Some(repository);
+            this
+        });
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_text_locator(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    visual.simulate_input("needle");
+    wait_for(visual, "regular and deferred text results", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            locator.results_current && !locator.streaming && locator.items.len() == 2
+        })
+    })?;
+    visual.update(|window, cx| {
+        let locator = &workspace.read(cx).locator;
+        assert_eq!(locator.items[0].path, regular);
+        assert_eq!(locator.items[1].path, large);
+        window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
+    });
+    wait_for(visual, "large match snippet preview", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            matches!(&locator.preview, Some(Preview::File(preview))
+                if preview.entry.path == large && preview.snippet_only && preview.range == Some(5..11))
+        })
+    })?;
+    visual.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+    });
+    wait_for(visual, "paged file caret at the match", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_large_file()
+                .is_some_and(|(path, view)| {
+                    path == large && view.read(cx).status_summary().0 == tail_line
+                })
+        })
+    })?;
+    Ok(())
+}
+
 fn workflow(authority: Option<String>, vim: bool) -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?.join("repository");

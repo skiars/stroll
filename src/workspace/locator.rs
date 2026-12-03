@@ -367,13 +367,16 @@ enum Preview {
 }
 
 enum LoadedPreview {
-    File {
-        entry: Entry,
-        text: Rope,
-        range: Option<Range<usize>>,
-        stale: bool,
-    },
+    File(FilePreviewContent),
     Directory(DirectoryPreview),
+}
+
+struct FilePreviewContent {
+    entry: Entry,
+    text: Rope,
+    range: Option<Range<usize>>,
+    stale: bool,
+    snippet_only: bool,
 }
 
 struct FilePreview {
@@ -381,6 +384,7 @@ struct FilePreview {
     text: Rope,
     range: Option<Range<usize>>,
     stale: bool,
+    snippet_only: bool,
     editor: Entity<EditorState>,
     decoration: RangeDecorationCollection,
 }
@@ -2237,10 +2241,30 @@ impl Workspace {
                     let (text, draft, saved) = match live {
                         Some((text, draft)) => (text, draft, None),
                         None => {
-                            let mut document = if let Some(repo) = &repo {
-                                Document::open(repo, &entry.path, &store)?
+                            let document = if let Some(repo) = &repo {
+                                Document::open(repo, &entry.path, &store)
                             } else {
-                                Document::open_local(&entry.path, &store)?
+                                Document::open_local(&entry.path, &store)
+                            };
+                            let mut document = match document {
+                                Ok(document) => document,
+                                Err(error)
+                                    if matches!(
+                                        error.downcast_ref(),
+                                        Some(crate::repository::FileReadIssue::TooLarge(_))
+                                    ) && let Some(hit) = &entry.hit =>
+                                {
+                                    let text = Rope::from(hit.snippet.as_str());
+                                    let range = Some(hit.mark.clone());
+                                    return Ok(LoadedPreview::File(FilePreviewContent {
+                                        entry,
+                                        text,
+                                        range,
+                                        stale: false,
+                                        snippet_only: true,
+                                    }));
+                                }
+                                Err(error) => return Err(error),
                             };
                             let saved = (document.restored && entry.reference.is_some())
                                 .then(|| Rope::from(document.saved_text.as_str()));
@@ -2261,12 +2285,13 @@ impl Workspace {
                     if entry.line().is_some() && !stale {
                         anyhow::ensure!(range.is_some(), t!("locator.stale"));
                     }
-                    Ok(LoadedPreview::File {
+                    Ok(LoadedPreview::File(FilePreviewContent {
                         entry,
                         text,
                         range,
                         stale,
-                    })
+                        snippet_only: false,
+                    }))
                 })
                 .await
             }
@@ -2290,13 +2315,8 @@ impl Workspace {
         self.locator.preview_target = Some(pending.target);
         self.locator.preview_error = None;
         match result {
-            Ok(LoadedPreview::File {
-                entry,
-                text,
-                range,
-                stale,
-            }) => {
-                self.locator_show_file_preview(entry, text, range, stale, window, cx);
+            Ok(LoadedPreview::File(preview)) => {
+                self.locator_show_file_preview(preview, window, cx);
             }
             Ok(LoadedPreview::Directory(preview)) => {
                 self.locator.preview = Some(Preview::Directory(preview));
@@ -2321,14 +2341,22 @@ impl Workspace {
 
     fn locator_show_file_preview(
         &mut self,
-        entry: Entry,
-        text: Rope,
-        range: Option<Range<usize>>,
-        stale: bool,
+        preview: FilePreviewContent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let line = range.as_ref().and_then(|_| entry.line());
+        let FilePreviewContent {
+            entry,
+            text,
+            range,
+            stale,
+            snippet_only,
+        } = preview;
+        let line = if range.is_some() && !snippet_only {
+            entry.line()
+        } else {
+            None
+        };
         let color = cx.theme().accent.alpha(0.22);
         let decorations = || {
             range
@@ -2344,6 +2372,7 @@ impl Workspace {
         if let Some(Preview::File(preview)) = &mut self.locator.preview
             && preview.entry.path == entry.path
             && preview.text == text
+            && preview.snippet_only == snippet_only
         {
             if preview.range != range {
                 preview.decoration.set(decorations(), cx);
@@ -2375,7 +2404,7 @@ impl Workspace {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language)
-                .line_number(true)
+                .line_number(!snippet_only)
                 .folding(false)
                 .searchable(false)
                 .soft_wrap(false)
@@ -2392,6 +2421,7 @@ impl Workspace {
             text,
             range,
             stale,
+            snippet_only,
             editor,
             decoration,
         }));
@@ -2446,7 +2476,7 @@ impl Workspace {
                 if entry.directory {
                     self.locator_reveal_row(selected, window, cx);
                 } else {
-                    self.locator_open_target(entry.path, None, window, cx);
+                    self.locator_open_target(entry.path, None, None, window, cx);
                 }
             }
             return;
@@ -2460,11 +2490,16 @@ impl Workspace {
             return;
         }
         let path = preview.entry.path.clone();
-        let position = preview
-            .range
-            .clone()
-            .map(|range| (range, locator::fingerprint(&preview.text.to_string())));
-        self.locator_open_target(path, position, window, cx);
+        let position = if let Some(hit) = &preview.entry.hit {
+            Some((hit.range.clone(), hit.fingerprint))
+        } else {
+            preview
+                .range
+                .clone()
+                .map(|range| (range, locator::fingerprint(&preview.text.to_string())))
+        };
+        let paged_line = preview.entry.hit.as_ref().map(|hit| hit.line);
+        self.locator_open_target(path, position, paged_line, window, cx);
     }
 
     fn locator_goto_line(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2479,7 +2514,7 @@ impl Workspace {
         {
             let text = file.editor.read(cx).text();
             if let Some(target) = position_range(text, position) {
-                self.locator_open_target(path, Some(target), window, cx);
+                self.locator_open_target(path, Some(target), None, window, cx);
             } else {
                 self.locator_line_error(cx);
             }
@@ -2498,7 +2533,7 @@ impl Workspace {
                 _ = this.update_in(cx, |this, window, cx| {
                     this.locator.line_jump_pending = false;
                     if let Some(target) = target {
-                        this.locator_open_target(path, Some(target), window, cx);
+                        this.locator_open_target(path, Some(target), None, window, cx);
                     } else {
                         this.locator_line_error(cx);
                     }
@@ -2516,6 +2551,7 @@ impl Workspace {
         &mut self,
         path: PathBuf,
         position: Option<(Range<usize>, [u8; 32])>,
+        paged_line: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2548,7 +2584,16 @@ impl Workspace {
             self.focus_document_content(window, cx);
         } else {
             self.switch_view(WorkspaceView::Editor, window, cx);
-            self.request_file(path, FileOpen::Locate { position, from }, window, cx);
+            self.request_file(
+                path,
+                FileOpen::Locate {
+                    position,
+                    paged_line,
+                    from,
+                },
+                window,
+                cx,
+            );
         }
     }
 }

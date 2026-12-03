@@ -648,6 +648,7 @@ enum FileOpen {
     },
     Locate {
         position: Option<(std::ops::Range<usize>, [u8; 32])>,
+        paged_line: Option<u32>,
         from: Option<crate::session::SourceLocation>,
     },
     DocumentLink {
@@ -3165,6 +3166,10 @@ impl Workspace {
             );
         let source_jump = matches!(&request, FileOpen::Jump { .. });
         let explicit_jump = source_jump || matches!(&request, FileOpen::Locate { .. });
+        let paged_line = match &request {
+            FileOpen::Locate { paged_line, .. } => *paged_line,
+            _ => None,
+        };
         let reveal_tree = !matches!(
             request,
             FileOpen::Restore {
@@ -3237,6 +3242,11 @@ impl Workspace {
             self.set_editor_preview_mode(&path, EditorPreviewMode::Split);
         }
         self.select_file_tab(&path, preview, tree_preview, reveal_tree, window, cx);
+        if let Some(line) = paged_line
+            && let Some(file) = self.large_files.get(&path)
+        {
+            file.update(cx, |view, cx| view.locate_line(u64::from(line) + 1, cx));
+        }
         if let Some(position) = position
             && let Some(file) = self.files.get(&path)
         {
@@ -6180,6 +6190,11 @@ impl Workspace {
             .on_action(
                 cx.listener(|this, action: &file_tree::NavigateTree, window, cx| {
                     this.navigate_tree(*action, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &file_tree::CopyTreeRelativePath, window, cx| {
+                    this.copy_tree_relative_path(window, cx);
                 }),
             )
             .when(in_workspace, |pane| {
