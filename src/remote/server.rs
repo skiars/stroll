@@ -895,7 +895,7 @@ impl Server {
             }
             Request::PushOptions(source) => value(git::push_options(root, &source)?),
             Request::PushBranches(remote) => value(git::push_branches(root, &remote)?),
-            Request::PreviewPush(target) => value(git::preview_push(root, target)?),
+            Request::PreviewPush(request) => value(git::preview_push(root, request)?),
             Request::ManageGit(operation) => {
                 let _guard = self.mutations.lock().unwrap();
                 let result = git::manage_git(root, operation);

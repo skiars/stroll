@@ -1735,6 +1735,7 @@ fn helper_reviews_the_live_push_target_and_requires_an_exact_lease() {
     };
 
     let creating = preview(&mut helper, &alternate);
+    assert!(creating.get("branches").is_none());
     assert!(creating["lease"]["target_oid"].is_null());
     assert_eq!(creating["new_branch_base"], "main");
     assert_eq!(creating["outgoing"].as_array().unwrap().len(), 1);
@@ -1753,7 +1754,10 @@ fn helper_reviews_the_live_push_target_and_requires_an_exact_lease() {
         json!(["main", "review/alternate"])
     );
     git(root, &["rev-parse", "--verify", "main@{upstream}"]);
-    let initial = preview(&mut helper, &main);
+    let mut target_and_branches = main.clone();
+    target_and_branches["include_branches"] = json!(true);
+    let initial = preview(&mut helper, &target_and_branches);
+    assert_eq!(initial["branches"], json!(["main", "review/alternate"]));
     assert_eq!(initial["overwritten"], 0);
     assert!(!initial["lease"]["target_oid"].is_null());
 

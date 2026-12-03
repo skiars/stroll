@@ -77,6 +77,8 @@ struct Connection {
     #[cfg(feature = "desktop")]
     git_history: AtomicBool,
     #[cfg(feature = "desktop")]
+    push_review: AtomicBool,
+    #[cfg(feature = "desktop")]
     history_edit: AtomicBool,
     #[cfg(feature = "desktop")]
     blame: AtomicBool,
@@ -459,6 +461,19 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_push_review(&self) -> bool {
+        if self.0.push_review.load(Ordering::Relaxed) {
+            return true;
+        }
+        let version = super::PUSH_REVIEW_VERSION;
+        let supported = self.call::<u32>(Request::Hello(version)).ok() == Some(version);
+        if supported {
+            self.0.push_review.store(true, Ordering::Relaxed);
+        }
+        supported
+    }
+
+    #[cfg(feature = "desktop")]
     pub fn failure(&self) -> Option<String> {
         self.0.failure.lock().unwrap().clone()
     }
@@ -530,6 +545,8 @@ impl Connection {
             ai_context: AtomicBool::new(false),
             #[cfg(feature = "desktop")]
             git_history: AtomicBool::new(false),
+            #[cfg(feature = "desktop")]
+            push_review: AtomicBool::new(false),
             #[cfg(feature = "desktop")]
             history_edit: AtomicBool::new(false),
             #[cfg(feature = "desktop")]

@@ -149,7 +149,7 @@ pub(crate) fn push_options(root: &Path, source: &str) -> Result<PushOptions> {
         .lines()
         .map(ToOwned::to_owned)
         .collect();
-    let tracking = branch_tracking(root, source)?
+    let tracking = read_branch_tracking(root, source, "")?
         .filter(|item| remotes.contains(&item.remote) && item.target.starts_with("refs/heads/"));
     let remote = [
         format!("branch.{name}.pushRemote"),
@@ -191,6 +191,14 @@ pub(crate) struct PushTarget {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PushPreviewRequest {
+    #[serde(flatten)]
+    pub target: PushTarget,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_branches: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PushLease {
     endpoint: [u8; 32],
     pub target_oid: Option<String>,
@@ -203,6 +211,8 @@ pub(crate) struct PushPreview {
     pub files: Vec<ChangedFile>,
     pub overwritten: usize,
     pub new_branch_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Vec<String>>,
 }
 
 fn push_endpoint(root: &Path, remote: &str) -> Result<String> {
@@ -228,7 +238,11 @@ pub(crate) fn push_branches(root: &Path, remote: &str) -> Result<Vec<String>> {
         root,
         ["ls-remote", "--refs", "--", &endpoint, "refs/heads/*"],
     )?;
-    let mut branches: Vec<_> = text(&output)
+    Ok(advertised_branches(&text(&output)))
+}
+
+fn advertised_branches(advertised: &str) -> Vec<String> {
+    let mut branches: Vec<_> = advertised
         .lines()
         .filter_map(|line| {
             let (oid, reference) = line.split_once('\t')?;
@@ -237,23 +251,52 @@ pub(crate) fn push_branches(root: &Path, remote: &str) -> Result<Vec<String>> {
         })
         .collect();
     branches.sort_unstable();
-    Ok(branches)
+    branches
 }
 
-pub(crate) fn preview_push(root: &Path, target: PushTarget) -> Result<PushPreview> {
+pub(crate) fn preview_push(root: &Path, request: PushPreviewRequest) -> Result<PushPreview> {
     let PushTarget {
         source,
         oid,
         remote,
         branch,
-    } = target;
+    } = request.target;
     current_checkout(root, &source, &oid)?;
     let reference = branch_ref(root, &branch)?;
     let endpoint = push_endpoint(root, &remote)?;
-    let advertised = text(&read(
-        root,
-        ["ls-remote", "--symref", "--", &endpoint, "HEAD", &reference],
-    )?);
+    let mut branches = None;
+    let advertised = if request.include_branches {
+        let (bytes, truncated) = super::capture(
+            command(
+                root,
+                [
+                    "ls-remote",
+                    "--symref",
+                    "--",
+                    &endpoint,
+                    "HEAD",
+                    "refs/heads/*",
+                ],
+            ),
+            super::METADATA_LIMIT,
+            false,
+        )?;
+        (!truncated).then(|| {
+            let advertised = text(&bytes);
+            branches = Some(advertised_branches(&advertised));
+            advertised
+        })
+    } else {
+        None
+    };
+    let advertised = match advertised {
+        Some(advertised) => advertised,
+        // A large branch list must not prevent a review of a single target.
+        None => text(&read(
+            root,
+            ["ls-remote", "--symref", "--", &endpoint, "HEAD", &reference],
+        )?),
+    };
     let mut remote_oid = None;
     let mut default_oid = None;
     let mut default_branch = None;
@@ -267,6 +310,21 @@ pub(crate) fn preview_push(root: &Path, target: PushTarget) -> Result<PushPrevie
                 default_branch = value.strip_prefix("ref: refs/heads/");
             }
         }
+    }
+
+    if remote_oid.as_deref() == Some(oid.as_str()) {
+        current_checkout(root, &source, &oid)?;
+        return Ok(PushPreview {
+            lease: PushLease {
+                endpoint: Sha256::digest(endpoint.as_bytes()).into(),
+                target_oid: remote_oid,
+            },
+            outgoing: Vec::new(),
+            files: Vec::new(),
+            overwritten: 0,
+            new_branch_base: None,
+            branches,
+        });
     }
 
     let baseline = remote_oid.as_deref().or(default_oid);
@@ -340,6 +398,7 @@ pub(crate) fn preview_push(root: &Path, target: PushTarget) -> Result<PushPrevie
         files,
         overwritten,
         new_branch_base,
+        branches,
     })
 }
 
@@ -985,15 +1044,14 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
 }
 
 pub(crate) fn branch_tracking(root: &Path, reference: &str) -> Result<Option<Tracking>> {
-    let bytes = read(
-        root,
-        [
-            "for-each-ref",
-            "--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:track,nobracket)",
-            "--",
-            reference,
-        ],
-    )?;
+    read_branch_tracking(root, reference, "%(upstream:track,nobracket)")
+}
+
+fn read_branch_tracking(root: &Path, reference: &str, status: &str) -> Result<Option<Tracking>> {
+    let format = format!(
+        "--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00{status}"
+    );
+    let bytes = read(root, ["for-each-ref", &format, "--", reference])?;
     for line in text(&bytes).lines() {
         if let [actual, upstream, remote, target, status] =
             line.split('\0').collect::<Vec<_>>().as_slice()

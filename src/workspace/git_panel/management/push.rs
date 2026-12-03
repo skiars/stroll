@@ -21,17 +21,18 @@ pub(super) struct PushDialog {
     remotes: Option<Vec<String>>,
     remote: String,
     branch: Entity<InputState>,
-    branch_names: Vec<SharedString>,
+    branch_names: Option<Vec<SharedString>>,
     show_completions: bool,
     completion_index: Option<usize>,
     completion_scroll: UniformListScrollHandle,
-    branch_query: Task<()>,
+    branch_query: Option<Task<()>>,
     preview: Option<(PushTarget, Arc<PushPreview>)>,
     force: bool,
     set_upstream: bool,
     loading: bool,
     pushing: bool,
     error: Option<String>,
+    preview_remote: Option<String>,
     query: Task<()>,
     commits_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
@@ -60,7 +61,7 @@ impl PushDialog {
                         this.show_completions = true;
                         this.completion_index = None;
                         this.completion_scroll = UniformListScrollHandle::new();
-                        this.request_preview(true, window, cx);
+                        this.request_preview(window, cx);
                     }
                     InputEvent::Focus => {
                         this.show_completions = true;
@@ -78,9 +79,6 @@ impl PushDialog {
                             this.complete_branch(branch.clone(), window, cx);
                         } else {
                             this.show_completions = false;
-                            if this.loading {
-                                this.request_preview(false, window, cx);
-                            }
                             cx.notify();
                         }
                     }
@@ -97,11 +95,11 @@ impl PushDialog {
                 source,
                 oid,
                 branch,
-                branch_names: Vec::new(),
+                branch_names: None,
                 show_completions: false,
                 completion_index: None,
                 completion_scroll: UniformListScrollHandle::new(),
-                branch_query: Task::ready(()),
+                branch_query: None,
                 remotes: None,
                 remote: String::new(),
                 preview: None,
@@ -110,6 +108,7 @@ impl PushDialog {
                 loading: true,
                 pushing: false,
                 error: None,
+                preview_remote: None,
                 query: Task::ready(()),
                 commits_scroll: UniformListScrollHandle::new(),
                 files_scroll: UniformListScrollHandle::new(),
@@ -161,8 +160,7 @@ impl PushDialog {
                         this.branch
                             .update(cx, |input, cx| input.set_value(options.branch, window, cx));
                         this.remotes = Some(options.remotes);
-                        this.load_branches(window, cx);
-                        this.request_preview(false, window, cx);
+                        this.request_preview(window, cx);
                     }
                     Err(error) => {
                         this.error = Some(management_error(&error, "git.push_options_unavailable"))
@@ -175,24 +173,23 @@ impl PushDialog {
     }
 
     fn load_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.branch_names.clear();
-        self.completion_index = None;
-        self.completion_scroll = UniformListScrollHandle::new();
-        self.branch_query = Task::ready(());
-        if self.remote.is_empty() {
+        if self.remote.is_empty() || self.branch_names.is_some() || self.branch_query.is_some() {
             return;
         }
         let backend = self.backend.clone();
         let remote = self.remote.clone();
         let query = cx.background_spawn(async move { backend.push_branches(remote) });
-        self.branch_query = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(branches) = query.await {
-                _ = this.update_in(cx, |this, _, cx| {
-                    this.branch_names = branches.into_iter().map(SharedString::from).collect();
+        self.branch_query = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = query.await;
+            _ = this.update_in(cx, |this, _, cx| {
+                this.branch_query = None;
+                if let Ok(branches) = result {
+                    this.branch_names =
+                        Some(branches.into_iter().map(SharedString::from).collect());
                     cx.notify();
-                });
-            }
-        });
+                }
+            });
+        }));
     }
 
     fn completions(&self, cx: &App) -> Vec<SharedString> {
@@ -200,7 +197,7 @@ impl PushDialog {
         let needle = value.trim();
         let mut prefix = Vec::new();
         let mut others = Vec::new();
-        for name in &self.branch_names {
+        for name in self.branch_names.as_deref().unwrap_or_default() {
             if name.starts_with(needle) {
                 prefix.push(name.clone());
             } else if name.contains(needle) {
@@ -222,7 +219,7 @@ impl PushDialog {
         if self.branch.read(cx).value() != branch {
             self.branch
                 .update(cx, |input, cx| input.set_value(branch, window, cx));
-            self.request_preview(false, window, cx);
+            self.request_preview(window, cx);
         }
         cx.notify();
     }
@@ -359,27 +356,44 @@ impl PushDialog {
         })
     }
 
-    fn request_preview(&mut self, debounce: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.query = Task::ready(());
+    fn request_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.target(cx);
         self.force = false;
-        self.loading = false;
+        self.loading = target.is_some();
         cx.notify();
-        let Some(target) = self.target(cx) else {
+        // Finish the in-flight preview for this remote, then pick up the latest edit.
+        if self.preview_remote.as_ref() == Some(&self.remote) {
+            return;
+        }
+        self.query = Task::ready(());
+        self.preview_remote = None;
+        let Some(target) = target else {
+            self.load_branches(window, cx);
             return;
         };
-        self.loading = true;
+        self.preview_remote = Some(target.remote.clone());
         let backend = self.backend.clone();
+        let include_branches = self.branch_names.is_none() && self.branch_query.is_none();
+        let requested = target.clone();
+        let task =
+            cx.background_spawn(async move { backend.preview_push(requested, include_branches) });
         self.query = cx.spawn_in(window, async move |this, cx| {
-            if debounce {
-                cx.background_executor()
-                    .timer(Duration::from_millis(400))
-                    .await;
-            }
-            let requested = target.clone();
-            let task = cx.background_spawn(async move { backend.preview_push(requested) });
-            let result = task.await;
-            _ = this.update_in(cx, |this, _, cx| {
+            let mut result = task.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.preview_remote = None;
+                if let Some(branches) = result
+                    .as_mut()
+                    .ok()
+                    .and_then(|preview| preview.branches.take())
+                {
+                    this.branch_names =
+                        Some(branches.into_iter().map(SharedString::from).collect());
+                } else if include_branches {
+                    // Older helpers can return a preview without branch candidates.
+                    this.load_branches(window, cx);
+                }
                 if this.target(cx).as_ref() != Some(&target) {
+                    this.request_preview(window, cx);
                     return;
                 }
                 this.loading = false;
@@ -737,8 +751,12 @@ impl Render for PushDialog {
                                                 _ = owner.update(cx, |dialog, cx| {
                                                     if chosen != dialog.remote {
                                                         dialog.remote.clone_from(&chosen);
-                                                        dialog.load_branches(window, cx);
-                                                        dialog.request_preview(false, window, cx);
+                                                        dialog.branch_names = None;
+                                                        dialog.branch_query = None;
+                                                        dialog.completion_index = None;
+                                                        dialog.completion_scroll =
+                                                            UniformListScrollHandle::new();
+                                                        dialog.request_preview(window, cx);
                                                     }
                                                 });
                                             }),
@@ -816,7 +834,7 @@ impl Render for PushDialog {
                                     .disabled(self.loading || self.pushing)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.remotes.is_some() {
-                                            this.request_preview(false, window, cx);
+                                            this.request_preview(window, cx);
                                         } else {
                                             this.load_options(window, cx);
                                         }

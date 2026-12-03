@@ -3336,8 +3336,6 @@ fn git_push_reviews_edits_to_the_destination_and_pull_runs_directly() {
     let update_preview = |visual: &mut VisualTestContext, name| {
         select_branch_text(visual);
         visual.simulate_input(name);
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(500));
         settle(visual);
     };
 
@@ -3369,7 +3367,10 @@ fn git_push_reviews_edits_to_the_destination_and_pull_runs_directly() {
     settle(visual);
     assert_eq!(visual.debug_bounds("git-push-footer"), Some(pending_footer));
     let push_origin = visual.debug_bounds("dialog-0").unwrap().origin;
-    update_preview(visual, "preview-only");
+    select_branch_text(visual);
+    visual.simulate_input("preview");
+    visual.simulate_input("-only");
+    settle(visual);
     let hint = visual.debug_bounds("git-push-new-target").unwrap();
     let field = visual.debug_bounds("git-push-branch").unwrap();
     assert!(hint.left() >= field.right());

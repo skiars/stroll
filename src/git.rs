@@ -346,10 +346,14 @@ impl Backend {
             .collect())
     }
 
-    pub fn preview_push(&self, target: PushTarget) -> Result<PushPreview> {
+    pub fn preview_push(&self, target: PushTarget, include_branches: bool) -> Result<PushPreview> {
+        let request = PushPreviewRequest {
+            target,
+            include_branches,
+        };
         self.push_review_request(
-            crate::remote::Request::PreviewPush(target.clone()),
-            |root| preview_push(root, target),
+            crate::remote::Request::PreviewPush(request.clone()),
+            |root| preview_push(root, request),
         )
     }
 
@@ -359,11 +363,7 @@ impl Backend {
         local: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         if let Some(ssh) = &self.ssh {
-            let version = crate::remote::PUSH_REVIEW_VERSION;
-            anyhow::ensure!(
-                ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
-                t!("git.upgrade_push_review")
-            );
+            anyhow::ensure!(ssh.supports_push_review(), t!("git.upgrade_push_review"));
             ssh.call(request)
         } else {
             local(&self.root)
@@ -415,10 +415,12 @@ impl Backend {
             } else {
                 crate::remote::GIT_MANAGEMENT_VERSION
             };
-            anyhow::ensure!(
-                ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
-                t!("git.upgrade_management")
-            );
+            let supported = if version == crate::remote::PUSH_REVIEW_VERSION {
+                ssh.supports_push_review()
+            } else {
+                ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version)
+            };
+            anyhow::ensure!(supported, t!("git.upgrade_management"));
             ssh.call(crate::remote::Request::ManageGit(operation))
         } else {
             manage_git(&self.root, operation)

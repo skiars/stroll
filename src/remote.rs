@@ -351,7 +351,7 @@ pub(crate) enum Request {
     CompareUpstream(String, String),
     PushOptions(String),
     PushBranches(String),
-    PreviewPush(git::PushTarget),
+    PreviewPush(git::PushPreviewRequest),
     ManageGit(git::ManageGit),
     UndoOperation(u64),
     StageWithHistory(git::WorktreeStatus, Vec<String>, bool),
