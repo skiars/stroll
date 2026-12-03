@@ -92,13 +92,14 @@ pub(crate) fn load() -> Result<Vec<ExternalLsp>> {
 pub(crate) fn select(
     entries: Vec<ExternalLsp>,
     file: &Path,
+    language: Option<&str>,
     excluded: impl Fn(&str) -> bool,
 ) -> Option<(ExternalLsp, String)> {
     let mut selected = None;
     for entry in entries {
         if !entry.disabled
             && !excluded(&entry.id)
-            && let Some((language, length)) = entry.language_id(file)
+            && let Some((language, length)) = entry.language_id(file, language)
             && selected.as_ref().is_none_or(|(_, _, best)| length > *best)
         {
             selected = Some((language.to_owned(), entry, length));
@@ -139,13 +140,22 @@ impl ExternalLsp {
         validate_root_markers(&self.root_markers)
     }
 
-    pub(crate) fn language_id(&self, file: &Path) -> Option<(&str, usize)> {
+    pub(crate) fn language_id(&self, file: &Path, language: Option<&str>) -> Option<(&str, usize)> {
         let name = file.file_name()?.to_str()?;
         self.languages
             .iter()
-            .filter(|(suffix, _)| name.ends_with(suffix.as_str()))
+            .filter(|(suffix, id)| {
+                name.ends_with(suffix.as_str()) && language.is_none_or(|language| language == *id)
+            })
             .max_by_key(|(suffix, _)| suffix.len())
             .map(|(suffix, id)| (id.as_str(), suffix.len()))
+            .or_else(|| {
+                let language = language?;
+                self.languages
+                    .values()
+                    .find(|id| id.as_str() == language)
+                    .map(|id| (id.as_str(), 0))
+            })
     }
 
     pub(crate) fn project_root(&self, root: &Path, file: &Path) -> PathBuf {
@@ -232,9 +242,14 @@ mod tests {
         std::fs::write(project.join("example.project"), "")?;
         let relative = Path::new("project/src/main.test.example");
         assert_eq!(
-            config.language_id(relative),
+            config.language_id(relative, None),
             Some(("example-test", ".test.example".len()))
         );
+        assert_eq!(
+            config.language_id(Path::new("project/src/new.txt"), Some("example-test")),
+            Some(("example-test", 0))
+        );
+        assert_eq!(config.language_id(relative, Some("python")), None);
         assert_eq!(config.project_root(repo.path(), relative), project);
         assert_eq!(config.command().get_args().collect::<Vec<_>>(), ["--stdio"]);
         assert_eq!(

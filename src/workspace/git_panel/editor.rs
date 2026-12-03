@@ -661,7 +661,8 @@ pub(super) fn snapshot_editor(
             .language(syntax_override.unwrap_or_else(|| language.into()))
             .folding(false)
             .default_file_text(text);
-        editor.lsp_mut().hover_provider = Some(Rc::new(crate::symbols::LocalSymbols(language)));
+        editor.lsp_mut().hover_provider =
+            Some(Rc::new(crate::symbols::LocalSymbols(language.into())));
         editor.ensure_highlighter_factory(gpui_component::highlighter::input_highlighter_factory());
         editor.prepare_language(window, cx);
         editor

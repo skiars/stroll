@@ -1449,33 +1449,31 @@ impl Workspace {
                 file.queued_revision = None;
                 file.pending_draft = true;
                 file.path = target.clone();
-                self.source_resources(&target).configure_editor(&target, cx);
-                let old_syntax = self.associated_highlight(&path).map(|(_, syntax)| syntax);
-                let new_syntax = self.associated_highlight(&target).map(|(_, syntax)| syntax);
-                let syntax_changed = old_syntax != new_syntax;
-                file.editor.update(cx, |editor, cx| {
-                    let language = self.source_language(&target, editor.text());
-                    let language_changed = editor.language_name() != language;
-                    if language_changed {
-                        editor.set_highlighter(language, cx);
-                    }
-                    if syntax_changed {
-                        editor.set_highlighter_factory(source_highlighter_factory(new_syntax), cx);
-                        editor.apply_highlighter_fold_candidates(Vec::new(), cx);
-                    }
-                    if syntax_changed || language_changed {
-                        editor.prepare_language(window, cx);
-                    }
-                });
-                file.language_server = None;
-                file.server_project = if target.is_absolute() {
-                    ServerProject::for_local_file(&target)
-                } else {
-                    repo.as_deref()
-                        .and_then(|repo| ServerProject::for_file(repo, &target))
-                };
+                if file.language_override.is_none() {
+                    self.source_resources(&target).configure_editor(&target, cx);
+                    let old_syntax = self.associated_highlight(&path).map(|(_, syntax)| syntax);
+                    let new_syntax = self.associated_highlight(&target).map(|(_, syntax)| syntax);
+                    let syntax_changed = old_syntax != new_syntax;
+                    file.editor.update(cx, |editor, cx| {
+                        let language = self.source_language(&target, editor.text());
+                        let language_changed = editor.language_name() != language;
+                        if language_changed {
+                            editor.set_highlighter(language, cx);
+                        }
+                        if syntax_changed {
+                            editor.set_highlighter_factory(
+                                source_highlighter_factory(new_syntax),
+                                cx,
+                            );
+                            editor.apply_highlighter_fold_candidates(Vec::new(), cx);
+                        }
+                        if syntax_changed || language_changed {
+                            editor.prepare_language(window, cx);
+                        }
+                    });
+                }
                 self.files.insert(target.clone(), file);
-                self.connect_file_to_language_service(&target, cx);
+                self.resolve_file_language_service(&target, cx);
             } else {
                 relocations.push(self.store.draft_relocation(
                     repo.as_deref(),

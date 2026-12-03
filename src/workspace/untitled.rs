@@ -370,18 +370,14 @@ impl Workspace {
         file.editor
             .update(cx, |editor, _| editor.set_grouped_history_handler(history));
         let language = file.language_override.clone();
-        if self.standalone {
-            file.server_project = ServerProject::for_local_file(path);
-        }
         self.files.insert(path.to_owned(), file);
         self.set_file_language(path, language, window, cx);
+        self.resolve_file_language_service(path, cx);
         if self.standalone {
             let _ = self.store.record_standalone_opened(path);
-            self.refresh_file_language_service(path, cx);
             self.sync_standalone_watcher(window, cx);
             self.sync_standalone_title(window, cx);
         } else {
-            self.resolve_worktree_language_file(path, cx);
             self.invalidate_locator_paths();
             self.refresh_tree_paths(path.ancestors().skip(1).map(Path::to_owned), window, cx);
             self.refresh_git_after_save(path, window, cx);

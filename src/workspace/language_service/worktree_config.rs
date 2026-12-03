@@ -40,9 +40,17 @@ impl Workspace {
         let defaults = self.startup_lsp.clone();
         let paths: Vec<_> = self
             .files
-            .keys()
-            .filter(|path| !path.is_absolute() && !untitled::is_untitled(path))
-            .cloned()
+            .values()
+            .filter(|file| {
+                !file.large_file && !file.path.is_absolute() && !untitled::is_untitled(&file.path)
+            })
+            .map(|file| {
+                (
+                    file.path.clone(),
+                    file.editor.entity_id(),
+                    file.language_override.clone(),
+                )
+            })
             .collect();
         let reading = {
             let repo = repo.clone();
@@ -57,9 +65,14 @@ impl Workspace {
                 let update = next.filter(|next| next != previous.as_ref()).map(|next| {
                     let projects = paths
                         .into_iter()
-                        .map(|path| {
-                            let project = ServerProject::with_config(&repo, &path, &next);
-                            (path, project)
+                        .map(|(path, editor, language)| {
+                            let project = ServerProject::with_config(
+                                &repo,
+                                &path,
+                                &next,
+                                language.as_deref(),
+                            );
+                            (path, editor, language, project)
                         })
                         .collect::<Vec<_>>();
                     (Arc::new(next), projects)
@@ -95,18 +108,34 @@ impl Workspace {
                     }
                 }
                 if let Some((next, projects)) = update {
+                    let projects: Vec<_> = projects
+                        .into_iter()
+                        .filter_map(|(path, editor, language, project)| {
+                            this.files
+                                .get(&path)
+                                .is_some_and(|file| {
+                                    file.editor.entity_id() == editor
+                                        && file.language_override == language
+                                })
+                                .then_some((path, project))
+                        })
+                        .collect();
                     let resolved: HashSet<_> =
                         projects.iter().map(|(path, _)| path.clone()).collect();
                     *repo.worktree_lsp.write().unwrap() = next.clone();
                     this.apply_worktree_projects(&next, projects, cx);
-                    let new_files: Vec<_> = this
+                    let unresolved: Vec<_> = this
                         .files
                         .keys()
-                        .filter(|path| !path.is_absolute() && !resolved.contains(*path))
+                        .filter(|path| {
+                            !path.is_absolute()
+                                && !untitled::is_untitled(path)
+                                && !resolved.contains(*path)
+                        })
                         .cloned()
                         .collect();
-                    for path in new_files {
-                        this.resolve_worktree_language_file(&path, cx);
+                    for path in unresolved {
+                        this.resolve_file_language_service(&path, cx);
                     }
                 }
                 if this.worktree_language.configured && this.repository_watch_pending {
@@ -201,39 +230,6 @@ impl Workspace {
                     )
                 }),
         )
-    }
-
-    pub(in crate::workspace) fn resolve_worktree_language_file(
-        &self,
-        path: &Path,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(repo) = self.repository.clone() else {
-            return;
-        };
-        let path = path.to_owned();
-        let config = repo.worktree_lsp.read().unwrap().clone();
-        let resolving = {
-            let repo = repo.clone();
-            let config = config.clone();
-            let path = path.clone();
-            cx.background_spawn(async move { ServerProject::with_config(&repo, &path, &config) })
-        };
-        cx.spawn(async move |this, cx| {
-            let project = resolving.await;
-            _ = this.update(cx, |this, cx| {
-                if !this
-                    .repository
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
-                    || !Arc::ptr_eq(&config, &repo.worktree_lsp.read().unwrap())
-                {
-                    return;
-                }
-                this.apply_worktree_projects(&config, vec![(path, project)], cx);
-            });
-        })
-        .detach();
     }
 
     fn apply_worktree_projects(

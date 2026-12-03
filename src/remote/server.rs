@@ -303,6 +303,7 @@ impl Server {
                             | super::LOCATOR_DIRECTORY_VERSION
                             | super::BRANCH_OPERATIONS_VERSION
                             | super::UNTRACKED_STATS_VERSION
+                            | super::LSP_LANGUAGE_OVERRIDE_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -1046,9 +1047,22 @@ impl Server {
                 crate::repository::resolve_file(root, file.as_path())?;
                 value(external_server(&id)?.project_root(root, file.as_path()))
             }
-            Request::RemoteLspProject(file, mut excluded, worktree_ids) => {
+            request
+            @ (Request::RemoteLspProject(..) | Request::RemoteLspProjectForLanguage(..)) => {
                 use super::RemoteLspProject;
                 use crate::language::{BuiltinProject, external};
+                let (file, mut excluded, worktree_ids, language) = match request {
+                    Request::RemoteLspProject(file, excluded, worktree_ids) => {
+                        (file, excluded, worktree_ids, None)
+                    }
+                    Request::RemoteLspProjectForLanguage(
+                        file,
+                        excluded,
+                        worktree_ids,
+                        language,
+                    ) => (file, excluded, worktree_ids, Some(language)),
+                    _ => unreachable!(),
+                };
                 crate::repository::resolve_file(root, file.as_path())?;
                 let entries = match external::load() {
                     Ok(entries) => entries,
@@ -1063,7 +1077,7 @@ impl Server {
                         .any(|entry| entry.disabled && entry.id == server.id())
                 }));
                 if let Some((mut server, language_id)) =
-                    external::select(entries, file.as_path(), |id| {
+                    external::select(entries, file.as_path(), language.as_deref(), |id| {
                         worktree_ids.iter().any(|entry| entry == id)
                     })
                 {
@@ -1076,7 +1090,7 @@ impl Server {
                     }));
                 }
                 value(
-                    BuiltinProject::resolve(root, file.as_path(), &excluded)
+                    BuiltinProject::resolve(root, file.as_path(), &excluded, language.as_deref())
                         .map(RemoteLspProject::Builtin),
                 )
             }

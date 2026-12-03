@@ -5,7 +5,8 @@
     "languages": [
       {
         "id": "example",
-        "extensions": [".example"]
+        "extensions": [".example"],
+        "aliases": ["Example Language", "Secondary Alias"]
       }
     ],
     "grammars": [

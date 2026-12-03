@@ -1,11 +1,11 @@
-use gpui::{App, AppContext, Task, Window};
+use gpui::{App, AppContext, SharedString, Task, Window};
 use gpui_component::input::{HoverProvider, Rope, RopeExt};
 use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Range};
 use regex::Regex;
 use rust_i18n::t;
 
-#[derive(Clone, Copy)]
-pub struct LocalSymbols(pub &'static str);
+#[derive(Clone)]
+pub struct LocalSymbols(pub SharedString);
 
 impl HoverProvider for LocalSymbols {
     fn hover(
@@ -16,7 +16,7 @@ impl HoverProvider for LocalSymbols {
         cx: &mut App,
     ) -> Task<anyhow::Result<Option<Hover>>> {
         let text = text.clone();
-        let symbols = *self;
+        let symbols = self.clone();
         cx.background_spawn(async move { symbols.lookup_hover(&text, offset) })
     }
 }
@@ -41,7 +41,7 @@ impl LocalSymbols {
             text.offset_to_position(range.start),
             text.offset_to_position(range.end),
         );
-        let language = self.0;
+        let language = &self.0;
         let line = t!("symbols.local_line", line = row + 1);
         let value = format!(
             "````{language}\n{declaration}\n````\n\n{doc}{}{line}",

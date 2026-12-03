@@ -74,7 +74,7 @@ struct TextMateGrammar {
 pub(crate) struct LanguageOption {
     pub id: String,
     pub label: SharedString,
-    pub syntax: SharedString,
+    pub aliases: Vec<String>,
 }
 
 #[derive(Default)]
@@ -366,6 +366,14 @@ impl LanguageResources {
             .is_some_and(|language| self.source_languages.contains(&language.id))
     }
 
+    pub(crate) fn is_source_language(&self, id: &str) -> bool {
+        if self.names.contains_key(id) {
+            self.source_languages.contains(id)
+        } else {
+            !matches!(id, "text" | "plaintext")
+        }
+    }
+
     pub(crate) fn configure_editor(&self, path: &Path, cx: &mut gpui::App) {
         let Some(language) = self.match_path(path) else {
             return;
@@ -410,7 +418,7 @@ impl LanguageResources {
             LanguageOption {
                 id: "text".into(),
                 label: "Plain Text".into(),
-                syntax: "text".into(),
+                aliases: Vec::new(),
             },
         );
         for name in LanguageRegistry::singleton().languages() {
@@ -423,7 +431,7 @@ impl LanguageResources {
                 .or_insert_with(|| LanguageOption {
                     id: id.to_owned(),
                     label: SharedString::from(id.to_owned()),
-                    syntax: name.clone(),
+                    aliases: Vec::new(),
                 });
         }
         for id in [
@@ -459,17 +467,13 @@ impl LanguageResources {
                     } else {
                         SharedString::from(id)
                     },
-                    syntax: if id == "svg" {
-                        "xml".into()
-                    } else {
-                        SharedString::from(id)
-                    },
+                    aliases: Vec::new(),
                 });
         }
         for language in &self.languages {
-            let Some(syntax) = self.names.get(&language.id) else {
+            if !self.names.contains_key(&language.id) {
                 continue;
-            };
+            }
             let label = language
                 .aliases
                 .iter()
@@ -481,7 +485,7 @@ impl LanguageResources {
                 LanguageOption {
                     id: language.id.clone(),
                     label: SharedString::from(label.to_owned()),
-                    syntax: syntax.clone(),
+                    aliases: language.aliases.clone(),
                 },
             );
         }

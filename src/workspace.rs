@@ -787,7 +787,7 @@ impl FileBuffer {
 
     fn with_project(mut self, repo: &Repository, path: &Path) -> (Self, Option<ServerProject>) {
         let config = repo.worktree_lsp.read().unwrap().clone();
-        let project = ServerProject::with_config(repo, path, &config);
+        let project = ServerProject::with_config(repo, path, &config, None);
         self.lsp_config = Some(config);
         (self, project)
     }
@@ -817,6 +817,7 @@ struct OpenFile {
     newline_task: Task<()>,
     server_project: Option<ServerProject>,
     language_server: Option<Rc<EditorLsp>>,
+    _lsp_resolve: Task<()>,
     _lsp_refresh: Task<()>,
     diagnostic_settler: Rc<RefCell<language_service::DiagnosticSettler>>,
     inlay_hints: inlay_hints::InlayHints,
@@ -1889,7 +1890,6 @@ impl Workspace {
             self.load_expanded_tree_directories(window, cx);
         }
         self.reveal_file_in_tree(window, cx);
-        let repo = self.repository.clone().unwrap();
         let paths = self
             .files
             .keys()
@@ -1906,56 +1906,9 @@ impl Workspace {
             self.load_image_tab(path, window, cx);
         }
         self.sync_document_paths(paths.clone(), window, cx);
-        let check_repo = repo.clone();
-        let lsp_config = repo.worktree_lsp.read().unwrap().clone();
-        let check_config = lsp_config.clone();
-        let check = cx.background_spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let project = ServerProject::with_config(&check_repo, &path, &check_config);
-                    (path, project)
-                })
-                .collect::<Vec<_>>()
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let updates = check.await;
-            _ = this.update_in(cx, move |this, _, cx| {
-                if !this
-                    .repository
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
-                {
-                    return;
-                }
-                let mut keys = std::collections::HashSet::new();
-                let stale_lsp = !Arc::ptr_eq(&lsp_config, &repo.worktree_lsp.read().unwrap());
-                let mut resolve = Vec::new();
-                for (path, project) in updates {
-                    let Some(file) = this.files.get_mut(&path) else {
-                        continue;
-                    };
-                    if stale_lsp {
-                        resolve.push(path);
-                    } else {
-                        if let Some(project) = &project {
-                            keys.insert(project.key.clone());
-                        }
-                        file.server_project = project;
-                    }
-                }
-                for key in keys {
-                    if !this.language_servers.contains_key(&key) {
-                        this.start_language_service(&key, cx);
-                    }
-                }
-                for path in resolve {
-                    this.resolve_worktree_language_file(&path, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        for path in paths {
+            self.resolve_file_language_service(&path, cx);
+        }
         if self.view == WorkspaceView::Git {
             self.open_git_panel(window, cx);
         } else if self.view == WorkspaceView::Docs {
@@ -3833,6 +3786,7 @@ impl Workspace {
                 newline_task: Task::ready(()),
                 server_project: project,
                 language_server: None,
+                _lsp_resolve: Task::ready(()),
                 _lsp_refresh: Task::ready(()),
                 diagnostic_settler: Rc::default(),
                 inlay_hints,
@@ -3856,7 +3810,7 @@ impl Workspace {
         if !large_file {
             self.refresh_file_language_service(path, cx);
             if stale_project {
-                self.resolve_worktree_language_file(path, cx);
+                self.resolve_file_language_service(path, cx);
             }
         }
         if self.standalone && !untitled::is_untitled(path) {
@@ -4405,6 +4359,7 @@ impl Workspace {
         let Some(file) = self.files.get(path) else {
             return;
         };
+        let language_changed = file.language_override != language_override;
         let target_id = match &language_override {
             Some(id) => id.clone(),
             None => self.auto_detected_language_id(path, file.editor.read(cx).text()),
@@ -4438,9 +4393,13 @@ impl Workspace {
             }
             editor.set_highlighter_factory(source_highlighter_factory(syntax), cx);
             editor.set_highlighter(target_id, cx);
+            editor.apply_highlighter_fold_candidates(Vec::new(), cx);
         });
         if let Some(file) = self.files.get_mut(path) {
             file.language_override = language_override;
+        }
+        if language_changed {
+            self.resolve_file_language_service(path, cx);
         }
         self.refresh_active_editor_preview(window, cx);
         cx.notify();

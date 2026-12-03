@@ -78,7 +78,7 @@ impl EditorLoad {
         } else {
             match repo {
                 Some(repo) => buffer.with_project(repo, path),
-                None => (buffer, ServerProject::for_local_file(path)),
+                None => (buffer, ServerProject::for_local_file(path, None)),
             }
         };
         Ok(Self::Text(buffer, project))

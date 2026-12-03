@@ -143,7 +143,7 @@ pub(crate) struct EditorLsp {
 impl EditorLsp {
     pub fn new(
         document: Document,
-        language: &'static str,
+        language: gpui::SharedString,
         completion_activation: super::CompletionActivation,
         hover_context: Option<(Service, Arc<Repository>, PathBuf)>,
     ) -> Rc<Self> {
@@ -235,7 +235,7 @@ impl HoverProvider for EditorLsp {
         }
         let document = self.document.clone();
         let text = text.clone();
-        let fallback = self.fallback;
+        let fallback = self.fallback.clone();
         cx.background_spawn(async move {
             if let Ok(Some(mut hover)) = document.hover(text.clone(), offset).await {
                 let (kind, value) = match hover.contents {

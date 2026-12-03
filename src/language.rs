@@ -44,8 +44,18 @@ impl BuiltinProject {
         repository: &Path,
         file: &Path,
         excluded: &[LanguageServer],
+        language: Option<&str>,
     ) -> Option<Self> {
-        let (server, language_id) = LanguageServer::for_path(file)?;
+        let (server, language_id) = if let Some(language) = language {
+            LanguageServer::ALL.into_iter().find_map(|server| {
+                server
+                    .languages()
+                    .iter()
+                    .find_map(|(_, id)| (*id == language).then_some((server, *id)))
+            })?
+        } else {
+            LanguageServer::for_path(file)?
+        };
         if server == LanguageServer::TypeScript
             && !excluded.contains(&LanguageServer::Vue)
             && let Some(root) = vue::project_root(repository, file)
@@ -61,6 +71,14 @@ impl BuiltinProject {
             root: server.project_root(repository, file),
             language_id: language_id.into(),
         })
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn lsp_language_id(editor_language: &str) -> &str {
+    match editor_language {
+        "tsx" => "typescriptreact",
+        _ => editor_language,
     }
 }
 
@@ -329,7 +347,7 @@ mod tests {
         std::fs::write(plain.join("tsconfig.json"), "{}")?;
 
         let resolve = |path: &str, excluded: &[LanguageServer]| {
-            BuiltinProject::resolve(repository, Path::new(path), excluded)
+            BuiltinProject::resolve(repository, Path::new(path), excluded, None)
         };
         for (file, language_id) in [
             ("packages/app/src/App.vue", "vue"),
@@ -361,6 +379,16 @@ mod tests {
         }
         assert!(resolve("packages/app/src/App.vue", &[LanguageServer::Vue]).is_none());
         assert!(resolve("packages/plain/main.ts", &[LanguageServer::TypeScript]).is_none());
+        let manual = BuiltinProject::resolve(
+            repository,
+            Path::new("packages/plain/component.txt"),
+            &[],
+            Some(lsp_language_id("tsx")),
+        )
+        .unwrap();
+        assert_eq!(manual.server, LanguageServer::TypeScript);
+        assert_eq!(manual.language_id, "typescriptreact");
+        assert_eq!(manual.root, repository.join("packages/plain"));
         Ok(())
     }
 
@@ -373,11 +401,13 @@ mod tests {
         std::fs::write(docs.join(".marksman.toml"), "")?;
         for (path, expected) in [("README.md", root), ("docs/guide/part.MARKDOWN", &docs)] {
             let path = Path::new(path);
-            let project = BuiltinProject::resolve(root, path, &[]).unwrap();
+            let project = BuiltinProject::resolve(root, path, &[], None).unwrap();
             assert_eq!(project.server, LanguageServer::Marksman);
             assert_eq!(project.language_id, "markdown");
             assert_eq!(project.root, expected);
-            assert!(BuiltinProject::resolve(root, path, &[LanguageServer::Marksman]).is_none());
+            assert!(
+                BuiltinProject::resolve(root, path, &[LanguageServer::Marksman], None).is_none()
+            );
         }
         assert_eq!(LanguageServer::Marksman.default_arguments(), ["server"]);
         Ok(())
@@ -389,11 +419,11 @@ mod tests {
         let server = LanguageServer::Html;
         for file in ["public/index.html", "public/about.htm"] {
             let path = Path::new(file);
-            let project = BuiltinProject::resolve(root, path, &[]).unwrap();
+            let project = BuiltinProject::resolve(root, path, &[], None).unwrap();
             assert_eq!(project.server, server);
             assert_eq!(project.language_id, "html");
             assert_eq!(project.root, root);
-            assert!(BuiltinProject::resolve(root, path, &[server]).is_none());
+            assert!(BuiltinProject::resolve(root, path, &[server], None).is_none());
         }
         assert!(LanguageServer::for_path(Path::new("page.xhtml")).is_none());
         let command = server.default_command();

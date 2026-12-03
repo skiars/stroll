@@ -29,7 +29,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     language::{
-        BuiltinProject, CommandSource, external,
+        BuiltinProject, CommandSource, external, lsp_language_id,
         tools::{Bundle, Installed, Tools},
         worktree::{WorktreeLsp, WorktreeServer},
     },
@@ -272,20 +272,20 @@ impl ServerProject {
         }
     }
 
-    pub(super) fn for_file(repo: &crate::repository::Repository, path: &Path) -> Option<Self> {
-        let config = repo.worktree_lsp.read().unwrap().clone();
-        Self::with_config(repo, path, &config)
-    }
-
     pub(super) fn with_config(
         repo: &crate::repository::Repository,
         path: &Path,
         config: &WorktreeLsp,
+        language: Option<&str>,
     ) -> Option<Self> {
         if path.is_absolute() {
-            return Self::for_local_file(path);
+            return Self::for_local_file(path, language);
         }
-        if let Some((server, language_id)) = config.select(path) {
+        if language == Some("text") {
+            return None;
+        }
+        let language = language.map(lsp_language_id);
+        if let Some((server, language_id)) = config.select(path, language) {
             let root = if let Some(ssh) = &repo.ssh {
                 ssh.call(crate::remote::Request::WorktreeLspRoot(
                     server.roots.clone(),
@@ -304,11 +304,20 @@ impl ServerProject {
                 language_id: language_id.into(),
             });
         }
-        Self::resolve(repo.ssh.as_ref(), &repo.root, path, Some(config))
+        Self::resolve(repo.ssh.as_ref(), &repo.root, path, Some(config), language)
     }
 
-    pub(super) fn for_local_file(path: &Path) -> Option<Self> {
-        Self::resolve(None, path.parent()?, path, None)
+    pub(super) fn for_local_file(path: &Path, language: Option<&str>) -> Option<Self> {
+        if language == Some("text") {
+            return None;
+        }
+        Self::resolve(
+            None,
+            path.parent()?,
+            path,
+            None,
+            language.map(lsp_language_id),
+        )
     }
 
     fn resolve(
@@ -316,6 +325,7 @@ impl ServerProject {
         root: &Path,
         path: &Path,
         config: Option<&WorktreeLsp>,
+        language: Option<&str>,
     ) -> Option<Self> {
         let entries = match external::load() {
             Ok(entries) => entries,
@@ -329,7 +339,7 @@ impl ServerProject {
             .filter(|entry| entry.disabled)
             .map(|entry| entry.id.clone())
             .collect();
-        if let Some((server, language_id)) = external::select(entries, path, |id| {
+        if let Some((server, language_id)) = external::select(entries, path, language, |id| {
             config.is_some_and(|config| config.entry(id).is_some())
         }) {
             let root = match ssh {
@@ -365,20 +375,30 @@ impl ServerProject {
             .collect::<Vec<_>>();
         let project = match ssh {
             Some(ssh) => {
-                use crate::remote::{RemoteLspProject, RepoPath, Request};
+                use crate::remote::{
+                    LSP_LANGUAGE_OVERRIDE_VERSION, RemoteLspProject, RepoPath, Request,
+                };
                 let worktree_ids = config
                     .into_iter()
                     .flat_map(WorktreeLsp::ids)
                     .map(str::to_owned)
                     .collect();
-                let project = ssh
-                    .call(Request::RemoteLspProject(
-                        RepoPath::from_local(path).ok()?,
+                let file = RepoPath::from_local(path).ok()?;
+                let request = if let Some(language) = language {
+                    let version = LSP_LANGUAGE_OVERRIDE_VERSION;
+                    if ssh.call::<u32>(Request::Hello(version)).ok() != Some(version) {
+                        return None;
+                    }
+                    Request::RemoteLspProjectForLanguage(
+                        file,
                         excluded,
                         worktree_ids,
-                    ))
-                    .ok()
-                    .flatten()?;
+                        language.into(),
+                    )
+                } else {
+                    Request::RemoteLspProject(file, excluded, worktree_ids)
+                };
+                let project = ssh.call(request).ok().flatten()?;
                 match project {
                     RemoteLspProject::Builtin(project) => Some(project),
                     RemoteLspProject::External {
@@ -397,7 +417,7 @@ impl ServerProject {
                     }
                 }
             }
-            None => BuiltinProject::resolve(root, path, &excluded),
+            None => BuiltinProject::resolve(root, path, &excluded, language),
         }?;
         Some(Self {
             key: ServerKey {
@@ -710,6 +730,67 @@ impl Workspace {
             .collect()
     }
 
+    pub(super) fn resolve_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let file = self.files.get_mut(path).unwrap();
+        if file.large_file {
+            return;
+        }
+        file._lsp_resolve = Task::ready(());
+        let editor = file.editor.downgrade();
+        let language = file.language_override.clone();
+        file.server_project = None;
+        self.connect_file_to_language_service(path, cx);
+
+        if super::untitled::is_untitled(path) || language.as_deref() == Some("text") {
+            return;
+        }
+        let repo = self.repository.clone().filter(|_| !path.is_absolute());
+        let config = repo
+            .as_ref()
+            .map(|repo| repo.worktree_lsp.read().unwrap().clone());
+        let resolving = {
+            let repo = repo.clone();
+            let config = config.clone();
+            let path = path.to_owned();
+            cx.background_spawn(async move {
+                if let Some((repo, config)) = repo.as_ref().zip(config.as_ref()) {
+                    ServerProject::with_config(repo, &path, config, language.as_deref())
+                } else if path.is_absolute() {
+                    ServerProject::for_local_file(&path, language.as_deref())
+                } else {
+                    None
+                }
+            })
+        };
+        let apply = {
+            let path = path.to_owned();
+            cx.spawn(async move |this, cx| {
+                let Some(project) = resolving.await else {
+                    return;
+                };
+                _ = this.update(cx, |this, cx| {
+                    if let Some((repo, config)) = repo.as_ref().zip(config.as_ref())
+                        && (!this
+                            .repository
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, repo))
+                            || !Arc::ptr_eq(config, &repo.worktree_lsp.read().unwrap()))
+                    {
+                        return;
+                    }
+                    if let Some(file) = this.files.get_mut(&path)
+                        && file.editor.downgrade() == editor
+                    {
+                        file.server_project = Some(project);
+                        this.refresh_file_language_service(&path, cx);
+                        cx.notify();
+                    }
+                });
+            })
+        };
+        self.files.get_mut(path).unwrap()._lsp_resolve = apply;
+    }
+
     pub(super) fn refresh_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.startup_lsp.enabled
             && let Some(project) = &self.files[path].server_project
@@ -723,6 +804,9 @@ impl Workspace {
 
     pub(super) fn connect_file_to_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
         let file = &self.files[path];
+        if let Some(server) = &file.language_server {
+            server.document.close();
+        }
         let connection = file.server_project.as_ref().and_then(|project| {
             let Some(LanguageService::Session { client, .. }) =
                 self.language_servers.get(&project.key)
@@ -762,13 +846,21 @@ impl Workspace {
                     .ok()
             }
         });
-        let language = language_for(path);
-        let is_markdown = crate::docs::is_markdown(path);
+        let language: SharedString = file
+            .language_override
+            .as_deref()
+            .unwrap_or_else(|| language_for(path))
+            .into();
+        let is_markdown = self.is_effective_markdown(path);
         let completion_activation = if is_markdown {
             CompletionActivation::Link
-        } else if !matches!(language, "text" | "plaintext")
-            || self.source_resources(path).is_source_file(path)
-        {
+        } else if file.language_override.as_ref().map_or_else(
+            || {
+                !matches!(language.as_ref(), "text" | "plaintext")
+                    || self.source_resources(path).is_source_file(path)
+            },
+            |_| self.source_resources(path).is_source_language(&language),
+        ) {
             CompletionActivation::Code
         } else {
             CompletionActivation::TriggerOnly
@@ -781,7 +873,7 @@ impl Workspace {
                     .filter(|_| !path.is_absolute())
                     .map(|repo| (self.ai.clone(), repo.clone(), path.to_owned()));
                 (
-                    EditorLsp::new(document, language, completion_activation, context),
+                    EditorLsp::new(document, language.clone(), completion_activation, context),
                     refresh,
                 )
             })
@@ -810,6 +902,8 @@ impl Workspace {
                     )
                 });
         let file = self.files.get_mut(path).unwrap();
+        file.newline = None;
+        file.newline_task = Task::ready(());
         file.diagnostic_settler.borrow_mut().reset();
         let inlay_provider: Option<super::inlay_hints::Provider> = server.as_ref().map(|server| {
             let document = server.document.clone();

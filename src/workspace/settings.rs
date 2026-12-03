@@ -625,6 +625,9 @@ impl Workspace {
         if previous.files != config.files {
             let associations = &self.config.file_associations;
             for (path, file) in &self.files {
+                if file.language_override.is_some() {
+                    continue;
+                }
                 let resources = self.source_resources(path);
                 let previous =
                     associated_highlight(&previous_file.file_associations, resources, path)

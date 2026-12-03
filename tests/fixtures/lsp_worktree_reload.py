@@ -24,7 +24,7 @@ def record(event, **data):
         log.write(json.dumps({"event": event, "pid": os.getpid(), "profile": profile, **data}) + "\n")
 
 
-marker, profile = sys.argv[1:]
+marker, profile, *options = sys.argv[1:]
 record("start")
 while message := receive():
     method = message["method"]
@@ -32,6 +32,8 @@ while message := receive():
         respond(message, {"capabilities": {"textDocumentSync": 1}})
     elif method == "textDocument/didOpen":
         record("open", **message["params"]["textDocument"])
+    elif method == "textDocument/didClose" and "--log-document-events" in options:
+        record("close", **message["params"]["textDocument"])
     elif method == "exit":
         record("exit")
         break

@@ -3,6 +3,7 @@ use rust_i18n::t;
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     Sizable as _, StyledExt as _, h_flex,
+    highlighter::LanguageRegistry,
     input::{Input, InputEvent, InputState},
     popover::Popover,
     scroll::popup_scrollbar,
@@ -30,6 +31,32 @@ enum PickerRow {
         option: LanguageOption,
         active: bool,
     },
+}
+
+fn language_search_rank(
+    option: &LanguageOption,
+    query: &str,
+    alias_target: Option<&str>,
+) -> Option<u8> {
+    if query.is_empty() {
+        return Some(3);
+    }
+    let id = option.id.to_lowercase();
+    let label = option.label.to_lowercase();
+    if id == query || label == query {
+        return Some(0);
+    }
+    let aliases = || {
+        option
+            .aliases
+            .iter()
+            .map(|alias| alias.trim().to_lowercase())
+    };
+    if alias_target == Some(option.id.as_str()) || aliases().any(|alias| alias == query) {
+        return Some(1);
+    }
+    (id.contains(query) || label.contains(query) || aliases().any(|alias| alias.contains(query)))
+        .then_some(3)
 }
 
 pub(super) struct LanguagePicker {
@@ -136,7 +163,7 @@ impl Workspace {
             .language_picker
             .query
             .as_ref()
-            .map(|input| input.read(cx).value().trim().to_ascii_lowercase())
+            .map(|input| input.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
         let resources = self.source_resources(&file.path);
         let detected_id = self.auto_detected_language_id(&file.path, file.editor.read(cx).text());
@@ -151,25 +178,29 @@ impl Workspace {
         .into_owned()
         .into();
         if query.is_empty()
-            || auto_label.to_ascii_lowercase().contains(&query)
-            || detected_id.to_ascii_lowercase().contains(&query)
+            || auto_label.to_lowercase().contains(&query)
+            || detected_id.to_lowercase().contains(&query)
         {
-            rows.push(PickerRow::Auto {
-                label: auto_label,
-                active: file.language_override.is_none(),
-            });
+            rows.push((
+                2,
+                PickerRow::Auto {
+                    label: auto_label,
+                    active: file.language_override.is_none(),
+                },
+            ));
         }
 
+        let alias_target = LanguageRegistry::singleton()
+            .language(&query)
+            .map(|grammar| grammar.name);
         for option in resources.available_languages() {
-            if query.is_empty()
-                || option.label.to_ascii_lowercase().contains(&query)
-                || option.id.to_ascii_lowercase().contains(&query)
-            {
+            if let Some(rank) = language_search_rank(&option, &query, alias_target.as_deref()) {
                 let active = file.language_override.as_deref() == Some(option.id.as_str());
-                rows.push(PickerRow::Language { option, active });
+                rows.push((rank, PickerRow::Language { option, active }));
             }
         }
-        rows
+        rows.sort_by_key(|(rank, _)| *rank);
+        rows.into_iter().map(|(_, row)| row).collect()
     }
 
     fn apply_language_picker_row(
@@ -442,6 +473,12 @@ mod tests {
                 .success()
         );
         fs::write(repo.join("notes.txt"), "# Heading\n")?;
+        let extension =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/textmate");
+        fs::write(
+            repo.join(".stroll.json"),
+            serde_json::json!({"languageExtensionPaths": [extension]}).to_string(),
+        )?;
         let scratch = root.join("scratch.txt");
         fs::write(&scratch, "# Scratch Heading\n")?;
 
@@ -510,7 +547,7 @@ mod tests {
         click(&mut repo_visual, "status-file-language");
         draw(&mut app, repo_handle);
         app.update(|cx| assert!(repo_ws.read(cx).language_picker.open));
-        repo_visual.simulate_input("markdown");
+        repo_visual.simulate_input("MD");
         draw(&mut app, repo_handle);
         click(&mut repo_visual, "language-option:markdown");
         draw(&mut app, repo_handle);
@@ -562,6 +599,18 @@ mod tests {
                     .to_string()
                     .contains("Typed after selection")
             );
+        });
+        click(&mut repo_visual, "status-file-language");
+        draw(&mut app, repo_handle);
+        repo_visual.simulate_input("SECONDARY ALIAS");
+        draw(&mut app, repo_handle);
+        repo_visual.simulate_keystrokes("enter");
+        draw(&mut app, repo_handle);
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.active_file().unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("example"));
+            assert_eq!(ws.effective_language_display(file), "Example Language");
         });
 
         // 2. Shared standalone file & 3. Untitled file

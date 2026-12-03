@@ -208,6 +208,111 @@ fn worktree_lsp_reloads_only_affected_sessions() -> Result<()> {
 }
 
 #[::core::prelude::v1::test]
+fn language_picker_reopens_the_document_on_the_selected_language_server() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    ensure!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()?
+            .success()
+    );
+    let path = Path::new("file.ts");
+    fs::write(root.join(path), "let original = 1;\n")?;
+    let script = root.join("lsp.py");
+    fs::write(
+        &script,
+        include_str!("../../../tests/fixtures/lsp_worktree_reload.py"),
+    )?;
+    let server = |id, languages: Value, marker| {
+        json!({"id": id, "languages": languages, "server": {
+            "command": if cfg!(windows) { "python" } else { "python3" },
+            "args": ["-u", script, marker, id, "--log-document-events"],
+        }})
+    };
+    fs::write(
+        root.join(CONFIG_PATH),
+        json!({"lsp": [
+            server("typescript", json!({".ts": "typescript", ".tsx": "typescriptreact"}), "ts.log"),
+            server("python", json!({".py": "python"}), "py.log"),
+        ]})
+        .to_string(),
+    )?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let mut app = test_app();
+    let (workspace, visual) = test_workspace(&mut app, store, root.join("config.toml"));
+    open(root.clone(), path.to_str().unwrap(), visual, &workspace);
+    wait(visual, "worktree LSP trust prompt", |visual| {
+        visual.has_pending_prompt()
+    })?;
+    visual.simulate_prompt_answer(&t!("lsp.trust_worktree"));
+    wait(visual, "TypeScript didOpen", |_| {
+        events(&root, "ts.log").len() == 2
+    })?;
+
+    let draft = "let unsaved = 2;\n";
+    visual.update(|window, cx| {
+        let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+        editor.update(cx, |editor, cx| editor.set_value(draft, window, cx));
+        workspace.update(cx, |this, cx| this.editor_changed(editor, window, cx));
+    });
+    let select = |visual: &mut VisualTestContext, language| {
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.set_file_language(path, language, window, cx)
+            });
+        });
+    };
+    select(visual, Some("tsx".into()));
+    wait(visual, "TSX reopen on the same server", |_| {
+        events(&root, "ts.log").len() == 4
+    })?;
+    let typescript = events(&root, "ts.log");
+    assert_eq!(typescript[1]["languageId"], "typescript");
+    assert_eq!(typescript[2]["event"], "close");
+    assert_eq!(typescript[3]["languageId"], "typescriptreact");
+    assert_eq!(typescript[3]["pid"], typescript[1]["pid"]);
+    assert_eq!(typescript[3]["uri"], typescript[1]["uri"]);
+    assert_eq!(typescript[3]["text"], draft);
+
+    select(visual, Some("python".into()));
+    wait(visual, "Python didOpen after TypeScript didClose", |_| {
+        events(&root, "py.log").len() == 2 && events(&root, "ts.log").len() == 5
+    })?;
+    let python = events(&root, "py.log");
+    assert_eq!(python[1]["languageId"], "python");
+    assert_eq!(python[1]["uri"], typescript[1]["uri"]);
+    assert_eq!(python[1]["text"], draft);
+
+    select(visual, Some("text".into()));
+    wait(visual, "Python didClose", |_| {
+        events(&root, "py.log").len() == 3
+    })?;
+    visual.update(|_, cx| {
+        let file = workspace.read(cx).active_file().unwrap();
+        assert!(file.language_server.is_none());
+        assert!(
+            file.editor
+                .read(cx)
+                .lsp()
+                .semantic_tokens_provider
+                .is_none()
+        );
+    });
+
+    select(visual, Some("python".into()));
+    select(visual, None);
+    wait(visual, "TypeScript didOpen in Auto Detect", |_| {
+        events(&root, "ts.log").len() == 6
+    })?;
+    assert_eq!(events(&root, "ts.log")[5]["languageId"], "typescript");
+    assert_eq!(events(&root, "py.log").len(), 3);
+    assert_eq!(fs::read_to_string(root.join(path))?, "let original = 1;\n");
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 #[ignore = "requires a disposable loopback SSH server running stroll-remote"]
 fn worktree_lsp_reloads_only_affected_sessions_over_ssh() -> Result<()> {
     reload_workflow(Some(&std::env::var("STROLL_TEST_WORKTREE_LSP_SSH")?))

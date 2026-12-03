@@ -144,12 +144,16 @@ impl WorktreeLsp {
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn select(&self, file: &Path) -> Option<(&WorktreeServer, &str)> {
+    pub(crate) fn select(
+        &self,
+        file: &Path,
+        language: Option<&str>,
+    ) -> Option<(&WorktreeServer, &str)> {
         let path = file.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
         let mut best = None;
         for server in &self.entries {
             if !server.entry.disabled
-                && let Some((language, length)) = server.entry.language_id(file)
+                && let Some((language, length)) = server.entry.language_id(file, language)
                 && (server.paths.is_empty()
                     || server.paths.iter().any(|pattern| {
                         path_glob(pattern).is_ok_and(|glob| glob.compile_matcher().is_match(&path))

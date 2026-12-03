@@ -69,6 +69,7 @@ pub(crate) const WORKSPACE_TRANSFER_OVERWRITE_VERSION: u32 = 44;
 pub(crate) const LOCATOR_DIRECTORY_VERSION: u32 = 45;
 pub(crate) const BRANCH_OPERATIONS_VERSION: u32 = 46;
 pub(crate) const UNTRACKED_STATS_VERSION: u32 = 47;
+pub(crate) const LSP_LANGUAGE_OVERRIDE_VERSION: u32 = 48;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -383,6 +384,12 @@ pub(crate) enum Request {
     LspMemory(u64),
     ReleaseLspMemory(u64),
     SourceHistory(git::SourceHistoryTarget, usize),
+    RemoteLspProjectForLanguage(
+        RepoPath,
+        Vec<crate::language::LanguageServer>,
+        Vec<String>,
+        String,
+    ),
 }
 
 #[derive(Serialize, Deserialize)]

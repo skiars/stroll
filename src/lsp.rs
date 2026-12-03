@@ -412,11 +412,15 @@ pub struct Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
-        _ = self.client.0.events.send(Event::Close(self.key.clone()));
+        self.close();
     }
 }
 
 impl Document {
+    pub(crate) fn close(&self) {
+        _ = self.client.0.events.send(Event::Close(self.key.clone()));
+    }
+
     pub(crate) fn take_updates(&self, text: &Rope) -> (bool, bool, Option<Vec<Diagnostic>>) {
         let mut updates = self.updates.lock().unwrap();
         // An edit can return to the same bytes before the worker has processed
