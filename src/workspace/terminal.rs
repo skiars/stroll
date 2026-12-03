@@ -937,6 +937,9 @@ impl Workspace {
                         .w_full()
                         .pt(px(2.))
                         .font_family(self.editor_font_family(cx))
+                        .font_features(surface::font_features(
+                            self.config.current().terminal.ligatures,
+                        ))
                         .text_size(px(self.config.current().editor.font_size as f32))
                         .child(active.session.clone()),
                 )

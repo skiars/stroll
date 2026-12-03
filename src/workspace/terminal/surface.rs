@@ -32,6 +32,15 @@ mod path_drop;
 use links::link_modifier;
 use paint::Appearance;
 
+pub(super) fn font_features(ligatures: bool) -> FontFeatures {
+    if !ligatures {
+        return FontFeatures::disable_ligatures();
+    }
+    FontFeatures(Arc::new(
+        ["calt", "liga", "clig"].map(|tag| (tag.into(), 1)).into(),
+    ))
+}
+
 #[derive(Clone)]
 pub(super) enum Status {
     Starting,

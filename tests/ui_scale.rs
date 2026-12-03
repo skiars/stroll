@@ -89,3 +89,70 @@ fn ui_scale_offscreen_render_resizes_content_within_the_same_surface() -> anyhow
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn client_window_shadow_is_wider_below_and_keeps_its_size_at_ui_zoom() -> anyhow::Result<()> {
+    use gpui::{HeadlessAppContext, WindowDecorations, white};
+    use gpui_component::{window_border, window_paddings};
+    use gpui_wgpu::WgpuHeadlessRenderer;
+    use std::sync::Arc;
+
+    struct Frame;
+
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(white())
+                .child(window_border().child(div().size_full().bg(white())))
+        }
+    }
+
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    app.update(gpui_component::init);
+    let window = app.open_window(size(px(320.), px(240.)), |window, cx| {
+        window.request_decorations(WindowDecorations::Client);
+        cx.new(|_| Frame)
+    })?;
+    app.simulate_scale_factor_change(window.into(), 1.5)?;
+
+    let mut sample_shadow = |ui_scale| -> anyhow::Result<[u8; 4]> {
+        let margin = app.update_window(window.into(), |_, window, cx| {
+            window.set_ui_scale(ui_scale, cx);
+            window.draw(cx).clear(cx);
+            window_paddings(window)
+                .bottom
+                .scale(window.scale_factor())
+                .0
+                .round() as u32
+        })?;
+        let image = app.capture_screenshot(window.into())?;
+        let x = image.width() / 2;
+        let frame_bottom = image.height() - margin;
+        let darkness = |y| 255 - image.get_pixel(x, y).0[0];
+        Ok([
+            darkness(margin - 13),
+            darkness(frame_bottom + 12),
+            darkness(frame_bottom + 30),
+            darkness(image.height() - 1),
+        ])
+    };
+    let [top, bottom, tail, edge] = sample_shadow(1.)?;
+    assert!(
+        bottom > top && bottom > tail && tail > edge,
+        "{top}, {bottom}, {tail}, {edge}"
+    );
+    assert_eq!(edge, 0, "the shadow fades out before the surface edge");
+    for (normal, zoomed) in [top, bottom, tail, edge]
+        .into_iter()
+        .zip(sample_shadow(1.5)?)
+    {
+        assert!(normal.abs_diff(zoomed) <= 1, "{normal} vs {zoomed}");
+    }
+    Ok(())
+}

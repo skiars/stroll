@@ -360,6 +360,10 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Client-decorated roots paint their background under the frame border and use
   concentric content corners to prevent a transparent seam. Check the frame
   and its content against a contrasting background in a native Wayland window.
+- Linux client decorations use a wider, downward-biased shadow based on Darkly's
+  window shadow. The surface reserves enough space for the shadow to fade out,
+  and application zoom preserves its native extent. Run
+  `cargo test --release --locked --test ui_scale` for the offscreen shadow check.
 - The default small and extra-small text tiers use 12 logical pixels.
   Control size presets retain their dimensions and explicit text sizes remain
   available for compact badges. The text rendering tests cover both tiers

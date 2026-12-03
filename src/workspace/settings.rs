@@ -1515,6 +1515,13 @@ impl SettingsPage {
                     }),
                 )
                 .description(t!("settings.terminal_restore_scrollback_description").into_owned()),
+            )
+            .item(
+                setting_item(
+                    t!("settings.terminal_ligatures"),
+                    self.switch(default.terminal.ligatures, |c| &mut c.terminal.ligatures),
+                )
+                .description(t!("settings.terminal_ligatures_description").into_owned()),
             );
         let mut lsp = SettingGroup::new().item(setting_item(
             t!("settings.enable_lsp"),
@@ -1586,8 +1593,8 @@ impl SettingsPage {
             SettingPage::new(t!("common.editor"))
                 .description(t!("settings.font_size_units"))
                 .group(editor),
-            SettingPage::new("Git").group(git),
             SettingPage::new(t!("common.terminal")).group(terminal),
+            SettingPage::new("Git").group(git),
             SettingPage::new(t!("common.language_server"))
                 .description(t!("settings.lsp_description"))
                 .group(lsp),

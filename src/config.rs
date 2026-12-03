@@ -313,6 +313,7 @@ pub(crate) enum DiffLayout {
 pub(crate) struct Terminal {
     pub shell: String,
     pub restore_scrollback: bool,
+    pub ligatures: bool,
 }
 
 impl Terminal {
@@ -911,6 +912,8 @@ mod tests {
             "/bin/sh"
         }
         .into();
+        assert!(!config.terminal.ligatures);
+        config.terminal.ligatures = true;
         config.lsp.rust.command = "custom-rust-analyzer".into();
         config.lsp.python.command = "custom-pylsp --check-parent-process".into();
         config.lsp.typescript.command = "tsc --lsp --stdio".into();
@@ -934,6 +937,7 @@ mod tests {
             "18.0 # pixels",
             "line_height = 2.2",
             "inlay_hints = true",
+            "ligatures = true",
             "extra = true",
             "tsc --lsp --stdio",
             "[unknown]",

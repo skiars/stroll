@@ -1,17 +1,20 @@
 // From:
 // https://github.com/zed-industries/zed/blob/56daba28d40301ee4c05546fadb691d070b7b2b6/crates/gpui/examples/window_shadow.rs
 use gpui::{
-    AnyElement, App, Background, Corners, CursorStyle, Decorations, Edges, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce,
-    ResizeEdge, Size, Styled as _, Tiling, Window, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, Background, Corners, CursorStyle, Decorations, Edges, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce, ResizeEdge, Size,
+    Styled as _, Tiling, Window, black, div, point, prelude::FluentBuilder as _, px,
 };
+use gpui_base::box_shadow;
 
 use crate::ActiveTheme;
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) const SHADOW_SIZE: Pixels = px(0.0);
 #[cfg(target_os = "linux")]
-pub(crate) const SHADOW_SIZE: Pixels = px(20.0);
+pub(crate) const SHADOW_SIZE: Pixels = SHADOW_EXTENT;
+// The ambient shadow extends three standard deviations plus its downward offset.
+const SHADOW_EXTENT: Pixels = px(40.0);
 const BORDER_SIZE: Pixels = px(1.0);
 /// Half-width of the resize hit band on each side of the visible frame (inner border).
 const RESIZE_HIT_SIZE: Pixels = px(4.0);
@@ -236,7 +239,7 @@ impl RenderOnce for WindowBorder {
                 if tiling.top && tiling.bottom && tiling.left && tiling.right {
                     return;
                 }
-                let size = window.window_bounds().get_bounds().size;
+                let size = window.viewport_size();
                 let pos = window.mouse_position();
                 let insets = client_frame_insets(shadow_inset, &tiling);
 
@@ -262,40 +265,26 @@ impl RenderOnce for WindowBorder {
                     .when(!tiling.bottom, |div| div.border_b(BORDER_SIZE))
                     .when(!tiling.left, |div| div.border_l(BORDER_SIZE))
                     .when(!tiling.right, |div| div.border_r(BORDER_SIZE))
-                    .when(!tiling.is_tiled(), |div| {
+                    .when(!tiling.is_tiled() && shadow_inset > px(0.0), |div| {
                         let opacity = if is_window_active { 1.0 } else { 0.7 };
+                        let scale = shadow_inset / SHADOW_EXTENT;
                         div.shadow(vec![
-                            // Keep the effective outer reach below SHADOW_SIZE. GPUI
-                            // does not grow the paint bounds for blur, so a larger blur
-                            // or offset would be visibly cut off by the window surface.
-                            gpui::BoxShadow {
-                                color: Hsla {
-                                    h: 0.,
-                                    s: 0.,
-                                    l: 0.,
-                                    a: 0.18 * opacity,
-                                },
-                                // GNOME-style ambient shadow: horizontally centered
-                                // with only a slight downward bias.
-                                blur_radius: px(10.),
-                                spread_radius: px(-1.),
-                                offset: point(px(0.0), px(2.0)),
-                                inset: false,
-                            },
-                            // The contact layer adds definition without increasing the
-                            // space between the content and the outer window bounds.
-                            gpui::BoxShadow {
-                                color: Hsla {
-                                    h: 0.,
-                                    s: 0.,
-                                    l: 0.,
-                                    a: 0.18 * opacity,
-                                },
-                                blur_radius: px(3.),
-                                spread_radius: px(0.),
-                                offset: point(px(0.0), px(1.0)),
-                                inset: false,
-                            },
+                            // Approximate Darkly's larger, downward-biased shadow
+                            // within the client surface's symmetric padding.
+                            box_shadow(
+                                0.,
+                                7. * scale,
+                                11. * scale,
+                                0.,
+                                black().opacity(0.32 * opacity),
+                            ),
+                            box_shadow(
+                                0.,
+                                3.5 * scale,
+                                5.5 * scale,
+                                0.,
+                                black().opacity(0.08 * opacity),
+                            ),
                         ])
                     })
                     .on_mouse_move(|_e, _, cx| {

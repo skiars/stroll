@@ -1012,7 +1012,18 @@ fn standalone_embedded_images_open_the_original_in_the_preview() -> Result<()> {
             visual.run_until_parked();
             visual.update(|window, cx| window.draw(cx).clear(cx));
         }
-        visual.simulate_click(point(px(265.), px(60.)), Default::default());
+        let image_center = visual.update(|window, _| {
+            let image = window
+                .painted_images()
+                .first()
+                .expect("the embedded image should be visible");
+            image
+                .bounds
+                .intersect(&image.content_mask.bounds)
+                .center()
+                .map(|coordinate| px(coordinate.0 / window.scale_factor()))
+        });
+        visual.simulate_click(image_center, Default::default());
         visual.update(|_, cx| {
             let preview = workspace
                 .read(cx)

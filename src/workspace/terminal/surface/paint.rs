@@ -5,7 +5,7 @@ use gpui_component::ActiveTheme;
 
 use crate::terminal::{Cell, Rgb};
 
-use super::Session;
+use super::{Geometry, Session};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Appearance {
@@ -92,6 +92,8 @@ impl Session {
         }
         let frame = &self.frame;
         let (base, font_size) = Self::grid_font(window);
+        let font_features = window.text_style().font_features;
+        let ligatures = font_features.is_calt_enabled() == Some(true);
         let physical_scale = window.scale_factor();
         let font_id = window.text_system().resolve_font(&base);
         let ascent = window.text_system().ascent(font_id, font_size);
@@ -124,8 +126,13 @@ impl Session {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (y, row) in frame.rows.iter().enumerate() {
                 let mut background_run: Option<(usize, usize, Rgb)> = None;
+                let block_column = visible_cursor
+                    .filter(|cursor| focused && cursor.y == y && cursor.style == 1)
+                    .map(|cursor| cursor.x);
+                let mut painted_until = 0;
+                let mut shaped_until = 0;
                 for (x, (cell, text)) in row.iter().enumerate() {
-                    if cell.width == 0 {
+                    if x < painted_until || cell.width == 0 {
                         continue;
                     }
                     let cells = usize::from(cell.width);
@@ -192,74 +199,100 @@ impl Session {
                     let text = if text.is_empty() { " " } else { text.as_str() };
                     let faint =
                         cell.flags & Cell::FAINT != 0 && !cell.selected && block_cursor.is_none();
-                    let graphic = text
-                        .chars()
-                        .all(|ch| ch.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&ch));
+                    let graphic = text.chars().all(is_grid_graphic);
                     if !graphic && block_cursor.is_none() {
                         fg = *contrast_cache
                             .entry((fg, bg, faint))
                             .or_insert_with(|| readable(fg, bg, faint));
                     }
+                    let faint_weight = faint && physical_scale >= 2.;
+                    if ligatures && x >= shaped_until && block_column != Some(x) {
+                        shaped_until = x + row[x..]
+                            .iter()
+                            .enumerate()
+                            .take_while(|(offset, (next, text))| {
+                                next == cell
+                                    && next.width == 1
+                                    && block_column != Some(x + offset)
+                                    && ligature_character(text)
+                            })
+                            .count();
+                        if shaped_until > x + 1 {
+                            let text: SharedString = row[x..shaped_until]
+                                .iter()
+                                .map(|(_, text)| text.as_str())
+                                .collect::<String>()
+                                .into();
+                            let mut run = text_run(&base, *cell, fg, faint_weight, text.len());
+                            run.font.features = font_features.clone();
+                            let line =
+                                window
+                                    .text_system()
+                                    .shape_line(text, font_size, &[run], None);
+                            if let Some(segments) =
+                                ligature_segments(&line.text, &line, geometry.cell.width)
+                            {
+                                if paint_bg {
+                                    window.paint_quad(fill(
+                                        grid_bounds(geometry, x + 1, shaped_until, y),
+                                        rgb(bg.hex()),
+                                    ));
+                                }
+                                // Contextual substitutes can draw across neighboring cells,
+                                // even when the shaper gives each glyph its own cluster.
+                                let bounds = grid_bounds(geometry, x, shaped_until, y);
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    let height = geometry.cell.height;
+                                    if segments.len() == 1 {
+                                        paint_grid_line(
+                                            &line,
+                                            bounds.origin,
+                                            height,
+                                            baseline,
+                                            window,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    let mut cursor = line.cursor();
+                                    let mut start = x;
+                                    for (byte, column) in segments {
+                                        paint_grid_line(
+                                            &cursor.take_until(byte),
+                                            geometry.origin(start, y),
+                                            height,
+                                            baseline,
+                                            window,
+                                            cx,
+                                        );
+                                        start = x + column;
+                                    }
+                                });
+                                painted_until = shaped_until;
+                                continue;
+                            }
+                        }
+                    }
                     let line = shaped_cells
                         .entry((text, *cell, fg, faint))
                         .or_insert_with(|| {
-                            let mut face = base.clone();
-                            face.weight =
-                                match (cell.flags & Cell::BOLD != 0, faint && physical_scale >= 2.)
-                                {
-                                    (true, true) => FontWeight::SEMIBOLD,
-                                    (true, false) => FontWeight::BOLD,
-                                    (false, true) => FontWeight::LIGHT,
-                                    (false, false) => FontWeight::NORMAL,
-                                };
-                            if cell.flags & Cell::ITALIC != 0 {
-                                face.style = FontStyle::Italic;
-                            }
-                            let fg = rgb(fg.hex()).into();
-                            let underline = cell.underline_style();
-                            let run = TextRun {
-                                len: text.len(),
-                                font: face,
-                                color: fg,
-                                background_color: None,
-                                underline: (underline != 0).then_some(UnderlineStyle {
-                                    thickness: px(1.),
-                                    color: Some(if cell.has_underline {
-                                        rgb(cell.underline.hex()).into()
-                                    } else {
-                                        fg
-                                    }),
-                                    wavy: underline == 3,
-                                    pattern: Default::default(),
-                                }),
-                                strikethrough: (cell.flags & Cell::STRIKE != 0).then_some(
-                                    StrikethroughStyle {
-                                        thickness: px(1.),
-                                        color: Some(fg),
-                                    },
-                                ),
-                            };
                             window.text_system().shape_line(
                                 SharedString::from(text.to_owned()),
                                 font_size,
-                                &[run],
+                                &[text_run(&base, *cell, fg, faint_weight, text.len())],
                                 None,
                             )
                         });
-                    // Keep every glyph on the same grid and baseline as neighboring cells,
-                    // regardless of fallback fonts, adjacent text, and block cursor blinking.
-                    let natural_baseline = (geometry.cell.height + line.ascent - line.descent) / 2.;
-                    let draw_at = point(origin.x, origin.y + baseline - natural_baseline);
                     window.with_content_mask(
                         Some(ContentMask {
                             bounds: cell_bounds,
                         }),
                         |window| {
-                            _ = line.paint(
-                                draw_at,
+                            paint_grid_line(
+                                line,
+                                origin,
                                 geometry.cell.height,
-                                TextAlign::Left,
-                                None,
+                                baseline,
                                 window,
                                 cx,
                             );
@@ -386,6 +419,110 @@ impl Session {
     }
 }
 
+fn text_run(base: &Font, cell: Cell, fg: Rgb, faint_weight: bool, len: usize) -> TextRun {
+    let mut font = base.clone();
+    font.weight = match (cell.flags & Cell::BOLD != 0, faint_weight) {
+        (true, _) => FontWeight::SEMIBOLD,
+        (false, true) => FontWeight::LIGHT,
+        (false, false) => FontWeight::NORMAL,
+    };
+    if cell.flags & Cell::ITALIC != 0 {
+        font.style = FontStyle::Italic;
+    }
+    let fg = rgb(fg.hex()).into();
+    let underline = cell.underline_style();
+    TextRun {
+        len,
+        font,
+        color: fg,
+        background_color: None,
+        underline: (underline != 0).then_some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(if cell.has_underline {
+                rgb(cell.underline.hex()).into()
+            } else {
+                fg
+            }),
+            wavy: underline == 3,
+            pattern: Default::default(),
+        }),
+        strikethrough: (cell.flags & Cell::STRIKE != 0).then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(fg),
+        }),
+    }
+}
+
+fn is_grid_graphic(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&ch)
+}
+
+fn ligature_character(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|ch| !is_grid_graphic(ch) && !ch.is_control() && chars.next().is_none())
+}
+
+fn ligature_segments(
+    text: &str,
+    layout: &LineLayout,
+    cell_width: Pixels,
+) -> Option<Vec<(usize, usize)>> {
+    let mut glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
+    if glyphs.next()?.index != 0 {
+        return None;
+    }
+    // Each cluster starts at a terminal column and can occupy several columns.
+    // Keep the per-cell renderer for bidirectional or otherwise reordered glyphs.
+    let mut columns = text.char_indices().enumerate().skip(1);
+    let mut segments = Vec::new();
+    let mut previous = 0;
+    let mut start_column = 0;
+    let mut start_x = px(0.);
+    for glyph in glyphs {
+        if glyph.index == previous {
+            continue;
+        }
+        let (column, _) = columns
+            .find(|&(_, (byte, _))| byte >= glyph.index)
+            .filter(|&(_, (byte, _))| byte == glyph.index)?;
+        let grid_x = cell_width * (column - start_column) as f32;
+        // Keep clusters together when advances already match the grid.
+        if (glyph.position.x - start_x - grid_x).abs() > px(0.001) {
+            segments.push((glyph.index, column));
+            start_column = column;
+            start_x = glyph.position.x;
+        }
+        previous = glyph.index;
+    }
+    segments.push((text.len(), text.chars().count()));
+    Some(segments)
+}
+
+fn grid_bounds(geometry: Geometry, start: usize, end: usize, row: usize) -> Bounds<Pixels> {
+    Bounds::new(
+        geometry.origin(start, row),
+        size(
+            geometry.cell.width * (end - start) as f32,
+            geometry.cell.height,
+        ),
+    )
+}
+
+fn paint_grid_line(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    baseline: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let natural_baseline = (line_height + line.ascent - line.descent) / 2.;
+    let draw_at = origin + point(px(0.), baseline - natural_baseline);
+    _ = line.paint(draw_at, line_height, TextAlign::Left, None, window, cx);
+}
+
 fn readable(fg: Rgb, bg: Rgb, faint: bool) -> Rgb {
     let start = if faint { 128 } else { 256 };
     for step in start..=256 {
@@ -434,4 +571,67 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     };
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        FontId, FontStyle, FontWeight, GlyphId, LineLayout, ShapedGlyph, ShapedRun, font, point, px,
+    };
+
+    use super::{Cell, Rgb, ligature_segments, text_run};
+
+    #[test]
+    fn terminal_bold_uses_semibold_with_or_without_faint() {
+        for faint in [false, true] {
+            let cell = Cell {
+                flags: Cell::BOLD | Cell::ITALIC,
+                ..Cell::default()
+            };
+            let run = text_run(&font("monospace"), cell, Rgb(0, 0, 0), faint, 1);
+            assert_eq!(run.font.weight, FontWeight::SEMIBOLD);
+            assert_eq!(run.font.style, FontStyle::Italic);
+        }
+    }
+
+    #[test]
+    fn terminal_ligature_segments_keep_the_original_columns() {
+        let layout = |glyphs: &[(usize, f32)]| LineLayout {
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: glyphs
+                    .iter()
+                    .map(|&(index, x)| ShapedGlyph {
+                        id: GlyphId(0),
+                        position: point(px(x), px(0.)),
+                        index,
+                        is_emoji: false,
+                    })
+                    .collect(),
+            }],
+            ..LineLayout::default()
+        };
+        let text = "é=>x";
+        let width = px(8.);
+        assert_eq!(
+            ligature_segments(text, &layout(&[(0, 0.), (2, 8.), (4, 24.)]), width),
+            Some(vec![(5, 4)]),
+        );
+        assert_eq!(
+            ligature_segments(
+                text,
+                &layout(&[(0, 0.), (2, 8.), (2, 12.), (4, 20.)]),
+                width
+            ),
+            Some(vec![(4, 3), (5, 4)]),
+        );
+        assert_eq!(
+            ligature_segments(text, &layout(&[(0, 0.), (4, 8.), (2, 16.)]), width),
+            None
+        );
+        assert_eq!(
+            ligature_segments(text, &layout(&[(0, 0.), (1, 8.)]), width),
+            None
+        );
+    }
 }

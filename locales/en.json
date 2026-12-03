@@ -879,6 +879,8 @@
   "settings.search_fonts": "Search fonts…",
   "settings.terminal_restore_scrollback": "Restore terminal scrollback",
   "settings.terminal_restore_scrollback_description": "Save up to 100 lines or 64 KiB of recent terminal output per tab.",
+  "settings.terminal_ligatures": "Font ligatures",
+  "settings.terminal_ligatures_description": "Combine character sequences such as -> when the terminal font supports ligatures.",
   "settings.shell_description": "Enter an absolute path to an executable or leave this blank to use the system shell. Applies to new terminals.",
   "settings.windows_shell_description": "Enter an executable name on PATH, such as pwsh.exe, or its full path. Leave blank to use the system shell. Applies to new terminals.",
   "settings.smooth_scroll": "Smooth scrolling",

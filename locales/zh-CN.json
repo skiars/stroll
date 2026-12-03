@@ -879,6 +879,8 @@
   "settings.search_fonts": "搜索字体…",
   "settings.terminal_restore_scrollback": "恢复终端滚动历史",
   "settings.terminal_restore_scrollback_description": "每个标签保存最近的终端输出，最多 100 行或 64 KiB。",
+  "settings.terminal_ligatures": "字体连字",
+  "settings.terminal_ligatures_description": "当终端字体支持连字时，合并 -> 等字符序列的字形。",
   "settings.shell_description": "输入可执行文件的绝对路径，或留空使用系统 Shell。新建终端时生效。",
   "settings.windows_shell_description": "输入 PATH 中的可执行文件名（如 pwsh.exe）或其完整路径。留空使用系统 Shell。新建终端时生效。",
   "settings.smooth_scroll": "平滑滚动",
