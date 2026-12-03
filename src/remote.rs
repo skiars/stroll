@@ -70,6 +70,7 @@ pub(crate) const LOCATOR_DIRECTORY_VERSION: u32 = 45;
 pub(crate) const BRANCH_OPERATIONS_VERSION: u32 = 46;
 pub(crate) const UNTRACKED_STATS_VERSION: u32 = 47;
 pub(crate) const LSP_LANGUAGE_OVERRIDE_VERSION: u32 = 48;
+pub(crate) const TERMINAL_TITLE_VERSION: u32 = 49;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -369,6 +370,7 @@ pub(crate) enum Request {
     EditHistory(git::HistoryEdit, bool),
     TerminalOpen(pty::PtySize),
     TerminalOpenAt(pty::PtySize, Option<PathBuf>),
+    TerminalOpenWithTitle(pty::PtySize, Option<PathBuf>),
     TerminalInput(u64, Bytes),
     TerminalResize(u64, pty::PtySize),
     TerminalPoll(u64),
@@ -396,6 +398,7 @@ pub(crate) enum Request {
 pub(crate) enum TerminalEvent {
     Output(Bytes),
     Directory(PathBuf),
+    Title(pty::Title),
     Exit(u32),
     Error(String),
 }

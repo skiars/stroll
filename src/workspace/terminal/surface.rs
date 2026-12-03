@@ -20,7 +20,7 @@ use crate::remote::{RepoPath, SshSession};
 use crate::session::TerminalTab;
 use crate::terminal::{
     Command, Emulator, Event, Frame, Link, LinkTarget, MouseAction, Process, PtySize,
-    SelectionAction, bounded_scrollback,
+    SelectionAction, Title, bounded_scrollback,
 };
 
 #[cfg(windows)]
@@ -52,6 +52,7 @@ pub(super) enum Status {
 pub(super) enum SessionEvent {
     Exited,
     StatusChanged,
+    TitleChanged,
     OpenFile {
         path: PathBuf,
         position: Option<lsp_types::Position>,
@@ -64,6 +65,7 @@ pub(super) struct Session {
     pub(super) status: Status,
     root: PathBuf,
     shell: OsString,
+    title: Option<Title>,
     last_directory: RefCell<Option<PathBuf>>,
     last_scrollback: RefCell<Arc<str>>,
     #[cfg(windows)]
@@ -203,9 +205,9 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Self {
         let TerminalTab {
-            number,
             directory,
             scrollback,
+            ..
         } = tab;
         let root = Self::directory_root(root);
         let directory = if ssh.is_some() {
@@ -213,16 +215,11 @@ impl Session {
         } else {
             directory.map(|path| root.join(path))
         };
-        let name = Path::new(&shell)
-            .file_stem()
-            .unwrap_or(&shell)
-            .to_string_lossy();
-        let label = if ssh.is_some() {
-            format!("SSH {number}")
-        } else {
-            format!("{name} {number}")
-        }
-        .into();
+        let title_directory = directory.as_deref().map(|path| root.join(path));
+        let label = Self::title_label(
+            title_directory.as_deref().unwrap_or(&root),
+            &Self::shell_label(&shell, ssh.is_some()),
+        );
         let (commands, requests) = mpsc::channel();
         let (output, events) = async_channel::bounded(16);
         let task = cx.spawn(async move |view, cx| {
@@ -274,6 +271,7 @@ impl Session {
             label,
             root,
             shell,
+            title: None,
             last_directory: RefCell::new(directory),
             last_scrollback: RefCell::new(
                 if bounded_scrollback(&scrollback).len() == scrollback.len() {
@@ -317,7 +315,7 @@ impl Session {
         }
     }
 
-    pub(super) fn relocate_root(&mut self, root: &Path) {
+    pub(super) fn relocate_root(&mut self, root: &Path, cx: &mut Context<Self>) {
         let root = Self::directory_root(root);
         let directory = self.last_directory.get_mut();
         if let Some(relative) = directory
@@ -327,6 +325,54 @@ impl Session {
             *directory = Some(root.join(relative));
         }
         self.root = root;
+        self.refresh_title(cx);
+    }
+
+    fn shell_label(shell: &std::ffi::OsStr, remote: bool) -> std::borrow::Cow<'_, str> {
+        if remote {
+            return "SSH".into();
+        }
+        let path = Path::new(shell);
+        let name = if cfg!(windows) {
+            path.file_stem()
+        } else {
+            path.file_name()
+        };
+        name.unwrap_or(shell).to_string_lossy()
+    }
+
+    fn title_label(directory: &Path, process: &str) -> SharedString {
+        let name = directory.file_name().map_or_else(
+            || crate::paths::display(directory),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        format!("{} · {process}", name.replace(char::is_control, " ")).into()
+    }
+
+    fn refresh_title(&mut self, cx: &mut Context<Self>) {
+        let directory = self
+            .title
+            .as_ref()
+            .and_then(|title| title.directory.clone());
+        #[cfg(windows)]
+        let directory = self.directory_report.path().cloned().or(directory);
+        let directory = directory.or_else(|| self.reported_directory()).or_else(|| {
+            self.last_directory
+                .borrow()
+                .as_deref()
+                .map(|path| self.root.join(path))
+        });
+        let process = self
+            .title
+            .as_ref()
+            .map(|title| title.process.as_str().into())
+            .unwrap_or_else(|| Self::shell_label(&self.shell, self.ssh.is_some()));
+        let label = Self::title_label(directory.as_deref().unwrap_or(&self.root), &process);
+        if label != self.label {
+            self.label = label;
+            cx.emit(SessionEvent::TitleChanged);
+            cx.notify();
+        }
     }
 
     fn directory_root(root: &Path) -> PathBuf {
@@ -407,12 +453,13 @@ impl Session {
     }
 
     fn output(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        let mut title_changed = false;
         for event in events {
             match event {
                 Event::Output(bytes) => {
                     #[cfg(windows)]
                     if self.ssh.is_none() {
-                        self.directory_report.advance(&bytes);
+                        title_changed |= self.directory_report.advance(&bytes);
                     }
                     if let Some(emulator) = &mut self.emulator {
                         emulator.write(&bytes);
@@ -422,6 +469,11 @@ impl Session {
                         self.set_status(Status::Running, cx);
                     }
                 }
+                Event::Title(title) => {
+                    self.title = Some(title);
+                    title_changed = true;
+                }
+                Event::DirectoryChanged => title_changed = true,
                 Event::Exit(0) => cx.emit(SessionEvent::Exited),
                 Event::Exit(code) => {
                     if let Some(emulator) = &mut self.emulator {
@@ -432,6 +484,9 @@ impl Session {
                 }
                 Event::Error(error) => self.set_status(Status::Failed(error), cx),
             }
+        }
+        if title_changed {
+            self.refresh_title(cx);
         }
         self.schedule_sync(cx);
         cx.notify();
@@ -1953,24 +2008,30 @@ mod tests {
             })?;
             Ok((workspace, VisualTestContext::from_window(handle, app)))
         };
-        let wait_for_directory =
-            |visual: &mut VisualTestContext, terminal: &Entity<Session>, directory: &Path| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    visual.run_until_parked();
-                    if visual.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        terminal.read(cx).reported_directory().as_deref() == Some(directory)
-                    }) {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "Terminal did not enter {directory:?}"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
+        let wait_for_title = |visual: &mut VisualTestContext,
+                              terminal: &Entity<Session>,
+                              directory: &Path,
+                              process: &str| {
+            let expected = Session::title_label(directory, process);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                visual.executor().advance_clock(Duration::from_millis(10));
+                visual.run_until_parked();
+                let (cwd, title) = visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let session = terminal.read(cx);
+                    (session.reported_directory(), session.label.clone())
+                });
+                if cwd.as_deref() == Some(directory) && title == expected {
+                    break;
                 }
-            };
+                assert!(
+                    Instant::now() < deadline,
+                    "Expected {directory:?} and {expected}, got {cwd:?} and {title}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
 
         let (workspace, mut visual) = open(&mut app)?;
         visual.update(|window, cx| {
@@ -1985,7 +2046,8 @@ mod tests {
             assert!(view.terminal_focused(window, cx));
             view.current_terminal().unwrap().tabs[0].session.clone()
         });
-        wait_for_directory(&mut visual, &first, &home);
+        wait_for_title(&mut visual, &first, &home, "sh");
+        visual.update(|_, cx| assert_eq!(first.read(cx).label.as_ref(), "home · sh"));
         assert!(visual.debug_bounds("terminal-toolbar").is_some());
         visual.update(|_, cx| {
             first
@@ -1993,7 +2055,7 @@ mod tests {
                 .commands
                 .send(Command::Input(b"cd ../project\n".to_vec()))
         })?;
-        wait_for_directory(&mut visual, &first, &project);
+        wait_for_title(&mut visual, &first, &project, "sh");
 
         visual.simulate_keystrokes("ctrl-`");
         visual.update(|window, cx| {
@@ -2017,7 +2079,17 @@ mod tests {
                 view.current_terminal().unwrap().tabs[1].session.clone()
             })
         });
-        wait_for_directory(&mut visual, &second, &home);
+        wait_for_title(&mut visual, &second, &home, "sh");
+        visual.update(|_, cx| {
+            first
+                .read(cx)
+                .commands
+                .send(Command::Input(b"sleep 30\n".to_vec()))
+        })?;
+        wait_for_title(&mut visual, &first, &project, "sleep 30");
+        visual.update(|_, cx| assert_eq!(first.read(cx).label.as_ref(), "project · sleep 30"));
+        visual.update(|_, cx| first.read(cx).commands.send(Command::Input(vec![3])))?;
+        wait_for_title(&mut visual, &first, &project, "sh");
 
         visual.update(|_, cx| {
             first.update(cx, |_, cx| {
@@ -2059,10 +2131,11 @@ mod tests {
                 .session
                 .clone()
         });
-        wait_for_directory(
+        wait_for_title(
             &mut visual,
             &terminal,
             &std::env::current_dir()?.canonicalize()?,
+            "sh",
         );
         assert!(visual.simulate_close());
         Ok(())

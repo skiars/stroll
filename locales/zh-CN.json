@@ -954,7 +954,7 @@
   "tabs.reveal_in_tree": "在文件树中定位",
   "tabs.scroll": "横向滚动标签",
   "terminal.scrollback_restored": "以上为上次的终端输出。下方是新启动的 Shell。",
-  "terminal.close_session": "关闭终端 %{number}",
+  "terminal.close_session": "关闭终端 %{title}",
   "terminal.copy": "复制",
   "terminal.copy_link": "复制链接地址",
   "terminal.exited": "已退出（%{code}）",

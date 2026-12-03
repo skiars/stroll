@@ -10,7 +10,7 @@ use std::{
         mpsc::{self, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -31,7 +31,15 @@ use std::sync::atomic::AtomicU32;
 pub(crate) enum ShellMode {
     #[cfg(feature = "desktop")]
     Interactive,
-    Login,
+    Login {
+        report_title: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Title {
+    pub directory: Option<PathBuf>,
+    pub process: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -49,6 +57,9 @@ pub(crate) enum Command {
 
 pub(crate) enum Event {
     Output(Vec<u8>),
+    Title(Title),
+    #[cfg(feature = "desktop")]
+    DirectoryChanged,
     Exit(u32),
     Error(String),
 }
@@ -120,7 +131,12 @@ impl Process {
             };
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             child_pid.store(pty.0.pid(), Ordering::Relaxed);
-            let result = run(pty, size, commands, output, stopping);
+            let title_shell = match mode {
+                #[cfg(feature = "desktop")]
+                ShellMode::Interactive => Some(shell.as_os_str()),
+                ShellMode::Login { report_title } => report_title.then_some(shell.as_os_str()),
+            };
+            let result = run(pty, size, commands, output, stopping, title_shell);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             child_pid.store(0, Ordering::Relaxed);
             result
@@ -158,15 +174,15 @@ impl Process {
         commands: mpsc::Receiver<Command>,
         events: async_channel::Sender<Event>,
     ) -> io::Result<Self> {
-        use crate::remote::{Request, TERMINAL_DIRECTORY_VERSION};
+        use crate::remote::{Request, TERMINAL_DIRECTORY_VERSION, TERMINAL_TITLE_VERSION};
 
         let reported = Arc::new(Mutex::new(None));
         let current = reported.clone();
         let mut process = Self::spawn(events, move |output, stopping| {
-            let supports_directory = ssh
-                .call::<u32>(Request::Hello(TERMINAL_DIRECTORY_VERSION))
-                .is_ok_and(|version| version == TERMINAL_DIRECTORY_VERSION);
-            let request = if supports_directory {
+            let supports = |version| ssh.call::<u32>(Request::Hello(version)).ok() == Some(version);
+            let request = if supports(TERMINAL_TITLE_VERSION) {
+                Request::TerminalOpenWithTitle(size, directory)
+            } else if supports(TERMINAL_DIRECTORY_VERSION) {
                 Request::TerminalOpenAt(size, directory)
             } else {
                 Request::TerminalOpen(size)
@@ -244,6 +260,7 @@ fn run(
     commands: mpsc::Receiver<Command>,
     events: &async_channel::Sender<Event>,
     stopping: &AtomicBool,
+    title_shell: Option<&std::ffi::OsStr>,
 ) -> io::Result<Option<u32>> {
     // Keep ConPTY's synchronous input and output pipes on separate threads.
     // Output is bounded so an unbounded producer cannot starve the UI or fill memory.
@@ -269,7 +286,15 @@ fn run(
         });
 
     let result = if writer.is_ok() {
-        drive(&mut pty, size, commands, &input, stopping)
+        drive(
+            &mut pty,
+            size,
+            commands,
+            &input,
+            stopping,
+            events,
+            title_shell,
+        )
     } else {
         Err(io::Error::other(t!("terminal.input_thread_failed")))
     };
@@ -292,10 +317,25 @@ fn drive(
     commands: mpsc::Receiver<Command>,
     input: &mpsc::Sender<Vec<u8>>,
     stopping: &AtomicBool,
+    events: &async_channel::Sender<Event>,
+    title_shell: Option<&std::ffi::OsStr>,
 ) -> io::Result<Option<u32>> {
+    let mut last_title = None;
+    let mut next_title_sample = Instant::now();
     while !stopping.load(Ordering::Relaxed) {
         if let Some(code) = pty.exited()? {
             return Ok(Some(code));
+        }
+        if let Some(shell) = title_shell
+            && Instant::now() >= next_title_sample
+        {
+            next_title_sample = Instant::now() + Duration::from_millis(150);
+            let title = pty.title(shell);
+            if last_title.as_ref() != Some(&title)
+                && events.try_send(Event::Title(title.clone())).is_ok()
+            {
+                last_title = Some(title);
+            }
         }
         match commands.recv_timeout(Duration::from_millis(15)) {
             Ok(Command::Input(bytes)) => {
@@ -379,7 +419,7 @@ fn remote_run(
     output: &async_channel::Sender<Event>,
     stopping: &AtomicBool,
 ) -> anyhow::Result<Option<u32>> {
-    use std::{collections::VecDeque, time::Instant};
+    use std::collections::VecDeque;
 
     use crate::remote::{Bytes, PendingCall, Request, TerminalEvent};
 
@@ -410,7 +450,17 @@ fn remote_run(
                         }
                         TerminalEvent::Exit(code) => return Ok(Some(code)),
                         TerminalEvent::Error(error) => anyhow::bail!("{error}"),
-                        TerminalEvent::Directory(path) => *directory.lock().unwrap() = Some(path),
+                        TerminalEvent::Directory(path) => {
+                            *directory.lock().unwrap() = Some(path);
+                            if output.send_blocking(Event::DirectoryChanged).is_err() {
+                                return Ok(None);
+                            }
+                        }
+                        TerminalEvent::Title(title) => {
+                            if output.send_blocking(Event::Title(title)).is_err() {
+                                return Ok(None);
+                            }
+                        }
                     }
                 }
             }
@@ -507,7 +557,7 @@ exec /bin/sh "$@"
                     return Ok(());
                 }
                 Ok(Event::Error(error)) => anyhow::bail!("{error}"),
-                Ok(Event::Output(_)) => continue,
+                Ok(Event::Output(_) | Event::Title(_) | Event::DirectoryChanged) => continue,
                 Err(_) => thread::sleep(Duration::from_millis(10)),
             }
         }

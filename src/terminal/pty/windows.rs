@@ -4,11 +4,11 @@ use std::{
     fs::File,
     io,
     os::windows::{ffi::OsStrExt, io::FromRawHandle},
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
-use super::{PtySize, ShellMode};
+use super::{PtySize, ShellMode, Title};
 
 #[repr(C)]
 struct Handles {
@@ -32,7 +32,10 @@ unsafe extern "C" {
     fn reader_conpty_close(pty: *mut Handles);
 }
 
-pub(super) struct Pty(Option<Handles>);
+pub(super) struct Pty {
+    handles: Option<Handles>,
+    directory: PathBuf,
+}
 
 pub(crate) fn shell() -> OsString {
     env::var_os("COMSPEC")
@@ -41,6 +44,18 @@ pub(crate) fn shell() -> OsString {
 }
 
 impl Pty {
+    pub(super) fn title(&self, shell: &OsStr) -> Title {
+        // ConPTY does not expose a foreground process group.
+        Title {
+            directory: Some(self.directory.clone()),
+            process: Path::new(shell)
+                .file_stem()
+                .unwrap_or(shell)
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
     pub(super) fn open(
         shell: &OsStr,
         _mode: ShellMode,
@@ -87,7 +102,10 @@ impl Pty {
         // ConPTY returns owned, non-inheritable pipe handles on success.
         Ok(unsafe {
             (
-                Self(Some(handles)),
+                Self {
+                    handles: Some(handles),
+                    directory: root.to_owned(),
+                },
                 File::from_raw_handle(output),
                 File::from_raw_handle(input),
             )
@@ -95,7 +113,8 @@ impl Pty {
     }
 
     pub(super) fn resize(&mut self, size: PtySize) -> io::Result<()> {
-        let error = unsafe { reader_conpty_resize(self.0.as_mut().unwrap(), size.cols, size.rows) };
+        let error =
+            unsafe { reader_conpty_resize(self.handles.as_mut().unwrap(), size.cols, size.rows) };
         if error == 0 {
             Ok(())
         } else {
@@ -105,12 +124,13 @@ impl Pty {
 
     pub(super) fn exited(&mut self) -> io::Result<Option<u32>> {
         let mut code = 0;
-        let exited = unsafe { reader_conpty_exited(self.0.as_mut().unwrap(), &mut code) } != 0;
+        let exited =
+            unsafe { reader_conpty_exited(self.handles.as_mut().unwrap(), &mut code) } != 0;
         Ok(exited.then_some(code))
     }
 
     pub(super) fn close(&mut self) {
-        if let Some(mut handles) = self.0.take() {
+        if let Some(mut handles) = self.handles.take() {
             unsafe { reader_conpty_close(&mut handles) };
         }
     }

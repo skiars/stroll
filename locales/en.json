@@ -954,7 +954,7 @@
   "tabs.reveal_in_tree": "Reveal in file tree",
   "tabs.scroll": "Scroll tabs horizontally",
   "terminal.scrollback_restored": "Previous terminal output ends here. A new shell starts below.",
-  "terminal.close_session": "Close terminal %{number}",
+  "terminal.close_session": "Close terminal %{title}",
   "terminal.copy": "Copy",
   "terminal.copy_link": "Copy Link Address",
   "terminal.exited": "Exited (%{code})",

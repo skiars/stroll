@@ -10,17 +10,21 @@ pub(super) struct DirectoryReport {
 }
 
 impl DirectoryReport {
-    pub(super) fn advance(&mut self, bytes: &[u8]) {
+    pub(super) fn advance(&mut self, bytes: &[u8]) -> bool {
         self.parser.advance(&mut self.directory, bytes);
+        std::mem::take(&mut self.directory.changed)
     }
 
     pub(super) fn path(&self) -> Option<&PathBuf> {
-        self.directory.0.as_ref()
+        self.directory.path.as_ref()
     }
 }
 
 #[derive(Default)]
-struct ReportedDirectory(Option<PathBuf>);
+struct ReportedDirectory {
+    path: Option<PathBuf>,
+    changed: bool,
+}
 
 impl Perform for ReportedDirectory {
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
@@ -46,8 +50,9 @@ impl Perform for ReportedDirectory {
         } else {
             PathBuf::from(format!("//{host}/{path}"))
         };
-        if path.is_absolute() {
-            self.0 = Some(path);
+        if path.is_absolute() && self.path.as_ref() != Some(&path) {
+            self.path = Some(path);
+            self.changed = true;
         }
     }
 }

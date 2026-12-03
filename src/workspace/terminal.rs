@@ -349,7 +349,7 @@ impl Workspace {
             if panel.root != repo.root {
                 for tab in &panel.tabs {
                     tab.session
-                        .update(cx, |session, _| session.relocate_root(&repo.root));
+                        .update(cx, |session, cx| session.relocate_root(&repo.root, cx));
                 }
                 panel.root = repo.root.clone();
             }
@@ -527,7 +527,7 @@ impl Workspace {
                     let take_focus = current && this.terminal_focused(window, cx);
                     this.close_terminal(worktree.as_deref(), number, take_focus, window, cx);
                 }
-                SessionEvent::StatusChanged => cx.notify(),
+                SessionEvent::StatusChanged | SessionEvent::TitleChanged => cx.notify(),
                 SessionEvent::OpenFile { path, position } => {
                     if this.terminal_worktree_key() != worktree.as_deref()
                         || this.view != WorkspaceView::Editor
@@ -1061,14 +1061,13 @@ impl Workspace {
                 let selected = index == active;
                 let number = tab.number;
                 let group: SharedString = format!("terminal-tab-{number}").into();
-                let label = tab.session.read(cx).label.clone();
+                let session = tab.session.read(cx);
+                let label = session.label.clone();
                 let worktree = worktree.clone();
                 let location = crate::paths::display(&panel.root);
-                let error = matches!(
-                    tab.session.read(cx).status,
-                    Status::Exited(_) | Status::Failed(_)
-                );
-                let close_label = t!("terminal.close_session", number = number).into_owned();
+                let error = matches!(session.status, Status::Exited(_) | Status::Failed(_));
+                let close_label = t!("terminal.close_session", title = label.as_ref()).into_owned();
+                let tooltip = format!("{label}\n{location}");
                 let indicator = tab.indicator.clone();
                 let transition = indicator_transition.clone();
                 h_flex()
@@ -1076,7 +1075,7 @@ impl Workspace {
                     .relative()
                     .group(group.clone())
                     .h_full()
-                    .max_w(px(144.))
+                    .max_w(px(220.))
                     .flex_shrink_0()
                     .text_color(if error {
                         status_error
@@ -1103,7 +1102,7 @@ impl Workspace {
                             .cursor_pointer()
                             .child(div().truncate().child(label))
                             .managed_tooltip(move |window, cx| {
-                                Tooltip::new(location.clone()).build(window, cx)
+                                Tooltip::new(tooltip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_terminal(index, true, window, cx)

@@ -436,6 +436,7 @@ fn helper_opens_a_login_shell_on_a_pty() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn helper_reports_and_restores_the_terminal_directory() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
         fs, thread,
         time::{Duration, Instant},
@@ -463,6 +464,7 @@ fn helper_reports_and_restores_the_terminal_directory() {
                 events.iter().all(|event| event.get("Error").is_none()),
                 "{events:?}"
             );
+            assert!(events.iter().all(|event| event.get("Title").is_none()));
             if events
                 .iter()
                 .any(|event| event["Directory"] == json!(expected))
@@ -483,6 +485,33 @@ fn helper_reports_and_restores_the_terminal_directory() {
 
     let terminal = helper.ok(json!({"TerminalOpenAt": [size, "missing"]}));
     directory(&mut helper, &terminal, &root);
+    helper.ok(json!({"TerminalClose": terminal}));
+
+    assert_eq!(helper.ok(json!({"Hello": 49})), 49);
+    let terminal = helper.ok(json!({"TerminalOpenWithTitle": [size, "start"]}));
+    let title = |helper: &mut Helper, directory: &Path, process: &str| {
+        let expected = json!({"directory": directory, "process": process});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = helper.ok(json!({"TerminalPoll": terminal}));
+            let events = events.as_array().unwrap();
+            assert!(events.iter().all(|event| event.get("Error").is_none()));
+            if events.iter().any(|event| event["Title"] == expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Missing terminal title {expected}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    title(&mut helper, &start, "sh");
+    let command = STANDARD.encode(b"/bin/sh -c 'cd ../changed; exec sleep 30'\n");
+    helper.ok(json!({"TerminalInput": [terminal, command]}));
+    title(&mut helper, &changed, "sleep 30");
+    helper.ok(json!({"TerminalInput": [terminal, STANDARD.encode([3])]}));
+    title(&mut helper, &start, "sh");
     helper.ok(json!({"TerminalClose": terminal}));
 }
 

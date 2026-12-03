@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{PtySize, ShellMode};
+use super::{PtySize, ShellMode, Title};
 
 pub(super) struct Pty {
     master: File,
@@ -120,9 +120,125 @@ pub(super) fn working_directory(pid: u32) -> Option<std::path::PathBuf> {
     (!bytes.is_empty()).then(|| OsStr::from_bytes(&bytes).into())
 }
 
+#[cfg(target_os = "linux")]
+fn process_command(pid: u32, idle_shell: Option<&str>) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    File::open(format!("/proc/{pid}/cmdline"))
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    command_label(bytes.split(|&byte| byte == 0), idle_shell)
+}
+
+#[cfg(target_os = "macos")]
+fn process_command(pid: u32, idle_shell: Option<&str>) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut length = 0;
+    // Query the buffer size before reading the executable path and argv.
+    check(unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            ptr::null_mut(),
+            &mut length,
+            ptr::null_mut(),
+            0,
+        )
+    })
+    .ok()?;
+    let mut bytes = vec![0; length];
+    check(unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            bytes.as_mut_ptr().cast(),
+            &mut length,
+            ptr::null_mut(),
+            0,
+        )
+    })
+    .ok()?;
+    let (argc, bytes) = bytes.get(..length)?.split_first_chunk::<4>()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
+    let executable_end = bytes.iter().position(|&byte| byte == 0)?;
+    let bytes = &bytes[executable_end + 1..];
+    let args_start = bytes.iter().position(|&byte| byte != 0)?;
+    command_label(
+        bytes[args_start..].split(|&byte| byte == 0).take(argc),
+        idle_shell,
+    )
+}
+
+fn command_label<'a>(
+    mut argv: impl Iterator<Item = &'a [u8]>,
+    idle_shell: Option<&str>,
+) -> Option<String> {
+    let name = Path::new(OsStr::from_bytes(argv.next()?))
+        .file_name()?
+        .to_string_lossy();
+    let name = name.strip_prefix('-').unwrap_or(&name);
+    if Some(name) == idle_shell {
+        return Some(name.to_owned());
+    }
+    let mut command = name.to_owned();
+    for arg in argv.filter(|arg| !arg.is_empty()) {
+        command.push(' ');
+        command.push_str(&String::from_utf8_lossy(arg));
+        if command.len() >= 256 {
+            break;
+        }
+    }
+    let command: String = command
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(256)
+        .collect();
+    let command = command.trim();
+    (!command.is_empty()).then(|| command.to_owned())
+}
+
 impl Pty {
     pub(super) fn pid(&self) -> u32 {
         self.child.as_ref().unwrap().id()
+    }
+
+    pub(super) fn title(&self, shell: &OsStr) -> Title {
+        let shell_pid = self.pid();
+        let shell = Path::new(shell)
+            .file_name()
+            .unwrap_or(shell)
+            .to_string_lossy();
+        // The PTY reports the foreground group. Its leader is typically the running command.
+        let group = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let pid = u32::try_from(group)
+            .ok()
+            .filter(|&pid| pid > 0)
+            .unwrap_or(shell_pid);
+        let (pid, process) = process_command(pid, (pid == shell_pid).then_some(shell.as_ref()))
+            .map(|process| (pid, process))
+            .or_else(|| {
+                // A pipeline can outlive its group leader.
+                if pid == shell_pid {
+                    return None;
+                }
+                process_ids()
+                    .into_iter()
+                    .filter(|&pid| unsafe { libc::getpgid(pid) } == group)
+                    .find_map(|pid| {
+                        process_command(pid as u32, None).map(|process| (pid as u32, process))
+                    })
+            })
+            .unwrap_or_else(|| (shell_pid, shell.into_owned()));
+        let directory = working_directory(pid)
+            .or_else(|| working_directory(shell_pid))
+            .map(|path| match path.to_str() {
+                Some(_) => path,
+                None => path.to_string_lossy().into_owned().into(),
+            });
+        Title { directory, process }
     }
 
     pub(super) fn open(
@@ -167,7 +283,7 @@ impl Pty {
         let flag = match mode {
             #[cfg(feature = "desktop")]
             ShellMode::Interactive => "-i",
-            ShellMode::Login => "-l",
+            ShellMode::Login { .. } => "-l",
         };
         command
             .arg(flag)

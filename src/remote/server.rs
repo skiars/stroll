@@ -304,6 +304,7 @@ impl Server {
                             | super::BRANCH_OPERATIONS_VERSION
                             | super::UNTRACKED_STATS_VERSION
                             | super::LSP_LANGUAGE_OVERRIDE_VERSION
+                            | super::TERMINAL_TITLE_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -945,10 +946,15 @@ impl Server {
                 let _guard = self.mutations.lock().unwrap();
                 value(git::run_history_edit(root, edit, confirmed)?)
             }
-            Request::TerminalOpen(size) | Request::TerminalOpenAt(size, _) => {
+            Request::TerminalOpen(size)
+            | Request::TerminalOpenAt(size, _)
+            | Request::TerminalOpenWithTitle(size, _) => {
                 let mut terminals = self.terminals.lock().unwrap();
                 ensure!(terminals.len() < 32, "Remote terminal limit reached");
-                let (start, directory) = if let Request::TerminalOpenAt(_, start) = request {
+                let report_title = matches!(request, Request::TerminalOpenWithTitle(..));
+                let (start, directory) = if let Request::TerminalOpenAt(_, start)
+                | Request::TerminalOpenWithTitle(_, start) = request
+                {
                     let start = start.map(|path| root.join(path));
                     let directory = TerminalDirectory {
                         next_sample: Instant::now(),
@@ -962,7 +968,7 @@ impl Server {
                 let (output, events) = async_channel::bounded(16);
                 let process = pty::Process::start(
                     pty::shell(),
-                    pty::ShellMode::Login,
+                    pty::ShellMode::Login { report_title },
                     root,
                     start.as_deref(),
                     size,
@@ -1005,6 +1011,9 @@ impl Server {
                     };
                     events.push(match event {
                         pty::Event::Output(bytes) => TerminalEvent::Output(Bytes(bytes)),
+                        pty::Event::Title(title) => TerminalEvent::Title(title),
+                        #[cfg(feature = "desktop")]
+                        pty::Event::DirectoryChanged => continue,
                         pty::Event::Exit(code) => {
                             exited = true;
                             TerminalEvent::Exit(code)
@@ -1192,6 +1201,7 @@ pub fn serve() -> Result<()> {
             let queue = match call.request {
                 Request::TerminalOpen(_)
                 | Request::TerminalOpenAt(..)
+                | Request::TerminalOpenWithTitle(..)
                 | Request::TerminalInput(..)
                 | Request::TerminalResize(..)
                 | Request::TerminalPoll(_)
