@@ -12,15 +12,17 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_base::InteractiveElementExt as _;
 use gpui_component::{
     ActiveTheme, Disableable as _, MODAL_POPUP_PRIORITY, PopupFrame, PopupMotion, PopupMotionKind,
-    Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    Sizable as _, StyledExt as _, ThemeStyled as _, WindowExt as _,
     button::Button,
     checkbox::Checkbox,
     h_flex,
     input::{
-        Editor, EditorState, Input, InputEvent, InputState, RangeDecoration,
-        RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt,
+        Editor, EditorState, FindMatchOption, FindMatchOptionsLayout, Input, InputEvent,
+        InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope,
+        RopeExt, find_match_options,
     },
     scroll::ScrollbarViewport as _,
+    tooltip::label_with_overflow_tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -43,7 +45,7 @@ use crate::{
 
 use super::{
     FileOpen, Palette, Workspace, WorkspaceView, file_name, file_type_icon, icon, icon_button,
-    pane_resize_handle, status_button,
+    pane_resize_handle,
 };
 
 #[cfg(test)]
@@ -54,6 +56,8 @@ const LOCATOR_MARGIN: Pixels = px(12.);
 const DEFAULT_SPLIT: f32 = 0.43;
 const MIN_RESULTS_WIDTH: Pixels = px(220.);
 const MIN_PREVIEW_WIDTH: Pixels = px(300.);
+const SEARCH_STATUS_DELAY: Duration = Duration::from_millis(200);
+const SEARCH_STATUS_MIN_VISIBLE: Duration = Duration::from_millis(250);
 
 struct LocatorGeometry {
     bounds: Bounds<Pixels>,
@@ -484,7 +488,50 @@ struct LocatorInputs {
     include: Entity<InputState>,
     exclude: Entity<InputState>,
     references_focus: FocusHandle,
+    help_focus: FocusHandle,
+    _help_focus_events: [Subscription; 2],
     _events: [Subscription; 3],
+}
+
+struct SearchSummary {
+    matches: usize,
+    truncated: bool,
+    skipped: usize,
+}
+
+#[derive(Default)]
+struct SearchStatus {
+    summary: Option<SearchSummary>,
+    started: Option<Instant>,
+    visible_since: Option<Instant>,
+    deadline: Option<Instant>,
+    wake: Option<Task<()>>,
+}
+
+impl SearchStatus {
+    fn deadline(&mut self, pending: bool, now: Instant) -> Option<Instant> {
+        if pending {
+            if self.visible_since.is_none()
+                && let Some(started) = self.started
+            {
+                let show_at = started + SEARCH_STATUS_DELAY;
+                if now < show_at {
+                    return Some(show_at);
+                }
+                self.visible_since = Some(now);
+            }
+        } else {
+            self.started = None;
+            if let Some(shown) = self.visible_since {
+                let hide_at = shown + SEARCH_STATUS_MIN_VISIBLE;
+                if now < hide_at {
+                    return Some(hide_at);
+                }
+                self.visible_since = None;
+            }
+        }
+        None
+    }
 }
 
 pub(super) struct Locator {
@@ -509,6 +556,7 @@ pub(super) struct Locator {
     error: Option<String>,
     truncated: bool,
     skipped: usize,
+    status: SearchStatus,
     preview: Option<Preview>,
     open_after_preview: bool,
     preview_busy: bool,
@@ -553,12 +601,19 @@ impl LocatorInputs {
                 }
             })
         });
+        let help_focus = cx.focus_handle();
+        let help_focus_events = [
+            cx.on_focus(&help_focus, window, |this, _, cx| this.notify_locator(cx)),
+            cx.on_blur(&help_focus, window, |this, _, cx| this.notify_locator(cx)),
+        ];
         Self {
             popup,
             query,
             include,
             exclude,
             references_focus: cx.focus_handle(),
+            help_focus,
+            _help_focus_events: help_focus_events,
             _events: inputs,
         }
     }
@@ -596,6 +651,7 @@ impl Locator {
             error: None,
             truncated: false,
             skipped: 0,
+            status: SearchStatus::default(),
             preview: None,
             open_after_preview: false,
             preview_busy: false,
@@ -701,9 +757,50 @@ impl Locator {
 }
 
 impl Workspace {
-    fn notify_locator(&self, cx: &mut Context<Self>) {
+    fn notify_locator(&mut self, cx: &mut Context<Self>) {
+        self.update_locator_status(cx);
         App::notify(cx, self.locator.popup().entity_id());
         cx.notify();
+    }
+
+    fn update_locator_status(&mut self, cx: &mut Context<Self>) {
+        let locator = &self.locator;
+        if !locator.open
+            || locator.error.is_some()
+            || locator.line_command(self.locator_tab())
+            || (locator.mode == Mode::Text && self.locator_tab().query.query.is_empty())
+        {
+            self.locator.status = SearchStatus::default();
+            return;
+        }
+
+        let now = cx.background_executor().now();
+        let locator = &mut self.locator;
+        let pending = locator.busy || locator.streaming;
+        let status = &mut locator.status;
+        let deadline = status.deadline(pending, now);
+        if !pending && deadline.is_none() {
+            status.summary = Some(SearchSummary {
+                matches: locator.items.len(),
+                truncated: locator.truncated,
+                skipped: locator.skipped,
+            });
+        }
+        if deadline != status.deadline {
+            status.deadline = deadline;
+            status.wake = deadline.map(|deadline| {
+                let timer = cx.background_executor().timer(deadline - now);
+                cx.spawn(async move |this, cx| {
+                    timer.await;
+                    _ = this.update(cx, |this, cx| this.notify_locator(cx));
+                })
+            });
+        }
+    }
+
+    fn locator_search_started(&mut self, cx: &mut Context<Self>) {
+        self.locator.status.started = Some(cx.background_executor().now());
+        self.update_locator_status(cx);
     }
 
     pub(super) fn locator_visit(&mut self, path: &Path) {
@@ -1172,6 +1269,7 @@ impl Workspace {
         self.locator.rows.clear();
         self.locator.entry_rows.clear();
         self.locator.reset_preview();
+        self.locator.status = SearchStatus::default();
         self.locator.mode = mode;
         let query = self.locator_tab().query.clone();
         self.locator.inputs().query.update(cx, |input, cx| {
@@ -1228,6 +1326,7 @@ impl Workspace {
     ) {
         self.locator.search_task = Task::ready(());
         self.locator.search_cancel = None;
+        self.locator.status.started = None;
         self.locator.streaming = false;
         self.locator.error = None;
         self.locator.truncated = false;
@@ -1330,6 +1429,12 @@ impl Workspace {
             }
             started.store(true, Ordering::SeqCst);
             if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            if this
+                .update_in(cx, |this, _, cx| this.locator_search_started(cx))
+                .is_err()
+            {
                 return;
             }
             let mut result = if let Some((search, targets)) = references {
@@ -1787,6 +1892,12 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
+            }
+            if this
+                .update_in(cx, |this, _, cx| this.locator_search_started(cx))
+                .is_err()
+            {
+                return;
             }
             let (send, receive) = async_channel::unbounded();
             let tasks =
@@ -2631,30 +2742,6 @@ impl Workspace {
         let stacked_tabs = width < px(480.);
         let clamp_position =
             move |position| LocatorGeometry::clamp_position(position, viewport, bounds.size);
-        let status = if let Some(error) = &locator.error {
-            error.clone()
-        } else if locator.busy || locator.streaming {
-            if locator.items.is_empty() || (mode == Mode::Text && locator.busy) {
-                t!("locator.searching").into_owned()
-            } else {
-                format!("{} · {}", t!("locator.searching"), locator.items.len())
-            }
-        } else if line_only {
-            locator
-                .source
-                .as_ref()
-                .map(|path| paths::display(path))
-                .unwrap_or_else(|| t!("locator.needs_file").into_owned())
-        } else if locator.items.is_empty()
-            && tab.query.query.is_empty()
-            && !matches!(mode, Mode::Symbols | Mode::References)
-        {
-            t!("locator.query_required").into_owned()
-        } else if locator.items.is_empty() {
-            t!("locator.empty").into_owned()
-        } else {
-            locator.items.len().to_string()
-        };
         let tab_button = |value: Mode| {
             div()
                 .id(("locator-tab", value as usize))
@@ -2913,34 +3000,15 @@ impl Workspace {
             .child(header)
             .when(!references, |popup| {
                 popup.child(
-                    div().mx_3().mt(px(6.)).mb_1().child(
-                        Input::new(&locator.inputs().query)
-                            .w_full()
-                            .focus_bordered(false)
-                            .prefix(icon(IconName::Search, colors.muted, 14.)),
-                    ),
+                    div()
+                        .debug_selector(|| "locator-query".into())
+                        .mx_3()
+                        .mt(px(6.))
+                        .mb_1()
+                        .child(self.locator_query(width, colors, window, cx)),
                 )
             })
             .child(self.locator_options(cx, colors, height))
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(colors.muted)
-                    .child(status)
-                    .when(locator.truncated, |row| {
-                        row.child(format!(" · {}", t!("locator.limit")))
-                    })
-                    .when(locator.skipped > 0, |row| {
-                        let skipped = if references {
-                            t!("lsp.references_outside")
-                        } else {
-                            t!("locator.skipped")
-                        };
-                        row.child(format!(" · {} ({})", skipped, locator.skipped))
-                    }),
-            )
             .when(!line_only, |popup| {
                 popup.child(
                     div()
@@ -2985,20 +3053,7 @@ impl Workspace {
                         }),
                 )
             })
-            .child(
-                h_flex()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .px_3()
-                    .py_2()
-                    .when(!line_only, |footer| footer.pr(px(22.)))
-                    .text_size(px(11.))
-                    .text_color(colors.muted)
-                    .child(div().flex_1().child(t!("locator.hint").into_owned()))
-                    .when(line_only, |footer| {
-                        footer.child(self.locator_jump_button("locator-line-open", false, cx))
-                    }),
-            )
+            .child(self.locator_footer(width, line_only, colors, window, cx))
             .when(!line_only, |popup| {
                 popup.child(
                     div()
@@ -3066,6 +3121,172 @@ impl Workspace {
             )
     }
 
+    fn locator_query(
+        &self,
+        width: Pixels,
+        colors: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let mode = self.locator.mode;
+        let invalid_pattern = mode == Mode::Text
+            && self.locator.error.as_deref() == Some(t!("locator.invalid_regex").as_ref());
+        Input::new(&self.locator.inputs().query)
+            .w_full()
+            .min_w_0()
+            .focus_bordered(false)
+            .prefix(icon(IconName::Search, colors.muted, 14.))
+            .when(invalid_pattern, |input| input.border_color(colors.danger))
+            .when(mode == Mode::Text, |input| {
+                let query = &self.locator_tab().query;
+                let layout = if width < (window.rem_size() * 25.).max(px(400.)) {
+                    FindMatchOptionsLayout::ModalPopover
+                } else {
+                    FindMatchOptionsLayout::Inline
+                };
+                let workspace = cx.weak_entity();
+                input.suffix(find_match_options(
+                    layout,
+                    [query.case_sensitive, query.whole_word, query.regex],
+                    move |option, window, cx| {
+                        _ = workspace.update(cx, |this, cx| {
+                            if !this.locator.open || this.locator.mode != Mode::Text {
+                                return;
+                            }
+                            let query = &mut this.locator_tab_mut().query;
+                            let enabled = match option {
+                                FindMatchOption::Case => &mut query.case_sensitive,
+                                FindMatchOption::WholeWord => &mut query.whole_word,
+                                FindMatchOption::Regex => &mut query.regex,
+                            };
+                            *enabled = !*enabled;
+                            this.locator_search(window, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                ))
+            })
+    }
+
+    fn locator_status_text(&self) -> String {
+        let locator = &self.locator;
+        let tab = self.locator_tab();
+        if let Some(error) = &locator.error {
+            return error.clone();
+        }
+        if locator.line_command(tab) {
+            return locator
+                .source
+                .as_deref()
+                .map(paths::display)
+                .unwrap_or_else(|| t!("locator.needs_file").into_owned());
+        }
+        if locator.status.visible_since.is_some() {
+            return t!("locator.searching").into_owned();
+        }
+        let needs_query =
+            !matches!(locator.mode, Mode::Symbols | Mode::References) && tab.query.query.is_empty();
+        let Some(summary) = &locator.status.summary else {
+            return if needs_query {
+                t!("locator.query_required").into_owned()
+            } else {
+                String::new()
+            };
+        };
+        let mut text = match summary.matches {
+            0 if needs_query => t!("locator.query_required").into_owned(),
+            0 => t!("locator.empty").into_owned(),
+            1 => t!("locator.matches_one").into_owned(),
+            count => t!("locator.matches_other", count = count).into_owned(),
+        };
+        if summary.truncated {
+            text.push_str(&format!(" · {}", t!("locator.limit")));
+        }
+        if summary.skipped > 0 {
+            let skipped = if locator.mode == Mode::References {
+                t!("lsp.references_outside")
+            } else {
+                t!("locator.skipped")
+            };
+            text.push_str(&format!(" · {skipped} ({})", summary.skipped));
+        }
+        text
+    }
+
+    fn locator_footer(
+        &self,
+        width: Pixels,
+        line_only: bool,
+        colors: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let help_focus = &self.locator.inputs().help_focus;
+        let show_help = self.locator.open && help_focus.is_focused(window);
+        h_flex()
+            .id("locator-footer")
+            .debug_selector(|| "locator-footer".into())
+            .relative()
+            .h(px(34.))
+            .flex_shrink_0()
+            .gap_2()
+            .px_3()
+            .when(!line_only, |footer| footer.pr(px(22.)))
+            .border_t_1()
+            .border_color(colors.border)
+            .text_size(px(12.))
+            .text_color(colors.muted)
+            .child(
+                label_with_overflow_tooltip(self.locator_status_text())
+                    .debug_selector(|| "locator-status".into())
+                    .role(Role::Status)
+                    .flex_1()
+                    .when(self.locator.error.is_some(), |label| {
+                        label.text_color(colors.danger)
+                    }),
+            )
+            .when(line_only, |footer| {
+                footer.child(self.locator_jump_button("locator-line-open", false, cx))
+            })
+            .when(!line_only, |footer| {
+                footer
+                    .child(
+                        icon_button(
+                            "locator-help",
+                            IconName::CircleQuestionMark,
+                            t!("locator.help").into_owned(),
+                        )
+                        .debug_selector(|| "locator-help".into())
+                        .with_size(px(16.))
+                        .track_focus(help_focus)
+                        .tab_stop(true)
+                        .when(!show_help, |button| {
+                            button
+                                .tooltip(t!("locator.hint").into_owned())
+                                .tooltip_placement(gpui_component::Placement::Top)
+                        }),
+                    )
+                    .when(show_help, |footer| {
+                        footer.child(
+                            div()
+                                .absolute()
+                                .bottom_full()
+                                .right(px(22.))
+                                .mb_1()
+                                .max_w((width - px(34.)).clamp(px(0.), px(500.)))
+                                .id("locator-keyboard-help")
+                                .debug_selector(|| "locator-keyboard-help".into())
+                                .role(Role::Tooltip)
+                                .popover_style(cx)
+                                .px_2()
+                                .py_1()
+                                .child(t!("locator.hint").into_owned()),
+                        )
+                    })
+            })
+    }
+
     fn locator_options(
         &self,
         cx: &Context<Self>,
@@ -3073,7 +3294,6 @@ impl Workspace {
         height: Pixels,
     ) -> impl IntoElement {
         let mode = self.locator.mode;
-        let query = &self.locator_tab().query;
         let markdown = self.view == WorkspaceView::Docs;
         let scope = usize::from(markdown);
         let scope_open = self.locator_session().scope_open[scope];
@@ -3083,11 +3303,6 @@ impl Workspace {
             .and_then(|repo| repo.ssh.as_ref())
             .is_some_and(|ssh| !ssh.supports_locator_globs());
         let text_size = px(12.);
-        let options = [
-            (query.case_sensitive, "Aa", "locator.case_sensitive"),
-            (query.whole_word, "Ab", "locator.whole_word"),
-            (query.regex, ".*", "locator.regex"),
-        ];
         v_flex()
             .id("locator-options")
             .max_h((height * 0.35).min(px(180.)))
@@ -3108,47 +3323,6 @@ impl Workspace {
                                 }
                             })),
                     ),
-                )
-            })
-            .when(mode == Mode::Text, |area| {
-                area.child(
-                    h_flex()
-                        .px_3()
-                        .py_1()
-                        .children(options.into_iter().enumerate().map(
-                            |(index, (enabled, label, title))| {
-                                status_button(title)
-                                    .label(label)
-                                    .tooltip(t!(title).into_owned())
-                                    .selected(enabled)
-                                    .when(enabled, |button| {
-                                        button
-                                            .text_color(colors.accent)
-                                            .bg(colors.accent.alpha(0.15))
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let query = &mut this.locator_tab_mut().query;
-                                        match index {
-                                            0 => query.case_sensitive = !query.case_sensitive,
-                                            1 => query.whole_word = !query.whole_word,
-                                            _ => query.regex = !query.regex,
-                                        }
-                                        this.locator_search(window, cx);
-                                    }))
-                            },
-                        ))
-                        .when(
-                            self.view == WorkspaceView::Editor && self.locator.source.is_some(),
-                            |row| {
-                                row.child(
-                                    status_button("locator-find-here")
-                                        .label(t!("locator.find_here").into_owned())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.locator_find_here(window, cx)
-                                        })),
-                                )
-                            },
-                        ),
                 )
             })
             .when(mode.has_scope() && legacy, |area| {
@@ -3732,28 +3906,6 @@ impl Workspace {
             self.locator_select(index, false, window, cx);
         }
         self.locator_accept(window, cx);
-    }
-
-    fn locator_find_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.locator_tab().query.clone();
-        let Some(file) = self.active_file().map(|file| file.editor.clone()) else {
-            return;
-        };
-        self.close_locator(false, window, cx);
-        file.update(cx, |editor, cx| {
-            editor.focus(window, cx);
-            editor.open_search(false, cx);
-            editor.set_find_in_selection(false, cx);
-            editor.set_find_query(
-                query.query,
-                !query.case_sensitive,
-                gpui_base::input::SearchOptions {
-                    whole_word: query.whole_word,
-                    regex: query.regex,
-                },
-                cx,
-            );
-        });
     }
 }
 

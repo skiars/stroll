@@ -17,6 +17,8 @@ pub use popovers::{
 };
 mod search;
 pub use search::DocumentFind;
+#[doc(hidden)]
+pub use search::{FindMatchOption, FindMatchOptionsLayout, find_match_options};
 mod syntax_context;
 
 pub(crate) use clear_button::*;

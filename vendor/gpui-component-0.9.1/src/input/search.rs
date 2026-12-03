@@ -602,7 +602,9 @@ impl DocumentFind {
             self.update_search_query(None, cx);
             self.hide(window, cx);
         } else {
-            _ = self.target.update(cx, |target, cx| target.focus_search_target(window, cx));
+            _ = self
+                .target
+                .update(cx, |target, cx| target.focus_search_target(window, cx));
         }
         true
     }
@@ -700,64 +702,112 @@ fn find_field(
         )
 }
 
-impl<T: SearchTarget> SearchPanel<T> {
-    fn match_options(
-        &self,
-        entity: WeakEntity<Self>,
-        size: Pixels,
-        icon_size: Pixels,
-        cx: &App,
-    ) -> [Button; 3] {
-        let case_panel = entity.clone();
-        let word_panel = entity.clone();
-        let letter_icon_size = icon_size + px(2.);
+#[derive(Clone, Copy)]
+pub enum FindMatchOption {
+    Case,
+    WholeWord,
+    Regex,
+}
+
+#[derive(Clone, Copy)]
+pub enum FindMatchOptionsLayout {
+    CaseOnly,
+    Inline,
+    Popover,
+    ModalPopover,
+}
+
+pub fn find_match_options(
+    layout: FindMatchOptionsLayout,
+    [case_sensitive, whole_word, regex]: [bool; 3],
+    on_toggle: impl Fn(FindMatchOption, &mut Window, &mut App) + Clone + 'static,
+    window: &Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let icon_size = cx.theme().control_font_size;
+    let size = (window.rem_size() * 2. - px(4.)).max(icon_size + px(2.));
+    let buttons = move |cx: &App| {
+        let letter_size = icon_size + px(2.);
         [
-            find_button(
+            (
+                FindMatchOption::Case,
                 "find-case",
                 Icon::default().data(include_bytes!("icons/find-match-case.svg")),
                 t!("Input.Find match case"),
-                size,
-                letter_icon_size,
-            )
-            .map(|button| find_selected(button, !self.session.case_insensitive, cx))
-            .toggled(!self.session.case_insensitive)
-            .on_click(move |_, _, cx| {
-                _ = case_panel.update(cx, |panel, cx| {
-                    panel.session.case_insensitive = !panel.session.case_insensitive;
-                    panel.update_search_query(None, cx);
-                });
-            }),
-            find_button(
+                letter_size,
+                case_sensitive,
+            ),
+            (
+                FindMatchOption::WholeWord,
                 "find-whole-word",
                 Icon::default().data(include_bytes!("icons/find-whole-word.svg")),
                 t!("Input.Find whole word"),
-                size,
-                letter_icon_size,
-            )
-            .map(|button| find_selected(button, self.session.options.whole_word, cx))
-            .toggled(self.session.options.whole_word)
-            .on_click(move |_, _, cx| {
-                _ = word_panel.update(cx, |panel, cx| {
-                    panel.session.options.whole_word = !panel.session.options.whole_word;
-                    panel.update_search_query(None, cx);
-                });
-            }),
-            find_button(
+                letter_size,
+                whole_word,
+            ),
+            (
+                FindMatchOption::Regex,
                 "find-regex",
-                IconName::Regex,
+                IconName::Regex.into(),
                 t!("Input.Find regex"),
-                size,
                 icon_size,
-            )
-            .map(|button| find_selected(button, self.session.options.regex, cx))
-            .toggled(self.session.options.regex)
-            .on_click(move |_, _, cx| {
-                _ = entity.update(cx, |panel, cx| {
-                    panel.session.options.regex = !panel.session.options.regex;
-                    panel.update_search_query(None, cx);
-                });
-            }),
+                regex,
+            ),
         ]
+        .map(|(option, id, icon, label, icon_size, selected)| {
+            let on_toggle = on_toggle.clone();
+            find_selected(find_button(id, icon, label, size, icon_size), selected, cx)
+                .debug_selector(move || id.into())
+                .toggled(selected)
+                .on_click(move |_, window, cx| on_toggle(option, window, cx))
+        })
+    };
+    match layout {
+        FindMatchOptionsLayout::CaseOnly | FindMatchOptionsLayout::Inline => {
+            let count = if matches!(layout, FindMatchOptionsLayout::CaseOnly) {
+                1
+            } else {
+                3
+            };
+            h_flex()
+                .gap(px(2.))
+                .children(buttons(cx).into_iter().take(count))
+                .into_any_element()
+        }
+        FindMatchOptionsLayout::Popover | FindMatchOptionsLayout::ModalPopover => {
+            let active = case_sensitive || whole_word || regex;
+            let popover = Popover::new("find-options-popup")
+                .when(
+                    matches!(layout, FindMatchOptionsLayout::ModalPopover),
+                    |popover| {
+                        popover
+                            .anchor(gpui::Anchor::TopRight)
+                            .popup_priority(crate::MODAL_POPUP_PRIORITY + 1)
+                    },
+                )
+                .trigger(find_selected(
+                    find_button(
+                        "find-options",
+                        IconName::Ellipsis,
+                        t!("Input.Find options"),
+                        size,
+                        icon_size,
+                    ),
+                    active,
+                    cx,
+                ))
+                .content(move |_, _, cx| {
+                    h_flex()
+                        .id("find-options-actions")
+                        .debug_selector(|| "find-options-actions".into())
+                        .gap(px(3.))
+                        .children(buttons(cx))
+                });
+            div()
+                .debug_selector(|| "find-options-trigger".into())
+                .child(popover)
+                .into_any_element()
+        }
     }
 }
 
@@ -808,45 +858,42 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             cx.theme().muted_foreground
         };
         let entity = cx.weak_entity();
-        let options = if narrow {
-            let active = !self.session.case_insensitive
-                || self.session.options.whole_word
-                || self.session.options.regex;
-            let popover = Popover::new("find-options-popup")
-                .trigger(
-                    find_button(
-                        "find-options",
-                        IconName::Ellipsis,
-                        t!("Input.Find options"),
-                        button_size,
-                        icon_size,
-                    )
-                    .map(|button| find_selected(button, active, cx)),
-                )
-                .content(move |_, _, cx| {
-                    let buttons = entity
-                        .read_with(cx, |panel, cx| {
-                            panel.match_options(entity.clone(), button_size, icon_size, cx)
-                        })
-                        .ok();
-                    h_flex()
-                        .id("find-options-actions")
-                        .debug_selector(|| "find-options-actions".into())
-                        .gap(gap)
-                        .children(buttons.into_iter().flatten())
-                });
-            div()
-                .debug_selector(|| "find-options-trigger".into())
-                .child(popover)
-                .into_any_element()
+        let options_layout = if narrow {
+            FindMatchOptionsLayout::Popover
+        } else if self.advanced {
+            FindMatchOptionsLayout::Inline
         } else {
-            let options = self.match_options(entity, button_size, icon_size, cx);
-            let count = if self.advanced { 3 } else { 1 };
-            h_flex()
-                .gap(px(2.))
-                .children(options.into_iter().take(count))
-                .into_any_element()
+            FindMatchOptionsLayout::CaseOnly
         };
+        let options = find_match_options(
+            options_layout,
+            [
+                !self.session.case_insensitive,
+                self.session.options.whole_word,
+                self.session.options.regex,
+            ],
+            {
+                let entity = entity.clone();
+                move |option, _, cx| {
+                    _ = entity.update(cx, |panel, cx| {
+                        match option {
+                            FindMatchOption::Case => {
+                                panel.session.case_insensitive = !panel.session.case_insensitive
+                            }
+                            FindMatchOption::WholeWord => {
+                                panel.session.options.whole_word = !panel.session.options.whole_word
+                            }
+                            FindMatchOption::Regex => {
+                                panel.session.options.regex = !panel.session.options.regex
+                            }
+                        }
+                        panel.update_search_query(None, cx);
+                    });
+                }
+            },
+            window,
+            cx,
+        );
 
         v_flex()
             .id("search-panel")

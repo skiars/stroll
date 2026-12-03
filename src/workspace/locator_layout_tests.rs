@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use gpui::{
@@ -6,8 +6,11 @@ use gpui::{
     Point, TestAppContext, TestDispatcher, VisualTestContext, point, px, size,
 };
 use gpui_component::Root;
+use rust_i18n::t;
 
-use super::{LocatorLayout, Workspace, WorkspaceView};
+use super::{
+    LocatorLayout, SEARCH_STATUS_DELAY, SEARCH_STATUS_MIN_VISIBLE, Workspace, WorkspaceView,
+};
 use crate::{
     config::ConfigFile,
     repository::{Repository, Store},
@@ -72,15 +75,21 @@ fn workspace_window(
     (workspace.unwrap(), visual)
 }
 
-#[test]
-fn locator_layout_drag_persists_and_fits_smaller_windows() -> Result<()> {
-    let cx = &mut TestAppContext::build_with_text_system(
+fn test_app() -> TestAppContext {
+    let cx = TestAppContext::build_with_text_system(
         TestDispatcher::new(0),
         None,
         crate::test_support::text_system(cfg!(target_os = "linux")),
     );
-    let temp = tempfile::tempdir()?;
-    let repo = temp.path().join("repo");
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    cx
+}
+
+fn test_repository(temp: &Path) -> Result<Arc<Repository>> {
+    let repo = temp.join("repo");
     std::fs::create_dir(&repo)?;
     assert!(
         std::process::Command::new("git")
@@ -89,14 +98,17 @@ fn locator_layout_drag_persists_and_fits_smaller_windows() -> Result<()> {
             .status()?
             .success()
     );
-    let repository = Arc::new(Repository::open(&repo)?);
+    Ok(Arc::new(Repository::open(&repo)?))
+}
+
+#[test]
+fn locator_layout_drag_persists_and_fits_smaller_windows() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
     let state = temp.path().join("state");
     let store = Arc::new(Store::new(state.clone())?);
     let config = ConfigFile::load(Some(temp.path().join("config.toml")));
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_reduce_motion(true);
-    });
     let (workspace, visual) =
         workspace_window(cx, store.clone(), config.clone(), repository.clone());
     visual.simulate_resize(size(px(800.), px(600.)));
@@ -178,5 +190,128 @@ fn locator_layout_drag_persists_and_fits_smaller_windows() -> Result<()> {
         size(px(800.), px(480.))
     );
     assert_eq!(store.locator_layout()?, LocatorLayout::default());
+    Ok(())
+}
+
+#[test]
+fn locator_text_search_places_options_in_the_field_and_help_in_the_footer() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let (workspace, visual) = workspace_window(
+        cx,
+        Arc::new(Store::new(temp.path().join("state"))?),
+        ConfigFile::load(Some(temp.path().join("config.toml"))),
+        test_repository(temp.path())?,
+    );
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    visual.update(|window, cx| workspace.update(cx, |this, cx| this.open_text_locator(window, cx)));
+    redraw(visual);
+    let field = bounds(visual, "locator-query");
+    let mut trailing = field.center().x;
+    for selector in ["find-case", "find-whole-word", "find-regex"] {
+        let option = bounds(visual, selector);
+        assert!(field.contains(&option.center()));
+        assert!(option.left() >= trailing);
+        trailing = option.right();
+    }
+    let footer = bounds(visual, "locator-footer");
+    let status = bounds(visual, "locator-status");
+    let help = bounds(visual, "locator-help");
+    assert!(footer.contains(&status.center()) && footer.contains(&help.center()));
+    assert!(status.right() < help.left());
+    visual.update(|window, cx| {
+        workspace
+            .read(cx)
+            .locator
+            .inputs()
+            .help_focus
+            .clone()
+            .focus(window, cx);
+    });
+    redraw(visual);
+    let help_popup = bounds(visual, "locator-keyboard-help");
+    assert!(help_popup.bottom() <= footer.top());
+
+    visual.simulate_resize(size(px(475.), px(650.)));
+    redraw(visual);
+    let field = bounds(visual, "locator-query");
+    let trigger = bounds(visual, "find-options-trigger");
+    assert!(field.contains(&trigger.center()));
+    assert!(visual.debug_bounds("find-case").is_none());
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    redraw(visual);
+    assert!(visual.debug_bounds("locator-keyboard-help").is_none());
+    let regex = bounds(visual, "find-regex");
+    visual.simulate_click(regex.center(), Modifiers::none());
+    redraw(visual);
+    visual.update(|_, cx| assert!(workspace.read(cx).locator_tab().query.regex));
+    visual.simulate_keystrokes("escape");
+    redraw(visual);
+    assert!(visual.debug_bounds("find-options-actions").is_none());
+    assert!(visual.debug_bounds("locator-panel").is_some());
+    Ok(())
+}
+
+#[test]
+fn locator_status_waits_and_holds_across_batches_and_restarts() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let (workspace, visual) = workspace_window(
+        cx,
+        Arc::new(Store::new(temp.path().join("state"))?),
+        ConfigFile::load(Some(temp.path().join("config.toml"))),
+        test_repository(temp.path())?,
+    );
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_text_locator(window, cx);
+            this.locator_tab_mut().query.query = "test".into();
+            this.locator.busy = true;
+            this.locator_search_started(cx);
+        });
+    });
+    let status = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| workspace.read(cx).locator_status_text())
+    };
+    let executor = visual.executor();
+    let advance = |duration| {
+        executor.advance_clock(duration);
+        while executor.tick() {}
+    };
+    let step = Duration::from_millis(1);
+    advance(SEARCH_STATUS_DELAY - step);
+    assert_eq!(status(visual), "");
+    advance(step);
+    assert_eq!(status(visual), t!("locator.searching"));
+
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator.busy = false;
+            this.locator.streaming = true;
+            this.locator_set_items(vec![super::Entry::file("first.txt".into())]);
+            this.notify_locator(cx);
+        });
+    });
+    assert_eq!(status(visual), t!("locator.searching"));
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator.streaming = false;
+            this.notify_locator(cx);
+            this.locator.busy = true;
+            this.locator.status.started = None;
+            this.notify_locator(cx);
+        });
+    });
+    advance(SEARCH_STATUS_MIN_VISIBLE - step);
+    assert_eq!(status(visual), t!("locator.searching"));
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator.busy = false;
+            this.notify_locator(cx);
+        });
+    });
+    assert_eq!(status(visual), t!("locator.searching"));
+    advance(step);
+    assert_eq!(status(visual), t!("locator.matches_one"));
     Ok(())
 }

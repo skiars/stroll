@@ -285,7 +285,7 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
         handle,
         point(popup_left + px(85.), popup_top + px(18.)),
     )?;
-    let scope = point(popup_left + px(50.), popup_top + px(122.));
+    let scope = point(popup_left + px(50.), popup_top + px(89.));
     let closed = record(&mut cx, handle, "search-scope", "closed")?;
     click(&mut cx, handle, scope)?;
     cx.advance_clock(Duration::from_millis(70));

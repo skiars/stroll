@@ -141,6 +141,11 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Selected Find controls derive their icon color and fill from the active
   theme's primary color. The narrow options trigger uses the same styling
   while any match option is enabled.
+- Locator's full-text field reuses Find's match controls and narrow options
+  popover. The locator variant anchors the popover to the field's trailing
+  edge and paints it above the locator dialog. Run
+  `cargo test --release --locked --lib workspace::locator` and
+  `cargo test --release --locked --lib workspace::find::tests` for both hosts.
 - The editor, Git diff, and Markdown reader mount the same Find panel.
   All three targets use Unicode case-insensitive literal matching. The Markdown
   reader counts and navigates every match in rendered text, and the text view

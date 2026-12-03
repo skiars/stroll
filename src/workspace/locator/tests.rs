@@ -77,6 +77,7 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
         })
     })?;
     let panel = visual.debug_bounds("locator-panel").unwrap();
+    let footer = visual.debug_bounds("locator-footer").unwrap();
     let dispatch_key = |visual: &mut VisualTestContext, key| {
         visual.update(|window, cx| {
             let key = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
@@ -86,8 +87,10 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
     let assert_continuous_frame = |visual: &mut VisualTestContext| {
         visual.update(|window, cx| {
             window.draw(cx).clear(cx);
-            let locator = &workspace.read(cx).locator;
+            let workspace = workspace.read(cx);
+            let locator = &workspace.locator;
             assert!(locator.open);
+            assert!(locator.status.visible_since.is_none());
             assert!(
                 !locator.items.is_empty(),
                 "matches disappeared between queries"
@@ -98,6 +101,7 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
             );
         });
         assert_eq!(visual.debug_bounds("locator-panel"), Some(panel));
+        assert_eq!(visual.debug_bounds("locator-footer"), Some(footer));
     };
 
     let executor = visual.executor();
@@ -106,7 +110,14 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
         while executor.tick() {}
         assert_continuous_frame(visual);
     }
-    visual.update(|_, cx| assert!(workspace.read(cx).locator.busy));
+    visual.update(|_, cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.locator.busy);
+        assert_eq!(
+            workspace.locator_status_text(),
+            t!("locator.matches_other", count = 2)
+        );
+    });
     dispatch_key(visual, "enter");
     assert_continuous_frame(visual);
 
@@ -121,7 +132,11 @@ fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
                 && !locator.streaming
         })
     })?;
-    visual.update(|_, cx| assert_eq!(workspace.read(cx).locator.items.len(), 1));
+    visual.update(|_, cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(workspace.locator.items.len(), 1);
+        assert_eq!(workspace.locator_status_text(), t!("locator.matches_one"));
+    });
     visual.simulate_input("x");
     wait_for(visual, "no matches for the latest query", |visual| {
         visual.update(|_, cx| {
