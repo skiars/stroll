@@ -6,7 +6,7 @@ use gpui::{
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window,
     deferred, div, px,
 };
-use gpui_base::{MODAL_POPUP_PRIORITY, Root, RootPlugin};
+use gpui_base::{MODAL_POPUP_PRIORITY, PopupMotion, PopupMotionKind, Root, RootPlugin};
 use gpui_component::{StyledExt as _, ThemeStyled as _, h_flex};
 use rust_i18n::t;
 
@@ -55,10 +55,11 @@ pub(super) fn apply_and_notify(percent: u16, window: &mut Window, cx: &mut App) 
     }
 }
 
-const POPUP_TIMEOUT: Duration = Duration::from_secs(5);
+const POPUP_TIMEOUT: Duration = Duration::from_millis(1200);
 
 struct ScalePopup {
-    percent: Option<u16>,
+    percent: u16,
+    motion: Option<PopupMotion>,
     hide: Task<()>,
 }
 
@@ -67,18 +68,25 @@ impl RootPlugin for ScalePopup {}
 impl ScalePopup {
     fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
         Self {
-            percent: None,
+            percent: UI_SCALE_DEFAULT,
+            motion: None,
             hide: Task::ready(()),
         }
     }
 
     fn show(&mut self, percent: u16, cx: &mut Context<Self>) {
-        self.percent = Some(percent);
+        let now = cx.background_executor().now();
+        self.percent = percent;
+        self.motion
+            .get_or_insert_with(|| PopupMotion::new(PopupMotionKind::Popover, now))
+            .retarget(true, now);
         self.hide = cx.spawn(async move |popup, cx| {
             cx.background_executor().timer(POPUP_TIMEOUT).await;
             _ = popup.update(cx, |popup, cx| {
-                popup.percent = None;
-                cx.notify();
+                if let Some(motion) = popup.motion.as_mut() {
+                    motion.retarget(false, cx.background_executor().now());
+                    cx.notify();
+                }
             });
         });
         cx.notify();
@@ -86,10 +94,18 @@ impl ScalePopup {
 }
 
 impl Render for ScalePopup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(percent) = self.percent else {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(motion) = &self.motion else {
             return div().into_any_element();
         };
+        let (opacity, running) = motion.sample(cx.background_executor().now(), cx.reduce_motion());
+        if running {
+            window.request_animation_frame();
+        } else if opacity == 0. {
+            self.motion = None;
+            return div().into_any_element();
+        }
+        let percent = self.percent;
         deferred(
             h_flex()
                 .absolute()
@@ -103,6 +119,7 @@ impl Render for ScalePopup {
                         .debug_selector(|| "ui-scale-popup".into())
                         .aria_label(t!("workspace.ui_scale", percent = percent))
                         .popover_style(cx)
+                        .opacity(opacity)
                         .min_w(px(60.))
                         .px_3()
                         .py_1()

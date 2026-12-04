@@ -115,7 +115,7 @@ impl Session {
             self.schedule_autoscroll(cx);
         }
         let frame = &self.frame;
-        let hovered_link = self.hovered_link();
+        let hovered_link = self.hovered_link(window.modifiers(), cx);
         let link_color = cx.theme().link;
         let (selection_fg, selection_bg) = appearance.selection(focused);
         if frame.background != appearance.background {

@@ -24,8 +24,8 @@ pub(crate) const FONT_SIZE_MAX: f64 = 32.;
 pub(crate) const UI_FONT_SIZE_MIN: f64 = 12.;
 pub(crate) const UI_FONT_SIZE_MAX: f64 = 14.;
 pub(crate) const UI_SCALE_DEFAULT: u16 = 100;
-pub(crate) const UI_SCALE_MIN: u16 = 80;
-pub(crate) const UI_SCALE_MAX: u16 = 160;
+pub(crate) const UI_SCALE_MIN: u16 = 50;
+pub(crate) const UI_SCALE_MAX: u16 = 250;
 pub(crate) const EDITOR_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 1.0..=3.0;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1000,14 +1000,14 @@ mod tests {
     #[test]
     fn ui_scale_defaults_to_system_and_validates_integer_percentages() -> Result<()> {
         assert_eq!(decode(b"[appearance]")?.appearance.ui_scale_percent, 100);
-        for percent in [80, 117, 160] {
+        for percent in [50, 117, 250] {
             let source = format!("[appearance]\nui_scale_percent = {percent}\n");
             assert_eq!(
                 decode(source.as_bytes())?.appearance.ui_scale_percent,
                 percent
             );
         }
-        for invalid in ["79", "161", "100.5", "-100"] {
+        for invalid in ["49", "251", "100.5", "-100"] {
             let source = format!("[appearance]\nui_scale_percent = {invalid}\n");
             assert!(decode(source.as_bytes()).is_err(), "{invalid}");
         }

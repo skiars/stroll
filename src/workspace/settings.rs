@@ -2238,6 +2238,7 @@ mod tests {
         app.update(|cx| {
             gpui_component::init(cx);
             Workspace::bind_ui_scale_keys(cx);
+            cx.set_reduce_motion(false);
         });
         let mut owner = None;
         let (_, main) = app.add_window_view(|window, cx| {
@@ -2265,7 +2266,8 @@ mod tests {
         let (_, settings) = app.add_window_view(|window, cx| {
             let config = cx.new(|cx| owner.read(cx).config.current().clone());
             draft = Some(config.clone());
-            let page = cx.new(|cx| SettingsPage::new(owner, owner_window, config, window, cx));
+            let page =
+                cx.new(|cx| SettingsPage::new(owner.clone(), owner_window, config, window, cx));
             Root::new(page, window, cx)
         });
         let settings_window = settings.update(|window, _| window.window_handle());
@@ -2331,23 +2333,130 @@ mod tests {
             window.activate_window();
             window.draw(cx).clear(cx);
         })?;
+        app.run_until_parked();
+        let popup_alpha = |visual: &mut VisualTestContext, elapsed_ms| {
+            visual
+                .executor()
+                .advance_clock(Duration::from_millis(elapsed_ms));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            let center = visual.debug_bounds("ui-scale-popup")?.center();
+            Some(visual.update(|window, _| {
+                let sample = center.scale(window.scale_factor());
+                window
+                    .painted_quads()
+                    .iter()
+                    .rev()
+                    .filter(|quad| {
+                        quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+                    })
+                    .find_map(|quad| quad.background.as_solid().map(|color| color.a))
+                    .expect("painted popup background")
+            }))
+        };
         app.simulate_keystrokes(owner_window, decrease);
         app.update_window(owner_window, |_, window, _| {
             assert_eq!(window.ui_scale(), 1.25)
         })?;
-        app.executor().advance_clock(Duration::from_secs(4));
+        let entering = popup_alpha(&mut main_visual, 75).unwrap();
+        let shown = popup_alpha(&mut main_visual, 75).unwrap();
+        assert!(entering > 0. && entering < shown);
+
+        assert_eq!(popup_alpha(&mut main_visual, 950), Some(shown));
         app.simulate_keystrokes(owner_window, reset);
         app.update_window(second_window, |_, window, _| {
             assert_eq!(window.ui_scale(), 1.)
         })?;
-        app.executor().advance_clock(Duration::from_secs(2));
-        app.run_until_parked();
-        main_visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(main_visual.debug_bounds("ui-scale-popup").is_some());
-        app.executor().advance_clock(Duration::from_secs(4));
-        app.run_until_parked();
-        main_visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(main_visual.debug_bounds("ui-scale-popup").is_none());
+        assert_eq!(popup_alpha(&mut main_visual, 0), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 1199), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 1), Some(shown));
+        let leaving = popup_alpha(&mut main_visual, 55).unwrap();
+        assert!(leaving > 0. && leaving < shown);
+
+        app.simulate_keystrokes(owner_window, decrease);
+        assert_eq!(popup_alpha(&mut main_visual, 0), Some(leaving));
+        assert_eq!(popup_alpha(&mut main_visual, 150), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 1050), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 110), None);
+
+        app.update(|cx| cx.set_reduce_motion(true));
+        app.simulate_keystrokes(owner_window, reset);
+        assert_eq!(popup_alpha(&mut main_visual, 0), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 1199), Some(shown));
+        assert_eq!(popup_alpha(&mut main_visual, 1), None);
+
+        let repo = fixture.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        std::fs::write(repo.join("notes.txt"), "Presentation notes\n")?;
+        main_visual.update(|window, cx| {
+            owner.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    crate::repository::Location {
+                        root: repo,
+                        file: Some("notes.txt".into()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        main_visual.run_until_parked();
+
+        for (shortcut, step, limit, native_size) in [
+            (decrease, -10, 50, size(px(740.), px(480.))),
+            (increase, 10, 250, size(px(1920.), px(1080.))),
+        ] {
+            main_visual.simulate_resize(native_size);
+            let mut expected = 100;
+            while expected != limit {
+                expected += step;
+                app.simulate_keystrokes(owner_window, shortcut);
+                app.update_window(owner_window, |_, window, _| {
+                    assert_eq!(window.ui_scale(), expected as f32 / 100.);
+                })?;
+            }
+            app.simulate_keystrokes(owner_window, shortcut);
+            let scale = limit as f32 / 100.;
+            let viewport = main_visual.update(|window, cx| {
+                assert_eq!(window.ui_scale(), scale);
+                assert_eq!(window.window_bounds().get_bounds().size, native_size);
+                window.draw(cx).clear(cx);
+                window.viewport_size()
+            });
+            assert_eq!(viewport, native_size.map(|side| side / scale));
+
+            let nav = main_visual.debug_bounds("nav-git").unwrap();
+            let actions = main_visual
+                .debug_bounds("workspace-topbar-actions")
+                .unwrap();
+            let tree = main_visual
+                .debug_bounds("workspace-file-tree-viewport")
+                .unwrap();
+            let editor = main_visual.debug_bounds("workspace-editor").unwrap();
+            let status = main_visual.debug_bounds("workspace-status").unwrap();
+            let popup = main_visual.debug_bounds("ui-scale-popup").unwrap();
+            assert!(nav.right() < actions.left(), "top bar at {limit}%");
+            assert!(tree.right() <= editor.left(), "file tree at {limit}%");
+            assert!(editor.bottom() <= status.top(), "editor at {limit}%");
+            for bounds in [actions, tree, editor, status, popup] {
+                assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+                assert!(bounds.right() <= viewport.width && bounds.bottom() <= viewport.height);
+            }
+
+            app.simulate_keystrokes(owner_window, reset);
+            app.update_window(owner_window, |_, window, _| {
+                assert_eq!(window.ui_scale(), 1.)
+            })?;
+        }
 
         Ok(())
     }

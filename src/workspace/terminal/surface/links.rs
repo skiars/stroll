@@ -35,6 +35,14 @@ impl Session {
         self.emulator.as_ref().is_some_and(Emulator::reports_mouse)
     }
 
+    pub(super) fn captures_file_link(&self, link: &Link) -> bool {
+        matches!(link.target, LinkTarget::File { .. })
+            && self
+                .emulator
+                .as_ref()
+                .is_some_and(|emulator| emulator.in_alternate_screen() && emulator.reports_mouse())
+    }
+
     pub(super) fn link_at(&self, position: Point<Pixels>) -> Option<&Link> {
         let geometry = self.geometry;
         let edge = geometry.origin(usize::from(geometry.cols), usize::from(geometry.rows));
@@ -58,11 +66,13 @@ impl Session {
         self.link_hover = position;
     }
 
-    pub(super) fn hovered_link(&self) -> Option<&Link> {
-        if self.dragging_selection || self.reports_mouse() {
+    pub(super) fn hovered_link(&self, modifiers: Modifiers, cx: &App) -> Option<&Link> {
+        if self.dragging_selection {
             return None;
         }
-        self.link_at(self.link_hover?)
+        let link = self.link_at(self.link_hover?)?;
+        (!self.reports_mouse() || (link_modifier(modifiers, cx) && self.captures_file_link(link)))
+            .then_some(link)
     }
 
     pub(super) fn link_tooltips(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {

@@ -909,11 +909,7 @@ impl Session {
         .then(|| self.link_at(event.position))
         .flatten();
         if let Some(link) = link
-            && matches!(link.target, LinkTarget::File { .. })
-            && self
-                .emulator
-                .as_ref()
-                .is_some_and(|emulator| emulator.in_alternate_screen() && emulator.reports_mouse())
+            && self.captures_file_link(link)
         {
             // Wait for the release before deciding who handles the click. A drag still
             // starts with the original press in the terminal application.
@@ -2796,6 +2792,43 @@ mod tests {
         });
         cx.simulate_click(first, primary);
         assert_eq!(app.opened_url().as_deref(), Some(url));
+    }
+
+    #[gpui::test]
+    fn fullscreen_terminal_underlines_file_links_with_the_link_modifier(cx: &mut TestAppContext) {
+        let (terminal, _, cx) = terminal_fixture(
+            cx,
+            "\x1b[?1049h\x1b[?1000h\x1b[?1006hsrc/sample.txt:2\r\nhttps://example.test",
+        );
+        let (file, web, primary) = cx.update(|_, cx| {
+            let geometry = terminal.read(cx).geometry;
+            let inset = point(px(1.), px(1.));
+            (
+                geometry.origin(0, 0) + inset,
+                geometry.origin(0, 1) + inset,
+                Modifiers::secondary_key(cx),
+            )
+        });
+        let underlined = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.painted_quads().iter().any(|quad| {
+                    quad.background == cx.theme().link.into()
+                        && quad.bounds.size.height == px(1.).scale(window.scale_factor())
+                })
+            })
+        };
+
+        cx.simulate_mouse_move(file, None, Modifiers::none());
+        assert!(!underlined(cx));
+        cx.simulate_modifiers_change(primary);
+        assert!(underlined(cx));
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!underlined(cx));
+        cx.simulate_mouse_move(web, None, primary);
+        assert!(!underlined(cx));
+        cx.simulate_mouse_move(file, None, primary);
+        assert!(underlined(cx));
     }
 
     #[test]

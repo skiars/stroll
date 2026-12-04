@@ -78,14 +78,21 @@ fn ui_scale_offscreen_render_resizes_content_within_the_same_surface() -> anyhow
         cx.new(|_| ZoomProbe { clicks: 0 })
     })?;
     app.simulate_scale_factor_change(window.into(), 1.5)?;
-    for (scale, pixel) in [(1., [0, 0, 0, 255]), (1.25, [255, 0, 0, 255])] {
+    let black = [0, 0, 0, 255];
+    let red = [255, 0, 0, 255];
+    for (scale, (x, y), pixel) in [
+        (0.5, (75, 60), red),
+        (1., (210, 150), black),
+        (1.25, (210, 150), red),
+        (2.5, (375, 300), red),
+    ] {
         app.update_window(window.into(), |_, window, cx| {
             window.set_ui_scale(scale, cx);
             window.draw(cx).clear(cx);
         })?;
         let image = app.capture_screenshot(window.into())?;
         assert_eq!(image.dimensions(), (480, 360));
-        assert_eq!(image.get_pixel(210, 150).0, pixel);
+        assert_eq!(image.get_pixel(x, y).0, pixel, "UI scale {scale}");
     }
     Ok(())
 }

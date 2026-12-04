@@ -1540,6 +1540,99 @@ fn helper_manages_worktrees_and_branches_independently() {
 }
 
 #[test]
+fn helper_creates_tracked_worktrees_and_validates_creation_conflicts() {
+    let repo = fixture();
+    let root = repo.path();
+    let checkouts = tempfile::tempdir().unwrap();
+    let tracked = checkouts.path().join("tracked");
+    let plain = checkouts.path().join("plain");
+    let occupied = checkouts.path().join("occupied");
+    let nonempty = checkouts.path().join("nonempty");
+    std::fs::create_dir(&nonempty).unwrap();
+    std::fs::write(nonempty.join("keep.txt"), "keep").unwrap();
+    git(root, &["remote", "add", "origin", "."]);
+    git(
+        root,
+        &["update-ref", "refs/remotes/origin/topic/review", "HEAD"],
+    );
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/topic/review",
+        ],
+    );
+    let mut helper = Helper::start();
+    assert_eq!(helper.ok(json!({"Hello": 50})), 50);
+    helper.ok(json!({"OpenWorkspace": root}));
+    let state = helper.ok(json!("GitManagement"));
+    let refs = state["remote_branches"].as_array().unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0]["reference"], "refs/remotes/origin/topic/review");
+    let add = |path: &Path, branch: &str, start: Option<&str>| json!({"ManageGit": {"AddTree": {"path": path, "branch": branch, "start": start}}});
+    assert!(
+        helper
+            .call(add(&occupied, "main", None))
+            .get("Err")
+            .is_some()
+    );
+    assert!(!occupied.exists());
+    assert!(
+        helper
+            .call(add(&nonempty, "conflict", Some("HEAD")))
+            .get("Err")
+            .is_some()
+    );
+    assert_eq!(
+        std::fs::read_to_string(nonempty.join("keep.txt")).unwrap(),
+        "keep"
+    );
+    assert!(
+        helper
+            .call(add(&occupied, "invalid-start", Some("missing-ref")))
+            .get("Err")
+            .is_some()
+    );
+    assert!(!occupied.exists());
+
+    helper.ok(json!({"ManageGit": {"AddTrackedTree": {
+        "path": tracked, "branch": "topic/review", "upstream": "refs/remotes/origin/topic/review"
+    }}}));
+    helper.ok(add(
+        &plain,
+        "topic/plain",
+        Some("refs/remotes/origin/topic/review"),
+    ));
+    assert!(
+        helper
+            .call(add(&occupied, "topic/review", Some("HEAD")))
+            .get("Err")
+            .is_some()
+    );
+    assert!(!occupied.exists());
+    let state = helper.ok(json!("GitManagement"));
+    let branches = state["branches"].as_array().unwrap();
+    let branch = |name| {
+        branches
+            .iter()
+            .find(|item| item["branch"]["label"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        branch("topic/review")["branch"]["tracking"]["reference"],
+        "refs/remotes/origin/topic/review"
+    );
+    assert!(branch("topic/plain")["branch"]["tracking"].is_null());
+    assert!(
+        branches
+            .iter()
+            .all(|item| item["branch"]["label"] != "conflict")
+    );
+    assert_eq!(helper.ok(json!("History"))["checkout"], "refs/heads/main");
+}
+
+#[test]
 fn helper_reviews_and_deletes_only_the_selected_stale_worktree() {
     let repo = fixture();
     let root = repo.path();
