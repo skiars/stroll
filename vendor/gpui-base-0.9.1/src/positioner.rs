@@ -62,7 +62,7 @@ pub struct ResolvedPosition {
 /// children.
 pub struct Positioner {
     strategy: Strategy,
-    corner_position: Option<Rc<Cell<Point<Pixels>>>>,
+    tracked_corner: Option<TrackedCorner>,
     on_position: Option<Box<dyn Fn(ResolvedPosition)>>,
     origin_motion: Option<(
         crate::motion::TransitionState<Point<Pixels>>,
@@ -74,6 +74,11 @@ pub struct Positioner {
     occlude: bool,
     travel: Pixels,
     children: Vec<AnyElement>,
+}
+
+struct TrackedCorner {
+    position: Rc<Cell<Point<Pixels>>>,
+    end_align_trigger: Option<Rc<Cell<Bounds<Pixels>>>>,
 }
 
 #[doc(hidden)]
@@ -91,7 +96,7 @@ impl Positioner {
                 align: Align::Center,
                 offset: px(0.),
             },
-            corner_position: None,
+            tracked_corner: None,
             on_position: None,
             origin_motion: None,
             margin: px(4.),
@@ -110,7 +115,7 @@ impl Positioner {
     pub fn corner(anchor: Anchor, position: Point<Pixels>) -> Self {
         Self {
             strategy: Strategy::Corner { anchor, position },
-            corner_position: None,
+            tracked_corner: None,
             on_position: None,
             origin_motion: None,
             margin: px(4.),
@@ -165,8 +170,15 @@ impl Positioner {
     }
 
     // Read after trigger prepaint so an open popup follows a moving trigger.
-    pub(crate) fn tracked_corner_position(mut self, position: Rc<Cell<Point<Pixels>>>) -> Self {
-        self.corner_position = Some(position);
+    pub(crate) fn tracked_corner_position(
+        mut self,
+        position: Rc<Cell<Point<Pixels>>>,
+        end_align_trigger: Option<Rc<Cell<Bounds<Pixels>>>>,
+    ) -> Self {
+        self.tracked_corner = Some(TrackedCorner {
+            position,
+            end_align_trigger,
+        });
         self
     }
 
@@ -444,20 +456,30 @@ impl Element for Positioner {
             child_max = child_max.max(&child_bounds.bottom_right());
         }
 
-        let popup_size = (child_max - child_min).into();
-        let mut strategy = self.strategy;
-        if let (Strategy::Corner { position, .. }, Some(tracked)) =
-            (&mut strategy, &self.corner_position)
-        {
-            *position = tracked.get();
-        }
+        let popup_size: Size<Pixels> = (child_max - child_min).into();
         let viewport = window.viewport_size();
         let mut insets = viewport_insets(window, self.margin);
         if let Some(bounds) = self.boundary {
             insets.left = insets.left.max(bounds.left() + self.margin);
             insets.top = insets.top.max(bounds.top() + self.margin);
-            insets.right = insets.right.max(viewport.width - bounds.right() + self.margin);
-            insets.bottom = insets.bottom.max(viewport.height - bounds.bottom() + self.margin);
+            insets.right = insets
+                .right
+                .max(viewport.width - bounds.right() + self.margin);
+            insets.bottom = insets
+                .bottom
+                .max(viewport.height - bounds.bottom() + self.margin);
+        }
+        let mut strategy = self.strategy;
+        if let (Strategy::Corner { anchor, position }, Some(tracked)) =
+            (&mut strategy, &self.tracked_corner)
+        {
+            *position = tracked.position.get();
+            if let Some(trigger) = &tracked.end_align_trigger
+                && position.x + popup_size.width > viewport.width - insets.right
+            {
+                *anchor = Anchor::TopRight;
+                position.x = trigger.get().right();
+            }
         }
         let mut position = resolve(strategy, popup_size, viewport, insets);
         if let Some((state, policy, enter_offset_y)) = &self.origin_motion {

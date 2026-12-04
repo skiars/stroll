@@ -13,7 +13,7 @@ use super::*;
 
 type CardBounds = Cell<Option<Bounds<Pixels>>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ArrowHover {
     side: Placement,
     target: Point<Pixels>,
@@ -246,6 +246,54 @@ impl FileInfo {
                 .paint_only(),
             )
         })
+    }
+
+    pub(super) fn attach_keyboard(
+        self,
+        trigger: Stateful<Div>,
+        card: Rc<OnceCell<Entity<Card>>>,
+    ) -> Stateful<Div> {
+        trigger.child(
+            canvas(
+                move |row, window, cx| {
+                    if !self
+                        .tree_edge
+                        .as_ref()
+                        .and_then(|edge| edge.get())
+                        .is_some_and(|tree| {
+                            row.center().y >= tree.top() && row.center().y < tree.bottom()
+                        })
+                    {
+                        return;
+                    }
+                    let arrow = self.arrow(row, Placement::Right, window);
+                    let card = card.get_or_init(|| self.build(Some(arrow), cx));
+                    if card.read(cx).arrow != Some(arrow) {
+                        card.update(cx, |card, _| {
+                            card.arrow = Some(arrow);
+                            card.width = arrow.width;
+                        });
+                    }
+                    window.with_paint_only(|window| {
+                        let mut popup = arrow.positioner().child(card.clone()).into_any_element();
+                        popup.layout_as_root(
+                            window.viewport_size().map(AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        window.defer_draw(
+                            popup,
+                            Point::default(),
+                            gpui_base::POPUP_PRIORITY - 1,
+                            None,
+                        );
+                    });
+                },
+                |_, _, _, _| (),
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 
     pub(super) fn build(&self, arrow: Option<ArrowHover>, cx: &mut App) -> Entity<Card> {

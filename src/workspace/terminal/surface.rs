@@ -1755,6 +1755,7 @@ mod tests {
         let mut visual = VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
         visual.run_until_parked();
         let repo = Repository::open(&root).unwrap();
+        visual.simulate_keystrokes("ctrl-shift-m");
         assert!(visual.debug_bounds("terminal-toolbar").is_none());
         let copy = visual
             .debug_bounds("docs-copy-code")
@@ -1792,6 +1793,14 @@ mod tests {
             })
         });
         visual.run_until_parked();
+        visual.simulate_keystrokes("ctrl-shift-m");
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.terminal_maximized());
+            assert!(view.terminal_focused(window, cx));
+        });
+        visual.simulate_keystrokes("ctrl-shift-m");
+        visual.update(|_, cx| assert!(!workspace.read(cx).terminal_maximized()));
         visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(visual.debug_bounds("terminal-toolbar").is_some());
         visual.update(|window, cx| {
@@ -1859,6 +1868,31 @@ mod tests {
         visual.simulate_keystrokes("ctrl-k");
         visual.update(|window, cx| {
             assert!(workspace.read(cx).terminal_open());
+            assert!(reader_focus.is_focused(window));
+        });
+        visual.simulate_keystrokes("ctrl-shift-m ctrl-h");
+        visual.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                assert!(view.terminal_maximized());
+                assert!(view.tree_focus.is_focused(window));
+                view.focus_tree(doc_path.into(), window, cx);
+            });
+        });
+        visual.simulate_keystrokes("ctrl-j");
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.terminal_maximized());
+            assert!(view.terminal_focused(window, cx));
+        });
+        visual.simulate_keystrokes("ctrl-h");
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.tree_focus.is_focused(window));
+            assert_eq!(view.tree_keyboard_path, doc_path);
+        });
+        visual.simulate_keystrokes("ctrl-j ctrl-k");
+        visual.update(|window, cx| {
+            assert!(!workspace.read(cx).terminal_maximized());
             assert!(reader_focus.is_focused(window));
         });
         assert!(

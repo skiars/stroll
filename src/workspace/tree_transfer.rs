@@ -202,6 +202,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.cancel_tree_operation_reveal();
+        if self.tree_keyboard_path != path {
+            self.vim.dismiss_tree_info();
+        }
         self.tree_keyboard_path = path;
         self.tree_focus.focus(window, cx);
         cx.notify();

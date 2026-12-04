@@ -1,7 +1,7 @@
 mod go;
 pub(super) mod source;
 
-use std::{path::PathBuf, time::Duration};
+use std::{cell::OnceCell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -14,6 +14,7 @@ use rust_i18n::t;
 
 use super::{
     OpenFile, Palette, Workspace, WorkspaceView, baseline_aligned, file_tree::NavigateTree,
+    hover_info::Card,
 };
 
 pub(super) use source::Source;
@@ -33,6 +34,7 @@ pub(super) struct WorkspaceState {
     return_from_tree: Option<FocusHandle>,
     reader_prefix: bool,
     tree_g_prefix: bool,
+    tree_info: Option<TreeInfo>,
     preview_command: Option<PreviewCommand>,
     wide_status: bool,
     search: Option<source::Find>,
@@ -43,6 +45,26 @@ impl WorkspaceState {
     pub(super) fn forget_tree_origin(&mut self) {
         self.return_from_tree = None;
     }
+
+    pub(super) fn dismiss_tree_info(&mut self) -> bool {
+        self.tree_info.take().is_some()
+    }
+
+    pub(super) fn tree_info_card(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<Rc<OnceCell<Entity<Card>>>> {
+        self.tree_info
+            .as_ref()
+            .filter(|info| info.path == path)
+            .map(|info| info.card.clone())
+    }
+}
+
+struct TreeInfo {
+    path: PathBuf,
+    card: Rc<OnceCell<Entity<Card>>>,
+    _focus_out: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,11 +157,6 @@ const LEADER_BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "ss",
-        command: Command::Symbols,
-        label: "locator.symbols",
-    },
-    Binding {
-        keys: "sS",
         command: Command::Symbols,
         label: "locator.symbols",
     },
@@ -597,6 +614,7 @@ impl Workspace {
         let mut changed = self.vim.hint.take().is_some();
         changed |= std::mem::take(&mut self.vim.reader_prefix);
         changed |= std::mem::take(&mut self.vim.tree_g_prefix);
+        changed |= self.vim.dismiss_tree_info();
         changed |= self.vim.preview_command.take().is_some();
         if let Some(file) = self.tabs.active().and_then(|path| self.files.get_mut(path)) {
             changed |= file.vim.clear_pending();
@@ -948,6 +966,9 @@ impl Workspace {
             consume(window, cx);
         } else if path.is_some() && self.dismiss_active_signature(cx) {
             consume(window, cx);
+        } else if self.vim.dismiss_tree_info() {
+            consume(window, cx);
+            cx.notify();
         } else if std::mem::take(&mut self.vim.tree_g_prefix) {
             consume(window, cx);
         } else if let Some(path) = path
@@ -1004,11 +1025,48 @@ impl Workspace {
             Some('j') => self.navigate_tree(NavigateTree::Down, window, cx),
             Some('k') => self.navigate_tree(NavigateTree::Up, window, cx),
             Some('l') => self.navigate_tree(NavigateTree::Right, window, cx),
+            Some('i') => self.show_vim_tree_info(window, cx),
+            Some('o') => {
+                if self.vim.dismiss_tree_info() {
+                    cx.notify();
+                }
+                self.open_tree_file(false, window, cx);
+            }
             Some('p') => self.open_tree_file(true, window, cx),
             _ => return false,
         }
         consume(window, cx);
         true
+    }
+
+    fn show_vim_tree_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .vim
+            .tree_info
+            .as_ref()
+            .is_some_and(|info| info.path == self.tree_keyboard_path)
+        {
+            return;
+        }
+        let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| !row.entry.directory && row.entry.path == self.tree_keyboard_path)
+        else {
+            return;
+        };
+        self.scroll_tree_row_into_view(index);
+        let focus_out = cx.on_focus_out(&self.tree_focus, window, |this, _, _, cx| {
+            if this.vim.dismiss_tree_info() {
+                cx.notify();
+            }
+        });
+        self.vim.tree_info = Some(TreeInfo {
+            path: self.tree_keyboard_path.clone(),
+            card: Rc::default(),
+            _focus_out: focus_out,
+        });
+        cx.notify();
     }
 
     fn start_vim_hint(&mut self, kind: HintKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -1216,7 +1274,7 @@ impl Workspace {
                         self.focus_workspace_content(None, window, cx);
                     }
                 } else {
-                    self.focus_vim_tree(window, cx);
+                    self.focus_vim_tree(false, window, cx);
                 }
             }
             Command::Terminal => self.toggle_terminal_shortcut(&super::ToggleTerminal, window, cx),
@@ -1325,9 +1383,25 @@ impl Workspace {
         )
     }
 
-    fn focus_vim_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_vim_tree(
+        &mut self,
+        keep_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.vim.return_from_tree = window.focused(cx);
         self.set_file_tree_visible(true);
+        if keep_selection
+            && let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| row.entry.path == self.tree_keyboard_path)
+        {
+            self.scroll_tree_row_into_view(index);
+            self.tree_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let path = if self.view == WorkspaceView::Docs {
             self.doc
                 .as_ref()
@@ -1379,6 +1453,7 @@ impl Workspace {
         let in_content = in_source
             || reader.is_some()
             || self.vim_non_text_preview_focused(window)
+            || self.vim_large_file_focused(window, cx)
             || self.focus.is_focused(window);
         match key {
             "h" if preview
@@ -1387,13 +1462,17 @@ impl Workspace {
                 self.focus_workspace_content(None, window, cx);
             }
             "h" if in_content && !in_tree && !self.standalone && self.repository.is_some() => {
-                self.focus_vim_tree(window, cx);
+                self.focus_vim_tree(false, window, cx);
             }
             "l" if in_tree => {
                 self.vim.return_from_tree = None;
                 if self.view == WorkspaceView::Docs {
                     self.focus_document_content(window, cx);
                 } else {
+                    if self.terminal_maximized() {
+                        self.restore_terminal_split();
+                        cx.notify();
+                    }
                     self.focus_workspace_content(None, window, cx);
                 }
             }
@@ -1411,6 +1490,14 @@ impl Workspace {
         true
     }
 
+    fn vim_large_file_focused(&self, window: &Window, cx: &App) -> bool {
+        self.view == WorkspaceView::Editor
+            && !self.terminal_maximized()
+            && self
+                .active_large_file()
+                .is_some_and(|(_, large)| large.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn vim_focus_pane(
         &mut self,
         key: &Keystroke,
@@ -1423,14 +1510,21 @@ impl Workspace {
                 ..Modifiers::default()
             })
             || !matches!(key.key.as_str(), "h" | "j" | "k" | "l")
-            || self.terminal_maximized()
         {
             return false;
         }
         if self.terminal_focused(window, cx) {
-            return key.key == "k"
-                && !self.terminal_composing(cx)
-                && self.focus_above_terminal(window, cx);
+            if self.terminal_composing(cx) {
+                return false;
+            }
+            return match key.key.as_str() {
+                "h" if !self.standalone && self.repository.is_some() => {
+                    self.focus_vim_tree(true, window, cx);
+                    true
+                }
+                "k" => self.focus_above_terminal(window, cx),
+                _ => false,
+            };
         }
         let source = self.vim_source(window, cx);
         if source.is_some_and(|file| {
@@ -1454,8 +1548,11 @@ impl Workspace {
             "h" | "l" => self.vim_focus_left_or_right(&key.key, window, cx),
             "j" if self.view == WorkspaceView::Editor
                 && (source.is_some()
+                    || (self.tree_focus.is_focused(window) && self.tree_edit.is_none())
+                    || self.focus.is_focused(window)
                     || self.vim_reader(window, cx).is_some()
-                    || self.vim_non_text_preview_focused(window)) =>
+                    || self.vim_non_text_preview_focused(window)
+                    || self.vim_large_file_focused(window, cx)) =>
             {
                 self.focus_open_terminal(window, cx)
             }

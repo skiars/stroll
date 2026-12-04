@@ -56,6 +56,64 @@ fn dropdown_motion_matches_the_preview() {
 }
 
 #[gpui::test]
+fn popup_aligns_right_only_when_the_left_alignment_would_overflow(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        Anchor, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled,
+        Window, div, px,
+    };
+    use gpui_base::{Popup, Positioner};
+
+    struct Probe;
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .pl(px(146.))
+                .child(
+                    Popup::new("adaptive", div().size(px(32.)))
+                        .w(px(32.))
+                        .offset(px(6.))
+                        .content(
+                            div()
+                                .debug_selector(|| "adaptive-menu".into())
+                                .w(px(120.))
+                                .h(px(24.)),
+                        ),
+                )
+                .child(
+                    Popup::new("fixed", div().size(px(32.)))
+                        .w(px(32.))
+                        .anchor(Anchor::TopLeft)
+                        .content(
+                            div()
+                                .debug_selector(|| "fixed-menu".into())
+                                .w(px(120.))
+                                .h(px(24.)),
+                        ),
+                )
+        }
+    }
+
+    let (_, visual) = cx.add_window_view(|_, _| Probe);
+    for (width, left) in [(420., 146.), (235., 58.), (420., 146.)] {
+        visual.simulate_resize(size(px(width), px(240.)));
+        let limit = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            Positioner::viewport_bounds(window, px(8.)).right()
+        });
+        let adaptive = visual.debug_bounds("adaptive-menu").unwrap();
+        let fixed = visual.debug_bounds("fixed-menu").unwrap();
+        assert_eq!(adaptive.left(), px(left));
+        assert_eq!(adaptive.top(), px(38.));
+        assert_eq!(fixed.left(), px(146.).min(limit - fixed.size.width));
+    }
+}
+
+#[gpui::test]
 fn default_dialog_fades_with_four_pixels_of_travel_over_180_ms(cx: &mut gpui::TestAppContext) {
     use gpui::{
         AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled, Window, div, px,

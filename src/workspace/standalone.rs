@@ -777,6 +777,37 @@ fn standalone_markdown_keeps_the_editor_buffer_and_reads_saved_text() -> Result<
         window.draw(cx).clear(cx);
         editor
     });
+    let preview_menu = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds("popup-menu-surface")
+    };
+    let button = visual.debug_bounds("editor-preview-icon-source").unwrap();
+    assert!(preview_menu(&mut visual).is_none());
+    visual.simulate_mouse_move(button.center(), None, Modifiers::none());
+    let menu = preview_menu(&mut visual).expect("preview menu opens immediately in the title bar");
+    assert!(menu.top() > button.bottom());
+    let right_limit =
+        visual.update(|window, _| gpui_base::Positioner::viewport_bounds(window, px(8.)).right());
+    if button.left() + menu.size.width <= right_limit {
+        assert_eq!(menu.left(), button.left());
+    } else {
+        assert_eq!(menu.right(), button.right());
+    }
+    visual.simulate_keystrokes("escape");
+    assert!(preview_menu(&mut visual).is_none());
+
+    visual.simulate_mouse_move(menu.center(), None, Modifiers::none());
+    visual.simulate_mouse_move(button.center(), None, Modifiers::none());
+    let menu = preview_menu(&mut visual).unwrap();
+    visual.simulate_mouse_move(menu.center(), None, Modifiers::none());
+    visual.simulate_click(menu.center(), Modifiers::none());
+    assert!(preview_menu(&mut visual).is_none());
+    assert!(visual.debug_bounds("editor-preview-split").is_some());
+    visual.simulate_click(button.center(), Modifiers::none());
+    assert!(preview_menu(&mut visual).is_none());
+    assert!(visual.debug_bounds("editor-preview-icon-source").is_some());
+    visual.update(|window, cx| assert!(editor.read(cx).focus_handle(cx).is_focused(window)));
+
     visual.simulate_input("# Edited");
     visual.simulate_keystrokes("enter");
     visual.update(|window, cx| {

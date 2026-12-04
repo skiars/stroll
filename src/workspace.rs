@@ -2353,6 +2353,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.switch_view_with_tree_target(view, document, None, window, cx);
+    }
+
+    fn switch_view_with_tree_target(
+        &mut self,
+        view: WorkspaceView,
+        document: Option<(PathBuf, Option<Task<Result<docs::PreparedDocument>>>)>,
+        tree_target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.view == view || self.confirming_close {
             return;
         }
@@ -2429,7 +2440,12 @@ impl Workspace {
         } else {
             self.focus.focus(window, cx);
             self.load_expanded_tree_directories(window, cx);
-            self.restore_active_file(window, cx);
+            if let Some(path) = tree_target {
+                self.reveal_in_file_tree(path, false, false, true, window, cx);
+                self.restore_active_file_preserving_tree(window, cx);
+            } else {
+                self.restore_active_file(window, cx);
+            }
         }
         cx.notify();
     }
@@ -5810,8 +5826,6 @@ impl Workspace {
         gradient: Option<PaneGradient>,
         corner: Pixels,
     ) -> impl IntoElement {
-        use gpui_component::ElementExt as _;
-
         let rows = self.rows.clone();
         let in_workspace = self.view == WorkspaceView::Editor;
         let drag_repo = self
@@ -5839,7 +5853,11 @@ impl Workspace {
             Some((index, depth, replace, guides))
         });
         let row_count = rows.len() + usize::from(inline.is_some_and(|(_, _, replace, _)| !replace));
-        let active = if self.tree_focus.is_focused(window) {
+        let tree_focused = self.tree_focus.is_focused(window);
+        let keyboard_info = tree_focused
+            .then(|| self.vim.tree_info_card(&self.tree_keyboard_path))
+            .flatten();
+        let active = if tree_focused {
             Some(self.tree_keyboard_path.clone())
         } else if self.view == WorkspaceView::Docs {
             self.session.document.clone()
@@ -5872,21 +5890,38 @@ impl Workspace {
             &self.tree_scroll,
         );
         // Keep the inline create/rename field clear of the overlay while it has focus.
-        let sticky = (self.config.current().appearance.file_tree_sticky_scroll && inline.is_none())
-            .then(|| {
-                tree_sticky_scroll::overlay(
-                    rows.clone(),
-                    frame.clone(),
-                    self.tree_scroll.0.borrow().base_handle.clone(),
-                    weak.clone(),
-                    active.clone(),
-                    in_workspace,
-                    drop_hover.clone(),
-                    active_drop_target.clone(),
-                    colors,
-                    gradient.clone(),
-                )
+        let sticky_enabled =
+            self.config.current().appearance.file_tree_sticky_scroll && inline.is_none();
+        let sticky = sticky_enabled.then(|| {
+            tree_sticky_scroll::overlay(
+                rows.clone(),
+                frame.clone(),
+                self.tree_scroll.0.borrow().base_handle.clone(),
+                weak.clone(),
+                active.clone(),
+                in_workspace,
+                drop_hover.clone(),
+                active_drop_target.clone(),
+                colors,
+                gradient.clone(),
+            )
+        });
+        let row_height = tree_motion::row_height(window);
+        let reveal_row = self
+            .tree_motion
+            .borrow_mut()
+            .row_to_reveal(&self.tree_scroll, frame.is_some())
+            .and_then(|index| {
+                let row = match &frame {
+                    Some(frame) => frame.row_span(index)?,
+                    None => (row_height * index, row_height),
+                };
+                let content_height = frame
+                    .as_ref()
+                    .map_or(row_height * row_count, |frame| frame.height());
+                Some((row, content_height, rows.get(index)?.depth))
             });
+        let reveal_scroll = self.tree_scroll.0.borrow().base_handle.clone();
         let rows = frame.as_ref().map_or(rows, |frame| frame.rows.clone());
         let show_doc_titles =
             self.view == WorkspaceView::Docs && self.session.panels.docs_tree_titles;
@@ -5914,6 +5949,31 @@ impl Workspace {
         let doc_titles = self.markdown_titles.cache.clone();
         let tree_hover_edge = Rc::new(Cell::new(None));
         let hover_edge = tree_hover_edge.clone();
+        let viewport_geometry = canvas(
+            move |bounds, _, _| {
+                tree_hover_edge.set(Some(bounds));
+                if let Some((row, content_height, depth)) = reveal_row {
+                    let height = bounds.size.height;
+                    let sticky_rows = if sticky_enabled {
+                        tree_sticky_scroll::row_limit(height, row_height).min(depth)
+                    } else {
+                        0
+                    };
+                    tree_motion::scroll_row_with_context(
+                        &reveal_scroll,
+                        row,
+                        row_height,
+                        content_height,
+                        height,
+                        sticky_rows,
+                    );
+                }
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0();
+
         let probe_paths = Rc::new(RefCell::new(Vec::new()));
         let probed = self.file_probes.checked.clone();
         let title_probe_paths = Rc::new(RefCell::new(Vec::new()));
@@ -6113,7 +6173,13 @@ impl Workspace {
                     hover_info::FileInfo::new(weak.clone(), entry.path.clone())
                         .at_tree_edge(hover_edge.clone())
                 });
-                let element = if in_workspace
+                let element = if let Some(card) = &keyboard_info {
+                    if let Some(info) = info.filter(|_| selected && !visual.exiting) {
+                        info.attach_keyboard(element, card.clone())
+                    } else {
+                        element
+                    }
+                } else if in_workspace
                     && !directory
                     && !entry.symlink
                     && crate::image_viewer::is_image(&entry.path)
@@ -6346,13 +6412,11 @@ impl Workspace {
                         div()
                             .relative()
                             .size_full()
+                            .child(viewport_geometry)
                             .child(
                                 div()
                                     .id("workspace-file-tree-viewport")
                                     .debug_selector(|| "workspace-file-tree-viewport".into())
-                                    .on_prepaint(move |bounds, _, _| {
-                                        tree_hover_edge.set(Some(bounds))
-                                    })
                                     .size_full()
                                     .when(horizontal, |viewport| {
                                         viewport
@@ -7321,7 +7385,12 @@ impl Render for Workspace {
                     key_context.add("Reader");
                     key_context.add("WorkspaceDocs");
                 }
-                WorkspaceView::Editor => key_context.add("WorkspaceEditor"),
+                WorkspaceView::Editor => {
+                    key_context.add("WorkspaceEditor");
+                    if self.terminal_open() {
+                        key_context.add("TerminalOpen");
+                    }
+                }
             }
             Self::add_terminal_key_context(&mut key_context, cx);
         }
@@ -7380,6 +7449,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::toggle_wrap))
             .on_action(cx.listener(Self::toggle_terminal_shortcut))
+            .on_action(cx.listener(Self::toggle_terminal_maximized_shortcut))
             .on_action(cx.listener(Self::switch_view_shortcut))
             .on_action(cx.listener(Self::source_back))
             .on_action(cx.listener(Self::source_forward))

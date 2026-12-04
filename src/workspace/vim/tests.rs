@@ -2524,6 +2524,15 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             });
             visual.simulate_keystrokes("j");
             assert_tree(visual, "guide/nested/other.md");
+            visual.simulate_keystrokes("i");
+            assert_tree(visual, "guide/nested/other.md");
+            assert!(visual.debug_bounds("hover-info").is_some());
+            visual.simulate_keystrokes("escape");
+            assert_tree(visual, "guide/nested/other.md");
+            assert!(visual.debug_bounds("hover-info").is_none());
+            visual.simulate_keystrokes("i k");
+            assert_tree(visual, target);
+            assert!(visual.debug_bounds("hover-info").is_none());
             visual.simulate_keystrokes("space e");
             assert_editor(visual, "Space e return");
 
@@ -2608,6 +2617,25 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             assert_doc(visual);
             visual.simulate_keystrokes("space e");
             assert_tree(visual, doc_path.to_str().unwrap());
+            let other = "guide/nested/other.md";
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.focus_tree(other.into(), window, cx));
+            });
+            visual.simulate_keystrokes("o");
+            wait(visual, &|this, cx| {
+                this.doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.read(cx).path == PathBuf::from(other))
+            });
+
+            visual.simulate_keystrokes("space 2 ctrl-h j o");
+            wait(visual, &|this, _| {
+                this.tabs.active() == Some(std::path::Path::new(other))
+            });
+            visual.update(|_, cx| {
+                let tabs = &workspace.read(cx).tabs;
+                assert!(!tabs.is_preview(std::path::Path::new(other)));
+            });
         },
     )
 }

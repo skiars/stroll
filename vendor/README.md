@@ -31,6 +31,10 @@ example and benchmark targets. The application tests live in `tests/`.
 - Title-bar movement requires the left button to still be held when the
   pointer moves. The `topbar` integration test covers pointer reentry without
   a mouse-up after a compositor has taken over resizing.
+- Popups with the default anchor align their left edge with the trigger and
+  align their right edge with the trigger when the measured content exceeds
+  the space to the right. The `popups` integration tests cover both alignments
+  during resize and fixed anchors.
 
 | Crate | Release | Local changes |
 | --- | --- | --- |

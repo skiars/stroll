@@ -31,7 +31,7 @@ pub struct Popup {
     id: ElementId,
     base: gpui::Stateful<Div>,
     style: StyleRefinement,
-    anchor: Anchor,
+    anchor: Option<Anchor>,
     offset: Pixels,
     travel: Pixels,
     priority: usize,
@@ -42,13 +42,15 @@ pub struct Popup {
 }
 
 impl Popup {
+    /// Creates a popup below the trigger, left-aligned when there is room and
+    /// right-aligned otherwise. Use [`Self::anchor`] to choose a fixed anchor.
     pub fn new(id: impl Into<ElementId>, trigger: impl IntoElement) -> Self {
         let id = id.into();
         Self {
             base: div().id(id.clone()),
             id,
             style: StyleRefinement::default(),
-            anchor: Anchor::TopLeft,
+            anchor: None,
             offset: px(0.),
             travel: px(0.),
             priority: POPUP_PRIORITY,
@@ -60,7 +62,7 @@ impl Popup {
     }
 
     pub fn anchor(mut self, anchor: impl Into<Anchor>) -> Self {
-        self.anchor = anchor.into();
+        self.anchor = Some(anchor.into());
         self
     }
 
@@ -153,7 +155,7 @@ impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state =
             window.use_keyed_state((self.id, "anchor"), cx, |_, _| PopupAnchorState::default());
-        let anchor = self.anchor;
+        let anchor = self.anchor.unwrap_or(Anchor::TopLeft);
         let trigger_bounds = Rc::new(Cell::new(state.read(cx).bounds));
         let offset = self.offset;
         let position = Rc::new(Cell::new(anchor_position(
@@ -204,8 +206,10 @@ impl RenderOnce for Popup {
             return root;
         }
 
-        let positioner =
-            Positioner::corner(anchor, position.get()).tracked_corner_position(position);
+        let positioner = Positioner::corner(anchor, position.get()).tracked_corner_position(
+            position,
+            self.anchor.is_none().then(|| trigger_bounds.clone()),
+        );
         let positioner = if let Some(callback) = self.on_position {
             positioner.on_position(move |position| callback(position, trigger_bounds.get()))
         } else {

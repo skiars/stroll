@@ -33,6 +33,8 @@ use super::{
     FileOpen, NextTab, Palette, PreviousTab, SourcePosition, ToggleTerminal, Workspace,
     WorkspaceView, compact_icon_button, icon_button,
 };
+
+gpui::actions!(workspace, [ToggleTerminalMaximized]);
 use surface::{Session, SessionEvent, Status};
 
 const DEFAULT_HEIGHT: f32 = 300.;
@@ -193,6 +195,11 @@ impl Workspace {
         // GPUI dispatches shortcuts before the terminal's key-down handler.
         cx.bind_keys([
             KeyBinding::new("ctrl-`", ToggleTerminal, Some("!Locator")),
+            KeyBinding::new(
+                "ctrl-shift-m",
+                ToggleTerminalMaximized,
+                Some("WorkspaceEditor && TerminalOpen && !Locator"),
+            ),
             KeyBinding::new("tab", NoAction, Some("TerminalInput")),
             KeyBinding::new("shift-tab", NoAction, Some("TerminalInput")),
             KeyBinding::new("ctrl-tab", NextTab, Some("TerminalInput")),
@@ -262,24 +269,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(panel) = self
-            .current_terminal_mut()
-            .filter(|panel| panel.open && !panel.maximized)
-        else {
+        if !self.terminal_open() {
             return false;
-        };
+        }
+        let panel = self.current_terminal_mut().unwrap();
         panel.previous_focus = window.focused(cx);
         focus_session(&panel.tabs[panel.active].session, window, cx);
         true
     }
 
-    pub(super) fn focus_above_terminal(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(panel) = self.visible_terminal().filter(|panel| !panel.maximized) else {
+    pub(super) fn focus_above_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = self.visible_terminal() else {
             return false;
         };
-        if let Some(focus) = panel.previous_focus.as_ref().filter(|previous| {
-            self.focus.contains(previous, window) && !panel.focus.contains(previous, window)
-        }) {
+        let previous = panel.previous_focus.clone().filter(|previous| {
+            self.focus.contains(previous, window)
+                && !self.tree_focus.contains(previous, window)
+                && !panel.focus.contains(previous, window)
+        });
+        if panel.maximized {
+            self.restore_terminal_split();
+            cx.notify();
+        }
+        if let Some(focus) = previous {
             focus.focus(window, cx);
         } else {
             self.focus_workspace_content(None, window, cx);
@@ -389,6 +405,37 @@ impl Workspace {
         if let Some(panel) = self.current_terminal_mut() {
             panel.maximized = false;
         }
+    }
+
+    fn toggle_terminal_maximized(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.current_terminal_mut() {
+            panel.maximized = !panel.maximized;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_terminal_maximized_shortcut(
+        &mut self,
+        _: &ToggleTerminalMaximized,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_open()
+            || self.locator.open
+            || self.repository_overlay_open()
+            || self.confirming_close
+            || self.image_preview.is_some()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || (self.terminal_focused(window, cx) && self.terminal_composing(cx))
+        {
+            return;
+        }
+        self.cancel_vim_keys(cx);
+        if !self.terminal_focused(window, cx) {
+            self.focus_open_terminal(window, cx);
+        }
+        self.toggle_terminal_maximized(cx);
     }
 
     pub(super) fn toggle_terminal_shortcut(
@@ -787,6 +834,11 @@ impl Workspace {
                 cx.stop_propagation();
             }));
 
+        let maximize_label = if panel.maximized {
+            t!("terminal.restore")
+        } else {
+            t!("terminal.maximize")
+        };
         let toolbar = h_flex()
             .id("terminal-toolbar")
             .debug_selector(|| "terminal-toolbar".into())
@@ -867,25 +919,21 @@ impl Workspace {
                 ),
             )
             .child(
-                icon_button(
+                super::toolbar_icon_button(
                     "terminal-maximize",
                     IconName::Maximize,
-                    if panel.maximized {
-                        t!("terminal.restore")
-                    } else {
-                        t!("terminal.maximize")
-                    },
+                    maximize_label.clone(),
+                )
+                .tooltip_with_action(
+                    maximize_label,
+                    &ToggleTerminalMaximized,
+                    Some("WorkspaceEditor TerminalOpen"),
                 )
                 .debug_selector(|| "terminal-maximize".into())
                 .size(px(22.))
                 .selected(panel.maximized)
                 .toggled(panel.maximized)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(panel) = this.current_terminal_mut() {
-                        panel.maximized = !panel.maximized;
-                        cx.notify();
-                    }
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal_maximized(cx))),
             )
             .child(
                 icon_button("terminal-hide", IconName::ChevronDown, t!("terminal.hide"))

@@ -17,12 +17,35 @@ pub(super) fn row_height(window: &Window) -> Pixels {
     window.pixel_snap(ROW_HEIGHT)
 }
 
+pub(super) fn scroll_row_with_context(
+    scroll: &ScrollHandle,
+    row: (Pixels, Pixels),
+    row_height: Pixels,
+    content_height: Pixels,
+    viewport_height: Pixels,
+    sticky_rows: usize,
+) {
+    let (top, height) = row;
+    let sticky = row_height * sticky_rows;
+    let margin = (row_height * 2.).min(((viewport_height - height - sticky) / 2.).max(px(0.)));
+    let offset = scroll.offset();
+    let min_top = top + height + margin - viewport_height;
+    let max_top = top - sticky - margin;
+    let target = (-offset.y)
+        .clamp(min_top.min(max_top), max_top)
+        .clamp(px(0.), (content_height - viewport_height).max(px(0.)));
+    if -target != offset.y {
+        scroll.set_offset(point(offset.x, -target));
+    }
+}
+
 pub(super) struct TreeMotion<R> {
     last: Option<Rc<Vec<R>>>,
     row_height: Pixels,
     transition: Option<Transition<R>>,
     requested: bool,
     collapse_reveal: Option<CollapseReveal>,
+    row_reveal: Option<(UniformListScrollHandle, usize)>,
 }
 
 struct CollapseReveal {
@@ -41,6 +64,7 @@ impl<R> Default for TreeMotion<R> {
             transition: None,
             requested: false,
             collapse_reveal: None,
+            row_reveal: None,
         }
     }
 }
@@ -53,6 +77,28 @@ impl<R: Clone + 'static> TreeMotion<R> {
     pub(super) fn start(&mut self) {
         self.requested = true;
         self.collapse_reveal = None;
+        self.row_reveal = None;
+    }
+
+    pub(super) fn reveal_row(&mut self, index: usize, scroll: &UniformListScrollHandle) {
+        self.collapse_reveal = None;
+        scroll.0.borrow_mut().deferred_scroll_to_item = None;
+        self.row_reveal = Some((scroll.clone(), index));
+    }
+
+    pub(super) fn row_to_reveal(
+        &mut self,
+        scroll: &UniformListScrollHandle,
+        animating: bool,
+    ) -> Option<usize> {
+        let (origin, index) = self.row_reveal.take()?;
+        if !Rc::ptr_eq(&origin.0, &scroll.0) {
+            return None;
+        }
+        if animating {
+            self.row_reveal = Some((origin, index));
+        }
+        Some(index)
     }
 
     pub(super) fn reveal_collapsed_directory(
@@ -149,6 +195,7 @@ impl<R: Clone + 'static> TreeMotion<R> {
         if offset.y >= px(0.)
             && state.deferred_scroll_to_item.is_none()
             && self.collapse_reveal.is_none()
+            && self.row_reveal.is_none()
         {
             return;
         }
@@ -158,6 +205,12 @@ impl<R: Clone + 'static> TreeMotion<R> {
             .map(|(index, row)| (key(row), index))
             .collect();
         let new_index = |row: &R| indices.get(&key(row)).copied();
+        self.row_reveal = self.row_reveal.take().and_then(|(origin, index)| {
+            if !Rc::ptr_eq(&origin.0, &scroll.0) {
+                return None;
+            }
+            Some((origin, new_index(previous.get(index)?)?))
+        });
         self.collapse_reveal = self.collapse_reveal.take().and_then(|mut reveal| {
             let index = new_index(previous.get(reveal.index)?)?;
             let delta = self.row_height * (reveal.index as f32 - index as f32);
@@ -459,6 +512,11 @@ impl<R: Clone> TreeFrame<R> {
 
     pub(super) fn row_top(&self, index: usize) -> Option<Pixels> {
         Some(self.positions.get(index)?.as_ref()?.1)
+    }
+
+    pub(super) fn row_span(&self, index: usize) -> Option<(Pixels, Pixels)> {
+        let (visible_index, top) = *self.positions.get(index)?.as_ref()?;
+        Some((top, self.visible[visible_index].height))
     }
 
     pub(super) fn row_at(&self, offset: Pixels) -> Option<usize> {

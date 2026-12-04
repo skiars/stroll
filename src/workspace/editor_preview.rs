@@ -260,27 +260,20 @@ impl Workspace {
         let mode = self.editor_preview_mode(path);
         let (glyph, selector) = mode.glyph(cx.theme().mode == ThemeMode::Dark);
         let path = path.to_owned();
-        let standalone = self.standalone;
-        let button = if standalone {
-            icon_button("editor-preview-mode", glyph, mode.label()).icon_size(px(16.))
+        let button = if self.standalone {
+            toolbar_icon_button("editor-preview-mode", glyph, mode.label()).icon_size(px(16.))
         } else {
             tab_bar_icon_control("editor-preview-mode", glyph, mode.label()).tab_stop(false)
         };
         let click_path = path.clone();
         let button = button
-            .tooltip_placement(Placement::Bottom)
             .debug_selector(move || selector.into())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.close_editor_preview_menu(cx);
                 let next = this.editor_preview_mode(&click_path).next();
                 this.change_editor_preview_mode(&click_path, kind, next, window, cx);
             }));
-        Some(if standalone {
-            button.into_any_element()
-        } else {
-            self.editor_preview_menu_trigger(button, path, kind, cx)
-                .into_any_element()
-        })
+        Some(self.editor_preview_menu_trigger(button, path, kind, cx))
     }
 
     pub(super) fn cancel_editor_preview_history(&mut self) {
@@ -392,16 +385,18 @@ impl Workspace {
         cx.notify();
     }
 
+    fn editor_preview_menu_available(&self, path: &Path) -> bool {
+        self.view == WorkspaceView::Editor
+            && (self.standalone || self.repository.is_some())
+            && self.tabs.active() == Some(path)
+    }
+
     pub(super) fn sync_editor_preview_menu(&mut self) {
         if self
             .editor_previews
             .mode_menu
             .as_ref()
-            .is_some_and(|state| {
-                self.view != WorkspaceView::Editor
-                    || self.repository.is_none()
-                    || self.tabs.active() != Some(state.path.as_path())
-            })
+            .is_some_and(|state| !self.editor_preview_menu_available(&state.path))
         {
             self.editor_previews.mode_menu = None;
         }
@@ -421,7 +416,6 @@ impl Workspace {
             .filter(|state| state.path == path);
         let trigger = Popup::new("editor-preview-menu-trigger", button)
             .flex_shrink_0()
-            .anchor(Anchor::TopRight)
             .offset(px(6.))
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(move |this, &hovered, window, cx| {
@@ -507,11 +501,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view != WorkspaceView::Editor
-            || self.repository.is_none()
-            || self.tabs.active() != Some(path)
-            || self.editor_previews.mode_menu.is_some()
-        {
+        if !self.editor_preview_menu_available(path) || self.editor_previews.mode_menu.is_some() {
             return;
         }
 
@@ -1792,7 +1782,16 @@ mod tests {
         move_to(visual, button.center());
         let menu = preview_menu_after(visual, Duration::ZERO).expect("menu opens on pointer entry");
         assert!(menu.top() > button.bottom());
-        assert_eq!(menu.right(), button.right());
+        let right_limit = visual
+            .update(|window, _| gpui_base::Positioner::viewport_bounds(window, px(8.)).right());
+        let assert_alignment = |bounds: Bounds<Pixels>| {
+            if button.left() + bounds.size.width <= right_limit {
+                assert_eq!(bounds.left(), button.left());
+            } else {
+                assert_eq!(bounds.right(), button.right());
+            }
+        };
+        assert_alignment(menu);
         assert_eq!(
             visual.debug_bounds("editor-preview-icon-source"),
             Some(button)
@@ -1810,7 +1809,7 @@ mod tests {
         });
         let compact = preview_menu_after(visual, Duration::ZERO).unwrap();
         assert!(compact.size.width < menu.size.width);
-        assert_eq!(compact.right(), menu.right());
+        assert_alignment(compact);
         visual.update(|_, cx| Theme::update(cx, |theme| theme.control_font_size = font_size));
         assert_eq!(preview_menu_after(visual, Duration::ZERO), Some(menu));
 

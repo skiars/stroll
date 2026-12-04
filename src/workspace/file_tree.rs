@@ -314,6 +314,7 @@ pub(super) enum TreeAction {
     OpenInDocs,
     OpenStandalone,
     OpenSource,
+    RevealInWorkspace,
     PreviewAudio,
     SaveCopy,
     Create(bool),
@@ -376,6 +377,7 @@ impl TreeAction {
             Self::OpenInDocs => (IconName::BookOpen, None),
             Self::OpenStandalone => (IconName::FileInput, None),
             Self::OpenSource => (IconName::FileCode, None),
+            Self::RevealInWorkspace => (IconName::CircleDot, None),
             Self::PreviewAudio => (IconName::Play, None),
             Self::SaveCopy => (IconName::Download, None),
             Self::Create(false) => (IconName::FilePlus, None),
@@ -584,6 +586,11 @@ pub(super) fn document_tree_menu(
                         t!("docs.open_source").into(),
                         true,
                     ))
+                    .item(item(
+                        TreeAction::RevealInWorkspace,
+                        t!("docs.reveal_in_workspace").into(),
+                        true,
+                    ))
                     .separator()
                 },
             );
@@ -765,19 +772,10 @@ impl Workspace {
         }
     }
 
-    fn scroll_tree_row_into_view(&self, index: usize) {
-        let inset = if self.config.current().appearance.file_tree_sticky_scroll {
-            let viewport = self.tree_scroll.0.borrow().base_handle.bounds();
-            tree_sticky_scroll::row_limit(
-                viewport.size.height,
-                self.tree_motion.borrow().row_height(),
-            )
-            .min(self.rows[index].depth)
-        } else {
-            0
-        };
-        self.tree_scroll
-            .scroll_to_item_with_offset(index, ScrollStrategy::Nearest, inset);
+    pub(super) fn scroll_tree_row_into_view(&self, index: usize) {
+        self.tree_motion
+            .borrow_mut()
+            .reveal_row(index, &self.tree_scroll);
     }
 
     pub(super) fn open_tree_file(
@@ -940,6 +938,15 @@ impl Workspace {
                 });
             }
             TreeAction::OpenSource => self.open_document_source(path, window, cx),
+            TreeAction::RevealInWorkspace => {
+                self.switch_view_with_tree_target(
+                    WorkspaceView::Editor,
+                    None,
+                    Some(path),
+                    window,
+                    cx,
+                );
+            }
             TreeAction::PreviewAudio => self.preview_audio(path, window, cx),
             TreeAction::SaveCopy => self.save_tree_copy(repo, path, window, cx),
             TreeAction::CopyPath(absolute) => {
@@ -2337,7 +2344,27 @@ mod tests {
         let guide = visual.debug_bounds("workspace-tree-row:guide").unwrap();
         visual.simulate_click(guide.center(), Modifiers::default());
         visual.simulate_keystrokes("right right right");
-        visual.simulate_keystrokes(&vec!["down"; 39].join(" "));
+        let assert_context =
+            |visual: &mut VisualTestContext, index: usize, selector: &'static str| {
+                settle(visual, &workspace, |_| true);
+                let row = visual.debug_bounds(selector).unwrap();
+                let viewport = visual.debug_bounds("workspace-file-tree-viewport").unwrap();
+                visual.update(|window, cx| {
+                    let this = workspace.read(cx);
+                    let row_height = tree_motion::row_height(window);
+                    assert_eq!(
+                        this.tree_keyboard_path,
+                        PathBuf::from(format!("guide/nested/{index:02}.md"))
+                    );
+                    assert!(row.top() - viewport.top() >= row_height * 4. - px(1.));
+                    assert!(viewport.bottom() - row.bottom() >= row_height * 2. - px(1.));
+                });
+            };
+        visual.simulate_keystrokes(&["down"; 20].join(" "));
+        assert_context(visual, 20, "workspace-tree-row:guide/nested/20.md");
+        visual.simulate_keystrokes(&["up"; 10].join(" "));
+        assert_context(visual, 10, "workspace-tree-row:guide/nested/10.md");
+        visual.simulate_keystrokes(&["down"; 29].join(" "));
         settle(visual, &workspace, |_| true);
         let target = "guide/nested/39.md";
         visual.update(|window, cx| {
@@ -3084,8 +3111,11 @@ mod tests {
         );
         let path = Path::new("guide.md");
         fs::write(root.join(path), "# Project guide\n")?;
-        let source = Path::new("other.md");
+        let source = Path::new("nested/other.md");
+        fs::create_dir(root.join("nested"))?;
         fs::write(root.join(source), "# Other document\n")?;
+        let editor = Path::new("existing.txt");
+        fs::write(root.join(editor), "Existing tab\n")?;
         let absolute_source = paths::display(&root.canonicalize()?.join(source));
 
         let mut cx = TestAppContext::build_with_text_system(
@@ -3108,11 +3138,18 @@ mod tests {
         visual.update(|window, cx| {
             window.activate_window();
             workspace.update(cx, |this, cx| {
-                this.open_repository(Location { root, file: None }, window, cx);
+                this.open_repository(
+                    Location {
+                        root,
+                        file: Some(editor.into()),
+                    },
+                    window,
+                    cx,
+                );
             });
         });
         settle(visual, &workspace, |this| {
-            this.rows.iter().any(|row| row.entry.path == path)
+            this.rows.iter().any(|row| row.entry.path == path) && this.tabs.active() == Some(editor)
         });
 
         let position = visual
@@ -3133,6 +3170,9 @@ mod tests {
             assert_eq!(this.session.document.as_deref(), Some(path));
             assert!(!this.tabs.paths().iter().any(|tab| tab == path));
         });
+        settle(visual, &workspace, |this| this.docs_tree_complete);
+        let folder = visual.debug_bounds("workspace-tree-row:nested").unwrap();
+        visual.simulate_click(folder.center(), Modifiers::default());
         settle(visual, &workspace, |this| {
             this.rows.iter().any(|row| row.entry.path == source)
         });
@@ -3150,7 +3190,7 @@ mod tests {
 
         let open_docs_menu = |visual: &mut VisualTestContext| {
             let position = visual
-                .debug_bounds("workspace-tree-row:other.md")
+                .debug_bounds("workspace-tree-row:nested/other.md")
                 .unwrap()
                 .center();
             visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
@@ -3160,7 +3200,7 @@ mod tests {
         };
         for (keys, expected) in [
             ("up enter", absolute_source.as_str()),
-            ("up up enter", "other.md"),
+            ("up up enter", "nested/other.md"),
         ] {
             open_docs_menu(visual);
             visual.simulate_keystrokes(keys);
@@ -3173,6 +3213,33 @@ mod tests {
                 Some(expected),
             );
         }
+        open_docs_menu(visual);
+        visual.simulate_keystrokes("down down enter");
+        settle(visual, &workspace, |this| {
+            this.view == WorkspaceView::Editor
+                && this.tree_keyboard_path == source
+                && this.loading_file.is_none()
+        });
+        visual.update(|window, cx| {
+            let this = workspace.read(cx);
+            assert!(this.tree_focus.is_focused(window));
+            assert!(this.expanded.contains(Path::new("nested")));
+            assert_eq!(this.tabs.active(), Some(editor));
+            assert_eq!(this.tabs.paths().len(), 1);
+        });
+        assert!(
+            visual
+                .debug_bounds("workspace-tree-row:nested/other.md")
+                .is_some()
+        );
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.switch_view(WorkspaceView::Docs, window, cx)
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.rows.iter().any(|row| row.entry.path == source)
+        });
         open_docs_menu(visual);
         visual.simulate_keystrokes("down enter");
         settle(visual, &workspace, |this| {
