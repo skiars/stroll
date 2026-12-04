@@ -230,7 +230,7 @@ impl Emulator {
     }
 
     pub(crate) fn scrollback_snapshot(&self) -> Option<Arc<str>> {
-        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+        if self.in_alternate_screen() {
             return None;
         }
         Some(
@@ -444,6 +444,10 @@ impl Emulator {
 
     pub(crate) fn reports_mouse(&self) -> bool {
         self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    pub(crate) fn in_alternate_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     pub(crate) fn scroll(&mut self, rows: isize) {

@@ -42,7 +42,7 @@ use crate::{
     session::{DocumentLinePosition, DocumentLocation, DocumentPosition},
     workspace::{
         Palette, PaneDrag, Workspace, compact_icon_button, icon_button, pane_scrollbar,
-        panel_resize, scroll_viewport_background,
+        panel_resize, scroll_row_with_context, scroll_viewport_background,
     },
 };
 
@@ -1472,7 +1472,7 @@ impl DocReader {
             self.text
                 .read(cx)
                 .list_state()
-                .scroll_to(ListOffset::default());
+                .navigate_to(ListOffset::default());
         } else if stroke.modifiers
             == (Modifiers {
                 control: true,
@@ -1490,7 +1490,13 @@ impl DocReader {
             list.navigate_by(list.viewport_bounds().size.height * direction);
         } else {
             match key {
-                Some('G') => self.text.read(cx).list_state().scroll_to_end(),
+                Some('G') => {
+                    let list = self.text.read(cx).list_state();
+                    list.navigate_to(ListOffset {
+                        item_ix: list.item_count(),
+                        offset_in_item: px(0.),
+                    });
+                }
                 Some('/' | '?') => {
                     if modal {
                         let query = self.search.read(cx).retained_query().to_owned();
@@ -1840,7 +1846,30 @@ impl DocReader {
 
     fn select_heading(&mut self, index: usize) {
         self.selected_heading = Some(index);
-        self.outline_scroll.scroll_to_item(index);
+        self.reveal_outline_heading(index);
+    }
+
+    fn reveal_outline_heading(&self, index: usize) {
+        let scroll = &self.outline_scroll;
+        let viewport = scroll.bounds();
+        let Some(row) = scroll.bounds_for_item(index) else {
+            return;
+        };
+        let first = scroll
+            .bounds_for_item(index.saturating_sub(2))
+            .unwrap_or(row);
+        let last = scroll
+            .bounds_for_item((index + 2).min(self.document.headings.len() - 1))
+            .unwrap_or(row);
+        let top = row.top() - viewport.top();
+        scroll_row_with_context(
+            scroll,
+            top..top + row.size.height,
+            viewport.size.height,
+            scroll.max_offset().y,
+            px(0.),
+            (row.top() - first.top(), last.bottom() - row.bottom()),
+        );
     }
 
     fn sync_outline(&mut self, cx: &mut Context<Self>) {
@@ -2198,7 +2227,7 @@ impl Render for DocReader {
                 if this.outline_visible(window)
                     && let Some(index) = this.selected_heading
                 {
-                    this.outline_scroll.scroll_to_item(index);
+                    this.reveal_outline_heading(index);
                     cx.notify();
                 }
             });
@@ -3716,7 +3745,17 @@ while header := reader.read(4):
 
         cx.update(gpui_component::init);
         let source = (0..40)
-            .map(|index| format!("## Section {index}\n\n{}\n", "Body text.\n\n".repeat(12)))
+            .map(|index| {
+                let title = if index == 29 {
+                    " with a title long enough to wrap in the outline"
+                } else {
+                    ""
+                };
+                format!(
+                    "## Section {index}{title}\n\n{}\n",
+                    "Body text.\n\n".repeat(12)
+                )
+            })
             .collect::<String>();
         let (reader, visual) = cx.add_window_view(|window, cx| {
             gpui_component::Theme::set_scrollbar_mode(
@@ -3746,15 +3785,19 @@ while header := reader.read(4):
             bounds.origin += scroll.offset();
             bounds
         };
+        let assert_context = |index: usize| {
+            assert!(row(index.saturating_sub(2)).top() >= outline.top() - px(1.));
+            assert!(row((index + 2).min(39)).bottom() <= outline.bottom() + px(1.));
+        };
+        assert!(row(29).size.height > row(28).size.height);
         assert_eq!(selected(visual), 28);
-        assert!(outline.intersects(&row(28)));
+        assert_context(28);
         let body = visual.update(|_, cx| reader.read(cx).text.read(cx).bounds());
         visual.simulate_event(wheel(body.center(), -2100.));
         draw(visual);
         let active = selected(visual);
         assert!(active > 28, "the body wheel advances the active heading");
-        let active_row = row(active);
-        assert!(active_row.top() >= outline.top() && active_row.bottom() <= outline.bottom());
+        assert_context(active);
 
         let thumb = visual.update(|window, _| {
             let scale = window.scale_factor();
@@ -3812,7 +3855,12 @@ while header := reader.read(4):
         });
         draw(visual);
         assert_eq!(selected(visual), 20);
-        assert!(outline.intersects(&row(20)));
+        assert_context(20);
+        visual.simulate_event(wheel(body.center(), 4600.));
+        draw(visual);
+        let earlier = selected(visual);
+        assert!((2..12).contains(&earlier));
+        assert_context(earlier);
 
         let list = visual.update(|window, cx| {
             cx.set_smooth_scrolling(true);

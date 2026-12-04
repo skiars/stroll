@@ -17,28 +17,6 @@ pub(super) fn row_height(window: &Window) -> Pixels {
     window.pixel_snap(ROW_HEIGHT)
 }
 
-pub(super) fn scroll_row_with_context(
-    scroll: &ScrollHandle,
-    row: (Pixels, Pixels),
-    row_height: Pixels,
-    content_height: Pixels,
-    viewport_height: Pixels,
-    sticky_rows: usize,
-) {
-    let (top, height) = row;
-    let sticky = row_height * sticky_rows;
-    let margin = (row_height * 2.).min(((viewport_height - height - sticky) / 2.).max(px(0.)));
-    let offset = scroll.offset();
-    let min_top = top + height + margin - viewport_height;
-    let max_top = top - sticky - margin;
-    let target = (-offset.y)
-        .clamp(min_top.min(max_top), max_top)
-        .clamp(px(0.), (content_height - viewport_height).max(px(0.)));
-    if -target != offset.y {
-        scroll.set_offset(point(offset.x, -target));
-    }
-}
-
 pub(super) struct TreeMotion<R> {
     last: Option<Rc<Vec<R>>>,
     row_height: Pixels,

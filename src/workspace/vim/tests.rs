@@ -2566,15 +2566,43 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                     .session_position(cx)
                     .is_some_and(|position| position.block > 0 || position.inset > 0.)
             });
-            visual.simulate_keystrokes("g g");
-            wait(visual, &|this, cx| {
-                this.doc
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
-                    .session_position(cx)
-                    .is_some_and(|position| position.block == 0 && position.inset == 0.)
+            let reader = visual.read(|cx| workspace.read(cx).doc.clone().unwrap());
+            let scroll = |visual: &VisualTestContext| {
+                visual.read(|cx| {
+                    let reader = reader.read(cx);
+                    (
+                        reader.editor_scroll_pixels(cx),
+                        reader.editor_scroll_is_navigating(cx),
+                    )
+                })
+            };
+            visual.update(|_, cx| {
+                cx.set_smooth_scrolling(true);
+                cx.set_reduce_motion(false);
             });
+            let before = scroll(visual).0;
+            visual.simulate_keystrokes("shift-g");
+            draw(visual);
+            let (down, moving) = scroll(visual);
+            assert!(moving && down >= before);
+            crate::workspace::finish_scroll_navigation(visual);
+            let (end, moving) = scroll(visual);
+            assert!(!moving && end > down);
+
+            visual.simulate_keystrokes("g g");
+            draw(visual);
+            let (up, moving) = scroll(visual);
+            assert!(moving && up > px(0.) && up < end);
+            crate::workspace::finish_scroll_navigation(visual);
+            assert_eq!(scroll(visual), (px(0.), false));
+
+            visual.update(|_, cx| cx.set_reduce_motion(true));
+            visual.simulate_keystrokes("shift-g");
+            draw(visual);
+            assert_eq!(scroll(visual), (end, false));
+            visual.simulate_keystrokes("g g");
+            draw(visual);
+            assert_eq!(scroll(visual), (px(0.), false));
 
             let doc_path = visual.update(|_, cx| {
                 workspace

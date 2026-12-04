@@ -258,6 +258,33 @@ pub(crate) fn pane_scrollbar<H: ScrollbarHandle + Clone>(handle: &H) -> Scrollba
     thin_scrollbar(handle).styles(|styles| styles.thumb(|thumb| thumb.inset(px(4.))))
 }
 
+pub(crate) fn scroll_row_with_context(
+    scroll: &ScrollHandle,
+    row: std::ops::Range<Pixels>,
+    viewport_height: Pixels,
+    max_scroll: Pixels,
+    top_inset: Pixels,
+    context: (Pixels, Pixels),
+) {
+    let (before, after) = context;
+    let available = (viewport_height - (row.end - row.start) - top_inset).max(px(0.));
+    let context_height = before + after;
+    let scale = if context_height > available {
+        available / context_height
+    } else {
+        1.
+    };
+    let min_top = row.end + after * scale - viewport_height;
+    let max_top = row.start - top_inset - before * scale;
+    let offset = scroll.offset();
+    let target = (-offset.y)
+        .clamp(min_top.min(max_top), max_top)
+        .clamp(px(0.), max_scroll);
+    if -target != offset.y {
+        scroll.set_offset(point(offset.x, -target));
+    }
+}
+
 pub(crate) fn panel_resize(id: &'static str, edge: HandleEdge, top: Pixels) -> impl IntoElement {
     div()
         .absolute()
@@ -5978,13 +6005,15 @@ impl Workspace {
                     } else {
                         0
                     };
-                    tree_motion::scroll_row_with_context(
+                    let (top, row_size) = row;
+                    let context = row_height * 2.;
+                    scroll_row_with_context(
                         &reveal_scroll,
-                        row,
-                        row_height,
-                        content_height,
+                        top..top + row_size,
                         height,
-                        sticky_rows,
+                        (content_height - height).max(px(0.)),
+                        row_height * sticky_rows,
+                        (context, context),
                     );
                 }
             },

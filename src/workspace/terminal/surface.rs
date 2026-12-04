@@ -74,6 +74,7 @@ pub(super) struct Session {
     dragging_selection: bool,
     selection_pointer: Point<Pixels>,
     pressed_link: Option<(Link, Point<Pixels>)>,
+    deferred_file_press: Option<(Link, MouseDownEvent)>,
     link_hover: Option<Point<Pixels>>,
     context_link: Option<LinkTarget>,
     right_mouse_reported: bool,
@@ -287,6 +288,7 @@ impl Session {
             dragging_selection: false,
             selection_pointer: Point::default(),
             pressed_link: None,
+            deferred_file_press: None,
             link_hover: None,
             context_link: None,
             right_mouse_reported: false,
@@ -532,6 +534,7 @@ impl Session {
         );
         if bounds.size.width < cell.width * 2. || bounds.size.height < cell.height {
             self.pressed_link = None;
+            self.deferred_file_press = None;
             self.geometry = Geometry::default();
             return;
         }
@@ -799,6 +802,7 @@ impl Session {
 
     fn scroll(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.forward_deferred_file_press();
         if let Some(emulator) = &mut self.emulator {
             emulator.scroll(delta);
             self.dirty = true;
@@ -818,6 +822,7 @@ impl Session {
         let lines = self.scroll_remainder.trunc() as isize;
         self.scroll_remainder -= lines as f32;
         if lines != 0 {
+            self.forward_deferred_file_press();
             let tracking = event.source == ScrollSource::Pointer
                 && !event.modifiers.shift
                 && (0..lines.unsigned_abs().min(30)).fold(false, |_, _| {
@@ -878,16 +883,46 @@ impl Session {
         }
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
-        let reported = !event.modifiers.shift
+    fn report_mouse_press(&mut self, event: &MouseDownEvent) -> bool {
+        !event.modifiers.shift
             && self.mouse(
                 MouseAction::Press,
                 mouse_button(event.button),
                 event.modifiers,
                 true,
                 event.position,
-            );
+            )
+    }
+
+    fn forward_deferred_file_press(&mut self) {
+        if let Some((_, press)) = self.deferred_file_press.take() {
+            self.report_mouse_press(&press);
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.forward_deferred_file_press();
+        let link = (event.button == MouseButton::Left
+            && event.click_count == 1
+            && link_modifier(event.modifiers, cx))
+        .then(|| self.link_at(event.position))
+        .flatten();
+        if let Some(link) = link
+            && matches!(link.target, LinkTarget::File { .. })
+            && self
+                .emulator
+                .as_ref()
+                .is_some_and(|emulator| emulator.in_alternate_screen() && emulator.reports_mouse())
+        {
+            // Wait for the release before deciding who handles the click. A drag still
+            // starts with the original press in the terminal application.
+            self.deferred_file_press = Some((link.clone(), event.clone()));
+            cx.stop_propagation();
+            return;
+        }
+        let link = link.cloned();
+        let reported = self.report_mouse_press(event);
         if event.button == MouseButton::Right {
             self.right_mouse_reported = reported;
             if !reported {
@@ -901,10 +936,7 @@ impl Session {
             return;
         }
         if event.button == MouseButton::Left {
-            self.pressed_link = (event.click_count == 1 && link_modifier(event.modifiers, cx))
-                .then(|| self.link_at(event.position).cloned())
-                .flatten()
-                .map(|link| (link, event.position));
+            self.pressed_link = link.map(|link| (link, event.position));
             self.dragging_selection = true;
             self.selection_pointer = event.position;
             self.select(
@@ -917,7 +949,16 @@ impl Session {
         cx.stop_propagation();
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, cx: &mut Context<Self>) {
+        if let Some((_, press)) = &self.deferred_file_press {
+            if hovered
+                && link_modifier(event.modifiers, cx)
+                && (event.position - press.position).magnitude() <= 2.
+            {
+                return;
+            }
+            self.forward_deferred_file_press();
+        }
         if self.dragging_selection && event.dragging() {
             if let Some((_, origin)) = &self.pressed_link {
                 if (event.position - *origin).magnitude() <= 2. {
@@ -927,7 +968,7 @@ impl Session {
             }
             self.selection_pointer = event.position;
             self.select(SelectionAction::Drag, event.position, 0, cx);
-        } else if !event.modifiers.shift {
+        } else if hovered && !event.modifiers.shift {
             self.mouse(
                 MouseAction::Move,
                 event.pressed_button.map_or(0, mouse_button),
@@ -938,12 +979,31 @@ impl Session {
         }
     }
 
+    fn clicked_link(
+        &self,
+        event: &MouseUpEvent,
+        link: &Link,
+        origin: Point<Pixels>,
+        cx: &App,
+    ) -> bool {
+        (event.position - origin).magnitude() <= 2.
+            && link_modifier(event.modifiers, cx)
+            && self.link_at(event.position) == Some(link)
+    }
+
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some((link, press)) = self.deferred_file_press.take()
+        {
+            if self.clicked_link(event, &link, press.position, cx) {
+                Self::open_link(&link.target, cx);
+                return;
+            }
+            self.report_mouse_press(&press);
+        }
         if event.button == MouseButton::Left && self.dragging_selection {
             if let Some((link, origin)) = self.pressed_link.take()
-                && (event.position - origin).magnitude() <= 2.
-                && link_modifier(event.modifiers, cx)
-                && self.link_at(event.position) == Some(&link)
+                && self.clicked_link(event, &link, origin, cx)
                 && !self.reports_mouse()
             {
                 Self::open_link(&link.target, cx);
@@ -968,6 +1028,7 @@ impl Session {
 
     fn end_mouse_selection(&mut self, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.deferred_file_press = None;
         if self.dragging_selection {
             self.dragging_selection = false;
             self.selection_task = None;
@@ -1009,6 +1070,7 @@ impl Session {
 
     fn scroll_to(&mut self, row: usize, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.forward_deferred_file_press();
         if let Some(emulator) = &mut self.emulator {
             emulator.scroll_to(row);
             self.dirty = true;
@@ -1070,6 +1132,7 @@ impl Render for Session {
                         MouseButton::Left,
                         cx.listener(|this, event, window, cx| {
                             this.pressed_link = None;
+                            this.forward_deferred_file_press();
                             this.mouse_up(event, window, cx);
                         }),
                     )
@@ -1113,8 +1176,11 @@ impl Render for Session {
                                                         .then_some(event.position),
                                                     cx,
                                                 );
-                                                if this.dragging_selection || hovered {
-                                                    this.mouse_move(event, window, cx);
+                                                if this.dragging_selection
+                                                    || this.deferred_file_press.is_some()
+                                                    || hovered
+                                                {
+                                                    this.mouse_move(event, hovered, cx);
                                                 }
                                             });
                                         }
@@ -2612,8 +2678,10 @@ mod tests {
     fn terminal_link_click_drag_and_context_menu_respect_mouse_reporting(cx: &mut TestAppContext) {
         let app = cx.clone();
         let url = "https://target.test/real";
-        let (terminal, input, cx) =
-            terminal_fixture(cx, &format!("\x1b]8;;{url}\x1b\\link label\x1b]8;;\x1b\\"));
+        let (terminal, input, cx) = terminal_fixture(
+            cx,
+            &format!("\x1b]8;;{url}\x1b\\link label\x1b]8;;\x1b\\\r\nsrc/sample.txt:2"),
+        );
         let (geometry, primary, focus) = cx.update(|_, cx| {
             let terminal = terminal.read(cx);
             (
@@ -2624,6 +2692,7 @@ mod tests {
         });
         let first = geometry.origin(0, 0) + point(px(1.), px(1.));
         let last = geometry.origin(9, 0) + point(geometry.cell.width - px(1.), px(1.));
+        let inline_file = geometry.origin(0, 1) + point(px(1.), px(1.));
         let shift = Modifiers {
             shift: true,
             ..Modifiers::none()
@@ -2685,6 +2754,7 @@ mod tests {
         });
         cx.simulate_click(first, primary);
         assert!(app.opened_url().is_none());
+        cx.simulate_click(inline_file, primary);
         cx.simulate_mouse_down(first, MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(first, MouseButton::Right, Modifiers::none());
         cx.update(|window, _| assert!(focus.is_focused(window)));
@@ -2701,6 +2771,8 @@ mod tests {
             [
                 format!("\x1b[<{modifier};1;1M").into_bytes(),
                 format!("\x1b[<{modifier};1;1m").into_bytes(),
+                format!("\x1b[<{modifier};1;2M").into_bytes(),
+                format!("\x1b[<{modifier};1;2m").into_bytes(),
                 b"\x1b[<2;1;1M".to_vec(),
                 b"\x1b[<2;1;1m".to_vec(),
             ]
@@ -2764,6 +2836,7 @@ mod tests {
         });
         let workspace = workspace.unwrap();
         visual.simulate_resize(size(px(1000.), px(760.)));
+        let (commands, input) = mpsc::channel();
         let terminal = visual.update(|window, cx| {
             workspace.update(cx, |view, cx| {
                 view.show_terminal(window, cx);
@@ -2772,6 +2845,7 @@ mod tests {
                 let terminal = panel.tabs[0].session.clone();
                 terminal.update(cx, |session, _| {
                     session.pending = None;
+                    session.commands = commands;
                     session.emulator = Some(Emulator::new(
                         PtySize {
                             cols: 80,
@@ -2790,7 +2864,7 @@ mod tests {
             terminal.update(cx, |session, cx| {
                 session.output(
                     vec![Event::Output(
-                        b"sample.txt:2:3\r\n../src/sample.txt:3".to_vec(),
+                        b"\x1b[?1049hsample.txt:2:3\r\n../src/sample.txt:3".to_vec(),
                     )],
                     cx,
                 );
@@ -2851,9 +2925,55 @@ mod tests {
             });
         });
 
+        let next_cell = visual.update(|window, cx| {
+            terminal.update(cx, |session, cx| {
+                session.output(
+                    vec![Event::Output(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h".to_vec())],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            first + point(terminal.read(cx).geometry.cell.width, px(0.))
+        });
+        let mouse_input = || {
+            input
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Input(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let modifier = if primary.control { 16 } else { 0 };
+
+        visual.simulate_click(first, Modifiers::none());
+        assert_eq!(mouse_input(), ["\x1b[<0;1;1M", "\x1b[<0;1;1m"]);
+        visual.simulate_mouse_down(first, MouseButton::Left, primary);
+        visual.simulate_mouse_move(next_cell, MouseButton::Left, primary);
+        visual.simulate_mouse_up(next_cell, MouseButton::Left, primary);
+        assert_eq!(
+            mouse_input(),
+            [
+                format!("\x1b[<{modifier};1;1M"),
+                format!("\x1b[<{};2;1M", modifier + 32),
+                format!("\x1b[<{modifier};2;1m"),
+            ],
+        );
+        visual.simulate_mouse_down(first, MouseButton::Left, primary);
+        visual.simulate_mouse_up(first, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            mouse_input(),
+            [format!("\x1b[<{modifier};1;1M"), "\x1b[<0;1;1m".into()],
+        );
+        assert!(visual.update(|_, cx| workspace.read(cx).terminal_maximized()));
+
         visual.simulate_click(first, primary);
         visual.run_until_parked();
+        assert!(mouse_input().is_empty());
         let second = visual.update(|window, cx| {
+            terminal.update(cx, |session, cx| {
+                session.output(vec![Event::Output(b"\x1b[?1000l\x1b[?1002l".to_vec())], cx);
+            });
             window.draw(cx).clear(cx);
             let view = workspace.read(cx);
             assert!(!view.terminal_maximized());
