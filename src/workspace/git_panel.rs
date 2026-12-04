@@ -54,7 +54,7 @@ use crate::{
 };
 
 use super::{
-    Palette, Workspace, action_button, compact_icon_button, icon, icon_button,
+    Palette, Workspace, action_button, compact_icon_button, git_time, icon, icon_button,
     project_gradient::{self, PaneGradient, ProjectGradient},
     quiet_button, text_base_size,
 };
@@ -117,6 +117,7 @@ struct CommitRow {
     author: SharedString,
     date: SharedString,
     committed_at: SharedString,
+    committed_timestamp: Option<i64>,
     body_preview: SharedString,
     merge: bool,
     first_parent: Option<SharedString>,
@@ -131,6 +132,9 @@ impl From<Commit> for CommitRow {
             short: commit.short.into(),
             author: commit.author.into(),
             date: commit.committed_at.get(..10).unwrap_or("").into(),
+            committed_timestamp: chrono::DateTime::parse_from_rfc3339(&commit.committed_at)
+                .ok()
+                .map(|time| time.timestamp()),
             committed_at: commit.committed_at.into(),
             body_preview: history_preview::preview_body(commit.body),
             merge: commit.parents.len() > 1,
@@ -141,6 +145,58 @@ impl From<Commit> for CommitRow {
 }
 
 impl CommitRow {
+    fn time_labels(&self, now: i64, locale: &str) -> (SharedString, Option<SharedString>) {
+        let Some(age) = self
+            .committed_timestamp
+            .and_then(|timestamp| now.checked_sub(timestamp))
+            .filter(|age| (0..7 * git_time::SECONDS_PER_DAY).contains(age))
+        else {
+            return (self.date.clone(), None);
+        };
+        let minutes = age / 60;
+        let hours = minutes / 60;
+        let (single, combined) = match hours {
+            0 if minutes == 0 => (t!("git.blame_now", locale = locale), None),
+            0 => (
+                t!("git.commit_age_minutes", locale = locale, count = minutes),
+                None,
+            ),
+            1..24 => {
+                let minutes = minutes % 60;
+                (
+                    t!("git.commit_age_hours", locale = locale, count = hours),
+                    (minutes > 0).then(|| {
+                        t!(
+                            "git.commit_age_hours_minutes",
+                            locale = locale,
+                            hours = hours,
+                            minutes = minutes
+                        )
+                    }),
+                )
+            }
+            _ => {
+                let days = hours / 24;
+                let hours = hours % 24;
+                (
+                    t!("git.commit_age_days", locale = locale, count = days),
+                    (hours > 0).then(|| {
+                        t!(
+                            "git.commit_age_days_hours",
+                            locale = locale,
+                            days = days,
+                            hours = hours
+                        )
+                    }),
+                )
+            }
+        };
+        match combined {
+            Some(label) => (label.into(), Some(single.into())),
+            None => (single.into(), None),
+        }
+    }
+
     fn copy_menu(
         &self,
         panel: WeakEntity<GitPanel>,
@@ -291,10 +347,23 @@ enum FileRevealScroll {
 struct GitPane {
     panel: WeakEntity<GitPanel>,
     kind: PaneKind,
+    time_refresh: Option<Task<()>>,
 }
 
 impl Render for GitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.kind, PaneKind::History) && self.time_refresh.is_none() {
+            // Rearm on render so an unmounted history pane does not keep ticking.
+            self.time_refresh = Some(cx.spawn(async move |pane, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                _ = pane.update(cx, |pane, cx| {
+                    pane.time_refresh = None;
+                    cx.notify();
+                });
+            }));
+        }
         self.panel
             .update(cx, |panel, cx| {
                 let colors = Palette::for_mode(cx.theme().mode);
@@ -519,14 +588,17 @@ impl GitPanel {
         let history_pane = cx.new(|_| GitPane {
             panel: panel.clone(),
             kind: PaneKind::History,
+            time_refresh: None,
         });
         let review_pane = cx.new(|_| GitPane {
             panel: panel.clone(),
             kind: PaneKind::Review,
+            time_refresh: None,
         });
         let tree_pane = cx.new(|_| GitPane {
             panel,
             kind: PaneKind::Tree,
+            time_refresh: None,
         });
         let mut subscriptions = vec![
             cx.subscribe(&commit_message, |this: &mut Self, _, event, cx| {
@@ -1831,6 +1903,8 @@ impl GitPanel {
         let mode = cx.theme().mode;
         let main = graph::main_color(mode);
         let selected_color = colors.elevated.blend(main.opacity(0.09));
+        let now = git_time::unix_now();
+        let locale = rust_i18n::locale();
         let list = list(self.history_scroll.clone(), move |index, window, cx| {
             let title_y = Rc::new(std::cell::Cell::new(px(0.)));
             if show_worktree && index == 0 {
@@ -1927,6 +2001,7 @@ impl GitPanel {
                 )
                 .child(history_rows::commit_content(
                     commit,
+                    commit.time_labels(now, &locale),
                     &refs,
                     content_width,
                     graph[ix].color(mode),
@@ -2440,6 +2515,111 @@ fn message(text: impl Into<SharedString>, color: Hsla) -> Div {
 const GIT_TOOLBAR_HEIGHT: Pixels = super::FILE_TOOLBAR_HEIGHT;
 // The resize handle occupies the inside edge of the pane.
 const GIT_RESIZE_GUTTER: Pixels = super::PANE_RESIZE_GUTTER;
+
+#[cfg(test)]
+mod commit_time_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn commit_time_uses_elapsed_time_and_keeps_the_original_date() {
+        let row = CommitRow::from(Commit {
+            oid: String::new(),
+            short: String::new(),
+            parents: Vec::new(),
+            author: String::new(),
+            author_email: String::new(),
+            authored_at: "2024-01-01T00:00:00Z".into(),
+            committer: String::new(),
+            committer_email: String::new(),
+            committed_at: "2026-12-03T23:55:00+08:00".into(),
+            subject: String::new(),
+            body: String::new(),
+        });
+        let midnight = chrono::DateTime::parse_from_rfc3339("2026-12-03T16:00:00Z")
+            .unwrap()
+            .timestamp();
+        let committed = midnight - 300;
+        for locale in ["en", "zh-CN"] {
+            let date = "2026-12-03";
+            let day = git_time::SECONDS_PER_DAY;
+            let just_now = t!("git.blame_now", locale = locale);
+            for (elapsed, expected, narrow) in [
+                (-1, date.into(), None),
+                (0, just_now.clone(), None),
+                (59, just_now, None),
+                (
+                    60,
+                    t!("git.commit_age_minutes", locale = locale, count = 1),
+                    None,
+                ),
+                (
+                    midnight - committed,
+                    t!("git.commit_age_minutes", locale = locale, count = 5),
+                    None,
+                ),
+                (
+                    3599,
+                    t!("git.commit_age_minutes", locale = locale, count = 59),
+                    None,
+                ),
+                (
+                    3600,
+                    t!("git.commit_age_hours", locale = locale, count = 1),
+                    None,
+                ),
+                (
+                    day - 1,
+                    t!(
+                        "git.commit_age_hours_minutes",
+                        locale = locale,
+                        hours = 23,
+                        minutes = 59
+                    ),
+                    Some(t!("git.commit_age_hours", locale = locale, count = 23)),
+                ),
+                (
+                    day,
+                    t!("git.commit_age_days", locale = locale, count = 1),
+                    None,
+                ),
+                (
+                    day + 3599,
+                    t!("git.commit_age_days", locale = locale, count = 1),
+                    None,
+                ),
+                (
+                    day + 3600,
+                    t!(
+                        "git.commit_age_days_hours",
+                        locale = locale,
+                        days = 1,
+                        hours = 1
+                    ),
+                    Some(t!("git.commit_age_days", locale = locale, count = 1)),
+                ),
+                (
+                    7 * day - 1,
+                    t!(
+                        "git.commit_age_days_hours",
+                        locale = locale,
+                        days = 6,
+                        hours = 23
+                    ),
+                    Some(t!("git.commit_age_days", locale = locale, count = 6)),
+                ),
+                (7 * day, date.into(), None),
+            ] {
+                let (label, fallback) = row.time_labels(committed + elapsed, locale);
+                assert_eq!(label.as_str(), expected, "{locale}, {elapsed}s");
+                assert_eq!(
+                    fallback.as_ref().map(SharedString::as_str),
+                    narrow.as_deref(),
+                    "{locale}, {elapsed}s"
+                );
+            }
+        }
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

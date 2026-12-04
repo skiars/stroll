@@ -21,6 +21,7 @@ mod find;
 mod folder_icons;
 mod git_history;
 mod git_panel;
+mod git_time;
 mod hover_info;
 pub(crate) mod image_preview;
 mod image_tab;

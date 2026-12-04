@@ -1306,6 +1306,78 @@ fn clearing_commit_search_restores_history_and_preserves_explicit_picks() -> Res
 }
 
 #[::core::prelude::v1::test]
+fn commit_history_refreshes_time_without_reloading_or_moving_the_list() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    create_history(fixture.path(), None);
+    git(
+        fixture.path(),
+        &["commit", "--allow-empty", "-qm", "Recent commit"],
+    );
+    let state = tempfile::tempdir()?;
+    let (mut cx, handle, _, panel) = open_history(fixture.path(), state.path(), None, None)?;
+    let draw = |cx: &mut HeadlessAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            let oid = panel.commits[0].oid.clone();
+            panel.select_history_target(Some(&oid), window, cx);
+            panel.history_scroll.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(8.),
+            });
+        });
+    })?;
+    cx.run_until_parked();
+    draw(&mut cx)?;
+    let history_state = |cx: &mut HeadlessAppContext| {
+        cx.read_entity(&panel, |panel, _| {
+            (
+                panel.history_scroll.logical_scroll_top(),
+                panel
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .target_commit()
+                    .map(str::to_owned),
+                panel.commits_requests,
+            )
+        })
+    };
+    let before = history_state(&mut cx);
+    let pane = cx.read_entity(&panel, |panel, _| panel.history_pane.clone());
+    let refreshes = Rc::new(Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        assert!(pane.read(cx).time_refresh.is_some());
+        let refreshes = refreshes.clone();
+        cx.observe(&pane, move |pane, cx| {
+            if pane.read(cx).time_refresh.is_none() {
+                refreshes.set(refreshes.get() + 1);
+            }
+        })
+    });
+
+    cx.advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert!(refreshes.get() > 0);
+    draw(&mut cx)?;
+    assert_eq!(history_state(&mut cx), before);
+
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_history_visible(false, cx)));
+    draw(&mut cx)?;
+    cx.run_until_parked();
+    cx.advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    draw(&mut cx)?;
+    assert!(cx.read_entity(&pane, |pane, _| pane.time_refresh.is_none()));
+
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_history_visible(true, cx)));
+    draw(&mut cx)?;
+    assert!(cx.read_entity(&pane, |pane, _| pane.time_refresh.is_some()));
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn commit_history_renders_at_multiple_scales() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     create_history(fixture.path(), None);

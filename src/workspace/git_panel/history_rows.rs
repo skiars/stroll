@@ -71,6 +71,55 @@ fn text_width(text: &str, mut run: TextRun, size: Pixels, window: &Window) -> Pi
         .ceil()
 }
 
+fn fitting_time_label(
+    (preferred, fallback): (SharedString, Option<SharedString>),
+    available: Pixels,
+    font: &TextRun,
+    window: &Window,
+) -> Option<(SharedString, Pixels)> {
+    std::iter::once(preferred)
+        .chain(fallback)
+        .filter(|label| !label.is_empty())
+        .map(|label| {
+            let width = text_width(&label, font.clone(), GIT_TEXT_SIZE, window);
+            (label, width)
+        })
+        .find(|(_, width)| *width <= available)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[::core::prelude::v1::test]
+fn commit_time_uses_the_most_precise_label_that_fits() -> anyhow::Result<()> {
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = HeadlessAppContext::new(platform.text_system());
+    let window = cx.open_window(size(px(230.), px(160.)), |_, cx| cx.new(|_| Empty))?;
+    cx.update_window(window.into(), |_, window, _| {
+        let font = window.text_style().to_run(0);
+        for locale in ["en", "zh-CN"] {
+            let preferred = t!(
+                "git.commit_age_hours_minutes",
+                locale = locale,
+                hours = 23,
+                minutes = 59
+            );
+            let fallback = t!("git.commit_age_hours", locale = locale, count = 23);
+            let preferred_width = text_width(&preferred, font.clone(), GIT_TEXT_SIZE, window);
+            let fallback_width = text_width(&fallback, font.clone(), GIT_TEXT_SIZE, window);
+            assert!(fallback_width < preferred_width, "{locale}");
+
+            let fit = |width| {
+                let labels = (preferred.clone().into(), Some(fallback.clone().into()));
+                fitting_time_label(labels, width, &font, window).map(|(label, _)| label)
+            };
+            assert_eq!(fit(preferred_width).unwrap().as_str(), preferred);
+            assert_eq!(fit(preferred_width - px(1.)).unwrap().as_str(), fallback);
+            assert_eq!(fit(fallback_width).unwrap().as_str(), fallback);
+            assert_eq!(fit(fallback_width - px(1.)), None);
+        }
+    })?;
+    Ok(())
+}
+
 pub(super) fn worktree_content(
     title: SharedString,
     count: Option<(usize, (usize, usize, usize))>,
@@ -127,6 +176,7 @@ pub(super) fn worktree_content(
 
 pub(super) fn commit_content(
     commit: &CommitRow,
+    time_labels: (SharedString, Option<SharedString>),
     refs: &References,
     width: Pixels,
     lane_color: Hsla,
@@ -147,9 +197,9 @@ pub(super) fn commit_content(
     mono.font.family = mono_family.clone();
     let gap = px(6.);
     let hash_width = text_width(&commit.short, mono, GIT_TEXT_SIZE, window);
-    let date_width = text_width(&commit.date, regular.clone(), GIT_TEXT_SIZE, window);
-    let show_date = !commit.date.is_empty() && hash_width + gap + date_width <= width;
-    let author_width = width - hash_width - gap - if show_date { date_width + gap } else { px(0.) };
+    let remaining = width - hash_width - gap;
+    let time = fitting_time_label(time_labels, remaining, &regular, window);
+    let author_width = remaining - time.as_ref().map_or(px(0.), |(_, width)| *width + gap);
     let title = title_text(title_y, cx).w_full().child(subject);
     let info = v_flex().w_full().min_w_0().gap(px(3.)).child(title).child(
         h_flex()
@@ -180,8 +230,8 @@ pub(super) fn commit_content(
                     )
                 },
             )
-            .when(show_date, |row| {
-                row.child(div().ml_auto().flex_shrink_0().child(commit.date.clone()))
+            .when_some(time, |row, (label, _)| {
+                row.child(div().ml_auto().flex_shrink_0().child(label))
             }),
     );
     v_flex().w_full().min_w_0().gap(px(3.)).child(info).when(

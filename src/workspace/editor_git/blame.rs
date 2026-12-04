@@ -1,12 +1,12 @@
 use super::*;
-use crate::workspace::line_alignment::equal_line_ranges;
+use crate::workspace::{git_time, line_alignment::equal_line_ranges};
 use gpui_component::{
     ThemeStyled as _,
     input::{InputEditsEvent, RopeExt as _},
     tooltip::{ManagedTooltipExt as _, Positioner, TooltipRequest},
 };
 use similar::DiffableStr;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 const NEARBY_LINES: usize = 5;
 
@@ -683,25 +683,7 @@ impl Render for CommitCard {
 }
 
 fn relative_date(timestamp: i64) -> String {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let minutes = elapsed.saturating_sub(timestamp).max(0) / 60;
-    let days = minutes / 1440;
-    match minutes {
-        0 => t!("git.blame_now"),
-        1..60 => t!("git.blame_minutes", count = minutes),
-        60..1440 => t!("git.blame_hours", count = minutes / 60),
-        _ => match days {
-            1..30 => t!("git.blame_days", count = days),
-            30..60 => t!("git.blame_month"),
-            60..365 => t!("git.blame_months", count = (days / 30).min(11)),
-            365..730 => t!("git.blame_year"),
-            _ => t!("git.blame_years", count = days / 365),
-        },
-    }
-    .into_owned()
+    git_time::relative_age(git_time::unix_now().saturating_sub(timestamp)).into_owned()
 }
 
 #[cfg(test)]
