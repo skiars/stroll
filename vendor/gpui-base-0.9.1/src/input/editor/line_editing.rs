@@ -4,7 +4,8 @@ use gpui::{Action, App, Context, KeyBinding, Window};
 use ropey::Rope;
 
 use super::{
-    InputBaseState, InputModeKind, RopeExt, cursor::CursorSelection, state::EditSelection,
+    InputBaseState, InputModeKind, InvalidUtf8, RopeExt, cursor::CursorSelection,
+    state::EditSelection,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,6 +132,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let mut edits = Vec::with_capacity(runs.len());
+        let mut markers = Vec::new();
         let mut destinations = Vec::with_capacity(runs.len());
         let mut inserted_rows = 0;
         for run in runs {
@@ -151,18 +153,28 @@ impl<M: InputModeKind> InputBaseState<M> {
             } else {
                 "\n".to_owned()
             };
-            let (insertion, text, row) = match direction {
-                Direction::Up => (start, format!("{body}{separator}"), run.start),
+            let (insertion, text, row, prefix) = match direction {
+                Direction::Up => (start, format!("{body}{separator}"), run.start, 0),
                 Direction::Down if run.end == self.text.lines_len() => {
-                    (next, format!("{separator}{body}"), run.end)
+                    (next, format!("{separator}{body}"), run.end, separator.len())
                 }
-                Direction::Down => (next, format!("{body}{separator}"), run.end),
+                Direction::Down => (next, format!("{body}{separator}"), run.end, 0),
             };
+            let copied = self.invalid_utf8_in_range(start..end);
+            if !copied.is_empty() {
+                markers.push((
+                    insertion,
+                    copied
+                        .iter()
+                        .map(|span| span.at(prefix + span.offset() - start))
+                        .collect(),
+                ));
+            }
             edits.push((insertion..insertion, text));
             destinations.push(row + inserted_rows);
             inserted_rows += run.len();
         }
-        self.apply_line_transfers(runs, &destinations, &edits, window, cx);
+        self.apply_line_transfers(runs, &destinations, &edits, &markers, window, cx);
     }
 
     fn move_lines(
@@ -173,6 +185,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let mut edits = Vec::with_capacity(runs.len());
+        let mut markers = Vec::new();
         let mut destinations = Vec::with_capacity(runs.len());
         let last_row = self.text.lines_len() - 1;
         // The empty row after a final newline represents that file terminator.
@@ -204,11 +217,25 @@ impl<M: InputModeKind> InputBaseState<M> {
             let left = self.text.slice(first..left_end);
             let separator = self.text.slice(left_end..right_start);
             let right = self.text.slice(right_start..end);
+            let left_markers = self.invalid_utf8_in_range(first..left_end);
+            let right_markers = self.invalid_utf8_in_range(right_start..end);
+            if !left_markers.is_empty() || !right_markers.is_empty() {
+                markers.push((
+                    first,
+                    right_markers
+                        .iter()
+                        .map(|span| span.at(span.offset() - right_start))
+                        .chain(left_markers.iter().map(|span| {
+                            span.at(right.len() + separator.len() + span.offset() - first)
+                        }))
+                        .collect(),
+                ));
+            }
             edits.push((first..end, format!("{right}{separator}{left}")));
             destinations.push(destination);
         }
 
-        self.apply_line_transfers(runs, &destinations, &edits, window, cx);
+        self.apply_line_transfers(runs, &destinations, &edits, &markers, window, cx);
     }
 
     fn apply_line_transfers(
@@ -216,6 +243,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         runs: &[Range<usize>],
         destinations: &[usize],
         edits: &[LineReplacement],
+        markers: &[(usize, Vec<InvalidUtf8>)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -236,7 +264,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 })
                 .collect()
         };
-        self.replace_text_in_ranges_with_selection(edits, EditSelection::Mapped(&map), window, cx);
+        self.replace_text_in_ranges_with_markers(
+            edits,
+            EditSelection::Mapped(&map),
+            markers,
+            window,
+            cx,
+        );
     }
 
     fn toggle_line_comments(

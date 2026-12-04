@@ -7,6 +7,7 @@ use crate::input::Selection;
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct Change {
     pub(super) token_delta: Option<Box<super::inline_tokens::TokenDelta>>,
+    pub(super) invalid_utf8: Option<Box<super::invalid_utf8::InvalidUtf8Change>>,
     pub(crate) old_range: Selection,
     pub(crate) old_text: String,
     pub(crate) new_range: Selection,
@@ -22,6 +23,7 @@ impl Change {
     ) -> Self {
         Self {
             token_delta: None,
+            invalid_utf8: None,
             old_range: old_range.into(),
             old_text: old_text.to_string(),
             new_range: new_range.into(),
@@ -35,6 +37,7 @@ impl Change {
         let shift = |offset: usize| (offset as isize + delta).max(0) as usize;
         Self {
             token_delta: self.token_delta.clone(),
+            invalid_utf8: self.invalid_utf8.clone(),
             old_range: (shift(self.old_range.start)..shift(self.old_range.end)).into(),
             old_text: self.old_text.clone(),
             new_range: (shift(self.new_range.start)..shift(self.new_range.end)).into(),

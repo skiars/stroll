@@ -567,6 +567,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) display_map: DisplayMap,
     pub(super) undo_manager: UndoManager,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
+    invalid_utf8: std::sync::Arc<Vec<super::InvalidUtf8>>,
+    ime_invalid_utf8: bool,
     pub(super) pending_token: Option<super::InlineToken>,
     pub(super) replaying_history: bool,
     pub(super) validated_token_edit: bool,
@@ -1152,6 +1154,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             blink_cursor,
             undo_manager,
             inline_tokens: None,
+            invalid_utf8: Default::default(),
+            ime_invalid_utf8: false,
             pending_token: None,
             replaying_history: false,
             validated_token_edit: false,
@@ -1895,6 +1899,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Report the change with its own snapshot before the legacy notification.
     fn emit_change(&mut self, cx: &mut Context<Self>) {
+        self.ime_invalid_utf8 = false;
         if let Some(original) = self.ime_original_text.take() {
             if self.edit_guard.is_some() {
                 self.last_input_edits = self
@@ -3936,11 +3941,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         requested_intent: Option<EditIntent>,
         selection_before: CursorSelection,
         selection_after: Option<CursorSelection>,
+        inserted_invalid_utf8: &[super::InvalidUtf8],
     ) -> bool {
         self.cancel_scroll_navigation();
         self.document_revision = self.document_revision.wrapping_add(1);
         self.pending_edit_reveal = false;
         let token_delta = self.edit_tokens(range, new_text.len());
+        let removed_invalid_utf8 = self.edit_invalid_utf8(range, new_text.len());
+        self.insert_invalid_utf8(range.start, inserted_invalid_utf8);
         if self.undo_manager.is_ignoring() {
             return false;
         }
@@ -3970,6 +3978,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         let open_transaction = self.undo_manager.has_open_transaction();
         let mut change = Change::new(range, &old_text, new_range, new_text);
         change.token_delta = token_delta;
+        if !removed_invalid_utf8.is_empty() || !inserted_invalid_utf8.is_empty() {
+            change.invalid_utf8 = Some(Box::new(super::invalid_utf8::InvalidUtf8Change {
+                before: removed_invalid_utf8,
+                after: inserted_invalid_utf8.to_vec(),
+            }));
+        }
         let recorded = self.undo_manager.record_transaction(change, intent);
         // A batch records its own cursor sets. This covers a change that is a
         // transaction on its own.
@@ -3978,6 +3992,57 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .record_selections(vec![selection_before], vec![selection_after]);
         }
         recorded
+    }
+
+    fn edit_invalid_utf8(
+        &mut self,
+        range: &Range<usize>,
+        new_len: usize,
+    ) -> Vec<super::InvalidUtf8> {
+        let start = self
+            .invalid_utf8
+            .partition_point(|span| span.offset() < range.start);
+        if start == self.invalid_utf8.len() {
+            return Vec::new();
+        }
+        let end =
+            start + self.invalid_utf8[start..].partition_point(|span| span.offset() < range.end);
+        if start == end && new_len == range.len() {
+            return Vec::new();
+        }
+        let spans = std::sync::Arc::make_mut(&mut self.invalid_utf8);
+        let removed = spans
+            .drain(start..end)
+            .map(|span| span.at(span.offset() - range.start))
+            .collect();
+        if new_len != range.len() {
+            for span in &mut spans[start..] {
+                *span = span.at(span.offset() - range.len() + new_len);
+            }
+        }
+        removed
+    }
+
+    fn insert_invalid_utf8(&mut self, at: usize, markers: &[super::InvalidUtf8]) {
+        if markers.is_empty() {
+            return;
+        }
+        let spans = std::sync::Arc::make_mut(&mut self.invalid_utf8);
+        let insertion = spans.partition_point(|span| span.offset() < at);
+        spans.splice(
+            insertion..insertion,
+            markers.iter().map(|span| span.at(at + span.offset())),
+        );
+    }
+
+    pub(super) fn invalid_utf8_in_range(&self, range: Range<usize>) -> &[super::InvalidUtf8] {
+        let start = self
+            .invalid_utf8
+            .partition_point(|span| span.offset() < range.start);
+        let end = self
+            .invalid_utf8
+            .partition_point(|span| span.offset() < range.end);
+        &self.invalid_utf8[start..end]
     }
 
     pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
@@ -4031,12 +4096,17 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .changes
                 .iter()
                 .any(|change| change.token_delta.is_some());
+        let invalid_utf8_aware = !self.invalid_utf8.is_empty()
+            || replay
+                .changes
+                .iter()
+                .any(|change| change.invalid_utf8.is_some());
         let emit_events = self.emit_events;
-        if token_aware {
+        if token_aware || invalid_utf8_aware {
             self.emit_events = false;
             self.last_input_edits.clear();
         }
-        self.replaying_history = token_aware;
+        self.replaying_history = token_aware || invalid_utf8_aware;
         self.undo_manager.set_ignoring(true);
         for change in &replay.changes {
             let (range, text) = if undo {
@@ -4047,6 +4117,16 @@ impl<M: InputModeKind> InputBaseState<M> {
             let range_utf16 = self.range_to_utf16(&range);
             self.replace_text_in_range_silent(Some(range_utf16), text, window, cx);
             self.replay_tokens(&range, text.len(), change.token_delta.as_deref(), undo);
+            if let Some(markers) = &change.invalid_utf8 {
+                self.insert_invalid_utf8(
+                    range.start,
+                    if undo {
+                        &markers.before
+                    } else {
+                        &markers.after
+                    },
+                );
+            }
         }
         self.restore_selections(replay.selections);
         if self.modal_editing {
@@ -4063,7 +4143,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.mode
             .restore_auto_closed_pairs(replay.auto_closed_pairs.unwrap_or_default());
-        if token_aware {
+        if token_aware || invalid_utf8_aware {
             // Token replay bypasses IME normalization; a stale marked range
             // would otherwise describe text that no longer exists.
             self.ime_marked_range = None;
@@ -4071,7 +4151,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_ignoring(false);
         self.replaying_history = false;
         self.emit_events = emit_events;
-        if token_aware {
+        if token_aware || invalid_utf8_aware {
             if emit_events {
                 self.emit_change(cx);
             } else {
@@ -5628,6 +5708,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.replace_text_in_ranges_with_markers(edits, selection_after_edit, &[], window, cx);
+    }
+
+    pub(super) fn replace_text_in_ranges_with_markers(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        selection_after_edit: EditSelection<'_>,
+        markers: &[(usize, Vec<super::InvalidUtf8>)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_editable() || edits.is_empty() {
             return;
         }
@@ -5750,6 +5841,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                 requested_intent,
                 selection_before,
                 None,
+                markers
+                    .binary_search_by_key(&range.start, |(start, _)| *start)
+                    .map_or(&[][..], |index| markers[index].1.as_slice()),
             );
 
             // Incremental, single-range updates must run per edit.
@@ -6017,7 +6111,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.ime_marked_range = None;
         self.undo_manager.commit_transaction();
-        if self.edit_guard.is_some() && self.ime_original_text.is_some() {
+        if (self.edit_guard.is_some() || self.ime_invalid_utf8) && self.ime_original_text.is_some()
+        {
             self.emit_change(cx);
             cx.notify();
         }
@@ -6214,6 +6309,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 Some(EditIntent::Atomic),
                 selection_before,
                 Some((new_offset..new_offset).into()),
+                &[],
             );
         } else {
             self.push_history(
@@ -6223,6 +6319,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 requested_intent,
                 selection_before,
                 None,
+                &[],
             );
         }
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
@@ -6337,6 +6434,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         let starts_composition = self.ime_marked_range.is_none();
         if starts_composition {
+            self.ime_invalid_utf8 = !self.invalid_utf8.is_empty();
             // Even a canceled preedit separates the typing gestures on either
             // side; its no-op transaction must not reconnect those gestures.
             self.undo_manager.break_transaction_coalescing();
@@ -6431,6 +6529,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             requested_intent,
             selection_before,
             Some(*self.active_selection()),
+            &[],
         ) {
             self.undo_manager
                 .record_selections(vec![selection_before], vec![*self.active_selection()]);
@@ -14379,6 +14478,25 @@ impl InputBaseState<crate::input::EditorMode> {
         self
     }
 
+    /// Original byte sequences associated with this buffer's replacement characters.
+    pub fn invalid_utf8(&self) -> &std::sync::Arc<Vec<super::InvalidUtf8>> {
+        &self.invalid_utf8
+    }
+
+    /// Install the markers from a freshly opened or externally reloaded file.
+    pub fn set_file_invalid_utf8(
+        &mut self,
+        spans: std::sync::Arc<Vec<super::InvalidUtf8>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.invalid_utf8 != spans {
+            self.invalid_utf8 = spans;
+            self.undo_manager.clear();
+            self.document_revision = self.document_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
     /// Set a prepared file buffer along with its precomputed `(longest_row, longest_byte_len)`.
     pub fn default_file_text_with_longest(
         mut self,
@@ -14400,6 +14518,7 @@ impl InputBaseState<crate::input::EditorMode> {
         cx: &mut Context<Self>,
     ) {
         self.inline_tokens = None;
+        self.invalid_utf8 = Default::default();
         self.text = text;
         self.document_revision = self.document_revision.wrapping_add(1);
         self.longest_line_width.set(None);

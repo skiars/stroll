@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -109,6 +109,9 @@ impl Store {
                     split REAL
                 )",
             )?;
+        }
+        if version < 8 {
+            tx.execute_batch("ALTER TABLE documents ADD COLUMN draft_invalid_utf8 BLOB")?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

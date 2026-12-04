@@ -2,6 +2,18 @@ use super::*;
 use crate::repository::SavedEditHistory;
 use sha2::{Digest as _, Sha256};
 
+fn editor_buffer_digest(text: &str, markers: &[InvalidUtf8]) -> [u8; 32] {
+    let mut hash = Sha256::new_with_prefix(text.as_bytes());
+    for marker in markers {
+        // A non-UTF-8 separator distinguishes this from a text-only digest.
+        hash.update([0xff]);
+        hash.update((marker.offset() as u64).to_le_bytes());
+        hash.update([marker.bytes().len() as u8]);
+        hash.update(marker.bytes());
+    }
+    hash.finalize().into()
+}
+
 struct DraftUpdate {
     path: PathBuf,
     revision: u64,
@@ -67,7 +79,7 @@ impl Workspace {
             .store
             .read_editor_history(self.repository.as_deref(), path)?
             && saved.baseline == document.edit_baseline()
-            && saved.buffer == <[u8; 32]>::from(Sha256::digest(document.text.as_bytes()))
+            && saved.buffer == editor_buffer_digest(&document.text, editor.invalid_utf8())
         {
             editor.restore_edit_history(&saved.history)?;
         }
@@ -94,7 +106,9 @@ impl Workspace {
         let mut deferred = Vec::new();
         for file in files {
             let editor = file.editor.read(cx);
-            let history = if editor.text() == &file.committed {
+            let history = if editor.text() == &file.committed
+                && *editor.invalid_utf8() == file.committed_invalid_utf8
+            {
                 editor.edit_history_snapshot()?
             } else {
                 None
@@ -114,8 +128,9 @@ impl Workspace {
                         .store
                         .edit_history_key(self.repository.as_deref(), &file.path),
                     baseline: file.document.edit_baseline(),
-                    buffer: Sha256::digest(text.as_bytes()).into(),
-                    draft: (file.committed != file.saved).then_some(text),
+                    buffer: editor_buffer_digest(&text, &file.committed_invalid_utf8),
+                    draft: file.has_unsaved_changes().then_some(text),
+                    draft_invalid_utf8: file.committed_invalid_utf8.clone(),
                     format: file.document.draft_format(),
                     history,
                     undo_group: editor.history_group(true),
@@ -757,6 +772,114 @@ mod tests {
                 });
         });
         visual.run_until_parked();
+    }
+
+    #[::core::prelude::v1::test]
+    fn malformed_utf8_draft_and_undo_survive_reopening() {
+        let prefix = b"This log line has enough text to identify an otherwise ordinary text file that contains two isolated byte errors: ";
+        let original = [prefix.as_slice(), b"a\xff, then b\xe4\xb8\n"].concat();
+        let repaired = [prefix.as_slice(), b"a\xef\xbf\xbd, then b\xe4\xb8\n"].concat();
+        let first = prefix.len() + 1;
+        for standalone in [false, true] {
+            let (_fixture, root, state) = fixture();
+            let root = root.canonicalize().unwrap();
+            let absolute = root.join("a.txt");
+            fs::write(&absolute, &original).unwrap();
+            {
+                let mut app = test_app();
+                let (workspace, mut visual, path) =
+                    open_for_external_change(&mut app, &root, &state, standalone);
+                visual.update(|window, cx| {
+                    workspace.read(cx).files[&path]
+                        .editor
+                        .clone()
+                        .update(cx, |editor, cx| {
+                            editor.edit_ranges(&[(first..first + 3, "�".into())], window, cx);
+                        });
+                });
+                visual.run_until_parked();
+                visual.update(|_, cx| {
+                    let file = &workspace.read(cx).files[&path];
+                    assert_eq!(file.committed, file.saved);
+                    assert!(file.is_dirty());
+                    assert_eq!(file.committed_invalid_utf8.len(), 1);
+                });
+                flush(&workspace, &mut visual);
+            }
+            for (reopen_draft, undo, expected) in
+                [(true, false, &repaired), (false, true, &original)]
+            {
+                let mut app = test_app();
+                let (workspace, mut visual, path) =
+                    open_for_external_change(&mut app, &root, &state, standalone);
+                visual.update(|window, cx| {
+                    let file = &workspace.read(cx).files[&path];
+                    assert_eq!(file.document.restored, reopen_draft);
+                    assert_eq!(file.committed_invalid_utf8.len(), 1);
+                    let editor = file.editor.clone();
+                    editor.update(cx, |editor, cx| {
+                        editor.replay_text_history(true, window, cx);
+                        assert_eq!(editor.invalid_utf8()[0].bytes(), b"\xff");
+                        if !undo {
+                            editor.replay_text_history(false, window, cx);
+                            assert_eq!(editor.invalid_utf8()[0].bytes(), b"\xe4\xb8");
+                        }
+                    });
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| this.save(&SaveFile, window, cx));
+                });
+                visual.run_until_parked();
+                assert_eq!(&fs::read(&absolute).unwrap(), expected);
+                flush(&workspace, &mut visual);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn malformed_utf8_save_detects_external_changes_to_hidden_bytes() {
+        let (_fixture, root, state) = fixture();
+        let root = root.canonicalize().unwrap();
+        let absolute = root.join("a.txt");
+        let original = b"A long file with an isolated illegal UTF-8 byte \xff in the middle.\n";
+        let changed = b"A long file with an isolated illegal UTF-8 byte \xfe in the middle.\n";
+        fs::write(&absolute, original).unwrap();
+        let mut app = test_app();
+        let (workspace, mut visual, path) =
+            open_for_external_change(&mut app, &root, &state, false);
+        visual.update(|window, cx| {
+            workspace.read(cx).files[&path]
+                .editor
+                .clone()
+                .update(cx, |editor, cx| {
+                    editor.edit_ranges(&[(0..0, "draft ".into())], window, cx);
+                });
+        });
+        fs::write(&absolute, changed).unwrap();
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.save(&SaveFile, window, cx));
+        });
+        visual.run_until_parked();
+        assert_eq!(&fs::read(&absolute).unwrap(), changed);
+        let overwrite = visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            let file = &workspace.read(cx).files[&path];
+            assert!(file.is_dirty() && file.document.conflict);
+            assert_eq!(file.committed_invalid_utf8[0].bytes(), b"\xff");
+            file.external.as_ref().unwrap().0
+        });
+        visual.update(|window, cx| {
+            window.close_dialog(cx);
+            workspace.update(cx, |this, cx| {
+                this.save_buffer(path.clone(), false, Some(overwrite), window, cx)
+            });
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            fs::read(&absolute).unwrap(),
+            [b"draft ".as_slice(), original].concat()
+        );
     }
 
     fn flush(workspace: &Entity<Workspace>, visual: &mut VisualTestContext) {

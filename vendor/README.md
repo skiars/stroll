@@ -65,6 +65,13 @@ example and benchmark targets. The application tests live in `tests/`.
   snapshots. Run the `vim_` and `workspace::edit_history::tests` workspace tests
   and the `vim_caret` integration test.
 
+- File editors can attach original bytes to individual UTF-8 replacement
+  characters. Edits move surviving markers and line transfers carry their
+  bytes. Undo restores removed markers in the same transaction as the text.
+  History snapshots preserve those bytes
+  and still read snapshots created before markers were added. Run
+  `cargo test --release --locked --lib malformed_utf8`.
+
 - Markdown image context-menu handlers receive both the image source and its
   enclosing link, including resolved reference links. The handler is opt-in
   and preserves primary image clicks. Run the `markdown_link_context_menu`

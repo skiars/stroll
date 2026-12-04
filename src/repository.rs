@@ -22,8 +22,6 @@ pub(crate) use session_state::{AppSession, SavedWindow};
 #[cfg(feature = "desktop")]
 pub(crate) use worktree_state::WorktreeState;
 
-#[cfg(feature = "desktop")]
-use std::io::BufWriter;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -31,10 +29,12 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
+#[cfg(feature = "desktop")]
+use std::{io::BufWriter, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "desktop")]
-use gpui_base::input::{Rope, RopeBuilder};
+use gpui_base::input::{InvalidUtf8, Rope, RopeBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -770,7 +770,10 @@ pub struct Document {
     pub(crate) missing: bool,
     #[cfg(feature = "desktop")]
     pub(crate) disk_issue: Option<FileReadIssue>,
-    pub(crate) lossy_utf8: bool,
+    #[cfg(feature = "desktop")]
+    pub(crate) saved_invalid_utf8: Arc<Vec<InvalidUtf8>>,
+    #[cfg(feature = "desktop")]
+    draft_invalid_utf8: Option<Arc<Vec<InvalidUtf8>>>,
     pub(crate) identity: Option<LocalFileIdentity>,
     #[cfg(feature = "desktop")]
     pub(crate) large_file: bool,
@@ -799,7 +802,8 @@ impl Document {
             mixed_newlines: false,
             missing: false,
             disk_issue: None,
-            lossy_utf8: false,
+            saved_invalid_utf8: Arc::default(),
+            draft_invalid_utf8: None,
             identity: None,
             large_file: false,
             max_line_bytes: 0,
@@ -838,9 +842,7 @@ impl Document {
     ) -> Result<Self> {
         let disk = Self::read_for_sync_with_mode(repo, path, mode)?;
         #[cfg(feature = "desktop")]
-        let skip_draft = disk
-            .as_ref()
-            .is_some_and(|doc| doc.large_file && !doc.lossy_utf8);
+        let skip_draft = disk.as_ref().is_some_and(|doc| doc.large_file);
         #[cfg(not(feature = "desktop"))]
         let skip_draft = false;
         let draft = if skip_draft {
@@ -848,8 +850,12 @@ impl Document {
         } else {
             store.editor_draft(repo, path)?
         };
-        if draft.is_some() && disk.as_ref().is_some_and(|doc| doc.lossy_utf8) {
-            // Recover the user's draft through the existing uneditable-file path.
+        #[cfg(feature = "desktop")]
+        if mode == Utf8Mode::Strict
+            && draft
+                .as_ref()
+                .is_some_and(|draft| !draft.invalid_utf8.is_empty())
+        {
             return Err(FileReadIssue::UnsupportedEncoding.into());
         }
         Self::open_with_draft(disk, draft)
@@ -886,7 +892,10 @@ impl Document {
             missing: true,
             #[cfg(feature = "desktop")]
             disk_issue: None,
-            lossy_utf8: false,
+            #[cfg(feature = "desktop")]
+            saved_invalid_utf8: Arc::default(),
+            #[cfg(feature = "desktop")]
+            draft_invalid_utf8: Some(Arc::new(draft.invalid_utf8)),
             identity: None,
             #[cfg(feature = "desktop")]
             large_file: false,
@@ -908,7 +917,13 @@ impl Document {
         if self.large_file {
             return;
         }
-        if let Some(draft) = draft.filter(|draft| draft.text != self.saved_text) {
+        if let Some(draft) = draft.filter(|draft| {
+            #[cfg(feature = "desktop")]
+            if draft.invalid_utf8 != *self.saved_invalid_utf8 {
+                return true;
+            }
+            draft.text != self.saved_text
+        }) {
             self.restored = true;
             self.conflict = draft.baseline != self.baseline;
             self.recovered_baseline = self.conflict.then_some(draft.baseline);
@@ -918,6 +933,7 @@ impl Document {
             self.text = draft.text;
             #[cfg(feature = "desktop")]
             {
+                self.draft_invalid_utf8 = Some(Arc::new(draft.invalid_utf8));
                 self.initial_rope = None;
             }
         }
@@ -932,11 +948,6 @@ impl Document {
             return Self::read_resolved(&repo.resolve(path)?, Utf8Mode::Strict);
         }
         Self::decode(repo.bytes(path, false)?)
-    }
-
-    #[cfg(feature = "desktop")]
-    pub(crate) fn read_for_sync(repo: Option<&Repository>, path: &Path) -> Result<Option<Self>> {
-        Self::read_for_sync_with_mode(repo, path, Utf8Mode::Strict)
     }
 
     #[cfg(feature = "desktop")]
@@ -1031,13 +1042,30 @@ impl Document {
         }
         let bom = bytes.starts_with(b"\xef\xbb\xbf");
         let body = if bom { &bytes[3..] } else { &bytes };
-        let (disk, lossy_utf8) = match std::str::from_utf8(body) {
+        let (disk, malformed) = match std::str::from_utf8(body) {
             Ok(text) => (std::borrow::Cow::Borrowed(text), false),
             Err(_) => {
                 mode.check_invalid_bytes(count_invalid_utf8(body), bytes.len() as u64)?;
                 (String::from_utf8_lossy(body), true)
             }
         };
+        #[cfg(feature = "desktop")]
+        let saved_invalid_utf8 = if malformed {
+            let mut offset = 0;
+            let mut markers = Vec::new();
+            for chunk in body.utf8_chunks() {
+                offset += chunk.valid().len() - chunk.valid().matches("\r\n").count();
+                if !chunk.invalid().is_empty() {
+                    markers.push(InvalidUtf8::new(offset, chunk.invalid()));
+                    offset += '\u{fffd}'.len_utf8();
+                }
+            }
+            Arc::new(markers)
+        } else {
+            Arc::default()
+        };
+        #[cfg(not(feature = "desktop"))]
+        debug_assert!(!malformed);
         let baseline = digest(&bytes);
         let mut endings = disk
             .match_indices('\n')
@@ -1077,7 +1105,10 @@ impl Document {
             missing: false,
             #[cfg(feature = "desktop")]
             disk_issue: None,
-            lossy_utf8,
+            #[cfg(feature = "desktop")]
+            saved_invalid_utf8,
+            #[cfg(feature = "desktop")]
+            draft_invalid_utf8: None,
             identity: None,
             #[cfg(feature = "desktop")]
             large_file,
@@ -1117,10 +1148,25 @@ impl Document {
 
     #[cfg(feature = "desktop")]
     pub(crate) fn matches_rope(&self, rope: &Rope) -> bool {
+        self.matches_editor_buffer(rope, &[])
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn take_editor_invalid_utf8(&mut self) -> Arc<Vec<InvalidUtf8>> {
+        self.draft_invalid_utf8
+            .take()
+            .unwrap_or_else(|| self.saved_invalid_utf8.clone())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn matches_editor_buffer(&self, rope: &Rope, invalid_utf8: &[InvalidUtf8]) -> bool {
+        if self.saved_invalid_utf8.as_slice() != invalid_utf8 {
+            return false;
+        }
         if !self.large_file {
             rope == self.saved_text.as_str()
         } else {
-            rope_encoded_digest(rope, self.bom, self.crlf) == self.baseline
+            EncodedRope::new(rope, self.bom, self.crlf, invalid_utf8).digest() == self.baseline
         }
     }
 
@@ -1155,14 +1201,16 @@ impl Document {
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn matches_recovered_baseline(expected: [u8; 32], text: &str) -> bool {
+    pub(crate) fn matches_recovered_baseline(
+        expected: [u8; 32],
+        rope: &Rope,
+        invalid_utf8: &[InvalidUtf8],
+    ) -> bool {
         // A recovered draft only stores the original file hash. The current
         // disk version may use a different BOM or newline convention.
-        let crlf = text.replace('\n', "\r\n");
-        [text, crlf.as_str()].into_iter().any(|text| {
-            digest(text.as_bytes()) == expected
-                || digest(format!("\u{feff}{text}").as_bytes()) == expected
-        })
+        [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .any(|(bom, crlf)| EncodedRope::new(rope, bom, crlf, invalid_utf8).digest() == expected)
     }
 
     pub(crate) fn encode_text(&self, text: &str) -> Vec<u8> {
@@ -1176,6 +1224,15 @@ impl Document {
             encoded.extend_from_slice(text.as_bytes());
         }
         encoded
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn encode_editor_buffer(
+        &self,
+        rope: &Rope,
+        invalid_utf8: &[InvalidUtf8],
+    ) -> Vec<u8> {
+        EncodedRope::new(rope, self.bom, self.crlf, invalid_utf8).bytes()
     }
 
     #[cfg(feature = "desktop")]
@@ -1251,7 +1308,8 @@ impl Document {
         path: &Path,
         text: &str,
     ) -> Result<()> {
-        self.check_editable_encoding()?;
+        #[cfg(feature = "desktop")]
+        self.check_plain_text_save()?;
         ensure!(!self.conflict, t!("storage.draft_conflict"));
         let encoded = self.encode_text(text);
         let new_baseline = digest(&encoded);
@@ -1278,7 +1336,7 @@ impl Document {
         path: &Path,
         text: &str,
     ) -> Result<()> {
-        self.check_editable_encoding()?;
+        self.check_plain_text_save()?;
         let encoded = self.encode_text(text);
         let new_baseline = digest(&encoded);
         let written = if path.is_absolute() {
@@ -1309,41 +1367,37 @@ impl Document {
         repo: Option<&Repository>,
         path: &Path,
         rope: &Rope,
+        invalid_utf8: &Arc<Vec<InvalidUtf8>>,
     ) -> Result<()> {
-        self.check_editable_encoding()?;
         ensure!(!self.conflict, t!("storage.draft_conflict"));
-        let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
+        let encoded = EncodedRope::new(rope, self.bom, self.crlf, invalid_utf8);
+        let new_baseline = encoded.digest();
         let written = if path.is_absolute() {
             write_resolved_rope(
                 || resolve_local_file(path),
                 self.baseline,
                 new_baseline,
-                rope,
-                self.bom,
-                self.crlf,
+                &encoded,
             )
         } else {
             let repo = repo.context("A relative file path requires a repository")?;
             match &repo.ssh {
-                Some(ssh) => {
-                    let encoded = self.encode_text(&rope.to_string());
-                    ssh.call(Request::Save {
-                        path: RepoPath::from_local(path)?,
-                        baseline: self.baseline,
-                        bytes: Bytes(encoded),
-                    })
-                }
+                Some(ssh) => ssh.call(Request::Save {
+                    path: RepoPath::from_local(path)?,
+                    baseline: self.baseline,
+                    bytes: Bytes(encoded.bytes()),
+                }),
                 None => write_resolved_rope(
                     || resolve_file(&repo.root, path),
                     self.baseline,
                     new_baseline,
-                    rope,
-                    self.bom,
-                    self.crlf,
+                    &encoded,
                 ),
             }
         };
-        self.finish_save_rope(written, new_baseline, rope, repo, path)
+        self.finish_save_rope(written, new_baseline, rope, repo, path)?;
+        self.saved_invalid_utf8 = invalid_utf8.clone();
+        Ok(())
     }
 
     #[cfg(feature = "desktop")]
@@ -1352,15 +1406,15 @@ impl Document {
         repo: Option<&Repository>,
         path: &Path,
         rope: &Rope,
+        invalid_utf8: &Arc<Vec<InvalidUtf8>>,
     ) -> Result<()> {
-        self.check_editable_encoding()?;
-        let new_baseline = rope_encoded_digest(rope, self.bom, self.crlf);
+        let encoded = EncodedRope::new(rope, self.bom, self.crlf, invalid_utf8);
+        let new_baseline = encoded.digest();
         let written = if path.is_absolute() {
-            create_document_at_rope(path, rope, self.bom, self.crlf)
+            create_document_at_rope(path, &encoded)
         } else {
             let repo = repo.context("A relative file path requires a repository")?;
             if let Some(ssh) = &repo.ssh {
-                let encoded = self.encode_text(&rope.to_string());
                 let version = crate::remote::RECREATE_DOCUMENT_VERSION;
                 ensure!(
                     ssh.call::<u32>(Request::Hello(version))
@@ -1369,17 +1423,27 @@ impl Document {
                 );
                 ssh.call(Request::RecreateDocument {
                     path: RepoPath::from_local(path)?,
-                    bytes: Bytes(encoded),
+                    bytes: Bytes(encoded.bytes()),
                 })
             } else {
-                recreate_document_rope(&repo.root, path, rope, self.bom, self.crlf)
+                recreate_document_rope(&repo.root, path, &encoded)
             }
         };
-        self.finish_save_rope(written, new_baseline, rope, repo, path)
+        self.finish_save_rope(written, new_baseline, rope, repo, path)?;
+        self.saved_invalid_utf8 = invalid_utf8.clone();
+        Ok(())
     }
 
-    fn check_editable_encoding(&self) -> Result<()> {
-        ensure!(!self.lossy_utf8, t!("file_details.lossy_utf8"));
+    #[cfg(feature = "desktop")]
+    fn check_plain_text_save(&self) -> Result<()> {
+        if !self.saved_invalid_utf8.is_empty()
+            || self
+                .draft_invalid_utf8
+                .as_ref()
+                .is_some_and(|markers| !markers.is_empty())
+        {
+            return Err(FileReadIssue::UnsupportedEncoding.into());
+        }
         Ok(())
     }
 
@@ -1532,6 +1596,8 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
         total_bytes: u64,
         nul_count: u64,
         invalid_bytes: u64,
+        normalized_line_start: usize,
+        invalid_utf8: Vec<InvalidUtf8>,
     }
 
     impl StreamDecoder {
@@ -1551,6 +1617,8 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
                 total_bytes: 0,
                 nul_count: 0,
                 invalid_bytes: 0,
+                normalized_line_start: 0,
+                invalid_utf8: Vec::new(),
             }
         }
 
@@ -1567,6 +1635,7 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
                 self.max_line_bytes = self.cur_line_bytes;
                 self.longest_row = self.cur_row;
             }
+            self.normalized_line_start += self.cur_line_bytes + 1;
             self.cur_line_bytes = 0;
             self.cur_row += 1;
         }
@@ -1631,6 +1700,13 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
             self.hasher.update(bytes);
         }
 
+        fn push_invalid(&mut self, bytes: &[u8]) {
+            let offset =
+                self.normalized_line_start + self.cur_line_bytes + usize::from(self.pending_cr);
+            self.invalid_utf8.push(InvalidUtf8::new(offset, bytes));
+            self.push_normalized("\u{fffd}");
+        }
+
         fn feed(&mut self, bytes: &[u8], size_hint: u64) -> Result<usize> {
             let total = self.total_bytes + bytes.len() as u64;
             if total > MAX_EDITABLE_LOCAL_FILE_BYTES {
@@ -1664,7 +1740,7 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
                         self.invalid_bytes += invalid_len as u64;
                         self.mode
                             .check_invalid_bytes(self.invalid_bytes, total.max(size_hint))?;
-                        self.push_normalized("\u{fffd}");
+                        self.push_invalid(&rest[..invalid_len]);
                         remaining = &rest[invalid_len..];
                     }
                 }
@@ -1682,7 +1758,7 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
             self.mode
                 .check_invalid_bytes(self.invalid_bytes, self.total_bytes)?;
             if !tail.is_empty() {
-                self.push_normalized("\u{fffd}");
+                self.push_invalid(tail);
             }
             if self.pending_cr {
                 self.pending_cr = false;
@@ -1711,7 +1787,8 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
                 mixed_newlines: self.mixed_newlines,
                 missing: false,
                 disk_issue: None,
-                lossy_utf8: self.invalid_bytes != 0,
+                saved_invalid_utf8: Arc::new(self.invalid_utf8),
+                draft_invalid_utf8: None,
                 identity,
                 large_file,
                 max_line_bytes: self.max_line_bytes,
@@ -1743,67 +1820,88 @@ fn read_resolved_streaming(path: &Path, mode: Utf8Mode) -> Result<Document> {
 }
 
 #[cfg(feature = "desktop")]
-fn rope_encoded_digest(rope: &Rope, bom: bool, crlf: bool) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    if bom {
-        hasher.update(b"\xef\xbb\xbf");
-    }
-    for chunk in rope.chunks() {
-        if !crlf {
-            hasher.update(chunk.as_bytes());
-        } else {
-            let bytes = chunk.as_bytes();
-            let mut cursor = 0usize;
-            for pos in memchr::memchr_iter(b'\n', bytes) {
-                if pos > cursor {
-                    hasher.update(&bytes[cursor..pos]);
-                }
-                hasher.update(b"\r\n");
-                cursor = pos + 1;
-            }
-            if cursor < bytes.len() {
-                hasher.update(&bytes[cursor..]);
-            }
-        }
-    }
-    hasher.finalize().into()
+struct EncodedRope<'a> {
+    rope: &'a Rope,
+    invalid_utf8: &'a [InvalidUtf8],
+    bom: bool,
+    crlf: bool,
 }
 
 #[cfg(feature = "desktop")]
-fn write_rope_to_writer<W: Write>(
-    rope: &Rope,
-    bom: bool,
-    crlf: bool,
-    writer: &mut W,
-) -> std::io::Result<u64> {
-    let mut written = 0u64;
-    if bom {
-        writer.write_all(b"\xef\xbb\xbf")?;
-        written += 3;
-    }
-    for chunk in rope.chunks() {
-        let bytes = chunk.as_bytes();
-        if !crlf {
-            writer.write_all(bytes)?;
-            written += bytes.len() as u64;
-        } else {
-            let mut cursor = 0usize;
-            for pos in memchr::memchr_iter(b'\n', bytes) {
-                if pos > cursor {
-                    writer.write_all(&bytes[cursor..pos])?;
-                    written += (pos - cursor) as u64;
-                }
-                writer.write_all(b"\r\n")?;
-                written += 2;
-                cursor = pos + 1;
-            }
-            if cursor < bytes.len() {
-                writer.write_all(&bytes[cursor..])?;
-                written += (bytes.len() - cursor) as u64;
-            }
+impl<'a> EncodedRope<'a> {
+    fn new(rope: &'a Rope, bom: bool, crlf: bool, invalid_utf8: &'a [InvalidUtf8]) -> Self {
+        Self {
+            rope,
+            invalid_utf8,
+            bom,
+            crlf,
         }
     }
-    Ok(written)
+
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        self.write_with(|bytes| {
+            hasher.update(bytes);
+            Ok(())
+        })
+        .expect("hashing file bytes is infallible");
+        hasher.finalize().into()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.rope.len());
+        self.write_with(|part| bytes.write_all(part))
+            .expect("writing to a Vec is infallible");
+        bytes
+    }
+
+    fn write_with(
+        &self,
+        mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<u64> {
+        let mut written = 0;
+        let mut emit = |bytes: &[u8]| {
+            write(bytes)?;
+            written += bytes.len() as u64;
+            Ok::<_, std::io::Error>(())
+        };
+        if self.bom {
+            emit(b"\xef\xbb\xbf")?;
+        }
+        let mut markers = self.invalid_utf8.iter().peekable();
+        let mut offset = 0;
+        for chunk in self.rope.chunks() {
+            let mut start = 0;
+            let end = offset + chunk.len();
+            while let Some(marker) = markers.next_if(|marker| marker.offset() < end) {
+                let at = marker.offset() - offset;
+                self.write_text(&chunk.as_bytes()[start..at], &mut emit)?;
+                emit(marker.bytes())?;
+                start = at + '\u{fffd}'.len_utf8();
+                debug_assert_eq!(&chunk.as_bytes()[at..start], "\u{fffd}".as_bytes());
+            }
+            self.write_text(&chunk.as_bytes()[start..], &mut emit)?;
+            offset = end;
+        }
+        debug_assert!(markers.next().is_none());
+        Ok(written)
+    }
+
+    fn write_text(
+        &self,
+        bytes: &[u8],
+        emit: &mut impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut start = 0;
+        if self.crlf {
+            for pos in memchr::memchr_iter(b'\n', bytes) {
+                emit(&bytes[start..pos])?;
+                emit(b"\r\n")?;
+                start = pos + 1;
+            }
+        }
+        emit(&bytes[start..])
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -1831,13 +1929,7 @@ fn stream_file_digest(path: &Path) -> Result<[u8; 32]> {
 }
 
 #[cfg(feature = "desktop")]
-fn recreate_document_rope(
-    root: &Path,
-    path: &Path,
-    rope: &Rope,
-    bom: bool,
-    crlf: bool,
-) -> Result<bool> {
+fn recreate_document_rope(root: &Path, path: &Path, encoded: &EncodedRope<'_>) -> Result<bool> {
     ensure!(
         root.canonicalize()? == root
             && !path.as_os_str().is_empty()
@@ -1846,15 +1938,11 @@ fn recreate_document_rope(
                 .all(|part| matches!(part, Component::Normal(name) if name != ".git")),
         t!("common.path_outside_repo")
     );
-    create_document_at_rope(&root.join(path), rope, bom, crlf)
+    create_document_at_rope(&root.join(path), encoded)
 }
 
 #[cfg(feature = "desktop")]
-fn create_document_at_rope(target: &Path, rope: &Rope, bom: bool, crlf: bool) -> Result<bool> {
-    ensure!(
-        rope.len() as u64 <= MAX_EDITABLE_LOCAL_FILE_BYTES,
-        t!("storage.file_limit")
-    );
+fn create_document_at_rope(target: &Path, encoded: &EncodedRope<'_>) -> Result<bool> {
     ensure!(
         target.is_absolute() && target.components().all(|part| part.as_os_str() != ".git"),
         t!("storage.local_regular_file")
@@ -1864,7 +1952,7 @@ fn create_document_at_rope(target: &Path, rope: &Rope, bom: bool, crlf: bool) ->
     let mut staged = NamedTempFile::new_in(parent)?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
-        let written = write_rope_to_writer(rope, bom, crlf, &mut writer)?;
+        let written = encoded.write_with(|bytes| writer.write_all(bytes))?;
         writer.flush()?;
         ensure!(
             written <= MAX_EDITABLE_LOCAL_FILE_BYTES,
@@ -1888,14 +1976,8 @@ fn write_resolved_rope(
     resolve: impl Fn() -> Result<PathBuf>,
     expected: [u8; 32],
     new_baseline: [u8; 32],
-    rope: &Rope,
-    bom: bool,
-    crlf: bool,
+    encoded: &EncodedRope<'_>,
 ) -> Result<bool> {
-    ensure!(
-        rope.len() as u64 <= MAX_EDITABLE_LOCAL_FILE_BYTES,
-        t!("storage.file_limit")
-    );
     let target = resolve()?;
     let current = stream_file_digest(&target)?;
     if current == new_baseline {
@@ -1909,7 +1991,7 @@ fn write_resolved_rope(
         .set_permissions(fs::metadata(&target)?.permissions())?;
     {
         let mut writer = BufWriter::new(temp.as_file_mut());
-        let written = write_rope_to_writer(rope, bom, crlf, &mut writer)?;
+        let written = encoded.write_with(|bytes| writer.write_all(bytes))?;
         writer.flush()?;
         ensure!(
             written <= MAX_EDITABLE_LOCAL_FILE_BYTES,
@@ -2200,6 +2282,8 @@ pub(crate) struct Draft {
     baseline: [u8; 32],
     text: String,
     format: u8,
+    #[cfg(feature = "desktop")]
+    invalid_utf8: Vec<InvalidUtf8>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2430,7 +2514,8 @@ fn streaming_and_buffered_editors_agree_on_utf8_with_invalid_bytes() -> Result<(
 
         let buffered = Document::decode_with_mode(bytes.clone(), Utf8Mode::Preview)?;
         let mut streamed = read_resolved_streaming(&path, Utf8Mode::Preview)?;
-        assert!(streamed.lossy_utf8 && buffered.lossy_utf8);
+        assert!(!streamed.saved_invalid_utf8.is_empty());
+        assert_eq!(streamed.saved_invalid_utf8, buffered.saved_invalid_utf8);
         assert_eq!(
             streamed.text,
             String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
@@ -2439,6 +2524,11 @@ fn streaming_and_buffered_editors_agree_on_utf8_with_invalid_bytes() -> Result<(
         assert_eq!(streamed.draft_baseline(), buffered.draft_baseline());
         assert!(!streamed.mixed_newlines);
         assert!(streamed.save_target(None, &path, "edited").is_err());
+        let rope = streamed.into_rope();
+        assert_eq!(
+            streamed.encode_editor_buffer(&rope, &streamed.saved_invalid_utf8),
+            bytes
+        );
         assert_eq!(fs::read(&path)?, bytes);
     }
     Ok(())

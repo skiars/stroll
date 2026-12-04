@@ -181,7 +181,6 @@ impl ActiveMenuContext {
             ws.active_file().is_some_and(|file| {
                 !ws.saving.contains(&file.path)
                     && file.document.disk_issue.is_none()
-                    && !file.document.lossy_utf8
                     && (untitled::is_untitled(&file.path)
                         || file.is_dirty()
                         || file.missing
@@ -190,7 +189,7 @@ impl ActiveMenuContext {
         };
         let can_save_as = ws
             .active_file()
-            .is_some_and(|file| !file.document.lossy_utf8 && !ws.saving.contains(&file.path));
+            .is_some_and(|file| !ws.saving.contains(&file.path));
         Self {
             has_window: true,
             has_repository: ws.repository.is_some(),

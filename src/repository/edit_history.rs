@@ -1,5 +1,5 @@
 #[cfg(feature = "desktop")]
-use super::PathBuf;
+use super::{Arc, InvalidUtf8, PathBuf};
 use super::{Draft, Path, Repository, Result, Store, digest};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
@@ -10,6 +10,7 @@ pub(crate) struct SavedEditHistory {
     pub baseline: [u8; 32],
     pub buffer: [u8; 32],
     pub draft: Option<String>,
+    pub draft_invalid_utf8: Arc<Vec<InvalidUtf8>>,
     pub format: u8,
     pub history: Vec<u8>,
     pub undo_group: Option<u64>,
@@ -40,7 +41,7 @@ impl Store {
         repo: Option<&Repository>,
         from: &Path,
         to: &Path,
-        current: Option<([u8; 32], Option<String>)>,
+        current: Option<([u8; 32], Option<String>, Arc<Vec<InvalidUtf8>>)>,
     ) -> DraftRelocation {
         DraftRelocation {
             from: self.edit_history_key(repo, from),
@@ -59,7 +60,7 @@ impl Store {
             let key = self.edit_history_key(repo, path);
             Ok(db
                 .query_row(
-                    "SELECT baseline, buffer, draft, history, undo_group, redo_group, format FROM documents WHERE key = ?1 AND history IS NOT NULL",
+                    "SELECT baseline, buffer, draft, history, undo_group, redo_group, format, draft_invalid_utf8 FROM documents WHERE key = ?1 AND history IS NOT NULL",
                     [&key],
                     |row| {
                         Ok(SavedEditHistory {
@@ -67,6 +68,14 @@ impl Store {
                             baseline: row.get(0)?,
                             buffer: row.get(1)?,
                             draft: row.get(2)?,
+                            draft_invalid_utf8: row
+                                .get::<_, Option<Vec<u8>>>(7)?
+                                .map(|bytes| serde_json::from_slice(&bytes).map(Arc::new))
+                                .transpose()
+                                .map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                                    7, rusqlite::types::Type::Blob, Box::new(err)
+                                ))?
+                                .unwrap_or_default(),
                             history: row.get(3)?,
                             undo_group: row.get::<_, Option<i64>>(4)?.map(|id| id as u64),
                             redo_group: row.get::<_, Option<i64>>(5)?.map(|id| id as u64),
@@ -95,7 +104,23 @@ impl Store {
     ) -> Result<()> {
         self.with_state(|db| {
             let key = self.edit_history_key(repo, path);
-            update_draft(db, &key, baseline, draft)
+            update_draft(db, &key, baseline, draft, None)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn update_editor_buffer_draft(
+        &self,
+        repo: Option<&Repository>,
+        path: &Path,
+        baseline: [u8; 32],
+        draft: Option<&str>,
+        invalid_utf8: &[InvalidUtf8],
+    ) -> Result<()> {
+        let markers = encode_markers(draft, invalid_utf8)?;
+        self.with_state(|db| {
+            let key = self.edit_history_key(repo, path);
+            update_draft(db, &key, Some(baseline), draft, markers.as_deref())
         })
     }
 
@@ -109,10 +134,10 @@ impl Store {
             let tx = db.transaction()?;
             {
                 let mut update = tx.prepare_cached(
-                    "INSERT INTO documents (key, baseline, buffer, draft, history, undo_group, redo_group, format) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO documents (key, baseline, buffer, draft, history, undo_group, redo_group, format, draft_invalid_utf8) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                     ON CONFLICT(key) DO UPDATE SET baseline = excluded.baseline, buffer = excluded.buffer,
                         draft = excluded.draft, history = excluded.history,
-                        undo_group = excluded.undo_group, redo_group = excluded.redo_group, format = excluded.format",
+                        undo_group = excluded.undo_group, redo_group = excluded.redo_group, format = excluded.format, draft_invalid_utf8 = excluded.draft_invalid_utf8",
                 )?;
                 for file in files {
                     update.execute(params![
@@ -124,6 +149,7 @@ impl Store {
                         file.undo_group.map(|id| id as i64),
                         file.redo_group.map(|id| id as i64),
                         file.format,
+                        encode_markers(file.draft.as_deref(), &file.draft_invalid_utf8)?,
                     ])?;
                 }
             }
@@ -194,19 +220,57 @@ impl Store {
 }
 
 fn read_draft(db: &Connection, key: &str) -> Result<Option<Draft>> {
-    Ok(db
+    let row = db
         .query_row(
-            "SELECT baseline, draft, format FROM documents WHERE key = ?1 AND draft IS NOT NULL",
+            "SELECT baseline, draft, format, draft_invalid_utf8 FROM documents WHERE key = ?1 AND draft IS NOT NULL",
             [key],
             |row| {
-                Ok(Draft {
-                    baseline: row.get(0)?,
-                    text: row.get(1)?,
-                    format: row.get(2)?,
-                })
+                Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get::<_, Option<Vec<u8>>>(3)?))
             },
         )
-        .optional()?)
+        .optional()?;
+    let Some((baseline, text, format, markers)) = row else {
+        return Ok(None);
+    };
+    #[cfg(feature = "desktop")]
+    let invalid_utf8 = if let Some(markers) = markers {
+        let markers: Vec<InvalidUtf8> = serde_json::from_slice(&markers)?;
+        let mut end = 0;
+        for marker in &markers {
+            let start = marker.offset();
+            let next = start.saturating_add('�'.len_utf8());
+            anyhow::ensure!(
+                start >= end
+                    && text.get(start..next) == Some("�")
+                    && std::str::from_utf8(marker.bytes()).is_err(),
+                "Invalid UTF-8 marker in editor draft"
+            );
+            end = next;
+        }
+        markers
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "desktop"))]
+    if markers.is_some() {
+        return Err(super::FileReadIssue::UnsupportedEncoding.into());
+    }
+    Ok(Some(Draft {
+        baseline,
+        text,
+        format,
+        #[cfg(feature = "desktop")]
+        invalid_utf8,
+    }))
+}
+
+#[cfg(feature = "desktop")]
+fn encode_markers(draft: Option<&str>, markers: &[InvalidUtf8]) -> Result<Option<Vec<u8>>> {
+    if draft.is_some() && !markers.is_empty() {
+        Ok(Some(serde_json::to_vec(markers)?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn update_draft(
@@ -214,17 +278,19 @@ fn update_draft(
     key: &str,
     baseline: Option<[u8; 32]>,
     draft: Option<&str>,
+    markers: Option<&[u8]>,
 ) -> Result<()> {
     if let Some(text) = draft {
         let baseline = baseline.expect("a draft requires a disk baseline");
         db.execute(
-            "INSERT INTO documents (key, baseline, buffer, draft) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(key) DO UPDATE SET baseline = excluded.baseline, draft = excluded.draft",
-            params![key, baseline, digest(text.as_bytes()), text],
+            "INSERT INTO documents (key, baseline, buffer, draft, draft_invalid_utf8) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET baseline = excluded.baseline, draft = excluded.draft,
+                 draft_invalid_utf8 = excluded.draft_invalid_utf8",
+            params![key, baseline, digest(text.as_bytes()), text, markers],
         )?;
     } else {
         db.execute(
-            "UPDATE documents SET baseline = COALESCE(?2, baseline), draft = NULL WHERE key = ?1",
+            "UPDATE documents SET baseline = COALESCE(?2, baseline), draft = NULL, draft_invalid_utf8 = NULL WHERE key = ?1",
             params![key, baseline],
         )?;
     }
@@ -235,7 +301,7 @@ fn update_draft(
 pub(crate) struct DraftRelocation {
     from: String,
     to: String,
-    current: Option<([u8; 32], Option<String>)>,
+    current: Option<([u8; 32], Option<String>, Arc<Vec<InvalidUtf8>>)>,
 }
 
 #[cfg(feature = "desktop")]
@@ -245,19 +311,26 @@ impl DraftRelocation {
             return Ok(());
         }
         db.execute(
-            "INSERT INTO documents (key, baseline, buffer, draft, history, undo_group, redo_group, format)
-             SELECT ?1, baseline, buffer, draft, history, undo_group, redo_group, format FROM documents
+            "INSERT INTO documents (key, baseline, buffer, draft, history, undo_group, redo_group, format, draft_invalid_utf8)
+             SELECT ?1, baseline, buffer, draft, history, undo_group, redo_group, format, draft_invalid_utf8 FROM documents
              WHERE key = ?2 AND (draft IS NOT NULL OR history IS NOT NULL)
              ON CONFLICT(key) DO UPDATE SET baseline = excluded.baseline, buffer = excluded.buffer,
                  draft = excluded.draft, history = excluded.history,
-                 undo_group = excluded.undo_group, redo_group = excluded.redo_group, format = excluded.format",
+                 undo_group = excluded.undo_group, redo_group = excluded.redo_group, format = excluded.format, draft_invalid_utf8 = excluded.draft_invalid_utf8",
             params![self.to, self.from],
         )?;
-        if let Some((baseline, text)) = &self.current {
-            update_draft(db, &self.to, Some(*baseline), text.as_deref())?;
+        if let Some((baseline, text, markers)) = &self.current {
+            let markers = encode_markers(text.as_deref(), markers)?;
+            update_draft(
+                db,
+                &self.to,
+                Some(*baseline),
+                text.as_deref(),
+                markers.as_deref(),
+            )?;
         }
         db.execute(
-            "UPDATE documents SET draft = NULL, history = NULL, undo_group = NULL, redo_group = NULL
+            "UPDATE documents SET draft = NULL, draft_invalid_utf8 = NULL, history = NULL, undo_group = NULL, redo_group = NULL
              WHERE key = ?1 AND (draft IS NOT NULL OR history IS NOT NULL)",
             [&self.from],
         )?;

@@ -458,7 +458,8 @@ mod tests {
 
     use anyhow::Result;
     use gpui::{
-        AppContext as _, Entity, TestAppContext, TestDispatcher, VisualTestContext, px, size,
+        AppContext as _, Entity, EntityInputHandler as _, TestAppContext, TestDispatcher,
+        VisualTestContext, px, size,
     };
     use gpui_base::input::EditorState;
     use gpui_component::{ActiveTheme as _, Colorize as _, Root, ThemeMode, input::Editor};
@@ -479,6 +480,7 @@ mod tests {
         });
     }
 
+    #[track_caller]
     fn wait(visual: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -553,28 +555,87 @@ mod tests {
     }
 
     #[test]
-    fn malformed_utf8_opens_read_only_and_unlocks_after_repair() -> Result<()> {
-        let bytes = b"[INFO] Request completed. Response: a\xffb\n";
-        let display = "[INFO] Request completed. Response: a�b\n";
+    fn malformed_utf8_edits_preserve_bytes_and_report_encoding_on_hover() -> Result<()> {
+        let bytes =
+            b"\xef\xbb\xbf[INFO] Request completed. Response: a\xffb\r\nLiteral: \xef\xbf\xbd\r\n";
+        let display = "[INFO] Request completed. Response: a�b\nLiteral: �\n";
+        let bad = display.find('�').unwrap();
         with_file(bytes, |visual, workspace, editor| {
-            let path = visual.update(|_, cx| {
+            let tooltip = "status-file-encoding-tooltip";
+            assert!(visual.debug_bounds(tooltip).is_none());
+            let encoding = visual.debug_bounds("status-file-encoding").unwrap();
+            visual.simulate_mouse_move(encoding.center(), None, Default::default());
+            wait(visual, |visual| visual.debug_bounds(tooltip).is_some());
+            visual.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+            wait(visual, |visual| visual.debug_bounds(tooltip).is_none());
+            let path = visual.update(|window, cx| {
                 let workspace = workspace.read(cx);
-                assert!(workspace.active_file().unwrap().document.lossy_utf8);
-                assert!(!editor.read(cx).is_editable());
+                assert!(editor.read(cx).is_editable());
                 assert_eq!(editor.read(cx).text().to_string(), display);
-                workspace
+                assert_eq!(editor.read(cx).invalid_utf8().len(), 1);
+                assert_eq!(editor.read(cx).invalid_utf8()[0].offset(), bad);
+                let path = workspace
                     .repository
                     .as_ref()
                     .unwrap()
                     .root
-                    .join("plain.txt")
+                    .join("plain.txt");
+                editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(bad - 1..bad - 1, cx);
+                    editor.focus(window, cx);
+                });
+                path
             });
-            visual.simulate_input("attempted edit");
-            visual.update(|window, cx| window.dispatch_action(Box::new(SaveFile), cx));
-            frame(visual);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            visual.update(|_, cx| assert_eq!(editor.read(cx).text().to_string(), display));
+            visual.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, "测试", window, cx);
+                });
+            });
+            let mut edited = display.to_owned();
+            edited.insert_str(bad - 1, "测试");
+            visual.update(|window, cx| {
+                assert_eq!(editor.read(cx).text(), edited.as_str());
+                workspace.update(cx, |workspace, cx| workspace.save(&SaveFile, window, cx));
+            });
+            let expected = [&bytes[..bad + 2], "测试".as_bytes(), &bytes[bad + 2..]].concat();
+            wait(visual, |_| fs::read(&path).unwrap() == expected);
+            visual.update(|_, cx| assert_eq!(editor.read(cx).invalid_utf8()[0].offset(), bad + 6));
 
+            visual.simulate_keystrokes("alt-down");
+            visual.update(|window, cx| {
+                assert!(
+                    editor
+                        .read(cx)
+                        .text()
+                        .to_string()
+                        .starts_with("Literal: �\n")
+                );
+                workspace.update(cx, |workspace, cx| workspace.save(&SaveFile, window, cx));
+            });
+            let line_end = expected.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+            let moved = [
+                &expected[..3],
+                &expected[line_end..],
+                &expected[3..line_end],
+            ]
+            .concat();
+            wait(visual, |_| fs::read(&path).unwrap() == moved);
+            visual.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.replay_text_history(true, window, cx)
+                });
+            });
+            visual.update(|window, cx| {
+                assert_eq!(editor.read(cx).text(), edited.as_str());
+                workspace.update(cx, |workspace, cx| workspace.save(&SaveFile, window, cx));
+            });
+            wait(visual, |_| fs::read(&path).unwrap() == expected);
+
+            let encoding = visual.debug_bounds("status-file-encoding").unwrap();
+            visual.simulate_mouse_move(encoding.center(), None, Default::default());
+            wait(visual, |visual| visual.debug_bounds(tooltip).is_some());
+
+            // An external repair clears the byte marker and dismisses the open tooltip.
             let repaired = "[INFO] Request completed. Response: a\0b\n";
             fs::write(&path, repaired).unwrap();
             visual.update(|window, cx| {
@@ -583,26 +644,13 @@ mod tests {
                 });
             });
             wait(visual, |visual| {
-                visual.update(|_, cx| editor.read(cx).is_editable())
+                visual.update(|_, cx| editor.read(cx).text() == repaired)
             });
-            visual.update(|_, cx| assert_eq!(editor.read(cx).text().to_string(), repaired));
-            visual.update(|window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)));
-            visual.simulate_input("Edited");
-            visual.update(|window, cx| window.dispatch_action(Box::new(SaveFile), cx));
-            wait(visual, |_| {
-                fs::read(&path)
-                    .unwrap()
-                    .windows(6)
-                    .any(|bytes| bytes == b"Edited")
+            visual.update(|_, cx| {
+                assert!(editor.read(cx).is_editable());
+                assert!(editor.read(cx).invalid_utf8().is_empty());
             });
-            assert_eq!(
-                fs::read(&path)
-                    .unwrap()
-                    .iter()
-                    .filter(|&&byte| byte == 0)
-                    .count(),
-                1
-            );
+            wait(visual, |visual| visual.debug_bounds(tooltip).is_none());
         })
     }
 

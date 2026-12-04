@@ -1474,12 +1474,18 @@ impl Workspace {
                 }
                 let state = file.draft_write.clone();
                 let mut pending = state.lock().unwrap();
-                let draft = (file.committed != file.saved).then(|| file.committed.to_string());
+                let draft = file
+                    .has_unsaved_changes()
+                    .then(|| file.committed.to_string());
                 relocations.push(self.store.draft_relocation(
                     repo.as_deref(),
                     &path,
                     &target,
-                    Some((file.document.edit_baseline(), draft)),
+                    Some((
+                        file.document.edit_baseline(),
+                        draft,
+                        file.committed_invalid_utf8.clone(),
+                    )),
                 ));
                 pending.revision = file.revision;
                 pending.result = None;
@@ -1712,8 +1718,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let buffer = self.files.get(&path).and_then(|file| {
-            let text = file.editor.read(cx).text();
-            (text != &file.saved).then(|| file.document.encode_text(&text.to_string()))
+            file.is_dirty().then(|| {
+                file.document
+                    .encode_editor_buffer(&file.committed, &file.committed_invalid_utf8)
+            })
         });
         let store = self.store.clone();
         let initial = if repo.ssh.is_none() {
@@ -1803,9 +1811,12 @@ impl Workspace {
                             return Ok(());
                         }
                         if store.has_draft(&repo, &path) {
-                            let document = Document::open(&repo, &path, &store)?;
+                            let mut document = Document::open_editor(Some(&repo), &path, &store)?;
                             if document.restored {
-                                output.write_all(&document.encode_text(&document.text))?;
+                                let markers = document.take_editor_invalid_utf8();
+                                let rope = document.into_rope();
+                                output
+                                    .write_all(&document.encode_editor_buffer(&rope, &markers))?;
                                 return Ok(());
                             }
                         }

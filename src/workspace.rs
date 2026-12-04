@@ -87,6 +87,7 @@ use std::{
 
 use anyhow::Result;
 use gpui::{prelude::FluentBuilder as _, *};
+use gpui_base::input::InvalidUtf8;
 use gpui_component::{
     ActiveTheme, Colorize as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     StyledExt, Theme, ThemeMode, TitleBar, WindowExt as _,
@@ -814,6 +815,7 @@ struct OpenFile {
     editor: Entity<EditorState>,
     language_override: Option<String>,
     committed: Rope,
+    committed_invalid_utf8: Arc<Vec<InvalidUtf8>>,
     saved: Rope,
     draft_write: Arc<Mutex<DraftWrite>>,
     revision: u64,
@@ -837,8 +839,8 @@ struct OpenFile {
     wrap_may_lag: bool,
     saved_revision: u64,
     pending_draft: bool,
-    unconfirmed_save: Option<Rope>,
-    external: Option<([u8; 32], Rope)>,
+    unconfirmed_save: Option<(Rope, Arc<Vec<InvalidUtf8>>)>,
+    external: Option<([u8; 32], Rope, Arc<Vec<InvalidUtf8>>)>,
     missing: bool,
     sync_revision: u64,
     wrap: bool,
@@ -848,11 +850,16 @@ struct OpenFile {
 }
 
 impl OpenFile {
+    fn has_unsaved_changes(&self) -> bool {
+        self.committed != self.saved
+            || self.committed_invalid_utf8 != self.document.saved_invalid_utf8
+    }
+
     fn is_dirty(&self) -> bool {
         if self.large_file {
             self.dirty || self.revision != self.saved_revision
         } else {
-            self.dirty || (self.pending_draft && self.committed != self.saved)
+            self.dirty || (self.pending_draft && self.has_unsaved_changes())
         }
     }
 
@@ -873,18 +880,14 @@ impl OpenFile {
             Some(Ok(dirty)) => dirty,
             _ => {
                 let text = self.committed.to_string();
-                let dirty = self.committed != self.saved;
-                if let Some(repo) = repo {
-                    self.document
-                        .persist_draft(repo, &self.path, store, &text, dirty)?;
-                } else {
-                    store.update_editor_draft(
-                        None,
-                        &self.path,
-                        Some(self.document.edit_baseline()),
-                        dirty.then_some(text.as_str()),
-                    )?;
-                }
+                let dirty = self.has_unsaved_changes();
+                store.update_editor_buffer_draft(
+                    repo,
+                    &self.path,
+                    self.document.edit_baseline(),
+                    dirty.then_some(text.as_str()),
+                    &self.committed_invalid_utf8,
+                )?;
                 dirty
             }
         };
@@ -3512,8 +3515,10 @@ impl Workspace {
         complete: impl FnOnce(&mut Self, Result<()>, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if let Some(file) = self.files.get(&path) {
-            let result = if file.document.lossy_utf8 {
-                Err(anyhow::anyhow!(t!("file_details.lossy_utf8")))
+            let result = if !file.document.saved_invalid_utf8.is_empty()
+                || !file.committed_invalid_utf8.is_empty()
+            {
+                Err(crate::repository::FileReadIssue::UnsupportedEncoding.into())
             } else {
                 Ok(())
             };
@@ -3709,11 +3714,12 @@ impl Workspace {
             });
         let project = if stale_project { None } else { project };
         let FileBuffer {
-            document,
+            mut document,
             text,
             saved,
             ..
         } = buffer;
+        let committed_invalid_utf8 = document.take_editor_invalid_utf8();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .progressive_wrap()
@@ -3729,7 +3735,7 @@ impl Workspace {
         let restore_position = self.session.files.get(path).copied();
         let history = (!large_file).then(|| self.history_handler(path, cx));
         editor.update(cx, |editor, cx| {
-            editor.set_readonly(document.lossy_utf8, cx);
+            editor.set_file_invalid_utf8(committed_invalid_utf8.clone(), cx);
             editor.set_modal_editing(vim_mode, cx);
             if !large_file
                 && docs::is_markdown(path)
@@ -3811,6 +3817,7 @@ impl Workspace {
                 editor,
                 language_override: None,
                 committed,
+                committed_invalid_utf8,
                 saved,
                 draft_write: Arc::default(),
                 revision: 1,
@@ -4002,11 +4009,15 @@ impl Workspace {
         else {
             return;
         };
-        let text = editor.read(cx).text();
-        if &file.committed == text {
+        let editor_state = editor.read(cx);
+        let markers_changed = file.committed_invalid_utf8 != *editor_state.invalid_utf8();
+        if &file.committed == editor_state.text() && !markers_changed {
             return;
         }
-        file.committed = text.clone();
+        file.committed = editor_state.text().clone();
+        if markers_changed {
+            file.committed_invalid_utf8 = editor_state.invalid_utf8().clone();
+        }
         if file.large_file {
             file.revision += 1;
             file.dirty = true;
@@ -4020,8 +4031,10 @@ impl Workspace {
             return;
         }
         let resync = (file.document.conflict
-            && (text == &file.saved
-                || file.external.as_ref().is_some_and(|(_, disk)| disk == text)))
+            && (!file.has_unsaved_changes()
+                || file.external.as_ref().is_some_and(|(_, disk, markers)| {
+                    disk == &file.committed && markers == &file.committed_invalid_utf8
+                })))
         .then(|| path.clone());
         if let Some(server) = &file.language_server {
             server.document.changed(file.committed.clone());
@@ -4032,7 +4045,7 @@ impl Workspace {
             );
         }
         if self.standalone {
-            file.dirty = file.committed != file.saved;
+            file.dirty = file.has_unsaved_changes();
             file.revision += 1;
             file.pending_draft = true;
             if let Some(path) = resync {
@@ -4052,7 +4065,7 @@ impl Workspace {
                 .is_some_and(|doc| doc.read(cx).path == *path);
         if let Some(panel) = &self.git {
             let text = file.committed.clone();
-            let saved = text == file.saved;
+            let saved = !file.has_unsaved_changes();
             panel.update(cx, |panel, cx| {
                 panel.refresh_edited_source_inlay_hints(path, &text, cx);
                 if saved {
@@ -4183,11 +4196,7 @@ impl Workspace {
         {
             return;
         }
-        if self
-            .files
-            .get(&source_path)
-            .is_none_or(|file| file.document.lossy_utf8)
-        {
+        if !self.files.contains_key(&source_path) {
             return;
         }
         if untitled::is_untitled(&source_path) {
@@ -4240,11 +4249,9 @@ impl Workspace {
         let Some(file) = self.files.get(&source_path) else {
             return;
         };
-        if file.document.lossy_utf8 {
-            return;
-        }
-        let text = file.editor.read(cx).text().to_string();
-        let encoded = file.document.encode_text(&text);
+        let encoded = file
+            .document
+            .encode_editor_buffer(&file.committed, &file.committed_invalid_utf8);
         let write_dest = dest.clone();
         let write_task = cx.background_spawn(async move {
             if let Some(parent) = write_dest.parent() {
@@ -4584,14 +4591,6 @@ impl Workspace {
         if self.tree_busy || self.saving.contains(&path) || self.git_edit.contains(&path) {
             return;
         }
-        if self
-            .files
-            .get(&path)
-            .is_some_and(|file| file.document.lossy_utf8)
-        {
-            toast::info(window, cx, t!("file_details.lossy_utf8"));
-            return;
-        }
         if let Some(issue) = self
             .files
             .get(&path)
@@ -4620,7 +4619,12 @@ impl Workspace {
             (
                 file.document.clone(),
                 file.committed.clone(),
-                file.committed != file.saved,
+                file.committed_invalid_utf8.clone(),
+                if file.large_file {
+                    file.is_dirty()
+                } else {
+                    file.has_unsaved_changes()
+                },
                 file.missing,
             )
         });
@@ -4632,14 +4636,17 @@ impl Workspace {
             Finished {
                 document: Document,
                 text: Rope,
+                invalid_utf8: Arc<Vec<InvalidUtf8>>,
+                revision: Option<u64>,
                 wrote: bool,
                 recreate: bool,
                 result: Result<()>,
                 external: Option<Document>,
             },
         }
+        let revision = self.files.get(&path).map(|file| file.revision);
         let task = cx.background_spawn(async move {
-            let (mut document, text, dirty, missing) = match buffer {
+            let (mut document, text, invalid_utf8, dirty, missing) = match buffer {
                 Some(buffer) => buffer,
                 None => {
                     let repo = repo
@@ -4649,10 +4656,10 @@ impl Workspace {
                     let dirty = !document.large_file && document.text != document.saved_text;
                     let missing = document.missing;
                     let text = document.into_rope();
-                    (document, text, dirty, missing)
+                    (document, text, Arc::default(), dirty, missing)
                 }
             };
-            let read_disk = || Document::read_for_sync(repo.as_deref(), &target);
+            let read_disk = || Document::read_for_editor_sync(repo.as_deref(), &target);
             let renamed_sibling = || {
                 document
                     .renamed_sibling(repo.as_deref(), &target)
@@ -4668,20 +4675,21 @@ impl Workspace {
                     return Ok(SaveOutcome::Renamed(to));
                 }
                 wrote = true;
-                document.recreate_rope_target(repo.as_deref(), &target, &text)
+                document.recreate_rope_target(repo.as_deref(), &target, &text, &invalid_utf8)
             } else if let Some(Some(mut disk)) = inspected
                 && (overwrite.is_some()
                     || missing
-                    || disk.mixed_newlines && disk.matches_rope(&text))
+                    || disk.mixed_newlines && disk.matches_editor_buffer(&text, &invalid_utf8))
             {
                 if disk.draft_baseline() == overwrite.unwrap_or_else(|| document.draft_baseline())
-                    || (overwrite.is_none() && disk.matches_rope(&text))
+                    || (overwrite.is_none() && disk.matches_editor_buffer(&text, &invalid_utf8))
                 {
                     if overwrite.is_some() {
                         disk.retain_buffer_line_ending(&document);
                     }
                     wrote = true;
-                    let result = disk.save_rope_target(repo.as_deref(), &target, &text);
+                    let result =
+                        disk.save_rope_target(repo.as_deref(), &target, &text, &invalid_utf8);
                     if result.is_ok() {
                         document = disk;
                     } else if disk.conflict {
@@ -4693,7 +4701,7 @@ impl Workspace {
                     Err(anyhow::anyhow!(t!("storage.changed_on_disk")))
                 }
             } else if dirty {
-                document.save_rope_target(repo.as_deref(), &target, &text)
+                document.save_rope_target(repo.as_deref(), &target, &text, &invalid_utf8)
             } else {
                 Ok(())
             };
@@ -4708,7 +4716,12 @@ impl Workspace {
                             return Ok(SaveOutcome::Renamed(to));
                         }
                         recreate = true;
-                        result = document.recreate_rope_target(repo.as_deref(), &target, &text);
+                        result = document.recreate_rope_target(
+                            repo.as_deref(),
+                            &target,
+                            &text,
+                            &invalid_utf8,
+                        );
                         wrote = true;
                         if result.is_err() && document.conflict {
                             read_disk().ok().flatten()
@@ -4725,6 +4738,8 @@ impl Workspace {
             Ok::<_, anyhow::Error>(SaveOutcome::Finished {
                 document,
                 text,
+                invalid_utf8,
+                revision,
                 wrote,
                 recreate,
                 result,
@@ -4783,6 +4798,8 @@ impl Workspace {
                     let SaveOutcome::Finished {
                         document,
                         text,
+                        invalid_utf8,
+                        revision,
                         wrote,
                         recreate,
                         result,
@@ -4809,26 +4826,26 @@ impl Workspace {
                             } else {
                                 disk.into_rope()
                             };
-                            (disk.draft_baseline(), ext)
+                            (disk.draft_baseline(), ext, disk.saved_invalid_utf8)
                         });
                         if let Err(error) = result {
                             if !path.is_absolute()
                                 && repo.is_some_and(|repo| repo.ssh.is_some())
                                 && !file.document.conflict
                             {
-                                file.unconfirmed_save = Some(text);
+                                file.unconfirmed_save = Some((text, invalid_utf8));
                             }
                             return Err(error);
                         }
                         file.unconfirmed_save = None;
                         if file.large_file {
                             file.saved = Rope::new();
-                            file.dirty = false;
-                            file.saved_revision = file.revision;
+                            file.saved_revision = revision.unwrap_or(file.revision);
+                            file.dirty = file.revision != file.saved_revision;
                             file.pending_draft = false;
                         } else {
                             file.saved = text.clone();
-                            file.dirty = file.committed != file.saved;
+                            file.dirty = file.has_unsaved_changes();
                             if wrote {
                                 file.pending_draft = true;
                                 file.revision += 1;
@@ -4923,7 +4940,7 @@ impl Workspace {
         let overwrite = file.filter(|file| !file.missing).and_then(|file| {
             file.external
                 .as_ref()
-                .map(|(digest, _)| *digest)
+                .map(|(digest, _, _)| *digest)
                 .or_else(|| {
                     (file.document.edit_baseline() != file.document.draft_baseline())
                         .then(|| file.document.draft_baseline())
@@ -5007,6 +5024,7 @@ impl Workspace {
         let editor = file.editor.clone();
         let revision = editor.read(cx).document_revision();
         let before = editor.read(cx).text().clone();
+        let invalid_utf8 = editor.read(cx).invalid_utf8().clone();
         let target = path.to_owned();
         self.saving.insert(target.clone());
         cx.spawn_in(window, async move |this, cx| {
@@ -5015,8 +5033,9 @@ impl Workspace {
                 .background_spawn(async move {
                     let disk = Document::read_for_editor_sync(repo.as_deref(), &read_path)?
                         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-                    let reload = (!disk.large_file && !disk.matches_rope(&before))
-                        .then(|| repo_sync::ReloadEdits::new(before, &disk.saved_text));
+                    let reload = (!disk.large_file
+                        && !disk.matches_editor_buffer(&before, &invalid_utf8))
+                    .then(|| repo_sync::ReloadEdits::new(before, &disk.saved_text));
                     let reload_large = disk.large_file;
                     Ok::<_, anyhow::Error>((disk, reload, reload_large))
                 })
@@ -5149,7 +5168,7 @@ impl Workspace {
     }
 
     fn file_editor_locked(&self, file: &OpenFile) -> bool {
-        file.document.lossy_utf8 || self.git_edit.contains(&file.path)
+        self.git_edit.contains(&file.path)
     }
 
     fn tab_is_dirty(&self, path: &Path) -> bool {
@@ -6719,16 +6738,6 @@ impl Workspace {
                             .child(file_details::reason(issue)),
                     )
                 })
-                .when(file.document.lossy_utf8, |main| {
-                    main.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_sm()
-                            .text_color(colors.warning)
-                            .child(t!("file_details.lossy_utf8")),
-                    )
-                })
                 .child(self.editor_tab_body(path, source, cx, colors))
                 .children(if maximized { None } else { terminal.take() });
         } else if let Some(path) = self.tabs.active()
@@ -6855,6 +6864,7 @@ impl Workspace {
                 let path = &file.path;
                 let caret = file.editor.read(cx).cursor_position();
                 let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
+                let invalid_utf8 = !file.committed_invalid_utf8.is_empty();
                 bar.when(self.is_effective_markdown(path), |bar| {
                     bar.child(
                         h_flex()
@@ -6886,7 +6896,22 @@ impl Workspace {
                 .child(self.status_language_button(file, status_size, cx, colors))
                 .child(
                     baseline_aligned(cx, status_size, status_size, "UTF-8")
-                        .debug_selector(|| "status-file-encoding".into()),
+                        .id(if invalid_utf8 {
+                            "status-file-encoding-invalid"
+                        } else {
+                            "status-file-encoding"
+                        })
+                        .debug_selector(|| "status-file-encoding".into())
+                        .when(invalid_utf8, |encoding| {
+                            encoding.managed_tooltip(|window, cx| {
+                                Tooltip::element(|_, _| {
+                                    div()
+                                        .debug_selector(|| "status-file-encoding-tooltip".into())
+                                        .child(t!("file_details.invalid_utf8"))
+                                })
+                                .build(window, cx)
+                            })
+                        }),
                 )
                 .when(file.large_file, |bar| {
                     bar.child(baseline_aligned(

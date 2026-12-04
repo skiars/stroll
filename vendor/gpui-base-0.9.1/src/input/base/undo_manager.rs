@@ -41,6 +41,8 @@ struct SavedChange<T> {
     new_start: usize,
     before: T,
     after: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_utf8: Option<Box<super::invalid_utf8::InvalidUtf8Change>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -56,6 +58,7 @@ impl From<SavedTransaction<String>> for UndoTransaction {
             .into_iter()
             .map(|change| Change {
                 token_delta: None,
+                invalid_utf8: change.invalid_utf8,
                 old_range: (change.old_start..change.old_start.saturating_add(change.before.len()))
                     .into(),
                 new_range: (change.new_start..change.new_start.saturating_add(change.after.len()))
@@ -154,6 +157,7 @@ impl UndoManager {
                         new_start: change.new_range.start,
                         before: change.old_text.as_str(),
                         after: change.new_text.as_str(),
+                        invalid_utf8: change.invalid_utf8.clone(),
                     })
                     .collect(),
             }
@@ -209,6 +213,7 @@ impl UndoManager {
             return false;
         }
         if change.token_delta.is_none()
+            && change.invalid_utf8.is_none()
             && change.old_range == change.new_range
             && change.old_text == change.new_text
         {
@@ -315,6 +320,8 @@ impl UndoManager {
             if intent == EditIntent::Typing
                 && let [change] = changes.as_slice()
                 && let Some(last) = previous.changes.last_mut()
+                && last.invalid_utf8.is_none()
+                && change.invalid_utf8.is_none()
             {
                 last.new_text
                     .truncate(change.old_range.start - last.new_range.start);
@@ -562,7 +569,10 @@ impl UndoTransaction {
 /// Changes that do not form such a chain (multi-cursor batches, for one) always
 /// report `false`, so this only ever collapses the single-region case.
 fn is_noop_batch(changes: &[Change]) -> bool {
-    if changes.iter().any(|c| c.token_delta.is_some()) {
+    if changes
+        .iter()
+        .any(|c| c.token_delta.is_some() || c.invalid_utf8.is_some())
+    {
         return false;
     }
     let Some(first) = changes.first() else {

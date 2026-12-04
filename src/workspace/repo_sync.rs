@@ -182,10 +182,6 @@ impl OpenFile {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.document.lossy_utf8 != disk.lossy_utf8 {
-            self.editor
-                .update(cx, |editor, cx| editor.set_readonly(disk.lossy_utf8, cx));
-        }
         self.saved = if disk.large_file {
             Rope::new()
         } else {
@@ -200,6 +196,7 @@ impl OpenFile {
             self.document = disk;
             self.large_file = self.document.large_file;
             self.committed = rope.clone();
+            self.committed_invalid_utf8 = self.document.saved_invalid_utf8.clone();
             self.wrap_may_lag =
                 super::compute_wrap_may_lag(self.large_file, &self.document, &self.committed);
             self.unconfirmed_save = None;
@@ -211,6 +208,7 @@ impl OpenFile {
             self.saved_revision = self.revision;
             self.editor.update(cx, |editor, cx| {
                 editor.replace_file_rope(rope, longest_row, longest_len, cx);
+                editor.set_file_invalid_utf8(self.committed_invalid_utf8.clone(), cx);
             });
             return;
         }
@@ -220,6 +218,13 @@ impl OpenFile {
             self.editor.read(cx).text().clone()
         };
         self.document = disk;
+        if let Some(reload) = reload {
+            self.committed_invalid_utf8 = self.document.saved_invalid_utf8.clone();
+            self.editor.update(cx, |editor, cx| {
+                reload.apply(editor, window, cx);
+                editor.set_file_invalid_utf8(self.committed_invalid_utf8.clone(), cx);
+            });
+        }
         self.large_file = self.document.large_file;
         self.wrap_may_lag =
             super::compute_wrap_may_lag(self.large_file, &self.document, &self.committed);
@@ -229,7 +234,7 @@ impl OpenFile {
         self.dirty = if self.large_file {
             false
         } else {
-            self.committed != self.saved
+            self.has_unsaved_changes()
         };
         if self.large_file {
             self.saved_revision = self.revision;
@@ -238,10 +243,6 @@ impl OpenFile {
             self.pending_draft = true;
         }
         self.revision += 1;
-        if let Some(reload) = reload {
-            self.editor
-                .update(cx, |editor, cx| reload.apply(editor, window, cx));
-        }
         if let Some(server) = &self.language_server {
             server.document.changed(self.committed.clone());
             server.document.saved(self.saved.clone());
@@ -1622,11 +1623,13 @@ impl Workspace {
                     return None;
                 }
                 let file = self.files.get_mut(&path)?;
-                let before = file.editor.read(cx).text().clone();
+                let editor = file.editor.read(cx);
+                let before = editor.text().clone();
+                let invalid_utf8 = editor.invalid_utf8().clone();
                 let clean = if file.large_file {
                     !file.is_dirty()
                 } else {
-                    before == file.saved
+                    before == file.saved && invalid_utf8 == file.document.saved_invalid_utf8
                 };
                 file.sync_revision += 1;
                 Some((
@@ -1636,6 +1639,7 @@ impl Workspace {
                     file.document.edit_baseline(),
                     file.sync_revision,
                     before,
+                    invalid_utf8,
                     clean,
                     file.large_file,
                 ))
@@ -1650,21 +1654,32 @@ impl Workspace {
             paths
                 .into_iter()
                 .map(
-                    |(path, editor, baseline, edit_baseline, revision, before, clean, is_large)| {
+                    |(
+                        path,
+                        editor,
+                        baseline,
+                        edit_baseline,
+                        revision,
+                        before,
+                        invalid_utf8,
+                        clean,
+                        is_large,
+                    )| {
                         let disk = Document::read_for_editor_sync(repo.as_deref(), &path);
                         let recovered = (!is_large
                             && !clean
                             && baseline != edit_baseline
                             && Document::matches_recovered_baseline(
                                 edit_baseline,
-                                &before.to_string(),
+                                &before,
+                                &invalid_utf8,
                             ))
-                        .then(|| before.clone());
+                        .then(|| (before.clone(), invalid_utf8.clone()));
                         let matches_before = disk
                             .as_ref()
                             .ok()
                             .and_then(Option::as_ref)
-                            .is_some_and(|disk| disk.matches_rope(&before));
+                            .is_some_and(|disk| disk.matches_editor_buffer(&before, &invalid_utf8));
                         let reload = disk
                             .as_ref()
                             .ok()
@@ -1727,13 +1742,11 @@ impl Workspace {
                     let clean = if file.large_file {
                         !file.is_dirty()
                     } else {
-                        editor.text() == &file.saved || recovered.as_ref() == Some(editor.text())
-                    };
-                    let disk = match disk {
-                        Ok(Some(disk)) if disk.lossy_utf8 && !clean => {
-                            Err(crate::repository::FileReadIssue::UnsupportedEncoding.into())
-                        }
-                        disk => disk,
+                        editor.text() == &file.saved
+                            && *editor.invalid_utf8() == file.document.saved_invalid_utf8
+                            || recovered.as_ref().is_some_and(|(text, markers)| {
+                                editor.text() == text && editor.invalid_utf8() == markers
+                            })
                     };
                     if let Err(error) = &disk
                         && let Some(&issue) =
@@ -1784,13 +1797,14 @@ impl Workspace {
                     {
                         continue;
                     }
-                    let matches_disk = disk.matches_rope(editor.text());
+                    let matches_disk =
+                        disk.matches_editor_buffer(editor.text(), editor.invalid_utf8());
                     let disk_matches_baseline =
                         disk.draft_baseline() == file.document.edit_baseline();
                     let confirmed = file
                         .unconfirmed_save
                         .as_ref()
-                        .is_some_and(|text| disk.matches_rope(text));
+                        .is_some_and(|(text, markers)| disk.matches_editor_buffer(text, markers));
                     if !clean && !matches_disk && !disk_matches_baseline && !confirmed {
                         let new_conflict = !file.document.conflict;
                         file.missing = false;
@@ -1800,14 +1814,15 @@ impl Workspace {
                         if file
                             .external
                             .as_ref()
-                            .is_none_or(|(baseline, _)| *baseline != disk_baseline)
+                            .is_none_or(|(baseline, ..)| *baseline != disk_baseline)
                         {
                             let ext_rope = if disk.large_file {
                                 Rope::new()
                             } else {
                                 disk.into_rope()
                             };
-                            file.external = Some((disk_baseline, ext_rope));
+                            file.external =
+                                Some((disk_baseline, ext_rope, disk.saved_invalid_utf8));
                         }
                         if !new_conflict && !was_missing {
                             continue;
