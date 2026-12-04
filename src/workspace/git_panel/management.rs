@@ -16,8 +16,10 @@ use crate::workspace::{topbar_segment, topbar_segments};
 
 mod branches;
 mod push;
+mod tree_form;
 pub(super) use branches::BranchMenu;
 use push::PushDialog;
+use tree_form::TreeForm;
 
 const GIT_OPERATION_DIALOG_TOP: Pixels = px(80.);
 const GIT_OPERATION_DIALOG_PADDING: Pixels = px(16.);
@@ -91,6 +93,7 @@ fn management_error(error: &anyhow::Error, fallback: &'static str) -> String {
 
     // The SSH helper may return the same messages in its default language.
     [
+        "git.git_busy",
         "git.management_busy",
         "git.management_changed",
         "git.invalid_branch_name",
@@ -100,6 +103,10 @@ fn management_error(error: &anyhow::Error, fallback: &'static str) -> String {
         "git.history_edit_save_first",
         "git.remote_required",
         "git.worktree_absolute_path",
+        "git.worktree_branch_exists",
+        "git.worktree_branch_unavailable",
+        "git.worktree_invalid_start",
+        "git.worktree_path_in_use",
         "git.worktree_contains_files",
         "git.worktree_open",
         "git.worktree_unreferenced_head",
@@ -110,6 +117,7 @@ fn management_error(error: &anyhow::Error, fallback: &'static str) -> String {
         "git.upgrade_management",
         "git.upgrade_push_review",
         "git.upgrade_branch_operations",
+        "git.upgrade_worktree_tracking",
     ]
     .into_iter()
     .find(|key| message == t!(*key) || message == t!(*key, locale = "en"))
@@ -125,6 +133,7 @@ enum OperationDialog {
 enum Page {
     Trees,
     Branches,
+    RemoteBranches,
     Remotes,
     Standalone,
 }
@@ -135,7 +144,7 @@ impl gpui::EventEmitter<BranchRefsChanged> for GitPanel {}
 
 #[derive(Clone)]
 enum Form {
-    Tree,
+    Tree(TreeForm),
     Branch(git::Branch),
     Rename(git::Branch),
     DeleteBranch {
@@ -157,7 +166,7 @@ enum Form {
 impl Form {
     fn title(&self) -> Cow<'static, str> {
         match self {
-            Self::Tree => t!("git.new_worktree"),
+            Self::Tree(_) => t!("git.new_worktree"),
             Self::Branch(_) => t!("git.branch_create_and_checkout"),
             Self::Rename(_) => t!("git.rename_branch"),
             Self::DeleteBranch { .. } => t!("git.branch_force_delete"),
@@ -182,10 +191,15 @@ struct ManagementDialog {
     data: Option<Management>,
     form: Option<Form>,
     fields: [Entity<InputState>; 3],
+    remote_filter: Entity<InputState>,
+    tree_scroll: ScrollHandle,
+    created_branch: Option<String>,
+    ssh: bool,
     loading: bool,
     pending: bool,
     error: Option<String>,
     _field_events: [Subscription; 3],
+    _remote_filter: Subscription,
     _ref_changes: Option<Subscription>,
 }
 
@@ -198,6 +212,7 @@ impl ManagementDialog {
         cx: &mut Context<GitPanel>,
     ) {
         let backend = panel.backend.clone();
+        let ssh = panel.repository.ssh.is_some();
         let focus_branch_name = matches!(
             form.as_ref().map(|(form, _)| form),
             Some(Form::Branch(_) | Form::Rename(_))
@@ -223,30 +238,47 @@ impl ManagementDialog {
         });
         let owner = cx.weak_entity();
         let panel = cx.entity();
+        let remote_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("git.search_remote_branches")));
         let dialog = cx.new(|cx: &mut Context<Self>| {
             let field_events = std::array::from_fn(|ix| {
-                cx.subscribe_in(&fields[ix], window, |this, _, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
+                cx.subscribe_in(&fields[ix], window, move |this, _, event, window, cx| {
+                    if matches!(this.form, Some(Form::Tree(_))) {
+                        this.tree_field_event(ix, event, window, cx);
+                    } else if matches!(event, InputEvent::PressEnter { .. }) {
                         this.confirm_active_form(window, cx);
                     }
                 })
+            });
+            let filter_events = cx.subscribe(&remote_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
             });
             Self {
                 panel: owner,
                 page,
                 form: form.map(|(form, _)| form),
                 fields,
+                remote_filter,
+                tree_scroll: ScrollHandle::new(),
+                created_branch: None,
+                ssh,
                 data: None,
                 loading: false,
                 pending: false,
                 error: None,
                 _field_events: field_events,
+                _remote_filter: filter_events,
                 _ref_changes: needs_data.then(|| {
                     cx.subscribe_in(
                         &panel,
                         window,
                         |dialog, panel, _: &BranchRefsChanged, window, cx| {
-                            if dialog.form.is_none() && !dialog.pending && !dialog.loading {
+                            if (dialog.form.is_none() || matches!(dialog.form, Some(Form::Tree(_))))
+                                && !dialog.pending
+                                && !dialog.loading
+                            {
                                 dialog.load(panel.read(cx).backend.clone(), window, cx);
                             }
                         },
@@ -264,11 +296,27 @@ impl ManagementDialog {
         let focus = focus_branch_name.then(|| dialog.read(cx).fields[0].read(cx).focus_handle(cx));
         window.open_dialog(cx, move |surface, _, _| {
             let confirm = dialog.clone();
+            let cancel = dialog.clone();
             git_operation_dialog(surface)
                 .child(dialog.clone())
                 .on_ok(move |_, window, cx| {
                     confirm.update(cx, |this, cx| this.confirm_active_form(window, cx));
                     false
+                })
+                .on_cancel(move |_, _, cx| {
+                    cancel.update(cx, |this, cx| {
+                        if this.pending {
+                            return false;
+                        }
+                        if matches!(this.form, Some(Form::Tree(_))) && this.page != Page::Standalone
+                        {
+                            this.form = None;
+                            this.error = None;
+                            cx.notify();
+                            return false;
+                        }
+                        true
+                    })
                 })
         });
         if let Some(focus) = focus {
@@ -283,9 +331,7 @@ impl ManagementDialog {
         let Some(form) = self.form.as_ref() else {
             return;
         };
-        if (matches!(form, Form::Tree) && self.data.is_none())
-            || matches!(form, Form::RemoveTree { preview: None, .. })
-        {
+        if matches!(form, Form::RemoveTree { preview: None, .. }) {
             return;
         }
         if let Some(operation) = self.make_operation(cx) {
@@ -298,10 +344,22 @@ impl ManagementDialog {
         let query = cx.background_spawn(async move { backend.management() });
         cx.spawn_in(window, async move |this, cx| {
             let result = query.await;
-            _ = this.update_in(cx, |this, _, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
                 match result {
-                    Ok(data) => this.data = Some(data),
+                    Ok(data) => {
+                        if this.page == Page::Trees
+                            && let Some(branch) = &this.created_branch
+                            && let Some(index) = data
+                                .trees
+                                .iter()
+                                .position(|item| item.tree.branch.as_deref() == Some(branch))
+                        {
+                            this.tree_scroll.scroll_to_item(index);
+                        }
+                        this.data = Some(data);
+                        this.initialize_tree_form(window, cx);
+                    }
                     Err(error) => {
                         this.error = Some(management_error(&error, "git.management_unavailable"))
                     }
@@ -327,9 +385,14 @@ impl ManagementDialog {
         );
         self.form = Some(form);
         for (input, value) in self.fields.iter().zip(values) {
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
+            input.update(cx, |input, cx| {
+                input.set_value(value, window, cx);
+                input.set_placeholder("", window, cx);
+            });
         }
-        if has_fields {
+        if matches!(self.form, Some(Form::Tree(_))) {
+            self.initialize_tree_form(window, cx);
+        } else if has_fields {
             self.fields[0].read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -340,19 +403,8 @@ impl ManagementDialog {
         Some(match self.form.as_ref()? {
             Form::Confirm(_, _, operation) => operation.clone(),
             Form::RemoveTree { preview, .. } => ManageGit::RemoveReviewedTree(preview.clone()?),
-            Form::Tree => {
-                let branch = field(0);
-                let existing = self
-                    .data
-                    .as_ref()?
-                    .branches
-                    .iter()
-                    .any(|item| item.branch.label == branch);
-                ManageGit::AddTree {
-                    path: field(1),
-                    branch,
-                    start: (!existing).then(|| field(2)),
-                }
+            Form::Tree(tree) => {
+                tree.operation(self.data.as_ref()?, &field(1), &field(2), self.ssh)?
             }
             Form::Branch(branch) => ManageGit::CreateAndCheckoutBranch {
                 name: field(0),
@@ -505,6 +557,10 @@ impl ManagementDialog {
             }
         });
         let path = crate::paths::display(&tree.root);
+        let created = self
+            .created_branch
+            .as_deref()
+            .is_some_and(|branch| tree.branch.as_deref() == Some(branch));
         let lock = ManageGit::LockTree {
             path: tree.root.clone(),
             locked: !tree.locked,
@@ -512,6 +568,29 @@ impl ManagementDialog {
         let target = tree.root.clone();
         let reference = tree.reference.clone();
         row(index, &tree.reference, path, Some(status.into()), colors)
+            .when(created, |row| {
+                row.bg(colors.accent.alpha(0.10))
+                    .debug_selector(|| "git-worktree-created-row".into())
+                    .child(message(t!("git.worktree_new"), colors.accent))
+            })
+            .when(!item.current && tree.available, |row| {
+                let path = target.clone();
+                row.child(
+                    action_button(("git-worktree-open", index))
+                        .small()
+                        .secondary()
+                        .label(t!("repository.open_item"))
+                        .debug_selector(move || format!("git-worktree-open:{index}"))
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            _ = this.panel.update(cx, |panel, cx| {
+                                let root = panel.worktree_location(&path);
+                                window.close_dialog(cx);
+                                panel.open_managed_worktree(root, window, cx);
+                            });
+                        })),
+                )
+            })
             .when(!tree.main && !item.current && tree.available, |row| {
                 row.child(
                     icon_button(
@@ -625,11 +704,7 @@ impl ManagementDialog {
         };
         let mut body = v_flex().min_h_0().gap_2();
         body = match form {
-            Form::Tree => body
-                .child(field(0, t!("git.branch_name")))
-                .child(field(1, t!("git.worktree_path")))
-                .child(field(2, t!("git.worktree_start")))
-                .child(message(t!("git.worktree_create_help"), colors.muted)),
+            Form::Tree(tree) => body.child(self.tree_fields(tree, colors, cx)),
             Form::Branch(branch) => body.child(field(0, t!("git.branch_name"))).child(message(
                 t!("git.branch_starting_from", branch = &branch.label),
                 colors.muted,
@@ -674,6 +749,8 @@ impl ManagementDialog {
         );
         let label = if self.pending {
             t!("git.management_running")
+        } else if matches!(form, Form::Tree(_)) {
+            t!("git.worktree_create")
         } else {
             form.title()
         };
@@ -719,15 +796,13 @@ impl ManagementDialog {
                         .label(label),
                     self.pending
                         || self.loading
-                        || matches!(form, Form::Tree) && self.data.is_none()
+                        || matches!(form, Form::Tree(_)) && self.make_operation(cx).is_none()
                         || matches!(form, Form::RemoveTree { preview: None, .. }),
                     {
                         let dialog = cx.entity();
                         move |window, cx| {
                             dialog.update(cx, |this, cx| {
-                                if let Some(operation) = this.make_operation(cx) {
-                                    this.run(operation, window, cx);
-                                }
+                                this.confirm_active_form(window, cx);
                             });
                         }
                     },
@@ -892,6 +967,7 @@ impl Render for ManagementDialog {
         let label = match self.page {
             Page::Trees => t!("git.new_worktree"),
             Page::Branches => t!("git.local_branches"),
+            Page::RemoteBranches => t!("git.remote_branches"),
             Page::Remotes => t!("git.add_remote"),
             Page::Standalone => t!("git.set_upstream"),
         };
@@ -902,35 +978,47 @@ impl Render for ManagementDialog {
                 .font_semibold()
                 .child(form.title())
                 .into_any_element()
-        } else if matches!(self.page, Page::Trees | Page::Branches) {
+        } else if matches!(
+            self.page,
+            Page::Trees | Page::Branches | Page::RemoteBranches
+        ) {
             topbar_segments(colors)
                 .id("git-management-tabs")
                 .role(Role::Group)
-                .child(
-                    topbar_segment("git-management-trees", self.page == Page::Trees, colors)
-                        .label(t!("repository.worktrees"))
-                        .icon(IconName::FolderGit2)
-                        .icon_size(px(14.))
-                        .disabled(self.pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = Page::Trees;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    topbar_segment(
-                        "git-management-branches",
-                        self.page == Page::Branches,
-                        colors,
-                    )
-                    .label(t!("git.local_branches"))
-                    .icon(IconName::GitBranch)
-                    .icon_size(px(14.))
-                    .disabled(self.pending)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Branches;
-                        cx.notify();
-                    })),
+                .children(
+                    [
+                        (
+                            Page::Trees,
+                            "git-management-trees",
+                            t!("repository.worktrees"),
+                            IconName::FolderGit2,
+                        ),
+                        (
+                            Page::Branches,
+                            "git-management-branches",
+                            t!("git.local_branches"),
+                            IconName::GitBranch,
+                        ),
+                        (
+                            Page::RemoteBranches,
+                            "git-management-remote-branches",
+                            t!("git.remote_branches"),
+                            IconName::Cloud,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(page, id, label, glyph)| {
+                        topbar_segment(id, self.page == page, colors)
+                            .label(label)
+                            .icon(glyph)
+                            .icon_size(px(14.))
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.page = page;
+                                this.error = None;
+                                cx.notify();
+                            }))
+                    }),
                 )
                 .into_any_element()
         } else {
@@ -957,18 +1045,45 @@ impl Render for ManagementDialog {
                                 action_button("git-management-new")
                                     .small()
                                     .secondary()
+                                    .debug_selector(|| "git-management-new".into())
                                     .icon(action_icon(IconName::Plus, colors.accent, can_create))
                                     .label(label)
                                     .disabled(!can_create)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let (form, values) = match this.page {
                                             Page::Trees => (
-                                                Form::Tree,
-                                                [String::new(), String::new(), "HEAD".to_owned()],
+                                                Form::Tree(TreeForm::new(None)),
+                                                Default::default(),
                                             ),
                                             _ => (Form::Remote(None), Default::default()),
                                         };
                                         this.start_form(form, values, window, cx);
+                                    })),
+                            )
+                        },
+                    )
+                    .when(
+                        form.is_none() && self.page == Page::RemoteBranches,
+                        |header| {
+                            let can_fetch = can_create
+                                && self
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| !data.remotes.is_empty());
+                            header.child(
+                                action_button("git-management-fetch")
+                                    .small()
+                                    .secondary()
+                                    .icon(action_icon(
+                                        IconName::CloudDownload,
+                                        colors.accent,
+                                        can_fetch,
+                                    ))
+                                    .label(t!("git.fetch"))
+                                    .debug_selector(|| "git-management-fetch".into())
+                                    .disabled(!can_fetch)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run(ManageGit::Fetch { remote: None }, window, cx);
                                     })),
                             )
                         },
@@ -989,6 +1104,19 @@ impl Render for ManagementDialog {
             .when_some(form, |body, form| {
                 body.child(self.form_body(form, colors, viewport_height, cx))
             })
+            .when(
+                form.is_none() && self.page == Page::RemoteBranches,
+                |body| {
+                    body.child(
+                        div()
+                            .debug_selector(|| "git-management-remote-filter".into())
+                            .child(
+                                Input::new(&self.remote_filter)
+                                    .aria_label(t!("git.search_remote_branches")),
+                            ),
+                    )
+                },
+            )
             .when_some(
                 self.data.as_ref().filter(|_| form.is_none()),
                 |body, data| {
@@ -997,7 +1125,7 @@ impl Render for ManagementDialog {
                         .max_h((viewport_height * 0.58).min(px(430.)))
                         .overflow_y_scroll();
                     let list = match self.page {
-                        Page::Trees => list.children(
+                        Page::Trees => list.track_scroll(&self.tree_scroll).children(
                             data.trees
                                 .iter()
                                 .enumerate()
@@ -1008,6 +1136,7 @@ impl Render for ManagementDialog {
                                 self.branch_row(index, item, &data.trees, colors, cx)
                             }))
                         }
+                        Page::RemoteBranches => self.remote_branch_rows(list, data, colors, cx),
                         Page::Remotes => list
                             .children(
                                 data.remotes
@@ -1074,6 +1203,24 @@ impl Render for UpstreamDialog {
 }
 
 impl GitPanel {
+    fn worktree_location(&self, path: &std::path::Path) -> PathBuf {
+        self.repository
+            .ssh
+            .as_ref()
+            .map_or_else(|| path.to_owned(), |ssh| ssh.target().locator(path))
+    }
+
+    fn open_managed_worktree(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(Location { root, file: None }, window, cx);
+        });
+    }
+
     pub(super) fn integration_tip(&self) -> Option<HistoryTip> {
         let history = self.history.as_ref()?;
         Some(HistoryTip {
@@ -1430,6 +1577,12 @@ impl GitPanel {
         }
         let backend = self.backend.clone();
         let reviewed_removal = matches!(operation, ManageGit::RemoveReviewedTree(_));
+        let created_branch = match &operation {
+            ManageGit::AddTree { branch, .. } | ManageGit::AddTrackedTree { branch, .. } => {
+                Some(format!("refs/heads/{branch}"))
+            }
+            _ => None,
+        };
         let checkout = operation.switches_branch();
         if checkout {
             anyhow::ensure!(
@@ -1466,6 +1619,9 @@ impl GitPanel {
             ManageGit::RemoveTree { .. } | ManageGit::RemoveReviewedTree(_) => {
                 (t!("git.worktree_removed"), "git.management_failed")
             }
+            ManageGit::AddTree { .. } | ManageGit::AddTrackedTree { .. } => {
+                (t!("git.worktree_created"), "git.management_failed")
+            }
             _ => (t!("git.management_finished"), "git.management_failed"),
         };
         let success = success.into_owned();
@@ -1497,6 +1653,13 @@ impl GitPanel {
                             dialog.update(cx, |dialog, cx| {
                                 dialog.pending = false;
                                 match &result {
+                                    Ok(()) if created_branch.is_some() => {
+                                        dialog.page = Page::Trees;
+                                        dialog.created_branch = created_branch.clone();
+                                        dialog.error = None;
+                                        dialog.form = None;
+                                        dialog.load(this.backend.clone(), window, cx);
+                                    }
                                     Ok(()) if dialog.page == Page::Standalone => {
                                         window.close_dialog(cx)
                                     }
@@ -1543,6 +1706,10 @@ impl GitPanel {
                                         } else {
                                             dialog.error = Some(changed);
                                         }
+                                    }
+                                    Err(error) if created_branch.is_some() => {
+                                        dialog.error = Some(error_message(error));
+                                        dialog.load(this.backend.clone(), window, cx);
                                     }
                                     Err(error) => dialog.error = Some(error_message(error)),
                                 }

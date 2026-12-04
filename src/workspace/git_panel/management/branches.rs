@@ -1,4 +1,6 @@
-use gpui_component::menu::ContextMenuExt as _;
+use std::collections::BTreeMap;
+
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _};
 
 use super::*;
 use crate::workspace::git_panel::ref_picker::branch_status;
@@ -7,6 +9,7 @@ use crate::workspace::git_panel::ref_picker::branch_status;
 enum BranchAction {
     Checkout,
     Create,
+    CreateWorktree,
     Track,
     Rename,
     Delete,
@@ -14,6 +17,7 @@ enum BranchAction {
     Integrate { rebase: bool },
 }
 
+#[derive(Clone)]
 pub(in crate::workspace::git_panel) struct BranchMenu {
     owner: WeakEntity<GitPanel>,
     branch: git::Branch,
@@ -100,6 +104,12 @@ impl BranchMenu {
             BranchAction::Create,
             busy,
         ));
+        menu = menu.item(item(
+            t!("git.new_worktree_menu"),
+            IconName::FolderGit2,
+            BranchAction::CreateWorktree,
+            busy,
+        ));
         if let Some(checkout) = checkout
             .as_deref()
             .filter(|checkout| *checkout != self.branch.reference)
@@ -163,6 +173,10 @@ impl BranchMenu {
     ) {
         let form = match action {
             BranchAction::Create => Some((Form::Branch(branch.clone()), Default::default())),
+            BranchAction::CreateWorktree => Some((
+                Form::Tree(TreeForm::new(Some(branch.clone()))),
+                Default::default(),
+            )),
             BranchAction::Track => Some((
                 Form::Branch(branch.clone()),
                 [
@@ -237,16 +251,25 @@ impl BranchMenu {
                     );
                 }
             } else if let Some(tree) = tree {
-                let root = tree.root.clone();
-                _ = panel.workspace.update(cx, |workspace, cx| {
-                    workspace.open_repository(Location { root, file: None }, window, cx);
-                });
+                panel.open_managed_worktree(tree.root.clone(), window, cx);
             }
         });
     }
 }
 
 impl ManagementDialog {
+    fn branch_menu_button(&self, menu: BranchMenu, index: usize, remote: bool) -> impl IntoElement {
+        let kind = if remote {
+            "git-remote-branch-menu"
+        } else {
+            "git-local-branch-menu"
+        };
+        icon_button((kind, index), IconName::Ellipsis, t!("git.branch_actions"))
+            .debug_selector(move || format!("{kind}:{index}"))
+            .disabled(self.pending || self.loading)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |popup, _, cx| menu.menu(popup, cx))
+    }
+
     pub(super) fn branch_row(
         &self,
         index: usize,
@@ -276,13 +299,10 @@ impl ManagementDialog {
         });
         let worktree = occupying.map(|tree| {
             let mut tree = tree.tree.clone();
-            if let Ok(Some(root)) = self.panel.read_with(cx, |panel, _| {
-                panel
-                    .repository
-                    .ssh
-                    .as_ref()
-                    .map(|ssh| ssh.target().locator(&tree.root))
-            }) {
+            if let Ok(root) = self
+                .panel
+                .read_with(cx, |panel, _| panel.worktree_location(&tree.root))
+            {
                 tree.root = root;
             }
             tree
@@ -316,8 +336,76 @@ impl ManagementDialog {
                     cx.listener(move |this, _, window, cx| this.run(delete.clone(), window, cx)),
                 ),
             )
+            .child(self.branch_menu_button(menu.clone(), index, false))
             .context_menu(move |popup, _, cx| menu.menu(popup, cx))
             .shared_layer()
+    }
+
+    pub(super) fn remote_branch_rows(
+        &self,
+        list: Stateful<Div>,
+        data: &Management,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let query = self.remote_filter.read(cx).value().trim().to_lowercase();
+        let mut groups = BTreeMap::<&str, Vec<&git::Branch>>::new();
+        for branch in data.remote_branches() {
+            if branch.label.to_lowercase().contains(&query) {
+                groups
+                    .entry(tree_form::remote_name(branch, data))
+                    .or_default()
+                    .push(branch);
+            }
+        }
+        if groups.is_empty() {
+            let note = if data.remotes.is_empty() && data.remote_branches().is_empty() {
+                t!("git.no_remotes")
+            } else if query.is_empty() {
+                t!("git.no_remote_branches")
+            } else {
+                t!("git.no_matching_remote_branches")
+            };
+            return list.child(message(note, colors.muted));
+        }
+        let mut tracked_by = HashMap::<&str, Vec<&str>>::new();
+        for item in &data.branches {
+            if let Some(tracking) = &item.branch.tracking {
+                tracked_by
+                    .entry(&tracking.reference)
+                    .or_default()
+                    .push(&item.branch.label);
+            }
+        }
+        let mut index = 0;
+        list.children(groups.into_iter().map(|(remote, branches)| {
+            v_flex()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .py_1()
+                        .text_size(GIT_BADGE_SIZE)
+                        .text_color(colors.muted)
+                        .child(icon(IconName::Cloud, colors.muted, 13.))
+                        .child(remote.to_owned()),
+                )
+                .children(branches.into_iter().map(|branch| {
+                    let description = tracked_by.get(branch.reference.as_str()).map_or_else(
+                        || t!("git.remote_not_tracked"),
+                        |locals| t!("git.remote_tracked_by", branches = locals.join(", ")),
+                    );
+                    let selector = format!("git-management-remote-branch:{}", branch.reference);
+                    let mut menu = BranchMenu::new(self.panel.clone(), branch.clone(), false, None);
+                    menu.dialog = Some(cx.weak_entity());
+                    let ix = index;
+                    index += 1;
+                    row(ix, &branch.label, description, None, colors)
+                        .debug_selector(move || selector.clone())
+                        .child(self.branch_menu_button(menu.clone(), ix, true))
+                        .context_menu(move |popup, _, cx| menu.menu(popup, cx))
+                        .shared_layer()
+                }))
+        }))
     }
 
     pub(super) fn load_delete_preview(

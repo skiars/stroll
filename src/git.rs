@@ -290,7 +290,18 @@ impl Backend {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
                 t!("git.upgrade_management")
             );
-            ssh.call(crate::remote::Request::GitManagement)
+            let mut data: Management = ssh.call(crate::remote::Request::GitManagement)?;
+            if data.remote_branches.is_none() {
+                // Older management responses include only local branches.
+                data.remote_branches = Some(
+                    self.history()?
+                        .branches
+                        .into_iter()
+                        .filter(|branch| branch.remote)
+                        .collect(),
+                );
+            }
+            Ok(data)
         } else {
             git_management(&self.root)
         }
@@ -404,6 +415,8 @@ impl Backend {
                 crate::remote::PUSH_REVIEW_VERSION
             } else if matches!(&operation, ManageGit::RemoveReviewedTree(_)) {
                 crate::remote::WORKTREE_REMOVAL_PREVIEW_VERSION
+            } else if matches!(&operation, ManageGit::AddTrackedTree { .. }) {
+                crate::remote::WORKTREE_TRACKING_VERSION
             } else if matches!(
                 &operation,
                 ManageGit::RemoveTree {
@@ -420,7 +433,14 @@ impl Backend {
             } else {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version)
             };
-            anyhow::ensure!(supported, t!("git.upgrade_management"));
+            anyhow::ensure!(
+                supported,
+                if version == crate::remote::WORKTREE_TRACKING_VERSION {
+                    t!("git.upgrade_worktree_tracking")
+                } else {
+                    t!("git.upgrade_management")
+                }
+            );
             ssh.call(crate::remote::Request::ManageGit(operation))
         } else {
             manage_git(&self.root, operation)

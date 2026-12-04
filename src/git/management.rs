@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, ensure};
 use rust_i18n::t;
@@ -77,7 +81,16 @@ pub(crate) struct GitRemote {
 pub(crate) struct Management {
     pub trees: Vec<ManagedTree>,
     pub branches: Vec<ManagedBranch>,
+    #[serde(default)]
+    pub remote_branches: Option<Vec<Branch>>,
     pub remotes: Vec<GitRemote>,
+}
+
+impl Management {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn remote_branches(&self) -> &[Branch] {
+        self.remote_branches.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -496,6 +509,11 @@ pub(crate) enum ManageGit {
         branch: String,
         start: Option<String>,
     },
+    AddTrackedTree {
+        path: String,
+        branch: String,
+        upstream: String,
+    },
     RemoveTree {
         path: PathBuf,
         reference: String,
@@ -651,10 +669,12 @@ pub(crate) fn git_management(root: &Path) -> Result<Management> {
             }
         })
         .collect();
-    let branches = history
+    let (remote_branches, local): (Vec<_>, Vec<_>) = history
         .branches
         .into_iter()
-        .filter(|branch| !branch.remote)
+        .partition(|branch| branch.remote);
+    let branches = local
+        .into_iter()
         .map(|branch| {
             let worktree = trees
                 .iter()
@@ -687,6 +707,7 @@ pub(crate) fn git_management(root: &Path) -> Result<Management> {
     Ok(Management {
         trees,
         branches,
+        remote_branches: Some(remote_branches),
         remotes,
     })
 }
@@ -783,6 +804,100 @@ fn known_remote(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn add_tree(root: &Path, path: &str, branch: &str, start: Option<&str>, track: bool) -> Result<()> {
+    let _lock = OperationLock::acquire(root)?;
+    let reference = branch_ref(root, branch)?;
+    let path = Path::new(path);
+    let path = if let Ok(suffix) = path.strip_prefix("~") {
+        dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_absolute_path")))?
+            .join(suffix)
+    } else {
+        path.to_owned()
+    };
+    ensure!(path.is_absolute(), t!("git.worktree_absolute_path"));
+    let path_text = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_absolute_path")))?;
+
+    let trees = local_worktrees(root)?;
+    let canonical = crate::paths::simplified(&path.canonicalize().unwrap_or_else(|_| path.clone()));
+    ensure!(
+        !trees
+            .iter()
+            .any(|tree| { crate::paths::simplified(&tree.root) == canonical }),
+        t!("git.worktree_path_in_use")
+    );
+    match path.metadata() {
+        Ok(metadata) => ensure!(
+            metadata.is_dir() && fs::read_dir(&path)?.next().is_none(),
+            t!("git.worktree_path_in_use")
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            ensure!(
+                path.symlink_metadata().is_err(),
+                t!("git.worktree_path_in_use")
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    if let Some(start) = start {
+        let exists = command(
+            root,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &reference,
+            ],
+        )
+        .output()?
+        .status
+        .success();
+        ensure!(!exists, t!("git.worktree_branch_exists"));
+        let oid = resolve_start(root, start)
+            .map_err(|_| anyhow::anyhow!(t!("git.worktree_invalid_start")))?;
+        let (tracking, target) = if track {
+            ensure!(
+                start.starts_with("refs/remotes/"),
+                t!("git.worktree_invalid_start")
+            );
+            ("--track", start)
+        } else {
+            ("--no-track", oid.as_str())
+        };
+        read(
+            root,
+            [
+                "worktree", "add", tracking, "-b", branch, "--", path_text, target,
+            ],
+        )?;
+    } else {
+        ensure!(
+            trees
+                .iter()
+                .all(|tree| tree.occupied_branch() != Some(&reference)),
+            t!("git.branch_checked_out")
+        );
+        resolve_start(root, &reference)
+            .map_err(|_| anyhow::anyhow!(t!("git.worktree_branch_unavailable")))?;
+        read(
+            root,
+            [
+                "worktree",
+                "add",
+                "--no-guess-remote",
+                "--",
+                path_text,
+                branch,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
     use ManageGit::*;
     match operation {
@@ -790,32 +905,12 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
             path,
             branch,
             start,
-        } => {
-            branch_ref(root, &branch)?;
-            let path = Path::new(&path);
-            let path = if let Ok(suffix) = path.strip_prefix("~") {
-                dirs::home_dir()
-                    .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_absolute_path")))?
-                    .join(suffix)
-            } else {
-                path.to_owned()
-            };
-            ensure!(
-                path.is_absolute() && path.to_str().is_some(),
-                t!("git.worktree_absolute_path")
-            );
-            let path = path.to_str().unwrap();
-            if let Some(start) = start {
-                let oid = resolve_start(root, &start)?;
-                read(root, ["worktree", "add", "-b", &branch, "--", path, &oid])?;
-            } else {
-                read(
-                    root,
-                    ["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-                )?;
-                read(root, ["worktree", "add", "--", path, &branch])?;
-            }
-        }
+        } => add_tree(root, &path, &branch, start.as_deref(), false)?,
+        AddTrackedTree {
+            path,
+            branch,
+            upstream,
+        } => add_tree(root, &path, &branch, Some(&upstream), true)?,
         RemoveTree {
             path,
             reference,

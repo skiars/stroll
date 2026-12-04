@@ -3032,6 +3032,188 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
 }
 
 #[::core::prelude::v1::test]
+fn git_management_creates_worktrees_from_completion_and_branch_menus() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    let chosen_path = fixture.path().join("chosen path");
+    let tracked_path = fixture.path().join("repo-topic-review");
+    let occupied_path = fixture.path().join("repo-from-main");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "Initial"]);
+    git(&root, &["branch", "topic/free"]);
+    git(&root, &["branch", "topic/shared"]);
+    for remote in ["origin", "upstream"] {
+        git(&root, &["remote", "add", remote, "."]);
+        git(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/remotes/{remote}/topic/shared"),
+                "HEAD",
+            ],
+        );
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut owner = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        owner = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = owner.unwrap();
+    visual.simulate_resize(size(px(1000.), px(620.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_click(center, Modifiers::default());
+        settle(visual);
+    };
+    let menu = |visual: &mut VisualTestContext, selector: &'static str, keys: &str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    let checkout = |path: &std::path::Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{path:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    click(visual, "git-management");
+    let trees = visual.debug_bounds("git-management-trees").unwrap();
+    let local = visual.debug_bounds("git-management-branches").unwrap();
+    let remote = visual
+        .debug_bounds("git-management-remote-branches")
+        .unwrap();
+    assert_eq!(trees.top(), local.top());
+    assert_eq!(local.top(), remote.top());
+    click(visual, "git-management-new");
+    assert!(
+        visual
+            .debug_bounds("git-worktree-option:refs/heads/main")
+            .is_some()
+    );
+    visual.simulate_input("free");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-option:refs/heads/topic/free")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("git-worktree-option:refs/heads/main")
+            .is_none()
+    );
+    visual.simulate_keystrokes("down enter");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-suggestions").is_none());
+    assert!(!fixture.path().join("repo-topic-free").exists());
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input(chosen_path.to_str().unwrap());
+    settle(visual);
+    click(visual, "git-worktree-new-branch");
+    click(visual, "git-worktree-existing");
+    click(visual, "git-management-apply");
+    assert_eq!(
+        checkout(&chosen_path, &["branch", "--show-current"]),
+        "topic/free"
+    );
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+
+    click(visual, "git-management-remote-branches");
+    let fetched = "git-management-remote-branch:refs/remotes/origin/main";
+    assert!(visual.debug_bounds(fetched).is_none());
+    click(visual, "git-management-fetch");
+    assert!(visual.debug_bounds(fetched).is_some());
+    click(visual, "git-management-remote-filter");
+    visual.simulate_input("upstream/topic");
+    settle(visual);
+    let upstream = "git-management-remote-branch:refs/remotes/upstream/topic/shared";
+    assert!(visual.debug_bounds(upstream).is_some());
+    assert!(
+        visual
+            .debug_bounds("git-management-remote-branch:refs/remotes/origin/topic/shared")
+            .is_none()
+    );
+    menu(visual, upstream, "down down down enter");
+    assert!(visual.debug_bounds("git-worktree-track").is_some());
+    assert!(visual.debug_bounds("git-worktree-duplicate-name").is_some());
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("topic/review");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-duplicate-name").is_none());
+    click(visual, "git-management-apply");
+    assert_eq!(
+        checkout(
+            &tracked_path,
+            &["rev-parse", "--symbolic-full-name", "@{upstream}"]
+        ),
+        "refs/remotes/upstream/topic/shared"
+    );
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+    click(visual, "git-management-close");
+
+    click(visual, "git-branch-picker");
+    menu(visual, "git-ref:refs/heads/main", "down down enter");
+    assert!(visual.debug_bounds("git-worktree-name").is_some());
+    visual.simulate_input("from-main");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert_eq!(
+        checkout(&occupied_path, &["branch", "--show-current"]),
+        "from-main"
+    );
+    assert_eq!(checkout(&root, &["branch", "--show-current"]), "main");
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+}
+
+#[::core::prelude::v1::test]
 fn git_branch_menus_switch_worktrees_and_review_unmerged_deletion() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("repo");

@@ -305,6 +305,7 @@ impl Server {
                             | super::UNTRACKED_STATS_VERSION
                             | super::LSP_LANGUAGE_OVERRIDE_VERSION
                             | super::TERMINAL_TITLE_VERSION
+                            | super::WORKTREE_TRACKING_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
