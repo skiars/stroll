@@ -641,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_link_context_menu_opens_links_and_images() -> anyhow::Result<()> {
+    fn markdown_heading_context_menu_opens_links_and_images() -> anyhow::Result<()> {
         const WEB: &str = "https://example.test/screenshot";
         const GUIDE: &str = "./guide.md#details";
         const IMAGE: &str = "./shot.svg";
@@ -657,7 +657,7 @@ mod tests {
         );
         fs::write(
             root.join("README.md"),
-            format!("[Guide]({GUIDE})\n\n[![Screenshot]({IMAGE})][site]\n\n[site]: {WEB}\n"),
+            format!("# [Guide]({GUIDE})\n\n## [![Screenshot]({IMAGE})][site]\n\n[site]: {WEB}\n"),
         )?;
         fs::write(root.join("guide.md"), "# Guide\n\n## Details\n")?;
         fs::write(
@@ -785,6 +785,10 @@ mod tests {
         assert_clipboard(visual, GUIDE);
         frame(visual);
         open_menu(visual, text_link);
+        visual.simulate_keystrokes("down down down enter");
+        assert_clipboard(visual, "Guide");
+        frame(visual);
+        open_menu(visual, text_link);
         visual.simulate_keystrokes("down enter");
         wait_for_doc(visual, "guide.md");
         visual.update(|_, cx| {
@@ -816,6 +820,11 @@ mod tests {
         open_menu(visual, image);
         visual.simulate_keystrokes("down down down down down enter");
         assert_clipboard(visual, IMAGE);
+        frame(visual);
+
+        open_menu(visual, image);
+        visual.simulate_keystrokes("down down down down down down enter");
+        assert_clipboard(visual, "Screenshot");
         frame(visual);
 
         open_menu(visual, image);

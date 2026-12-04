@@ -238,6 +238,7 @@ impl DocumentTree {
 
 struct Heading {
     title: SharedString,
+    plain_title: SharedString,
     number: Option<SharedString>,
     slug: String,
     depth: u8,
@@ -462,8 +463,15 @@ fn headings(ast: &Node) -> Vec<Heading> {
             slug = format!("{base}-{suffix}");
             suffix += 1;
         }
+        let plain_title = plain_heading_title(node);
+        let title: SharedString = title.into();
         headings.push(Heading {
-            title: title.into(),
+            plain_title: if plain_title == title.as_str() {
+                title.clone()
+            } else {
+                plain_title.into()
+            },
+            title,
             number: None,
             slug,
             depth: heading.depth,
@@ -471,6 +479,20 @@ fn headings(ast: &Node) -> Vec<Heading> {
         });
     });
     headings
+}
+
+fn plain_heading_title(heading: &Node) -> String {
+    let mut text = String::new();
+    visit(heading, &mut |node| match node {
+        Node::Text(node) => text.push_str(&node.value),
+        Node::InlineCode(node) => text.push_str(&node.value),
+        Node::InlineMath(node) => text.push_str(&node.value),
+        Node::Image(node) => text.push_str(&node.alt),
+        Node::ImageReference(node) => text.push_str(&node.alt),
+        Node::Break(_) => text.push(' '),
+        _ => {}
+    });
+    text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
 }
 
 fn heading_index(headings: &[Heading], fragment: &str) -> Option<usize> {
@@ -1924,12 +1946,15 @@ impl DocReader {
     }
 
     fn outline(&self, cx: &Context<Self>, colors: Palette) -> impl IntoElement {
+        let reader = cx.entity().downgrade();
         let headings = self
             .document
             .headings
             .iter()
             .enumerate()
             .map(|(index, heading)| {
+                let heading_source = heading.source.start;
+                let reader = reader.clone();
                 div()
                     .id(("heading", index))
                     .debug_selector(move || format!("document-heading-{index}"))
@@ -1946,6 +1971,19 @@ impl DocReader {
                     })
                     .cursor_pointer()
                     .hover(|el| el.bg(colors.hover))
+                    .on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                        cx.stop_propagation();
+                        context_menu::show(
+                            reader.clone(),
+                            context_menu::Target {
+                                heading_source: Some(heading_source),
+                                ..Default::default()
+                            },
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let workspace = this.workspace.clone();
                         if workspace.upgrade().is_some() {
@@ -2080,8 +2118,10 @@ impl Render for DocReader {
                 if event.is_right_click() {
                     context_menu::show(
                         reader.clone(),
-                        Some(target.clone()),
-                        None,
+                        context_menu::Target {
+                            link: Some(target.clone()),
+                            ..Default::default()
+                        },
                         event.position(),
                         window,
                         cx,
@@ -2115,7 +2155,23 @@ impl Render for DocReader {
             None
         }
         .unwrap_or(&self.document.extensions)
-        .clone();
+        .clone()
+        .heading_context_menu({
+            let reader = reader.clone();
+            move |offset, link, image, position, window, cx| {
+                context_menu::show(
+                    reader.clone(),
+                    context_menu::Target {
+                        link: link.cloned(),
+                        image: image.cloned(),
+                        heading_source: Some(offset),
+                    },
+                    position,
+                    window,
+                    cx,
+                );
+            }
+        });
         if let Some(translations) = &self.translation {
             let translations = translations.clone();
             let prose = self.document.prose_keys.clone();
@@ -2196,8 +2252,11 @@ impl Render for DocReader {
                 move |uri, link, event, window, cx| {
                     context_menu::show(
                         reader.clone(),
-                        link.cloned(),
-                        Some(uri.clone()),
+                        context_menu::Target {
+                            link: link.cloned(),
+                            image: Some(uri.clone()),
+                            ..Default::default()
+                        },
                         event.position(),
                         window,
                         cx,

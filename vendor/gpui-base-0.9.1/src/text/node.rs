@@ -8,8 +8,8 @@ use std::{
 use gpui::{
     AnyElement, App, Axis, Bounds, DefiniteLength, Div, Element, ElementId, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, Image, ImageSource, InspectorElementId,
-    InteractiveElement as _, IntoElement, IsZero as _, LayoutId, Overflow, ParentElement, Pixels,
-    Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
+    InteractiveElement as _, IntoElement, IsZero as _, LayoutId, MouseButton, Overflow,
+    ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
     StatefulInteractiveElement, StyleRefinement, Styled, TextStyleRefinement, WhiteSpace, Window,
     div, prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -29,8 +29,10 @@ use crate::{
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
         },
         inline_flow::{InlineFlow, InlineFlowItem, slice_ranges},
+        markdown_ext::HeadingContextMenuFn,
         range_highlight::{RangeHighlightFrame, RevealAt, RevealRequest},
         stream_fade::{StreamFadeFrame, TextLeafKey},
+        text_view::handle_link_click,
     },
     theme::ActiveTheme as _,
 };
@@ -3018,6 +3020,24 @@ pub(crate) struct NodeContext {
 }
 
 impl NodeContext {
+    fn with_heading_context_menu(&self, offset: usize, show: &Arc<HeadingContextMenuFn>) -> Self {
+        let mut context = self.clone();
+        let follow_link = self.link_click_handler.clone();
+        let show_link = show.clone();
+        context.link_click_handler = Some(Arc::new(move |url, event, window, cx| {
+            if event.is_right_click() {
+                show_link(offset, Some(url), None, event.position(), window, cx);
+            } else {
+                handle_link_click(&follow_link, url.clone(), event.clone(), window, cx);
+            }
+        }));
+        let show_image = show.clone();
+        context.image_context_menu_handler = Some(Arc::new(move |uri, link, event, window, cx| {
+            show_image(offset, link, Some(uri), event.position(), window, cx);
+        }));
+        context
+    }
+
     fn foregrounds(&self, key: Option<u64>) -> &[(Range<usize>, Hsla)] {
         key.and_then(|key| self.foregrounds.as_ref()?.get(&key))
             .map_or(&[], Vec::as_slice)
@@ -4988,9 +5008,12 @@ impl BlockNode {
                     text_size * HEADING_BOTTOM_GAP
                 };
 
+                let context_menu = span.zip(node_cx.markdown_extensions.heading_context_menu_handler());
+                let heading_cx = context_menu
+                    .map(|(span, show)| node_cx.with_heading_context_menu(span.start, show));
                 let content = children.render(
                     span.map(|span| TextLeafKey::block(span.start)),
-                    node_cx,
+                    heading_cx.as_ref().unwrap_or(node_cx),
                     window,
                     cx,
                 );
@@ -5002,7 +5025,14 @@ impl BlockNode {
                     .when(*level >= 6, |this| {
                         this.text_color(node_cx.style.muted_foreground())
                     })
-                    .refine_style(&refinement);
+                    .refine_style(&refinement)
+                    .when_some(context_menu, |heading, (span, show)| {
+                        let show = show.clone();
+                        heading.on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                            cx.stop_propagation();
+                            show(span.start, None, None, event.position, window, cx);
+                        })
+                    });
                 let heading = if let Some(prefix) = node_cx
                     .markdown_extensions
                     .render_heading_prefix(*span, window, cx)

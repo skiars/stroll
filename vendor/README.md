@@ -576,6 +576,13 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 
 ### Markdown headings and reader scrolling
 
+- Markdown readers can provide a context menu for rendered headings using each
+  heading's source byte offset. The same callback receives link and image
+  targets within a heading, so Stroll can show their actions alongside the
+  heading copy actions in one popup. Run
+  `cargo test --release --locked --lib heading_context_menu` for heading menu
+  and clipboard coverage.
+
 - Markdown readers can opt into a left rule fitted to the painted contents of
   blockquotes. Stroll uses the same GPUI rule for GitHub alert surfaces, with
   paragraph spacing outside the rule. The surface marker parser also supplies

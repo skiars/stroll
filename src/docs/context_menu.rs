@@ -1,14 +1,26 @@
+use std::path::Path;
+
 use gpui::{App, ClipboardItem, Pixels, Point, SharedString, WeakEntity, Window};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit_assets::IconName;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rust_i18n::t;
 
-use super::{Destination, DocReader, destination, is_markdown, online_images};
+use super::{
+    Destination, DocReader, Heading, PreparedDocument, destination, is_markdown, online_images,
+    single_line_fragment,
+};
+
+#[derive(Default)]
+pub(super) struct Target {
+    pub(super) link: Option<SharedString>,
+    pub(super) image: Option<SharedString>,
+    pub(super) heading_source: Option<usize>,
+}
 
 pub(super) fn show(
     reader: WeakEntity<DocReader>,
-    link: Option<SharedString>,
-    image: Option<SharedString>,
+    target: Target,
     position: Point<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -16,10 +28,10 @@ pub(super) fn show(
     window.defer(cx, move |window, cx| {
         _ = reader.update(cx, |doc, cx| {
             let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
-                if let Some(link) = link {
+                if let Some(link) = target.link {
                     menu = doc.link_menu(menu, link, &reader);
                 }
-                if let Some(image) = image {
+                if let Some(image) = target.image {
                     let items = doc.image_menu_items(image, &reader);
                     if !items.is_empty() && !menu.is_empty() {
                         menu = menu.separator();
@@ -27,6 +39,18 @@ pub(super) fn show(
                     for item in items {
                         menu = menu.item(item);
                     }
+                }
+                if let Some(heading) = target.heading_source.and_then(|offset| {
+                    let headings = &doc.document.headings;
+                    let index = headings
+                        .binary_search_by_key(&offset, |heading| heading.source.start)
+                        .ok()?;
+                    headings.get(index)
+                }) {
+                    if !menu.is_empty() {
+                        menu = menu.separator();
+                    }
+                    menu = doc.heading_menu(menu, heading);
                 }
                 menu
             });
@@ -38,6 +62,44 @@ pub(super) fn show(
 }
 
 impl DocReader {
+    fn heading_menu(&self, menu: PopupMenu, heading: &Heading) -> PopupMenu {
+        let anchor = heading_anchor(&self.document, heading);
+        let address = chapter_address(&self.path, &anchor);
+        let label = escape_markdown_label(&heading.plain_title);
+        let mut menu = menu
+            .item(copy_item(
+                t!("docs.copy_heading"),
+                IconName::Type,
+                heading.plain_title.clone(),
+            ))
+            .separator()
+            .item(copy_item(
+                t!("docs.copy_heading_anchor"),
+                IconName::Hash,
+                anchor.clone(),
+            ));
+        if let Some(address) = &address {
+            menu = menu.item(copy_item(
+                t!("docs.copy_heading_address"),
+                IconName::Link2,
+                address.clone(),
+            ));
+        }
+        menu = menu.item(copy_item(
+            t!("docs.copy_heading_markdown_link"),
+            IconName::Code,
+            format!("[{label}]({anchor})"),
+        ));
+        if let Some(address) = address {
+            menu = menu.item(copy_item(
+                t!("docs.copy_heading_cross_file_markdown_link"),
+                IconName::FileCode,
+                format!("[{label}]({address})"),
+            ));
+        }
+        menu
+    }
+
     pub(super) fn images(&self) -> online_images::DocumentImages {
         online_images::DocumentImages {
             root: self.root.clone(),
@@ -97,7 +159,7 @@ impl DocReader {
         if let Some(open) = open {
             menu = menu.item(open);
         }
-        menu.item(copy_item(t!("terminal.copy_link"), link))
+        menu.item(copy_item(t!("terminal.copy_link"), IconName::Copy, link))
     }
 
     fn image_menu_items(
@@ -148,7 +210,7 @@ impl DocReader {
                 t!("docs.copy_image_address")
             }
         };
-        items.push(copy_item(label, image));
+        items.push(copy_item(label, IconName::Copy, image));
         items
     }
 
@@ -178,10 +240,215 @@ impl DocReader {
     }
 }
 
-fn copy_item(label: impl Into<SharedString>, target: SharedString) -> PopupMenuItem {
+fn heading_anchor(document: &PreparedDocument, heading: &Heading) -> String {
+    let slug = &heading.slug;
+    let mut fragment = slug.clone();
+    // The reader accepts md- as a heading prefix. It also resolves explicit
+    // HTML IDs before headings, and workspace links accept numeric line targets.
+    if slug.starts_with("md-")
+        || single_line_fragment(slug).is_some()
+        || document.html_anchors.contains_key(slug.as_str())
+    {
+        fragment = format!("md-{slug}");
+        while document.html_anchors.contains_key(fragment.as_str()) {
+            fragment.push('-');
+        }
+    }
+    format!("#{fragment}")
+}
+
+fn chapter_address(path: &Path, anchor: &str) -> Option<String> {
+    const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    let mut address = if path.is_absolute() {
+        format!(
+            "./{}",
+            utf8_percent_encode(path.file_name()?.to_str()?, PATH_SEGMENT)
+        )
+    } else {
+        path.iter()
+            .map(|name| Some(utf8_percent_encode(name.to_str()?, PATH_SEGMENT).to_string()))
+            .collect::<Option<Vec<_>>>()?
+            .join("/")
+    };
+    address.push_str(anchor);
+    Some(address)
+}
+
+fn escape_markdown_label(title: &str) -> String {
+    let mut label = String::new();
+    for ch in title.chars() {
+        if matches!(
+            ch,
+            '\\' | '[' | ']' | '!' | '*' | '_' | '~' | '`' | '<' | '>' | '&' | '$'
+        ) {
+            label.push('\\');
+        }
+        label.push(ch);
+    }
+    label
+}
+
+fn copy_item(
+    label: impl Into<SharedString>,
+    icon: IconName,
+    target: impl Into<SharedString>,
+) -> PopupMenuItem {
+    let target = target.into();
     PopupMenuItem::new(label)
-        .icon(IconName::Copy)
+        .icon(icon)
         .on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(target.to_string()));
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docs::fragment_source_offset;
+
+    #[test]
+    fn heading_context_menu_links_resolve_to_the_intended_heading() {
+        let source = "<a id=\"install\"></a>\n\n<a id=\"md-install\"></a>\n\n\
+                      ## Install\n\n## L42\n\n## md-Start\n\n## Install\n";
+        let document = PreparedDocument::new(source.into()).unwrap();
+        let path = Path::new("docs/setup (new)#.md");
+        for (heading, expected) in
+            document
+                .headings
+                .iter()
+                .zip(["#md-install-", "#md-l42", "#md-md-start", "#install-1"])
+        {
+            let anchor = heading_anchor(&document, heading);
+            assert_eq!(anchor, expected);
+            let address = chapter_address(path, &anchor).unwrap();
+            assert_eq!(address, format!("docs/setup%20%28new%29%23.md{anchor}"));
+            let Some(Destination::Local {
+                path: linked_path,
+                fragment: Some(fragment),
+            }) = destination(Path::new("README.md"), &address)
+            else {
+                panic!("invalid chapter address: {address}");
+            };
+            assert_eq!(linked_path, path);
+            assert_eq!(
+                fragment_source_offset(source, &fragment),
+                Some(heading.source.start)
+            );
+        }
+        assert_eq!(
+            chapter_address(&std::env::temp_dir().join("setup (new).md"), "#安装").as_deref(),
+            Some("./setup%20%28new%29.md#安装")
+        );
+        assert_eq!(
+            escape_markdown_label("Use [x] & `y`"),
+            r"Use \[x\] \& \`y\`"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn heading_context_menu_copies_from_outline_and_body(app: &mut gpui::TestAppContext) {
+        use crate::workspace::finish_scroll_navigation as frame;
+        use gpui::{AppContext as _, Modifiers, MouseButton, VisualTestContext, px, size};
+        use std::path::PathBuf;
+
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut reader = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut doc = DocReader::new(
+                    PathBuf::new(),
+                    "docs/setup (new).md".into(),
+                    PreparedDocument::new(
+                        "## 安装 **CLI**\n\nIntroduction.\n\n## 安装 **CLI**\n\nLast line.".into(),
+                    )
+                    .unwrap(),
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                );
+                doc.set_outline_layout(px(200.), Some(true), false);
+                doc.set_typography(
+                    crate::config::Docs {
+                        heading_numbers: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                doc
+            });
+            reader = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.simulate_resize(size(px(1000.), px(640.)));
+        frame(visual);
+
+        let copy = |visual: &mut VisualTestContext, position, keys, expected: &str| {
+            visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+            visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            frame(visual);
+            assert!(
+                visual.debug_bounds("popup-menu-surface").is_some(),
+                "no heading menu at {position:?} for {expected}"
+            );
+            visual.simulate_keystrokes(keys);
+            frame(visual);
+            assert!(visual.debug_bounds("popup-menu-surface").is_none());
+            assert_eq!(
+                visual.read_from_clipboard().and_then(|item| item.text()),
+                Some(expected.to_owned())
+            );
+        };
+        let outline = visual.debug_bounds("document-heading-1").unwrap().center();
+        let body = visual
+            .debug_bounds("document-heading-number-0")
+            .unwrap()
+            .center();
+        let state = visual.update(|window, cx| {
+            let text = reader.read(cx).text.clone();
+            text.update(cx, |text, cx| {
+                text.focus_handle().clone().focus(window, cx);
+                text.select_all(cx);
+            });
+            (
+                text.read(cx).selected_source_range().unwrap(),
+                text.read(cx).list_state().logical_scroll_top(),
+            )
+        });
+        frame(visual);
+        copy(visual, body, "down enter", "安装 CLI");
+        assert_eq!(
+            visual.update(|_, cx| {
+                let text = reader.read(cx).text.read(cx);
+                (
+                    text.selected_source_range().unwrap(),
+                    text.list_state().logical_scroll_top(),
+                )
+            }),
+            state
+        );
+        for (keys, expected) in [
+            ("down down enter", "#安装-cli-1"),
+            (
+                "down down down enter",
+                "docs/setup%20%28new%29.md#安装-cli-1",
+            ),
+            ("down down down down enter", "[安装 CLI](#安装-cli-1)"),
+            (
+                "down down down down down enter",
+                "[安装 CLI](docs/setup%20%28new%29.md#安装-cli-1)",
+            ),
+        ] {
+            copy(visual, outline, keys, expected);
+        }
+    }
 }

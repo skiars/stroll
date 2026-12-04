@@ -1949,6 +1949,26 @@ mod tests {
                 });
             });
         };
+        let copy_preview_chapter = |visual: &mut VisualTestContext| {
+            settle(visual, &workspace, |this, cx| {
+                this.active_markdown_preview()
+                    .is_some_and(|reader| reader.read(cx).document_parsed(cx))
+            });
+            let position = visual.update(|_, cx| {
+                let reader = workspace.read(cx).active_markdown_preview().unwrap();
+                reader.read(cx).block_bounds(0, cx).center()
+            });
+            visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+            visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            settle(visual, &workspace, |_, _| true);
+            assert!(visual.debug_bounds("popup-menu-surface").is_some());
+            visual.simulate_keystrokes("down down down enter");
+            crate::workspace::finish_scroll_navigation(visual);
+            assert_eq!(
+                visual.read_from_clipboard().and_then(|item| item.text()),
+                Some("first.md#first-heading".into()),
+            );
+        };
 
         open(&mut visual, &workspace, first);
         let status = visual.debug_bounds("status-file-path").unwrap();
@@ -1971,6 +1991,7 @@ mod tests {
                 .is_none()
         );
         assert!(visual.debug_bounds("workspace-editor").is_none());
+        copy_preview_chapter(&mut visual);
         click_mode(&mut visual, &workspace, "editor-preview-icon-full");
         assert_split_layout(&mut visual, 0.5);
         assert_eq!(visual.debug_bounds("status-file-path"), Some(status));
@@ -1980,10 +2001,7 @@ mod tests {
         assert!(source.right() <= preview.left());
         assert_eq!(source.top(), preview.top());
 
-        settle(&mut visual, &workspace, |this, cx| {
-            this.active_markdown_preview()
-                .is_some_and(|reader| reader.read(cx).document_parsed(cx))
-        });
+        copy_preview_chapter(&mut visual);
         visual.simulate_event(ScrollEvent {
             position: preview.center(),
             delta: ScrollDelta::Lines(point(0., -12.)),

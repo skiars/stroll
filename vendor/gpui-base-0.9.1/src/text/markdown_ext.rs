@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use gpui::{AnyElement, App, Div, IntoElement, SharedString, Window};
+use gpui::{AnyElement, App, Div, IntoElement, Pixels, Point, SharedString, Window};
 use markdown::{ParseOptions, mdast};
 
 use super::{InlineElement, InlineRenderContext};
@@ -34,6 +34,16 @@ pub type MarkdownBlockRenderFn =
 
 type ProseDecorationFn =
     dyn Fn(usize, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
+
+pub(crate) type HeadingContextMenuFn = dyn Fn(
+        usize,
+        Option<&SharedString>,
+        Option<&SharedString>,
+        Point<Pixels>,
+        &mut Window,
+        &mut App,
+    ) + Send
+    + Sync;
 
 /// Builds the container of a [block surface](MarkdownExtensions::block_surface).
 pub type BlockSurfaceRenderFn = dyn Fn(&mut Window, &mut App) -> Div + Send + Sync;
@@ -274,6 +284,7 @@ pub struct MarkdownExtensions {
     block_surfaces: HashMap<SharedString, BlockSurfaceRenderer>,
     blockquote_left_rule: Option<gpui::Pixels>,
     heading_prefix: Option<Arc<ProseDecorationFn>>,
+    heading_context_menu: Option<Arc<HeadingContextMenuFn>>,
     prose_suffix: Option<Arc<ProseDecorationFn>>,
     revision: u64,
     parser_revision: u64,
@@ -399,6 +410,33 @@ impl MarkdownExtensions {
         }));
         self.bump_revision();
         self
+    }
+
+    /// Handle right clicks within a native Markdown heading.
+    ///
+    /// The callback receives the heading's original byte offset followed by
+    /// the optional link and image URLs under the pointer.
+    #[doc(hidden)]
+    pub fn heading_context_menu(
+        mut self,
+        show: impl Fn(
+            usize,
+            Option<&SharedString>,
+            Option<&SharedString>,
+            Point<Pixels>,
+            &mut Window,
+            &mut App,
+        ) + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.heading_context_menu = Some(Arc::new(show));
+        self.bump_revision();
+        self
+    }
+
+    pub(crate) fn heading_context_menu_handler(&self) -> Option<&Arc<HeadingContextMenuFn>> {
+        self.heading_context_menu.as_ref()
     }
 
     /// Draw a top-level blockquote that opens with the marker `[!name]` inside
