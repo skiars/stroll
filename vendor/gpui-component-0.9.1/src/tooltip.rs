@@ -219,7 +219,7 @@ impl ComponentTooltip {
 #[derive(Default)]
 struct TooltipLifetime {
     lifetime: Rc<()>,
-    bounds: Option<Bounds<Pixels>>,
+    anchor: Option<(Bounds<Pixels>, usize)>,
 }
 
 #[derive(Default)]
@@ -227,6 +227,7 @@ struct TooltipTrigger {
     id: Option<GlobalElementId>,
     lifetime: Weak<()>,
     bounds: Bounds<Pixels>,
+    layer: usize,
 }
 
 /// Attach a tooltip to the window’s shared popup layer.
@@ -324,20 +325,26 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
 
         let element = self.on_prepaint(move |bounds, window, cx| {
             let id = window.with_global_id("managed-tooltip-trigger".into(), |id, _| id.clone());
+            let layer = window.prepaint_priority();
             // GPUI retains keyed element state for cached subtrees too, and
             // drops it after a frame that no longer contains the trigger.
-            let (lifetime, moved) =
+            let (lifetime, anchor_changed) =
                 window.with_element_state(&id, |state: Option<TooltipLifetime>, _| {
                     let mut state = state.unwrap_or_default();
-                    let moved = state
-                        .bounds
-                        .replace(bounds)
-                        .is_some_and(|old| old != bounds);
-                    ((Rc::downgrade(&state.lifetime), moved), state)
+                    let anchor = (bounds, layer);
+                    let changed = state
+                        .anchor
+                        .replace(anchor)
+                        .is_some_and(|old| old != anchor);
+                    ((Rc::downgrade(&state.lifetime), changed), state)
                 });
-            if moved
-                && (interactive || (bounds.contains(&window.mouse_position())
-                    && window.content_mask().bounds.contains(&window.mouse_position())))
+            if anchor_changed
+                && (interactive
+                    || (bounds.contains(&window.mouse_position())
+                        && window
+                            .content_mask()
+                            .bounds
+                            .contains(&window.mouse_position())))
                 && WindowState::active_tooltip_for_trigger(&id, window, cx).is_some()
             {
                 let request = update_request.clone();
@@ -347,7 +354,9 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                     {
                         let request = request(bounds, window, cx);
                         overlay.update(cx, |overlay, cx| match request {
-                            Some(request) => overlay.refresh_trigger(request, cx),
+                            Some(request) => {
+                                overlay.refresh_trigger(request.above_layer(layer), cx)
+                            }
                             None => overlay.hide(cx),
                         });
                     }
@@ -357,10 +366,11 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                 id: Some(id),
                 lifetime,
                 bounds,
+                layer,
             };
-        })
-        .hover_listener_mode(HoverListenerMode::PointerTriggered)
-        .on_hover({
+        });
+        let element = element.hover_listener_mode(HoverListenerMode::PointerTriggered);
+        let element = element.on_hover({
             let trigger = trigger.clone();
             move |hovered, window, cx| {
                 let trigger = trigger.borrow();
@@ -397,7 +407,8 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                 if *hovered && WindowState::is_tooltip_trigger_pressed(bounds, window, cx) {
                     return;
                 }
-                if interactive && *hovered
+                if interactive
+                    && *hovered
                     && let Some(overlay) = WindowState::active_tooltip_for_trigger(id, window, cx)
                     && overlay.update(cx, |overlay, _| overlay.resume_interactive())
                 {
@@ -407,10 +418,7 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                     let Some(request) = request(bounds, window, cx) else {
                         return;
                     };
-                    Some(match WindowState::active_dialog_layer(window, cx) {
-                        Some(layer) => request.above_layer(layer),
-                        None => request,
-                    })
+                    Some(request.above_layer(trigger.layer))
                 } else {
                     None
                 };
@@ -430,8 +438,8 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                     });
                 }
             }
-        })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        });
+        let element = element.on_mouse_down(MouseButton::Left, move |_, window, cx| {
             WindowState::press_tooltip_trigger(trigger.borrow().bounds, window, cx);
             if let Some(overlay) = WindowState::tooltip_overlay(window, cx) {
                 overlay.update(cx, |overlay, cx| {

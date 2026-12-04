@@ -361,9 +361,13 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Both halves of a split button use the same standard height, including custom pixel sizes.
   Run `cargo test --release --locked --lib git_push_reviews_edits_to_the_destination`
   to check the split control in the Git toolbar.
-- Managed tooltips use the active dialog's layer, and changing dialogs clears tooltips from the
-  previous surface. Custom anchored popups can use the same focus-based priority as dropdowns.
-  Run `cargo test --release --locked --test tooltips` for tooltip timing and dialog paint order.
+- Managed tooltips use their trigger's deferred layer, including triggers in custom panels and
+  nested popups. Changing dialogs clears tooltips from the previous surface. Custom anchored
+  popups can use the same focus-based priority as dropdowns. Run
+  `cargo test --release --locked --test tooltips` for placement, timing, and paint order.
+- Position-based hit tests during paint use the current frame's hitboxes. Git diff hunk controls
+  use this to honor overlays that obscure their viewport. Run
+  `cargo test --release --locked --lib git_diff_hunk_hover_respects_management_and_locator_overlays`.
 - Mouse-triggered tooltips and editor hovers validate their original target after layout.
   A target moved under a stationary pointer waits for a pointer move. The release tests
   `editor_hover_waits_for_pointer_motion_after_scrolling` and
@@ -380,6 +384,9 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Client-decorated roots paint their background under the frame border and use
   concentric content corners to prevent a transparent seam. Check the frame
   and its content against a contrasting background in a native Wayland window.
+- Dialog dimming follows the client frame and its per-corner radii throughout opening and
+  closing. It leaves the shadow padding untouched. Run
+  `cargo test --release --locked --test ui_scale` for the offscreen coverage at fractional scale.
 - Linux client decorations use a wider, downward-biased shadow based on Darkly's
   window shadow. The surface reserves enough space for the shadow to fade out,
   and application zoom preserves its native extent. Run

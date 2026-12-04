@@ -29,6 +29,10 @@ pub fn window_corner_radii(window: &Window, cx: &App) -> Corners<Pixels> {
     content_corner_radii(cx.theme().window_radius, window.window_decorations())
 }
 
+pub(crate) fn window_frame_corner_radii(window: &Window, cx: &App) -> Corners<Pixels> {
+    corner_radii(cx.theme().window_radius, window.window_decorations())
+}
+
 fn content_corner_radii(radius: Pixels, decorations: Decorations) -> Corners<Pixels> {
     corner_radii((radius - BORDER_SIZE).max(px(0.0)), decorations)
 }
@@ -208,7 +212,7 @@ impl RenderOnce for WindowBorder {
         };
         let resize_hit_size = self.resize_hit_size / window.ui_scale();
         window.set_client_inset(shadow_inset);
-        let radii = corner_radii(cx.theme().window_radius, decorations);
+        let radii = window_frame_corner_radii(window, cx);
         // Lets the compositor treat the rounded corners as transparent.
         window.set_client_corner_radii(radii);
         let window_size = window.viewport_size();

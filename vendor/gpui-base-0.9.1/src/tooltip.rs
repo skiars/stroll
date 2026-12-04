@@ -384,15 +384,13 @@ impl TooltipOverlay {
         }));
     }
 
-    /// Updates the current trigger's anchor without restarting its delay or motion.
-    pub fn refresh_trigger(&mut self, mut request: TooltipRequest, cx: &mut Context<Self>) {
+    /// Updates the current trigger's anchor and layer without restarting its delay or motion.
+    pub fn refresh_trigger(&mut self, request: TooltipRequest, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending.as_mut() {
-            request.priority = pending.request.priority;
             pending.request = request;
         } else if !self.leaving
             && let Some(content) = self.content.as_mut()
         {
-            request.priority = content.priority;
             *content = request;
             cx.notify();
         }

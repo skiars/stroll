@@ -335,6 +335,7 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     opacity: f32,
     paint_only: bool,
+    prepaint_priority: usize,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -556,6 +557,7 @@ fn prepaint_view(
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && element_state.cache_key.paint_only == window.is_paint_only()
+                    && element_state.cache_key.prepaint_priority == window.prepaint_priority()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
@@ -593,6 +595,7 @@ fn prepaint_view(
                             text_style,
                             opacity,
                             paint_only: window.is_paint_only(),
+                            prepaint_priority: window.prepaint_priority(),
                         },
                     },
                 )

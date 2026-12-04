@@ -163,3 +163,127 @@ fn client_window_shadow_is_wider_below_and_keeps_its_size_at_ui_zoom() -> anyhow
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dialog_dim_respects_rounded_window_corners_and_shadows() -> anyhow::Result<()> {
+    use gpui::{
+        DevicePixels, HeadlessAppContext, PlatformAtlas, PlatformHeadlessRenderer, Scene, Size,
+        WindowDecorations, black, white,
+    };
+    use gpui_component::{Root, Theme, WindowExt as _, window_paddings};
+    use gpui_wgpu::WgpuHeadlessRenderer;
+    use std::{sync::Arc, time::Duration};
+
+    struct TransparentRenderer(WgpuHeadlessRenderer);
+
+    impl PlatformHeadlessRenderer for TransparentRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            scene: &Scene,
+            size: Size<DevicePixels>,
+        ) -> anyhow::Result<image::RgbaImage> {
+            self.0.render_scene_to_transparent_image(scene, size)
+        }
+
+        fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
+            self.0.render_scene(scene, size)
+        }
+
+        fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+            self.0.sprite_atlas()
+        }
+    }
+
+    struct Frame;
+
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(white())
+        }
+    }
+
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        || {
+            Ok(Some(Box::new(TransparentRenderer(
+                WgpuHeadlessRenderer::new()?,
+            ))))
+        },
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        Theme::update(cx, |theme| {
+            theme.window_radius = px(28.);
+            theme.overlay = black().opacity(0.5);
+        });
+        cx.set_reduce_motion(false);
+    });
+    let window = app.open_window(size(px(760.), px(560.)), |window, cx| {
+        window.request_decorations(WindowDecorations::Client);
+        let content = cx.new(|_| Frame);
+        cx.new(|cx| Root::new(content, window, cx))
+    })?;
+    app.simulate_scale_factor_change(window.into(), 1.5)?;
+    let capture = |app: &mut HeadlessAppContext| -> anyhow::Result<image::RgbaImage> {
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        app.capture_screenshot(window.into())
+    };
+
+    for zoom in [1., 1.25] {
+        app.update_window(window.into(), |_, window, cx| window.set_ui_scale(zoom, cx))?;
+        let before = capture(&mut app)?;
+        let inset = app.update_window(window.into(), |_, window, _| {
+            window_paddings(window)
+                .left
+                .scale(window.scale_factor())
+                .0
+                .round() as u32
+        })?;
+        app.update_window(window.into(), |_, window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Dialog"));
+        })?;
+        capture(&mut app)?;
+        app.advance_clock(Duration::from_millis(200));
+        let open = capture(&mut app)?;
+        app.update_window(window.into(), |_, window, cx| window.close_dialog(cx))?;
+        capture(&mut app)?;
+        app.advance_clock(Duration::from_millis(70));
+        let closing = capture(&mut app)?;
+
+        let (width, height) = before.dimensions();
+        let top_left = inset + 2;
+        let right = width - inset - 3;
+        let bottom = height - inset - 3;
+        for (x, y) in [
+            (3, 3),
+            (inset - 3, height / 2),
+            (top_left, top_left),
+            (right, top_left),
+            (top_left, bottom),
+            (right, bottom),
+        ] {
+            assert_eq!(
+                before.get_pixel(x, y),
+                open.get_pixel(x, y),
+                "open at ({x}, {y})"
+            );
+            assert_eq!(
+                before.get_pixel(x, y),
+                closing.get_pixel(x, y),
+                "closing at ({x}, {y})"
+            );
+        }
+        let sample = (inset + 8, height / 2);
+        let before = before.get_pixel(sample.0, sample.1).0;
+        let open = open.get_pixel(sample.0, sample.1).0;
+        let closing = closing.get_pixel(sample.0, sample.1).0;
+        assert!(open[0] < closing[0] && closing[0] < before[0]);
+
+        app.advance_clock(Duration::from_millis(200));
+        capture(&mut app)?;
+    }
+    Ok(())
+}

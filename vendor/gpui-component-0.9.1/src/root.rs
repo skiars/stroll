@@ -160,15 +160,6 @@ impl WindowState {
             })
     }
 
-    pub(crate) fn active_dialog_layer(window: &Window, cx: &App) -> Option<usize> {
-        Self::try_read(window, cx)?
-            .active_dialogs
-            .iter()
-            .rev()
-            .find(|dialog| !dialog.closing)
-            .map(|dialog| gpui_base::MODAL_POPUP_PRIORITY + dialog.id)
-    }
-
     pub fn update<F, R>(window: &mut Window, cx: &mut App, f: F) -> R
     where
         F: FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,

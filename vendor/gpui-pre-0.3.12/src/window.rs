@@ -275,6 +275,10 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    fn is_painting(&self) -> bool {
+        self.inner.borrow().draw_phase == DrawPhase::Paint
+    }
+
     #[track_caller]
     pub fn debug_assert_paint(&self) {
         debug_assert!(
@@ -867,9 +871,17 @@ impl Hitbox {
     }
 
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
-    /// modality or mouse position.
+    /// modality or mouse position. During paint this uses the frame that has just been prepainted.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
+        let frame = if window.invalidator.is_painting() {
+            if position == window.mouse_position() {
+                return self.id.hit_test(window);
+            }
+            &window.next_frame
+        } else {
+            &window.rendered_frame
+        };
+        let hit_test = frame.hit_test(position);
         hit_test
             .ids
             .iter()
@@ -1249,6 +1261,7 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     paint_only: bool,
+    prepaint_priority: usize,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<(Bounds<Pixels>, Option<Pixels>)>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2419,6 +2432,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             paint_only: false,
+            prepaint_priority: 0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -4274,6 +4288,7 @@ impl Window {
                     absolute_offset,
                     prepaint_range,
                     paint_only,
+                    priority,
                 ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
@@ -4288,12 +4303,14 @@ impl Window {
                         deferred_draw.absolute_offset,
                         deferred_draw.prepaint_range.clone(),
                         deferred_draw.paint_only,
+                        deferred_draw.priority,
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
                 self.paint_only = paint_only;
+                self.prepaint_priority = priority;
                 if let Some(mut element) = element {
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
@@ -4317,6 +4334,7 @@ impl Window {
                     self.reuse_prepaint(prepaint_range);
                 }
                 self.paint_only = false;
+                self.prepaint_priority = 0;
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                     prepaint_start..prepaint_end;
@@ -4934,6 +4952,13 @@ impl Window {
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
         });
+    }
+
+    /// The layer being prepainted, used by component overlays anchored to an element.
+    #[doc(hidden)]
+    pub fn prepaint_priority(&self) -> usize {
+        self.invalidator.debug_assert_prepaint();
+        self.prepaint_priority
     }
 
     /// Draw a leaving overlay without registering hit targets or input handlers.

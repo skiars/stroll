@@ -13,6 +13,7 @@ use crate::workspace::{
     line_alignment::LineAlignment,
 };
 use gpui_component::{
+    WindowExt as _,
     diff::{DiffEditorRow, DiffSide},
     input::{
         DefinitionProvider, Editor, HUNK_TOOLBAR_HEIGHT, HoverProvider, InlayHint, InputEdit,
@@ -1993,6 +1994,8 @@ impl ReviewEditor {
         let hunk_font = font.clone();
         let context_click = self.context_click.clone();
         let menu_panel = weak.clone();
+        // Track dialog changes even when the diff pane is cached and the pointer is stationary.
+        let dialog_open = window.has_active_dialog(cx);
         let editor = |state, readonly| {
             let panel = menu_panel.clone();
             let context_click = self.context_click.clone();
@@ -2178,9 +2181,11 @@ impl ReviewEditor {
                     });
                 }
                 let mouse = window.mouse_position();
+                let hunk_hover = !dialog_open && bounds.contains(&mouse);
                 let mut elements = Vec::new();
                 let mut file_headers = Vec::new();
                 let mut active_hunk = None;
+                let mut toolbar = None;
                 let previous = |indices: &[usize]| {
                     indices
                         .partition_point(|&row| row < start)
@@ -2223,7 +2228,7 @@ impl ReviewEditor {
                         continue;
                     }
                     if let Some((path, hunk, origin)) = &blocks[row] {
-                        if bounds.contains(&mouse)
+                        if hunk_hover
                             && line.top() <= mouse.y
                             && mouse.y < line.bottom()
                         {
@@ -2375,7 +2380,7 @@ impl ReviewEditor {
                     .get()
                     .filter(|hunk| hunk.revision == revision && hunk.pointer == mouse);
                 revealed_hunk.set(revealed);
-                if bounds.contains(&mouse) {
+                if hunk_hover {
                     let clip_top = if header_stuck {
                         next_header_top.map_or(bounds.top() + FILE_HEADER_HEIGHT, |next| {
                             next.min(bounds.top() + FILE_HEADER_HEIGHT)
@@ -2444,32 +2449,36 @@ impl ReviewEditor {
                             // This overlay spans the outer viewport. Match the source
                             // editor's text inset before applying the shared row padding.
                             let inset = gpui_component::Size::default().input_px();
-                            elements.push((hunk_toolbar_row(label, inset, window), bounds.left(), top, HUNK_TOOLBAR_HEIGHT));
+                            toolbar = Some((hunk_toolbar_row(label, inset, window), bounds.left(), top, HUNK_TOOLBAR_HEIGHT));
                         }
                     }
                 }
-                elements
-                    .into_iter()
-                    .map(|(child, x, y, height)| {
-                        let width = bounds.right() - x;
-                        let mut element = div()
-                            .w(width)
-                            .h(height)
-                            .child(child)
-                            .into_any_element();
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            element.prepaint_as_root(
-                                point(x, y),
-                                size(width.into(), height.into()),
-                                window,
-                                cx,
-                            );
-                        });
-                        element
-                    })
-                    .collect::<Vec<_>>()
+                let mut prepaint = |(child, x, y, height): (AnyElement, Pixels, Pixels, Pixels)| {
+                    let width = bounds.right() - x;
+                    let mut element = div()
+                        .w(width)
+                        .h(height)
+                        .child(child)
+                        .into_any_element();
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        element.prepaint_as_root(
+                            point(x, y),
+                            size(width.into(), height.into()),
+                            window,
+                            cx,
+                        );
+                    });
+                    element
+                };
+                let elements = elements.into_iter().map(&mut prepaint).collect::<Vec<_>>();
+                let toolbar = toolbar.map(prepaint).map(|toolbar| {
+                    // Insert this after the toolbar so its own controls still count as hovering
+                    // the diff. Overlays above the diff can occlude it before paint.
+                    (toolbar, window.insert_hitbox(bounds, HitboxBehavior::Normal))
+                });
+                (elements, toolbar)
             },
-            |bounds, elements, window, cx| {
+            |bounds, (elements, toolbar), window, cx| {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if !phase.capture() || !bounds.contains(&event.position) {
                         return;
@@ -2503,6 +2512,11 @@ impl ReviewEditor {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     for mut element in elements {
                         element.paint(window, cx);
+                    }
+                    if let Some((mut toolbar, hitbox)) = toolbar
+                        && hitbox.is_hovered_at(window.mouse_position(), window)
+                    {
+                        toolbar.paint(window, cx);
                     }
                 });
             },

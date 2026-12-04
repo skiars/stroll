@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, TestAppContext, VisualTestContext,
-    Window, div, point, px, rgb, size,
+    Window, deferred, div, point, px, rgb, size,
 };
 use gpui_component::{
     IndexPath, Placement, Root, Theme, WindowExt as _,
@@ -189,6 +189,89 @@ fn modal_tooltip_paints_above_the_dialog_and_clears_between_surfaces() {
 
     cx.update(|window, cx| window.close_dialog(cx));
     assert_hidden(&mut cx, 1);
+}
+
+#[test]
+fn managed_tooltips_paint_above_custom_panels_at_both_depths() {
+    const PANEL_COLORS: [u32; 2] = [0x193457, 0x356749];
+    struct Panels;
+
+    impl Render for Panels {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let trigger = |index| {
+                div()
+                    .id(("panel-trigger", index))
+                    .debug_selector(move || format!("panel-trigger-{index}"))
+                    .size(px(30.))
+                    .managed_tooltip_at(Placement::Bottom, move |_, cx| {
+                        cx.new(|_| Tooltip::new("Panel tip").bg(rgb(TOOLTIP_COLORS[index])))
+                            .into()
+                    })
+            };
+            div().size_full().child(
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(50.))
+                        .left(px(50.))
+                        .w(px(320.))
+                        .h(px(180.))
+                        .bg(rgb(PANEL_COLORS[0]))
+                        .occlude()
+                        .child(trigger(0))
+                        .child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top(px(20.))
+                                    .left(px(120.))
+                                    .size(px(140.))
+                                    .bg(rgb(PANEL_COLORS[1]))
+                                    .occlude()
+                                    .child(trigger(1)),
+                            )
+                            .with_priority(gpui_component::MODAL_POPUP_PRIORITY + 1),
+                        ),
+                )
+                .with_priority(gpui_component::MODAL_POPUP_PRIORITY),
+            )
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let panels = cx.new(|_| Panels);
+        Root::new(panels, window, cx)
+    });
+    draw(visual);
+    for (index, selector) in ["panel-trigger-0", "panel-trigger-1"]
+        .into_iter()
+        .enumerate()
+    {
+        hover_label(visual, selector);
+        visual.update(|window, _| {
+            let quads = window.painted_quads();
+            let painted = |color| {
+                let background = rgb(color).into();
+                quads
+                    .iter()
+                    .find(|quad| quad.background == background)
+                    .unwrap()
+            };
+            let panel = painted(PANEL_COLORS[index]);
+            let tooltip = painted(TOOLTIP_COLORS[index]);
+            assert!(panel.bounds.intersects(&tooltip.bounds));
+            assert!(panel.order < tooltip.order, "tooltip for {selector}");
+        });
+    }
 }
 
 const LONG_OPTION: &str = "Noto Sans Extended Display with a Long Family Name";

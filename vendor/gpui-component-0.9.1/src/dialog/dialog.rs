@@ -639,6 +639,18 @@ impl RenderOnce for Dialog {
                 window_paddings.left + window_paddings.right,
                 window_paddings.top + window_paddings.bottom,
             );
+        let frame_radii = crate::window_border::window_frame_corner_radii(window, cx);
+        let dim = || {
+            div()
+                .absolute()
+                .w(view_size.width)
+                .h(view_size.height)
+                .rounded_tl(frame_radii.top_left)
+                .rounded_tr(frame_radii.top_right)
+                .rounded_bl(frame_radii.bottom_left)
+                .rounded_br(frame_radii.bottom_right)
+                .bg(overlay_color(true, cx))
+        };
         // The dialog keeps this much of the viewport clear around its edges,
         // so a small window shrinks the surface instead of letting it run off
         // the window. A dialog that fits keeps `margin_top` (a tenth of the
@@ -703,9 +715,7 @@ impl RenderOnce for Dialog {
                     .when(!closing, |this| this.occlude())
                     .w(view_size.width)
                     .h(view_size.height)
-                    .when(fade_overlay, |this| {
-                        this.child(div().absolute().inset_0().bg(overlay_color(true, cx)))
-                    })
+                    .when(fade_overlay, |this| this.child(dim().top_0().left_0()))
                     .child(
                         self.base
                             .take()
@@ -722,7 +732,13 @@ impl RenderOnce for Dialog {
                                         .size_full()
                                         .window_control_area(WindowControlArea::Drag)
                                         .when(self.props.overlay_visible, |overlay| {
-                                            overlay.bg(overlay_color(true, cx))
+                                            // The dialog host covers the entire surface. Keep
+                                            // the dim inside the frame, including its corners.
+                                            overlay.child(
+                                                dim()
+                                                    .top(window_paddings.top)
+                                                    .left(window_paddings.left),
+                                            )
                                         }),
                                 )
                             })

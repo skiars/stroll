@@ -2830,6 +2830,115 @@ fn git_ref_picker_keeps_checkout_first_and_browses_remote_refs_and_annotated_tag
 }
 
 #[::core::prelude::v1::test]
+fn git_diff_hunk_hover_respects_management_and_locator_overlays() {
+    use crate::workspace::OpenLocator;
+    use gpui_component::WindowExt as _;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = &fixture.path().join("repo");
+    fs::create_dir(root).unwrap();
+    git(root, &["init", "-qb", "main"]);
+    let original = (0..100)
+        .map(|row| format!("original line {row}\n"))
+        .collect::<String>();
+    fs::write(root.join("change.txt"), &original).unwrap();
+    git(root, &["add", "change.txt"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Reviewer",
+            "-c",
+            "user.email=reviewer@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial",
+        ],
+    );
+    fs::write(
+        root.join("change.txt"),
+        original.replace("original", "changed"),
+    )
+    .unwrap();
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        window.request_decorations(WindowDecorations::Client);
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    visual.simulate_resize(size(px(1240.), px(760.)));
+    visual.update(|window, cx| {
+        workspace.unwrap().update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.to_path_buf(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+    let diff = visual.debug_bounds("git-diff-editor").unwrap();
+    visual.update(|window, cx| {
+        use gpui::InputEvent as _;
+        window.dispatch_event(
+            ScrollEvent {
+                position: diff.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-360.))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    settle(visual);
+    let hunk_controls = "editor-git-hunk-controls";
+    let hover = |visual: &mut VisualTestContext, position| {
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        settle(visual);
+        visual.debug_bounds(hunk_controls).is_some()
+    };
+
+    let manage = visual.debug_bounds("git-management").unwrap().center();
+    visual.simulate_click(manage, Modifiers::default());
+    settle(visual);
+    let dialog = visual.debug_bounds("dialog-0").unwrap();
+    let under_dialog = diff.intersect(&dialog).center();
+    let under_dim = point(under_dialog.x, diff.bottom() - px(30.));
+    assert!(!hover(visual, under_dialog));
+    assert!(!hover(visual, under_dim));
+
+    visual.update(|window, cx| window.close_dialog(cx));
+    settle(visual);
+    assert!(visual.debug_bounds(hunk_controls).is_some());
+    assert!(hover(visual, under_dialog));
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(OpenLocator), cx));
+    settle(visual);
+    assert!(visual.debug_bounds("locator-panel").is_some());
+    assert!(!hover(visual, under_dim));
+    assert!(!hover(visual, under_dialog));
+}
+
+#[::core::prelude::v1::test]
 fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("repo");
