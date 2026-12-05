@@ -3,168 +3,26 @@
 use std::{env, process::ExitCode, sync::Arc};
 
 use anyhow::Result;
+#[cfg(test)]
 use gpui::*;
 use stroll::config::ConfigFile;
 use stroll::instance::{CliCommand, PrimaryOrForwarded, connect_or_listen, parse_cli_args};
 use stroll::locale::text;
 use stroll::repository::Store;
-#[cfg(target_os = "macos")]
-use stroll::workspace::HideApp;
+#[cfg(test)]
 use stroll::workspace::{
-    CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
-    FindInDocument, FindReferences, FormatDocument, MinimizeWindow, NewFile, NewWindow,
-    NextRepositoryPath, NextTab, OpenLocalFile, OpenLocalFileStandalone, OpenLocator,
-    OpenRepository, PreviousRepositoryPath, PreviousTab, QuitApp, SaveFile, SaveFileAs,
-    SelectLanguage, SwitchWorkspaceView, ToggleSettings, ToggleWrap, Workspace, WorkspaceView,
-    ZoomWindow, app_coordinator::AppCoordinator, app_menu,
+    CloseTab, FindInDocument, FindReferences, OpenLocator, OpenRepository, SaveFile,
+    SwitchWorkspaceView, WorkspaceView,
 };
+use stroll::workspace::{Workspace, app_coordinator::AppCoordinator, app_menu};
 
+#[cfg(test)]
 fn primary<'a>(mac: &'a str, other: &'a str) -> &'a str {
     if cfg!(target_os = "macos") {
         mac
     } else {
         other
     }
-}
-
-fn bind_workspace_keys(cx: &mut App) {
-    let view_context = Some("!Locator && !RepoPicker && !SettingsPage");
-    for (view, control, command) in [
-        (WorkspaceView::Docs, "ctrl-1", "cmd-1"),
-        (WorkspaceView::Editor, "ctrl-2", "cmd-2"),
-        (WorkspaceView::Git, "ctrl-3", "cmd-3"),
-    ] {
-        let action = SwitchWorkspaceView(view);
-        cx.bind_keys([KeyBinding::new(control, action, view_context)]);
-        if cfg!(target_os = "macos") {
-            cx.bind_keys([KeyBinding::new(
-                command,
-                action,
-                Some("!Terminal && !Locator && !RepoPicker && !SettingsPage"),
-            )]);
-        }
-    }
-    cx.bind_keys([
-        KeyBinding::new(
-            primary("cmd-p", "ctrl-p"),
-            OpenLocator,
-            Some("!Terminal && !SettingsPage"),
-        ),
-        KeyBinding::new("escape", gpui_component::input::Escape, Some("Locator")),
-        KeyBinding::new(
-            "escape",
-            gpui_component::input::Escape,
-            Some("Locator > Input"),
-        ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-,"
-            } else {
-                "ctrl-,"
-            },
-            ToggleSettings,
-            Some("!Locator"),
-        ),
-        KeyBinding::new("escape", CloseSettings, Some("SettingsPage")),
-        KeyBinding::new(
-            "f12",
-            gpui_component::input::GoToDefinition,
-            Some("Input && mode == editor && !Locator"),
-        ),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new(
-            "alt-escape",
-            gpui_component::input::ShowCompletions,
-            Some("WorkspaceEditor > (Input && mode == editor && !Locator)"),
-        ),
-        KeyBinding::new(
-            "ctrl-space",
-            gpui_component::input::ShowCompletions,
-            Some("WorkspaceEditor > (Input && mode == editor && !Locator)"),
-        ),
-        KeyBinding::new(
-            "shift-f12",
-            FindReferences,
-            Some("WorkspaceEditor > (Input && mode == editor && !Locator)"),
-        ),
-        KeyBinding::new(
-            primary("cmd-o", "ctrl-o"),
-            OpenRepository,
-            Some("!Terminal && !Locator"),
-        ),
-        KeyBinding::new("escape", CloseRepositoryPicker, Some("RepoPicker")),
-        KeyBinding::new("escape", CloseRepositoryPicker, Some("RepoPicker > Input")),
-        KeyBinding::new("down", NextRepositoryPath, Some("RepoPicker > Input")),
-        KeyBinding::new(
-            "up",
-            PreviousRepositoryPath,
-            Some("RepoPathSuggestions > Input"),
-        ),
-        KeyBinding::new(
-            "tab",
-            CompleteRepositoryPath,
-            Some("RepoPathSuggestions > Input"),
-        ),
-        KeyBinding::new(
-            primary("cmd-f", "ctrl-f"),
-            FindInDocument,
-            Some("Reader && !Locator"),
-        ),
-        KeyBinding::new(
-            primary("cmd-s", "ctrl-s"),
-            SaveFile,
-            Some("!Terminal && !Locator"),
-        ),
-        KeyBinding::new(
-            "alt-shift-f",
-            FormatDocument,
-            Some("WorkspaceEditor > (Input && mode == editor && !Locator)"),
-        ),
-        KeyBinding::new("alt-z", ToggleWrap, Some("!Terminal && !Locator")),
-        KeyBinding::new(
-            primary("cmd-w", "ctrl-w"),
-            CloseTab,
-            Some("WorkspaceEditor && !Terminal && !Locator"),
-        ),
-        KeyBinding::new(
-            "ctrl-tab",
-            NextTab,
-            Some("WorkspaceEditor && !Terminal && !Locator"),
-        ),
-        KeyBinding::new(
-            "ctrl-shift-tab",
-            PreviousTab,
-            Some("WorkspaceEditor && !Terminal && !Locator"),
-        ),
-        KeyBinding::new(primary("cmd-n", "ctrl-n"), NewFile, None),
-        KeyBinding::new(primary("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
-        KeyBinding::new(
-            primary("cmd-shift-o", "ctrl-shift-o"),
-            OpenLocalFile,
-            Some("!Terminal && !Locator"),
-        ),
-        KeyBinding::new(
-            primary("cmd-alt-o", "ctrl-alt-o"),
-            OpenLocalFileStandalone,
-            Some("!Terminal && !Locator"),
-        ),
-        KeyBinding::new(
-            primary("cmd-shift-s", "ctrl-shift-s"),
-            SaveFileAs,
-            Some("!Terminal && !Locator"),
-        ),
-        KeyBinding::new(primary("cmd-shift-w", "ctrl-shift-w"), CloseWindow, None),
-        KeyBinding::new(primary("cmd-q", "ctrl-q"), QuitApp, None),
-        KeyBinding::new(
-            primary("cmd-alt-l", "ctrl-alt-l"),
-            SelectLanguage,
-            Some("WorkspaceEditor && !Terminal && !Locator"),
-        ),
-        KeyBinding::new(primary("cmd-m", "ctrl-m"), MinimizeWindow, None),
-        KeyBinding::new("f11", ZoomWindow, None),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-h", HideApp, None),
-    ]);
 }
 
 fn launch() -> Result<()> {
@@ -198,7 +56,6 @@ fn launch() -> Result<()> {
         gpui_component::init(cx);
         Workspace::bind_terminal_keys(cx);
         Workspace::bind_ui_scale_keys(cx);
-        bind_workspace_keys(cx);
         AppCoordinator::init(store, config, cx);
         app_menu::init(cx);
 
@@ -299,7 +156,7 @@ mod shortcut_tests {
     #[::core::prelude::v1::test]
     fn platform_shortcuts_dispatch_in_their_intended_contexts() {
         let mut cx = TestAppContext::single();
-        cx.update(bind_workspace_keys);
+        cx.update(Workspace::bind_terminal_keys);
         let (probe, visual) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
@@ -382,7 +239,7 @@ mod shortcut_tests {
     #[::core::prelude::v1::test]
     fn control_view_shortcuts_work_in_terminal_and_respect_overlays() {
         let mut cx = TestAppContext::single();
-        cx.update(bind_workspace_keys);
+        cx.update(Workspace::bind_terminal_keys);
         let (probe, visual) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);

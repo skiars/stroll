@@ -3150,11 +3150,7 @@ impl Workspace {
                     return;
                 }
                 if !this.standalone
-                    && event.keystroke.key == "enter"
-                    && event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.shift
+                    && super::shortcuts::matches("locator.reveal", &event.keystroke, cx)
                 {
                     let selected = this.locator_tab().selected;
                     if this
@@ -3461,7 +3457,7 @@ impl Workspace {
                         .tab_stop(true)
                         .when(!show_help, |button| {
                             button
-                                .tooltip(t!("locator.hint").into_owned())
+                                .tooltip(locator_shortcut_help(!self.standalone, cx))
                                 .tooltip_placement(gpui_component::Placement::Top)
                         }),
                     )
@@ -3479,7 +3475,7 @@ impl Workspace {
                                 .popover_style(cx)
                                 .px_2()
                                 .py_1()
-                                .child(t!("locator.hint").into_owned()),
+                                .child(locator_shortcut_help(!self.standalone, cx)),
                         )
                     })
             })
@@ -3835,7 +3831,11 @@ impl Workspace {
                                     icon_button(
                                         ("locator-result-reveal", index),
                                         IconName::CircleDot,
-                                        t!("locator.reveal_in_tree").into_owned(),
+                                        super::shortcuts::hint(
+                                            t!("locator.reveal_in_tree").as_ref(),
+                                            "locator.reveal",
+                                            cx,
+                                        ),
                                     )
                                     .debug_selector(move || {
                                         format!("locator-result-reveal:{index}")
@@ -3938,7 +3938,11 @@ impl Workspace {
                                 IconName::LogIn
                             },
                             if preview_is_dir {
-                                t!("locator.reveal_in_tree").into_owned()
+                                super::shortcuts::hint(
+                                    t!("locator.reveal_in_tree").as_ref(),
+                                    "locator.reveal",
+                                    cx,
+                                )
                             } else {
                                 t!("locator.open").into_owned()
                             },
@@ -4133,3 +4137,12 @@ fn path_with_line(entry: &Entry) -> String {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+fn locator_shortcut_help(can_reveal: bool, cx: &App) -> String {
+    let mut parts = vec![t!("locator.navigation_hint").into_owned()];
+    if can_reveal && let Some(key) = super::shortcuts::display("locator.reveal", cx) {
+        parts.push(t!("locator.reveal_hint", key = key).into_owned());
+    }
+    parts.push(t!("locator.close_hint").into_owned());
+    parts.join(" · ")
+}

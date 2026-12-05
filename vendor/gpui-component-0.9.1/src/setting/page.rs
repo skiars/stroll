@@ -280,6 +280,8 @@ impl SettingPage {
                             .child(
                                 h_flex()
                                     .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_size(options.font_size())
@@ -320,7 +322,7 @@ impl SettingPage {
                                 div()
                                     .w_full()
                                     .px_4()
-                                    .child(group.py_4().render(
+                                    .child(group.render(
                                         &query,
                                         &options.with_page_ix(ix).with_group_ix(group_ix),
                                         window,

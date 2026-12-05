@@ -1,5 +1,12 @@
 # GPUI patches
 
+- Settings navigation uses the full sidebar width for its scrollbar overlay.
+  Individual navigation rows retain their existing padding, placing the thin
+  scrollbar in the right gutter. Settings pages can override their group
+  padding and place a trailing action in the title row. The
+  `shortcut_settings_records_validates_and_saves` headless test covers
+  shortcut columns, keyboard capture, and the settings sidebar gutter.
+
 - Editor hover Markdown accepts application rendering extensions. Stroll reuses
   its reading preview's math, Mermaid, alert, and task table extensions in the
   hover, including rich Markdown in paired translations. The copy button
@@ -19,6 +26,11 @@
   floats over the top-right corner of the scrollable content.
   Run `cargo test --release --locked --lib lsp_hover_links_navigate` and
   `cargo test --release --locked --lib workspace_markdown` for the link tests.
+- macOS AppKit menus use the highest-precedence key binding that matches the
+  menu context, consistent with in-app menus. This keeps the primary shortcut
+  visible when a command has multiple alternatives. Run
+  `cargo test --release --locked -p gpui-pre-macos --lib native_menu_uses_the_highest_priority_applicable_binding`
+  on macOS.
 - The Marksman installation toast opts into pointer passthrough for its
   background. Its buttons still handle their own clicks, so the notice can
   coexist with the controls in the Markdown source editor.

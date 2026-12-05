@@ -51,6 +51,8 @@ impl AppCoordinator {
         if cx.has_global::<Self>() {
             return;
         }
+        let config = super::config_watch::ensure_watched(config, cx);
+        super::shortcuts::initialize(&config, cx);
         cx.set_global(Self {
             store,
             config,
@@ -69,7 +71,12 @@ impl AppCoordinator {
     }
 
     pub fn config(cx: &App) -> Option<ConfigFile> {
-        cx.try_global::<Self>().map(|state| state.config.clone())
+        cx.try_global::<Self>().map(|state| {
+            cx.try_global::<super::config_watch::ConfigSources>()
+                .and_then(|sources| sources.latest(&state.config))
+                .unwrap_or(&state.config)
+                .clone()
+        })
     }
 
     pub fn should_quit_on_windows_closed(cx: &App) -> bool {
@@ -881,7 +888,7 @@ impl AppCoordinator {
             (
                 state.settings.as_ref().map(|settings| settings.handle),
                 state.store.clone(),
-                state.config.clone(),
+                Self::config(cx).unwrap_or_else(|| state.config.clone()),
             )
         };
         if let Some(handle) = existing_handle

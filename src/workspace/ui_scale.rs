@@ -2,9 +2,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    Action, App, Context, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Modifiers,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window,
-    deferred, div, px,
+    Action, App, Context, InteractiveElement as _, IntoElement, Keystroke, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Task, Window, deferred, div, px,
 };
 use gpui_base::{MODAL_POPUP_PRIORITY, PopupMotion, PopupMotionKind, Root, RootPlugin};
 use gpui_component::{StyledExt as _, ThemeStyled as _, h_flex};
@@ -24,19 +23,10 @@ pub(super) enum AdjustUiScale {
     Reset,
 }
 
-const SHORTCUTS: [(&str, &str, &str, AdjustUiScale); 3] = [
-    ("-", "ctrl--", "cmd--", AdjustUiScale::Decrease),
-    ("=", "ctrl-=", "cmd-=", AdjustUiScale::Increase),
-    ("0", "ctrl-0", "cmd-0", AdjustUiScale::Reset),
-];
-
-pub(super) fn is_shortcut(key: &Keystroke) -> bool {
-    let modifiers = Modifiers {
-        platform: cfg!(target_os = "macos"),
-        control: !cfg!(target_os = "macos"),
-        ..Modifiers::default()
-    };
-    key.modifiers == modifiers && SHORTCUTS.iter().any(|(name, _, _, _)| key.key == *name)
+pub(super) fn is_shortcut(key: &Keystroke, cx: &App) -> bool {
+    ["view.zoom_in", "view.zoom_out", "view.reset_zoom"]
+        .iter()
+        .any(|id| super::shortcuts::matches(id, key, cx))
 }
 
 pub(super) fn apply(percent: u16, window: &mut Window, cx: &mut App) {
@@ -137,14 +127,7 @@ impl Render for ScalePopup {
 impl Workspace {
     pub fn bind_ui_scale_keys(cx: &mut App) {
         Root::register_plugin(cx, ScalePopup::new);
-        cx.bind_keys(SHORTCUTS.map(|(_, control, command, action)| {
-            let key = if cfg!(target_os = "macos") {
-                command
-            } else {
-                control
-            };
-            KeyBinding::new(key, action, None)
-        }));
+        super::shortcuts::ensure(cx);
         cx.on_action(|action: &AdjustUiScale, cx| {
             let Some(target) = cx.active_window() else {
                 return;

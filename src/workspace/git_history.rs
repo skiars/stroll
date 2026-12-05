@@ -1,6 +1,5 @@
 use super::*;
 use crate::git::{FileAction, Operation, UndoAvailability};
-use gpui_component::input::{Redo, Undo};
 use std::path::Path;
 
 const GIT_GROUP: u64 = 1 << 63;
@@ -15,9 +14,6 @@ enum RestoreHistory {
     UnrecordedText(Operation, Document, [u8; 32]),
 }
 
-struct GitHistoryKeys;
-impl Global for GitHistoryKeys {}
-
 #[derive(Default)]
 pub(super) struct GitHistory {
     editors: BTreeMap<u64, Vec<WeakEntity<EditorState>>>,
@@ -25,26 +21,6 @@ pub(super) struct GitHistory {
 }
 
 impl Workspace {
-    pub(super) fn bind_git_history_keys(cx: &mut App) {
-        if cx.has_global::<GitHistoryKeys>() {
-            return;
-        }
-        cx.set_global(GitHistoryKeys);
-        #[cfg(target_os = "macos")]
-        let (undo, redo) = ("cmd-z", "cmd-shift-z");
-        #[cfg(not(target_os = "macos"))]
-        let (undo, redo) = ("ctrl-z", "ctrl-y");
-        cx.bind_keys([
-            KeyBinding::new(undo, Undo, Some("GitReview")),
-            KeyBinding::new(redo, Redo, Some("GitReview")),
-        ]);
-        #[cfg(not(target_os = "macos"))]
-        cx.bind_keys([
-            KeyBinding::new("ctrl-shift-z", Redo, Some("Input")),
-            KeyBinding::new("ctrl-shift-z", Redo, Some("GitReview")),
-        ]);
-    }
-
     pub(super) fn history_handler(
         &self,
         path: &Path,

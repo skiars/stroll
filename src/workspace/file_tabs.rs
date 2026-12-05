@@ -1167,10 +1167,6 @@ mod tests {
     /// used to sit next to it.
     #[::core::prelude::v1::test]
     fn tab_bar_actions_menu_shows_bound_keys_and_saves_the_open_draft() -> anyhow::Result<()> {
-        use gpui_component::input::Search;
-
-        use super::super::{SaveFile, ToggleTerminal};
-
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("repo");
         fs::create_dir(&root)?;
@@ -1203,20 +1199,23 @@ mod tests {
 
         let repo = Repository::open(&root)?;
         let store = Arc::new(Store::new(fixture.path().join("state"))?);
-        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let path = fixture.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+[keyboard.shortcuts]
+"file.save" = ["f9", "f6"]
+"terminal.toggle" = ["f10"]
+"editor.find" = ["f7"]
+"#,
+        )?;
+        let config = ConfigFile::load(Some(path));
         let mut cx = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
             None,
             crate::test_support::text_system(cfg!(target_os = "linux")),
         );
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.bind_keys([
-                KeyBinding::new("f9", SaveFile, Some("!Terminal && !Locator")),
-                KeyBinding::new("f10", ToggleTerminal, Some("!Locator")),
-                KeyBinding::new("f11", Search, Some("Input")),
-            ]);
-        });
+        cx.update(gpui_component::init);
         let mut workspace = None;
         let (_, mut visual) = cx.add_window_view(|window, cx| {
             let view = cx
@@ -1266,11 +1265,12 @@ mod tests {
         draw(&mut visual);
         visual.simulate_click(trigger.center(), Default::default());
         draw(&mut visual);
-        let keys = ["kbd:f9", "kbd:f11", "kbd:f10"].map(|id| {
+        let keys = ["kbd:f9", "kbd:f7", "kbd:f10"].map(|id| {
             visual
                 .debug_bounds(id)
                 .expect("menu shows the active shortcut")
         });
+        assert!(visual.debug_bounds("kbd:f6").is_none());
         assert!(keys[0].top() < keys[1].top() && keys[1].top() < keys[2].top());
         visual.simulate_keystrokes("down enter");
         for _ in 0..100 {

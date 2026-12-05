@@ -231,6 +231,7 @@ pub struct Sidebar<E: SidebarItem + 'static> {
     side: Side,
     collapsible: SidebarCollapsible,
     collapsed: bool,
+    edge_scrollbar: bool,
 }
 
 impl<E: SidebarItem> Sidebar<E> {
@@ -245,6 +246,7 @@ impl<E: SidebarItem> Sidebar<E> {
             side: Side::Left,
             collapsible: SidebarCollapsible::Icon,
             collapsed: false,
+            edge_scrollbar: false,
         }
     }
 
@@ -269,6 +271,11 @@ impl<E: SidebarItem> Sidebar<E> {
     /// Set the sidebar to be collapsed
     pub fn collapsed(mut self, collapsed: bool) -> Self {
         self.collapsed = collapsed;
+        self
+    }
+
+    pub(crate) fn edge_scrollbar(mut self) -> Self {
+        self.edge_scrollbar = true;
         self
     }
 
@@ -409,6 +416,7 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
         let expanded_width = sidebar_expanded_width(&self.style);
         let layout =
             SidebarLayout::new(self.collapsible, self.collapsed, expanded_width, self.side);
+        let edge_scrollbar = self.edge_scrollbar;
 
         // Sidebar content renders at its target width immediately. A wrapper
         // div animates clip-width for smooth transitions without re-laying out
@@ -449,7 +457,10 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
                     v_flex()
                         .id("inner")
                         .size_full()
-                        .px_3()
+                        .when(edge_scrollbar, |this| {
+                            this.debug_selector(|| "settings-sidebar-scroll-viewport".into())
+                        })
+                        .when(!edge_scrollbar, |this| this.px_3())
                         .gap_y_3()
                         .when(layout.icon_collapsed, |this| this.p_2())
                         .child(gpui_base::ScrollBounce::new(
@@ -463,6 +474,13 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
                                         content_len > 0 && ix == content_len.saturating_sub(1);
                                     div()
                                         .id(ix)
+                                        // The scrollbar uses the full viewport. Keep
+                                        // navigation rows inset from its hit area.
+                                        .when(edge_scrollbar, |this| {
+                                            this.px_3().debug_selector(|| {
+                                                "settings-sidebar-nav-row".into()
+                                            })
+                                        })
                                         .when_some(group, |this, group| {
                                             this.child(
                                                 group

@@ -92,6 +92,7 @@ pub(super) fn publish(file: &ConfigFile, cx: &mut App) {
         source.file = file.clone();
         source.revision += 1;
     });
+    super::shortcuts::reload(file, cx);
 }
 
 fn watch_config(path: PathBuf, cx: &App) -> Task<()> {

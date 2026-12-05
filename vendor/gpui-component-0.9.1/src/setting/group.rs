@@ -122,6 +122,11 @@ impl SettingGroup {
     ) -> impl IntoElement {
         GroupBox::new()
             .id(SharedString::from(format!("group-{}", options.group_ix())))
+            .py_4()
+            .content_style(StyleRefinement {
+                gap: self.style.gap.clone(),
+                ..StyleRefinement::default()
+            })
             .with_variant(self.variant.unwrap_or(options.group_variant()))
             .when_some(self.title.clone(), |this, title| {
                 this.title(v_flex().gap_1().child(title).when_some(

@@ -185,6 +185,7 @@ impl Settings {
         Sidebar::new("settings-sidebar")
             .w(relative(1.))
             .border_0()
+            .edge_scrollbar()
             .refine_style(&self.sidebar_style)
             .collapsible(false)
             .collapsed(false)

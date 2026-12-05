@@ -20,6 +20,8 @@ use super::{
     titlebar_actions,
 };
 
+const OPEN_DOCUMENTS_PADDING: Rems = rems(0.5);
+
 pub(super) struct CachedDocs {
     pub key: Vec<u8>,
     pub root: PathBuf,
@@ -299,7 +301,7 @@ impl Workspace {
             .anchor(anchor)
             .scrollable(false)
             .offset(px(6.))
-            .p_2()
+            .p(OPEN_DOCUMENTS_PADDING)
             .min_w_0()
             .open(self.open_documents_list)
             .track_focus(&self.document_list_focus)
@@ -346,7 +348,14 @@ impl Workspace {
         let height = (px(46.) * length as f32)
             .min(px(400.))
             .min(window.viewport_size().height * 0.55);
+        let padding = OPEN_DOCUMENTS_PADDING.to_pixels(window.rem_size());
+        let thumb_width = px(4.);
         let scroll = self.open_documents_scroll.clone();
+        let scrollbar = popup_scrollbar(&scroll).styles(|styles| {
+            styles
+                .track(|track| track.width(padding))
+                .thumb(|thumb| thumb.width(thumb_width).inset((padding - thumb_width) / 2.))
+        });
         let keys_workspace = workspace.clone();
         let focus = self.document_list_focus.clone();
         let rows = uniform_list("open-documents-list", length, move |range, _, cx| {
@@ -363,6 +372,7 @@ impl Workspace {
         })
         .w_full()
         .h(height)
+        .pr(padding)
         .track_scroll(&scroll);
 
         v_flex()
@@ -417,8 +427,10 @@ impl Workspace {
                     div()
                         .relative()
                         .h(height)
+                        // Extend the scroll viewport into the popup padding and keep the rows aligned.
+                        .mr(-padding)
                         .child(rows)
-                        .child(div().absolute().inset_0().child(popup_scrollbar(&scroll))),
+                        .child(div().absolute().inset_0().child(scrollbar)),
                 )
             })
     }
@@ -450,6 +462,7 @@ impl Workspace {
             .to_owned();
         h_flex()
             .id(("open-document", index))
+            .debug_selector(move || format!("open-document-{index}"))
             .w_full()
             .h(px(46.))
             .px_2()
@@ -1052,6 +1065,122 @@ mod tests {
                 "cached Docs did not restore"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn open_documents_scrollbar_uses_the_popup_right_padding() -> anyhow::Result<()> {
+        use gpui_component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut session = WorktreeSession::default();
+        for index in 0..24 {
+            let path = PathBuf::from(format!("document-{index}.md"));
+            fs::write(root.join(&path), "# Document\n")?;
+            session.remember_document(&path);
+        }
+        session.select_document(Path::new("document-0.md"));
+
+        let repository = Repository::open(&root)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+            gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+        });
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Docs, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let frame = crate::workspace::finish_scroll_navigation;
+        visual.simulate_resize(size(px(1120.), px(760.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repository, session, None, None, window, cx);
+            });
+        });
+        frame(visual);
+        let trigger = visual.debug_bounds("open-documents-trigger").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        frame(visual);
+
+        let scroll = visual.update(|_, cx| workspace.read(cx).open_documents_scroll.clone());
+        let viewport = scroll.viewport_bounds();
+        let row = visual.debug_bounds("open-document-0").unwrap();
+        let (surface, thumb, device_pixel) = visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let bounds = |quad: &Quad| quad.bounds.map(|value| px(value.0 / scale));
+            let surface = quads
+                .iter()
+                .find(|quad| {
+                    let bounds = bounds(quad);
+                    quad.border_widths.left.0 > 0.
+                        && quad.border_widths.right.0 > 0.
+                        && bounds.left() < row.left()
+                        && bounds.top() < viewport.top()
+                        && bounds.bottom() > viewport.bottom()
+                        && (bounds.right() - viewport.right()).abs() <= px(2.)
+                })
+                .map(bounds)
+                .expect("the open documents popup paints a bordered surface");
+            let thumb = quads
+                .iter()
+                .map(bounds)
+                .find(|bounds| {
+                    (bounds.size.width - px(4.)).abs() < px(0.1)
+                        && (bounds.center().x - viewport.right()).abs() < px(10.)
+                        && bounds.top() >= viewport.top()
+                        && bounds.bottom() <= viewport.bottom()
+                        && bounds.size.height > px(18.)
+                })
+                .expect("the open documents popup paints a thin scrollbar thumb");
+            (surface, thumb, px(1. / scale))
+        });
+        assert_eq!(row.left() - surface.left(), surface.right() - row.right());
+        assert!(
+            thumb.left() >= row.right() && thumb.right() <= viewport.right(),
+            "thumb {thumb:?}, row {row:?}, viewport {viewport:?}"
+        );
+        let thumb_left_gap = thumb.left() - row.right();
+        let thumb_right_gap = viewport.right() - thumb.right();
+        assert!((thumb_left_gap - thumb_right_gap).abs() <= device_pixel);
+
+        let track = point(thumb.center().x, viewport.bottom() - px(10.));
+        let initial_offset = scroll.offset().y;
+        visual.simulate_event(ScrollEvent {
+            position: track,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Touchpad,
+        });
+        frame(visual);
+        let wheel_offset = scroll.offset().y;
+        assert!(wheel_offset < initial_offset);
+
+        visual.simulate_click(track, Modifiers::none());
+        frame(visual);
+        assert!(scroll.offset().y < wheel_offset);
+        visual.update(|_, cx| assert!(workspace.read(cx).open_documents_list));
         Ok(())
     }
 

@@ -634,31 +634,12 @@ impl Session {
             cx.stop_propagation();
             return;
         }
-        let clipboard_shortcut = if cfg!(target_os = "macos") {
-            mods.platform && !mods.control && !mods.alt
-        } else {
-            mods == Modifiers {
-                control: true,
-                shift: true,
-                ..Modifiers::none()
-            }
-        };
-        if clipboard_shortcut {
-            match key {
-                "c" => {
-                    self.copy_selection(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    self.paste_clipboard(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
+        if super::super::shortcuts::matches("terminal.copy", stroke, cx) {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
         }
-        if key == "insert" && mods.shift && !mods.control && !mods.alt && !mods.platform {
+        if super::super::shortcuts::matches("terminal.paste", stroke, cx) {
             self.paste_clipboard(cx);
             cx.stop_propagation();
             return;

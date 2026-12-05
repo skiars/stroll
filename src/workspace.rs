@@ -42,6 +42,7 @@ mod repository_ui;
 mod selection_highlight;
 mod session;
 mod settings;
+mod shortcuts;
 mod source_history;
 mod standalone;
 mod system_files;
@@ -1190,22 +1191,7 @@ impl Workspace {
             crate::docs::hover_markdown_extensions,
         );
         let repository_mode = !standalone;
-        Self::bind_git_history_keys(cx);
-        Self::bind_source_navigation_keys(cx);
-        Self::bind_diagnostic_keys(cx);
-        let find_context = Some(
-            "WorkspaceEditor > ((Input && mode == editor && !Locator) || (Reader && !Locator))",
-        );
-        cx.bind_keys([
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-g", FindNextMatch, find_context),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-shift-g", FindPreviousMatch, find_context),
-            KeyBinding::new("f3", FindNextMatch, find_context),
-            KeyBinding::new("shift-f3", FindPreviousMatch, find_context),
-        ]);
-        Self::bind_caret_hint_keys(cx);
-        Self::bind_tree_keys(cx);
+        shortcuts::initialize(&config, cx);
         #[cfg(target_os = "linux")]
         if repository_mode && matches!(cx.compositor_name(), "Wayland" | "X11") {
             let probe = cx.background_spawn(async { system_files::SystemFiles::load() });
@@ -5193,7 +5179,12 @@ impl Workspace {
             warn_slow_wrap = !was_wrapped && next_wrap && file.wrap_may_lag;
         }
         if warn_slow_wrap {
-            toast::warning(window, cx, t!("workspace.wrap_slow_warning"));
+            let hint = shortcuts::hint(
+                t!("workspace.wrap_slow_warning").as_ref(),
+                "editor.toggle_wrap",
+                cx,
+            );
+            toast::warning(window, cx, hint);
         }
         cx.notify();
     }
@@ -5782,15 +5773,11 @@ impl Workspace {
                         icon_button(
                             "quick-locate",
                             Icon::new(IconName::LocateFixed).text_color(colors.locator_icon),
-                            t!(
-                                "locator.shortcut",
-                                keys = if cfg!(target_os = "macos") {
-                                    "⌘P"
-                                } else {
-                                    "Ctrl+P"
-                                }
-                            )
-                            .into_owned(),
+                            shortcuts::hint(
+                                t!("locator.action").as_ref(),
+                                "workspace.open_locator",
+                                cx,
+                            ),
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.open_locator(window, cx))),
                     )
@@ -7102,6 +7089,7 @@ impl Workspace {
             )
         };
         let path = file.path.clone();
+        let label = shortcuts::hint(label.as_ref(), "editor.toggle_wrap", cx);
         let wrap = self.session.file_wraps.get(&path).copied();
         let workspace = cx.weak_entity();
         div()

@@ -2174,6 +2174,7 @@ impl GitPanel {
                         .relative()
                         .track_focus(&self.history_focus)
                         .tab_stop(true)
+                        .key_context("GitHistory")
                         .on_key_down(cx.listener(Self::history_key_down))
                         .flex_1()
                         .min_h_0()

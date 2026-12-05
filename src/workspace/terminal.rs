@@ -57,6 +57,7 @@ fn add_mac_terminal_alias_context(
     }
 }
 
+#[cfg(test)]
 fn mac_terminal_alias_bindings() -> [KeyBinding; 2] {
     [
         KeyBinding::new(
@@ -183,48 +184,7 @@ impl Terminals {
 
 impl Workspace {
     pub fn bind_terminal_keys(cx: &mut App) {
-        if cfg!(target_os = "macos") {
-            cx.bind_keys(mac_terminal_alias_bindings());
-            cx.on_keyboard_layout_change(|cx| {
-                for window in cx.windows() {
-                    _ = window.update(cx, |_, window, _| window.refresh());
-                }
-            })
-            .detach();
-        }
-        // GPUI dispatches shortcuts before the terminal's key-down handler.
-        cx.bind_keys([
-            KeyBinding::new("ctrl-`", ToggleTerminal, Some("!Locator")),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-shift-t"
-                } else {
-                    "ctrl-shift-t"
-                },
-                NewTerminal,
-                Some("Terminal && !Locator && !RepoPicker && !SettingsPage"),
-            ),
-            KeyBinding::new(
-                "ctrl-shift-m",
-                ToggleTerminalMaximized,
-                Some("WorkspaceEditor && TerminalOpen && !Locator"),
-            ),
-            KeyBinding::new("tab", NoAction, Some("TerminalInput")),
-            KeyBinding::new("shift-tab", NoAction, Some("TerminalInput")),
-            KeyBinding::new("ctrl-tab", NextTab, Some("TerminalInput")),
-            KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("TerminalInput")),
-            KeyBinding::new("ctrl-c", NoAction, Some("TerminalInput")),
-            KeyBinding::new("ctrl-v", NoAction, Some("TerminalInput")),
-            KeyBinding::new("shift-insert", NoAction, Some("TerminalInput")),
-            #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("ctrl-shift-c", NoAction, Some("TerminalInput")),
-            #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("ctrl-shift-v", NoAction, Some("TerminalInput")),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-c", NoAction, Some("TerminalInput")),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-v", NoAction, Some("TerminalInput")),
-        ]);
+        super::shortcuts::ensure(cx);
     }
 
     pub(super) fn add_terminal_key_context(context: &mut KeyContext, cx: &App) {

@@ -319,19 +319,21 @@ impl Workspace {
     ) -> AnyElement {
         let pane = v_flex()
             .id("workspace-image-pane")
+            .key_context("ImageViewer")
             .track_focus(&self.image_viewer_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
                 if !this.image_viewer_focus.is_focused(window)
-                    || stroke.modifiers != Modifiers::default()
                     || this.active_editor_preview_mode() == EditorPreviewMode::Split
                 {
                     return;
                 }
-                let forward = match stroke.key.as_str() {
-                    "left" | "up" => false,
-                    "right" | "down" => true,
-                    _ => return,
+                let forward = if super::shortcuts::matches("image.next", stroke, cx) {
+                    true
+                } else if super::shortcuts::matches("image.previous", stroke, cx) {
+                    false
+                } else {
+                    return;
                 };
                 this.cycle_directory_image(forward, window, cx);
                 cx.stop_propagation();

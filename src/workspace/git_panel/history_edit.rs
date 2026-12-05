@@ -308,8 +308,7 @@ impl GitPanel {
                 }
                 cx.stop_propagation();
             }
-            "f2" if modifiers == Modifiers::default()
-                && cfg!(any(target_os = "linux", target_os = "windows"))
+            _ if super::super::shortcuts::matches("git.reword", &event.keystroke, cx)
                 && self.editable_tip().is_some() =>
             {
                 let oid = match self.history_pick.rows.as_deref() {
@@ -1380,23 +1379,23 @@ impl HistoryDialog {
         let DialogContent::Plan { plan, selected, .. } = &mut self.content else {
             return;
         };
-        let modifiers = event.keystroke.modifiers;
-        if !self.order_focus.is_focused(window)
-            || modifiers.control
-            || modifiers.platform
-            || modifiers.shift
-        {
+        if !self.order_focus.is_focused(window) {
             return;
         }
         let Some(from) = plan.entries.iter().position(|row| &row.oid == selected) else {
             return;
         };
-        let to = match event.keystroke.key.as_str() {
-            "up" => from.saturating_sub(1),
-            "down" => (from + 1).min(plan.entries.len() - 1),
-            _ => return,
+        let key = &event.keystroke;
+        let move_up = super::super::shortcuts::matches("git.move_commit_up", key, cx);
+        let move_down = super::super::shortcuts::matches("git.move_commit_down", key, cx);
+        let to = if move_up || key.key == "up" && !key.modifiers.modified() {
+            from.saturating_sub(1)
+        } else if move_down || key.key == "down" && !key.modifiers.modified() {
+            (from + 1).min(plan.entries.len() - 1)
+        } else {
+            return;
         };
-        if modifiers.alt {
+        if move_up || move_down {
             let oid = selected.clone();
             self.move_row(&oid, to, window, cx);
         } else {
@@ -1664,12 +1663,28 @@ impl Render for HistoryDialog {
                     .iter()
                     .find(|row| row.oid == *selected && row.action == HistoryAction::Reword)
                     .and_then(|_| messages.get(selected));
+                let order_help = t!("git.history_edit_order_help", count = plan.entries.len());
+                let keys = (
+                    super::super::shortcuts::display("git.move_commit_up", cx),
+                    super::super::shortcuts::display("git.move_commit_down", cx),
+                );
+                let order_help = match keys {
+                    (Some(up), Some(down)) => format!(
+                        "{order_help} {}",
+                        t!("shortcut.commit_order_hint", up = up, down = down)
+                    ),
+                    (Some(key), None) => {
+                        format!("{order_help} {}", t!("shortcut.commit_order_up", key = key))
+                    }
+                    (None, Some(key)) => format!(
+                        "{order_help} {}",
+                        t!("shortcut.commit_order_down", key = key)
+                    ),
+                    (None, None) => order_help.into_owned(),
+                };
                 v_flex()
                     .gap_2()
-                    .child(div().text_xs().text_color(colors.muted).child(t!(
-                        "git.history_edit_order_help",
-                        count = plan.entries.len()
-                    )))
+                    .child(div().text_xs().text_color(colors.muted).child(order_help))
                     .child(
                         v_flex()
                             .id("git-history-plan")
@@ -1681,6 +1696,7 @@ impl Render for HistoryDialog {
                             .border_1()
                             .border_color(colors.border)
                             .rounded_md()
+                            .key_context("GitCommitOrder")
                             .on_key_down(cx.listener(Self::order_key))
                             .children(rows),
                     )
@@ -1704,21 +1720,13 @@ impl Render for HistoryDialog {
         };
         v_flex()
             .gap_3()
+            .key_context("GitHistoryEdit")
             .capture_action(cx.listener(
-                |this, action: &gpui_component::input::Enter, window, cx| {
-                    if action.secondary && !action.shift {
-                        cx.stop_propagation();
-                        this.submit(window, cx);
-                    }
-                },
-            ))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                if key.key == "enter" && key.modifiers.control {
+                |this, _: &super::super::shortcuts::SubmitHistoryEdit, window, cx| {
                     cx.stop_propagation();
                     this.submit(window, cx);
-                }
-            }))
+                },
+            ))
             .child(body)
             .child(
                 h_flex()

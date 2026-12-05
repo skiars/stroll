@@ -80,14 +80,6 @@ fn adjacent_key(entry: &DiagnosticEntry, caret: usize, forward: bool) -> (bool, 
 }
 
 impl Workspace {
-    pub(super) fn bind_diagnostic_keys(cx: &mut App) {
-        let source = Some("WorkspaceEditor > (Input && mode == editor && !Locator)");
-        cx.bind_keys([
-            KeyBinding::new("f8", NextDiagnostic, source),
-            KeyBinding::new("shift-f8", PreviousDiagnostic, source),
-        ]);
-    }
-
     pub(super) fn next_diagnostic(
         &mut self,
         _: &NextDiagnostic,
@@ -310,13 +302,9 @@ impl Workspace {
                     return;
                 }
                 let key = &event.keystroke;
-                let shift_only = Modifiers {
-                    shift: true,
-                    ..Modifiers::none()
-                };
-                let index = if key.key == "f8"
-                    && (key.modifiers == Modifiers::none() || key.modifiers == shift_only)
-                {
+                let next = super::shortcuts::matches("editor.next_diagnostic", key, cx);
+                let previous = super::shortcuts::matches("editor.previous_diagnostic", key, cx);
+                let index = if next || previous {
                     let Some(file) = this.active_file() else {
                         return;
                     };
@@ -324,7 +312,7 @@ impl Workspace {
                     key_rows
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, entry)| adjacent_key(entry, caret, !key.modifiers.shift))
+                        .min_by_key(|(_, entry)| adjacent_key(entry, caret, next))
                         .map(|(index, _)| index)
                 } else if key.modifiers != Modifiers::none() {
                     return;
@@ -420,9 +408,20 @@ impl Workspace {
                 .child(div().absolute().inset_0().child(popup_scrollbar(&scroll)))
                 .into_any_element()
         };
-        let shortcut_hint: SharedString = t!("diagnostics.shortcut_hint").into_owned().into();
+        let shortcut_hint: SharedString = [
+            super::shortcuts::display("editor.next_diagnostic", cx)
+                .map(|key| t!("shortcut.next_diagnostic_hint", key = key).into_owned()),
+            super::shortcuts::display("editor.previous_diagnostic", cx)
+                .map(|key| t!("shortcut.previous_diagnostic_hint", key = key).into_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into();
         v_flex()
             .id("diagnostics-list-content")
+            .key_context("DiagnosticList")
             .debug_selector(|| "diagnostics-list-content".into())
             .track_focus(&self.editor_diagnostics.focus)
             .capture_key_down(key_listener)
@@ -446,27 +445,33 @@ impl Workspace {
                             .gap_1()
                             .text_color(colors.muted)
                             .child(title.into())
-                            .child(
-                                h_flex()
-                                    .id("diagnostics-shortcut-help")
-                                    .debug_selector(|| "diagnostics-shortcut-help".into())
-                                    .size(px(18.))
-                                    .justify_center()
-                                    .role(Role::Image)
-                                    .aria_label(shortcut_hint.clone())
-                                    .child(icon(IconName::CircleQuestionMark, colors.muted, 13.))
-                                    .managed_tooltip_at(Placement::Top, move |window, cx| {
-                                        let hint = shortcut_hint.clone();
-                                        Tooltip::element(move |_, _| {
-                                            div()
-                                                .debug_selector(|| {
-                                                    "diagnostics-shortcut-tooltip".into()
-                                                })
-                                                .child(hint.clone())
-                                        })
-                                        .build(window, cx)
-                                    }),
-                            ),
+                            .when(!shortcut_hint.is_empty(), |heading| {
+                                heading.child(
+                                    h_flex()
+                                        .id("diagnostics-shortcut-help")
+                                        .debug_selector(|| "diagnostics-shortcut-help".into())
+                                        .size(px(18.))
+                                        .justify_center()
+                                        .role(Role::Image)
+                                        .aria_label(shortcut_hint.clone())
+                                        .child(icon(
+                                            IconName::CircleQuestionMark,
+                                            colors.muted,
+                                            13.,
+                                        ))
+                                        .managed_tooltip_at(Placement::Top, move |window, cx| {
+                                            let hint = shortcut_hint.clone();
+                                            Tooltip::element(move |_, _| {
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "diagnostics-shortcut-tooltip".into()
+                                                    })
+                                                    .child(hint.clone())
+                                            })
+                                            .build(window, cx)
+                                        }),
+                                )
+                            }),
                     ),
             )
             .child(body)

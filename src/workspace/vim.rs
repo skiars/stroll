@@ -394,7 +394,7 @@ impl Workspace {
         let owner = window.window_handle().window_id();
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle().window_id() == owner
-                && !super::ui_scale::is_shortcut(&event.keystroke)
+                && !super::ui_scale::is_shortcut(&event.keystroke, cx)
             {
                 if let Ok(Some(panel)) = workspace.update(cx, |this, cx| {
                         this.vim_intercept(&event.keystroke, window, cx);

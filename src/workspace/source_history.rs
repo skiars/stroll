@@ -140,19 +140,6 @@ impl SourceHistory {
 }
 
 impl Workspace {
-    pub(super) fn bind_source_navigation_keys(cx: &mut App) {
-        let (back, forward) = if cfg!(target_os = "macos") {
-            ("ctrl--", "ctrl-shift--")
-        } else {
-            ("alt-left", "alt-right")
-        };
-        let context = Some("(WorkspaceEditor || WorkspaceDocs) && !Terminal && !Locator");
-        cx.bind_keys([
-            KeyBinding::new(back, SourceBack, context),
-            KeyBinding::new(forward, SourceForward, context),
-        ]);
-    }
-
     pub(super) fn source_back(
         &mut self,
         _: &SourceBack,

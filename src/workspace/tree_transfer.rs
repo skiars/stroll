@@ -19,9 +19,6 @@ actions!(
         MoveTreeClipboard
     ]
 );
-struct TreeKeys;
-impl Global for TreeKeys {}
-
 #[derive(Clone)]
 pub(super) struct TreeDrag {
     pub(super) repo: Arc<Repository>,
@@ -93,73 +90,6 @@ struct SucceededTransfer {
 }
 
 impl Workspace {
-    pub(super) fn bind_tree_keys(cx: &mut App) {
-        if cx.has_global::<TreeKeys>() {
-            return;
-        }
-        cx.set_global(TreeKeys);
-        let (copy, cut, paste) = if cfg!(target_os = "macos") {
-            ("cmd-c", "cmd-x", "cmd-v")
-        } else {
-            ("ctrl-c", "ctrl-x", "ctrl-v")
-        };
-        let context = Some("WorkspaceFileTree && !Input");
-        let navigation = Some("FileTree && !Input");
-        cx.bind_keys([
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "alt-cmd-shift-c"
-                } else {
-                    "ctrl-shift-c"
-                },
-                file_tree::CopyTreeRelativePath,
-                navigation,
-            ),
-            KeyBinding::new("up", file_tree::NavigateTree::Up, navigation),
-            KeyBinding::new("down", file_tree::NavigateTree::Down, navigation),
-            KeyBinding::new("left", file_tree::NavigateTree::Left, navigation),
-            KeyBinding::new("right", file_tree::NavigateTree::Right, navigation),
-            KeyBinding::new(
-                "space",
-                file_tree::OpenTreeFile { preview: true },
-                Some("FileTree && !Input && !VimTree"),
-            ),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-down"
-                } else {
-                    "enter"
-                },
-                file_tree::OpenTreeFile { preview: false },
-                navigation,
-            ),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new(
-                "enter",
-                file_tree::OpenTreeFile { preview: false },
-                Some("FileTree && !WorkspaceFileTree && !Input"),
-            ),
-            KeyBinding::new("f2", file_tree::RenameTreeEntry, context),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("enter", file_tree::RenameTreeEntry, context),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-backspace"
-                } else {
-                    "delete"
-                },
-                file_tree::DeleteTreeEntry,
-                context,
-            ),
-            KeyBinding::new("f5", file_tree::RefreshTree, context),
-            KeyBinding::new(copy, CopyTreeEntry, context),
-            KeyBinding::new(cut, CutTreeEntry, context),
-            KeyBinding::new(paste, PasteTreeEntry, context),
-        ]);
-        #[cfg(target_os = "macos")]
-        cx.bind_keys([KeyBinding::new("alt-cmd-v", MoveTreeClipboard, context)]);
-    }
-
     pub(super) fn tree_drag_available(&self) -> bool {
         !self.tree_busy
             && self.tree_edit.is_none()

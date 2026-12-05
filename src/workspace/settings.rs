@@ -1,5 +1,7 @@
 use rust_i18n::t;
 
+mod shortcut_page;
+
 use std::{borrow::Cow, rc::Rc, time::Duration};
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -23,7 +25,7 @@ use gpui_component::{
 
 use super::{
     CloseSettings, ToggleSettings, Workspace, WorkspaceView, action_button, apply_theme_with_fonts,
-    associated_highlight, config_watch, source_highlighter_factory, ui_scale,
+    associated_highlight, config_watch, shortcuts, source_highlighter_factory, ui_scale,
 };
 use crate::{
     config::{
@@ -186,6 +188,8 @@ pub(super) struct SettingsPage {
     code_preview_open: bool,
     error: Option<String>,
     save_task: Task<()>,
+    shortcut_recording: Option<shortcut_page::Recording>,
+    shortcut_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -562,6 +566,9 @@ impl Workspace {
                 anyhow::bail!(t!("settings.font_missing", name = name));
             }
         }
+        if draft.keyboard.shortcuts != previous.current().keyboard.shortcuts {
+            shortcuts::validate(&draft.keyboard.shortcuts, cx)?;
+        }
         self.config.save(draft)?;
         config_watch::publish(&self.config, cx);
         self.apply_config(&previous, window, cx);
@@ -826,6 +833,7 @@ impl SettingsPage {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let config = config_watch::ensure_watched(config, cx);
+        shortcuts::initialize(&config, cx);
         ui_scale::apply(draft.read(cx).appearance.ui_scale_percent, window, cx);
         let changes = cx.observe_in(&draft, window, |page, _, window, cx| {
             page.save_task = cx.spawn_in(window, async move |page, cx| {
@@ -836,7 +844,12 @@ impl SettingsPage {
             });
             cx.notify();
         });
-        let mut subscriptions = vec![changes];
+        let activation = cx.observe_window_activation(window, |page, window, cx| {
+            if !window.is_window_active() && page.shortcut_recording.take().is_some() {
+                cx.notify();
+            }
+        });
+        let mut subscriptions = vec![changes, activation];
         if let Some(owner_entity) = owner.upgrade() {
             let owner_changes = cx.observe_in(&owner_entity, window, |page, owner, window, cx| {
                 let config = owner.read(cx).config.clone();
@@ -906,6 +919,8 @@ impl SettingsPage {
             code_preview_open: false,
             error: None,
             save_task: Task::ready(()),
+            shortcut_recording: None,
+            shortcut_error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1015,6 +1030,8 @@ impl SettingsPage {
     ) {
         let update_ai = self.base.ai != current.ai || discard_ai_draft;
         self.base = current.clone();
+        self.shortcut_error = None;
+        self.shortcut_recording = None;
         self.error = None;
         self.save_task = Task::ready(());
         if self.draft.read(cx) != &current {
@@ -1063,6 +1080,9 @@ impl SettingsPage {
             base == self.config.current(),
             t!("settings.config_conflict")
         );
+        if draft.keyboard.shortcuts != base.keyboard.shortcuts {
+            shortcuts::validate(&draft.keyboard.shortcuts, cx)?;
+        }
         self.config.save(draft)?;
         config_watch::publish(&self.config, cx);
         Ok(())
@@ -1170,7 +1190,7 @@ impl Render for SettingsPage {
         let error = (!errors.is_empty()).then(|| errors.join("\n"));
         let restart =
             workspace.is_some_and(|owner| owner.startup_lsp != owner.config.current().lsp);
-        let pages = self.pages(workspace, cx.weak_entity());
+        let pages = self.pages(workspace, cx.weak_entity(), cx);
         let font_size = px(self.draft.read(cx).appearance.ui_font_size as f32);
         let radii = window_corner_radii(window, cx);
         v_flex()
@@ -1265,7 +1285,12 @@ impl Render for SettingsPage {
 }
 
 impl SettingsPage {
-    fn pages(&self, workspace: Option<&Workspace>, page: WeakEntity<Self>) -> [SettingPage; 7] {
+    fn pages(
+        &self,
+        workspace: Option<&Workspace>,
+        page: WeakEntity<Self>,
+        cx: &App,
+    ) -> [SettingPage; 8] {
         let default = Config::default();
         let appearance = SettingGroup::new().items([
             setting_item(t!("settings.theme"), self.theme_picker()),
@@ -1651,6 +1676,7 @@ impl SettingsPage {
             SettingPage::new(t!("common.language_server"))
                 .description(t!("settings.lsp_description"))
                 .group(lsp),
+            self.shortcuts_page(page.clone(), cx),
             SettingPage::new(t!("ai.page")).group(
                 SettingGroup::new()
                     .item(self.provider_settings(page))
@@ -2512,7 +2538,7 @@ mod tests {
             }
         };
         let write = |contents: &str| crate::repository::atomic_write(&path, contents.as_bytes());
-        write("[editor]\nline_numbers = false\n")?;
+        write("[editor]\nline_numbers = false\n[keyboard.shortcuts]\n\"file.save\" = [\"f9\"]\n")?;
         wait(
             visual,
             "both workspaces and the clean settings form to update",
@@ -2521,6 +2547,7 @@ mod tests {
                     .into_iter()
                     .all(|workspace| !workspace.read(cx).config.current().editor.line_numbers)
                     && !settings.read(cx).draft.read(cx).editor.line_numbers
+                    && shortcuts::display("file.save", cx).as_deref() == Some("F9")
             },
         );
 

@@ -56,6 +56,44 @@ use std::{
     },
 };
 
+fn menu_key_binding<'a>(
+    keymap: &'a Keymap,
+    action: &'a dyn Action,
+    context: &[KeyContext],
+) -> Option<&'a gpui::KeyBinding> {
+    keymap
+        .bindings_for_action(action)
+        .rev()
+        .find_or_first(|binding| {
+            binding
+                .predicate()
+                .is_none_or(|predicate| predicate.eval(context))
+        })
+}
+
+#[cfg(test)]
+gpui::actions!(menu_binding_test, [Activate]);
+
+#[cfg(test)]
+#[test]
+fn native_menu_uses_the_highest_priority_applicable_binding() {
+    let keymap = Keymap::new(vec![
+        gpui::KeyBinding::new("f10", Activate, None),
+        gpui::KeyBinding::new("f9", Activate, None),
+        gpui::KeyBinding::new("f8", Activate, Some("Terminal")),
+    ]);
+    let workspace = KeyContext::parse("Workspace").unwrap();
+    let terminal = KeyContext::parse("Terminal").unwrap();
+    let displayed = |context| {
+        menu_key_binding(&keymap, &Activate, &[context])
+            .unwrap()
+            .keystrokes()[0]
+            .key()
+    };
+    assert_eq!(displayed(workspace), "f9");
+    assert_eq!(displayed(terminal), "f8");
+}
+
 const MAC_PLATFORM_IVAR: &CStr = c"platform";
 static mut APP_CLASS: *const AnyClass = ptr::null();
 static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
@@ -340,31 +378,19 @@ impl MacPlatform {
                     checked,
                     disabled,
                 } => {
-                    // Note that this is intentionally using earlier bindings, whereas typically
-                    // later ones take display precedence. See the discussion on
-                    // https://github.com/zed-industries/zed/issues/23621
-                    let keystrokes = keymap
-                        .bindings_for_action(action.as_ref())
-                        .find_or_first(|binding| {
-                            binding.predicate().is_none_or(|predicate| {
-                                predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
-                                    let mut workspace_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    workspace_context.add("Workspace");
-                                    let mut pane_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    pane_context.add("Pane");
-                                    let mut editor_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    editor_context.add("Editor");
-
-                                    pane_context.extend(&editor_context);
-                                    workspace_context.extend(&pane_context);
-                                    vec![workspace_context]
-                                }))
-                            })
-                        })
-                        .map(|binding| binding.keystrokes());
+                    let keystrokes = menu_key_binding(
+                        keymap,
+                        action.as_ref(),
+                        DEFAULT_CONTEXT.get_or_init(|| {
+                            let mut workspace_context =
+                                KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
+                            workspace_context.add("Workspace");
+                            workspace_context.add("Pane");
+                            workspace_context.add("Editor");
+                            vec![workspace_context]
+                        }),
+                    )
+                    .map(|binding| binding.keystrokes());
 
                     let selector = match os_action {
                         Some(gpui::OsAction::Cut) => sel!(cut:),

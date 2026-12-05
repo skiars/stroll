@@ -189,18 +189,6 @@ impl CaretHints {
 }
 
 impl Workspace {
-    pub(super) fn bind_caret_hint_keys(cx: &mut App) {
-        cx.bind_keys([KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-shift-space"
-            } else {
-                "ctrl-shift-space"
-            },
-            ShowSignatureHelp,
-            Some("WorkspaceEditor > (Input && mode == editor && !Locator)"),
-        )]);
-    }
-
     pub(super) fn show_signature_help(
         &mut self,
         _: &ShowSignatureHelp,

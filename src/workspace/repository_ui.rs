@@ -1813,13 +1813,17 @@ impl Workspace {
                     )
                     .disabled(opening)
                     .when_some(open_focus, |button, focus| button.track_focus(focus))
-                    .child(div().text_size(px(11.)).text_color(colors.muted).child(
-                        if cfg!(target_os = "macos") {
-                            "⌘O"
-                        } else {
-                            "Ctrl+O"
+                    .when_some(
+                        super::shortcuts::display("workspace.open_repository", cx),
+                        |button, shortcut| {
+                            button.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child(shortcut),
+                            )
                         },
-                    ))
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.choose_repository(&OpenRepository, window, cx)
                     })),

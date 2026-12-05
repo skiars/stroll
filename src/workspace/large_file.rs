@@ -1218,11 +1218,11 @@ impl LargeFileView {
             m.control
         };
 
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+        if super::shortcuts::matches("editor.find", &event.keystroke, cx) {
             self.open_find(window, cx);
             return;
         }
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("g") {
+        if super::shortcuts::matches("large_file.go_to_line", &event.keystroke, cx) {
             self.goto_open = true;
             self.find_open = false;
             self.goto_input
@@ -1230,7 +1230,7 @@ impl LargeFileView {
             cx.notify();
             return;
         }
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("c") {
+        if super::shortcuts::matches("editor.copy", &event.keystroke, cx) {
             self.copy_selection(cx);
             return;
         }
@@ -1242,7 +1242,7 @@ impl LargeFileView {
             cx.notify();
             return;
         }
-        if key == "f5" {
+        if super::shortcuts::matches("large_file.refresh", &event.keystroke, cx) {
             self.reload(cx);
             return;
         }
@@ -1802,6 +1802,7 @@ impl Render for LargeFileView {
 
         v_flex()
             .id("large-file-viewer")
+            .key_context("LargeFile")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
