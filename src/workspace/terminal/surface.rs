@@ -13,7 +13,9 @@ use std::{
 };
 
 use gpui::*;
-use gpui_component::{ActiveTheme, ThemeMode, animation::ease_in_cubic, menu::ContextMenuExt as _};
+use gpui_component::{
+    ActiveTheme, Theme, ThemeMode, animation::ease_in_cubic, menu::ContextMenuExt as _,
+};
 
 use super::super::{toast, tree_transfer::TreeDrag};
 use crate::remote::{RepoPath, SshSession};
@@ -255,6 +257,12 @@ impl Session {
                 this.end_mouse_selection(cx);
                 this.set_link_hover(None, cx);
                 this.scroll_drag = None;
+            }
+        })
+        .detach();
+        cx.observe_global::<Theme>(|this, cx| {
+            if this.update_appearance(cx) {
+                cx.notify();
             }
         })
         .detach();
@@ -520,9 +528,26 @@ impl Session {
         (font, style.font_size.to_pixels(window.rem_size()))
     }
 
+    fn update_appearance(&mut self, cx: &App) -> bool {
+        let appearance = Appearance::new(cx.theme().mode == ThemeMode::Dark);
+        if self.appearance == Some(appearance) {
+            return false;
+        }
+        let Some(emulator) = &mut self.emulator else {
+            return false;
+        };
+        emulator.theme(
+            appearance.foreground,
+            appearance.background,
+            &appearance.ansi,
+            appearance.dark,
+        );
+        self.appearance = Some(appearance);
+        self.dirty = true;
+        true
+    }
+
     fn layout_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = cx.theme();
-        let appearance = Appearance::new(theme.mode == ThemeMode::Dark);
         let (font, size) = Self::grid_font(window);
         let text = window.text_system();
         let font_id = text.resolve_font(&font);
@@ -583,16 +608,8 @@ impl Session {
             self.dirty = true;
         }
         self.geometry = geometry;
-        if self.appearance != Some(appearance) {
-            if let Some(emulator) = &mut self.emulator {
-                emulator.theme(
-                    appearance.foreground,
-                    appearance.background,
-                    &appearance.ansi,
-                );
-                self.dirty = true;
-            }
-            self.appearance = Some(appearance);
+        if self.appearance.is_none() {
+            self.update_appearance(cx);
         }
         if self.dirty {
             if let Some(emulator) = &mut self.emulator {
@@ -2600,6 +2617,43 @@ IFS= read -r line || exit 130
             window.draw(cx).clear(cx);
         });
         (terminal, input, cx)
+    }
+
+    #[gpui::test]
+    fn terminal_notifies_subscribers_about_theme_switches_without_layout(cx: &mut TestAppContext) {
+        use crate::workspace::apply_theme;
+        use gpui_component::ThemeMode;
+
+        let (terminal, input, cx) = terminal_fixture(cx, "\x1b[?2031h");
+        let next_reply = || {
+            input.try_iter().find_map(|command| match command {
+                Command::Input(bytes) => Some(bytes),
+                _ => None,
+            })
+        };
+        assert!(next_reply().is_none());
+        let original = cx.update(|_, cx| cx.theme().mode);
+        let switched = if original == ThemeMode::Dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        for mode in [switched, original] {
+            cx.update(|_, cx| apply_theme(mode, cx));
+            let (report, background): (&[u8], &[u8]) = if mode == ThemeMode::Dark {
+                (b"\x1b[?997;1n", b"\x1b]11;rgb:1717/1919/1f1f\x1b\\")
+            } else {
+                (b"\x1b[?997;2n", b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
+            };
+            assert_eq!(next_reply().as_deref(), Some(report));
+            cx.update(|_, cx| {
+                terminal.update(cx, |session, cx| {
+                    session.output(vec![Event::Output(b"\x1b]11;?\x1b\\".to_vec())], cx);
+                });
+            });
+            assert_eq!(next_reply().as_deref(), Some(background));
+        }
+        assert!(next_reply().is_none());
     }
 
     #[gpui::test]

@@ -12,7 +12,10 @@ use alacritty_terminal::{
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{Config, Osc52, TermMode, cell::Flags, color::Colors},
-    vte::ansi::{Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb as VtRgb},
+    vte::{
+        Parser,
+        ansi::{Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb as VtRgb},
+    },
 };
 
 use crate::pty::{Command, PtySize};
@@ -20,9 +23,11 @@ use crate::pty::{Command, PtySize};
 const PERSISTED_LINES: usize = 100;
 const PERSISTED_BYTES: usize = 64 * 1024;
 
+mod appearance;
 mod input;
 mod links;
 
+use appearance::{AppearanceRequests, UNSUPPORTED_MODE_REPORT};
 pub(crate) use links::{Link, LinkTarget};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -148,12 +153,15 @@ impl Dimensions for GridSize {
 pub(crate) struct Emulator {
     term: Term<TerminalEvents>,
     parser: Processor,
+    appearance_parser: Parser,
+    appearance_requests: AppearanceRequests,
     events: TerminalEvents,
     commands: Sender<Command>,
     size: PtySize,
     foreground: Rgb,
     background: Rgb,
     ansi: [Rgb; 16],
+    dark: bool,
     selection_autoscroll: i32,
     last_mouse_cell: Option<(u16, u16)>,
     scrollback_snapshot: OnceCell<Arc<str>>,
@@ -174,12 +182,15 @@ impl Emulator {
         Self {
             term: Term::new(config, &GridSize(size), events.clone()),
             parser: Processor::new(),
+            appearance_parser: Parser::new(),
+            appearance_requests: AppearanceRequests::default(),
             events,
             commands,
             size,
             foreground: Rgb(0, 0, 0),
             background: Rgb(255, 255, 255),
             ansi: [Rgb::default(); 16],
+            dark: false,
             selection_autoscroll: 0,
             last_mouse_cell: None,
             scrollback_snapshot: OnceCell::new(),
@@ -211,10 +222,21 @@ impl Emulator {
         self.reply();
     }
 
-    pub(crate) fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, mut bytes: &[u8]) {
         self.scrollback_snapshot.take();
-        self.parser.advance(&mut self.term, bytes);
-        self.reply();
+        // Observe the appearance sequences VTE does not implement, using the same
+        // parser so split sequences and string payloads retain their VT semantics.
+        while !bytes.is_empty() {
+            let consumed = self
+                .appearance_parser
+                .advance_until_terminated(&mut self.appearance_requests, bytes);
+            self.parser.advance(&mut self.term, &bytes[..consumed]);
+            self.reply();
+            if std::mem::take(&mut self.appearance_requests.scheme_requested) {
+                self.report_color_scheme();
+            }
+            bytes = &bytes[consumed..];
+        }
     }
 
     pub(crate) fn sync_deadline(&self) -> Option<Instant> {
@@ -288,15 +310,37 @@ impl Emulator {
         }
     }
 
-    pub(crate) fn theme(&mut self, fg: Rgb, bg: Rgb, ansi: &[Rgb; 16]) {
+    pub(crate) fn theme(&mut self, fg: Rgb, bg: Rgb, ansi: &[Rgb; 16], dark: bool) {
+        let changed =
+            (self.foreground, self.background, &self.ansi, self.dark) != (fg, bg, ansi, dark);
         self.foreground = fg;
         self.background = bg;
         self.ansi = *ansi;
+        self.dark = dark;
+        if changed && self.appearance_requests.notifications {
+            self.report_color_scheme();
+        }
     }
 
-    fn reply(&self) {
+    fn report_color_scheme(&self) {
+        let report = if self.dark {
+            b"\x1b[?997;1n"
+        } else {
+            b"\x1b[?997;2n"
+        };
+        self.send(report.to_vec());
+    }
+
+    fn reply(&mut self) {
         for event in self.events.0.borrow_mut().drain(..) {
             let text = match event {
+                Event::PtyWrite(text) if text == UNSUPPORTED_MODE_REPORT => {
+                    match self.appearance_requests.mode_reports.pop_front() {
+                        Some(true) => "\x1b[?2031;1$y".into(),
+                        Some(false) => "\x1b[?2031;2$y".into(),
+                        None => text,
+                    }
+                }
                 Event::PtyWrite(text) => text,
                 Event::ColorRequest(index, reply) => {
                     let Rgb(r, g, b) = self.indexed_color(index, self.term.colors());
@@ -654,6 +698,57 @@ mod tests {
         terminal.finish_sync();
         terminal.frame(&mut frame);
         assert_eq!(frame.rows[0][2].1, "C");
+    }
+
+    #[test]
+    fn terminal_color_scheme_notifications_follow_subscription_and_palette() {
+        let (mut terminal, input) = terminal(16, 4);
+        let light = (Rgb(48, 53, 64), Rgb(255, 255, 255), [Rgb(40, 100, 160); 16]);
+        let dark = (Rgb(217, 222, 232), Rgb(23, 25, 31), [Rgb(90, 130, 190); 16]);
+        let replies = || {
+            input
+                .try_iter()
+                .map(|command| match command {
+                    Command::Input(bytes) => String::from_utf8(bytes).unwrap(),
+                    _ => panic!("Expected a terminal reply"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        terminal.theme(dark.0, dark.1, &dark.2, true);
+        assert!(replies().is_empty());
+        terminal.write(b"\x1b[?996n\x1b[?2031$p");
+        assert_eq!(replies(), ["\x1b[?997;1n", "\x1b[?2031;2$y"]);
+
+        terminal.write(b"\x1b[?25;20");
+        terminal.write(b"31h");
+        terminal.theme(dark.0, dark.1, &dark.2, true);
+        assert!(replies().is_empty());
+        terminal.theme(light.0, light.1, &light.2, false);
+        terminal.write(b"\x1b]11;?\x1b\\");
+        assert_eq!(
+            replies(),
+            ["\x1b[?997;2n", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"]
+        );
+
+        terminal.write(b"\x1b[?2031l");
+        terminal.theme(dark.0, dark.1, &dark.2, true);
+        assert!(replies().is_empty());
+        terminal.write(b"\x1b[?2031h\x1bc");
+        terminal.theme(light.0, light.1, &light.2, false);
+        assert!(replies().is_empty());
+    }
+
+    #[test]
+    fn terminal_reports_appearance_mode_at_each_query_during_synchronized_output() {
+        let (mut terminal, input) = terminal(16, 4);
+        terminal.write(b"\x1b[?2026h\x1b[?2031$p\x1b[?2031h\x1b[?2031$p\x1b[?2031l");
+        assert!(input.try_recv().is_err());
+        terminal.finish_sync();
+        for expected in [b"\x1b[?2031;2$y", b"\x1b[?2031;1$y"] {
+            assert!(matches!(input.try_recv(), Ok(Command::Input(reply)) if reply == expected));
+        }
+        assert!(input.try_recv().is_err());
     }
 
     #[test]

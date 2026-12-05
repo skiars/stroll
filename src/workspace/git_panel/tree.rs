@@ -13,7 +13,7 @@ use super::{
     *,
 };
 use crate::workspace::{
-    baseline_aligned, file_name_font_size,
+    baseline_aligned, file_name_font_size, scroll_row_with_context,
     tree_motion::{self, ROW_HEIGHT as TREE_ROW_HEIGHT},
 };
 
@@ -323,6 +323,7 @@ impl GitPanel {
             return;
         }
         if let Some(review) = &self.review {
+            review.tree_motion.borrow_mut().clear_row_reveal();
             let mut cached = review.tree_rows.borrow_mut();
             let old = cached
                 .take()
@@ -400,8 +401,10 @@ impl GitPanel {
         {
             let rows = TreeRows::build(review, &self.filter);
             if let Some(row) = rows.file_row(selected) {
-                self.tree_scroll
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
+                review
+                    .tree_motion
+                    .borrow_mut()
+                    .reveal_row(row, &self.tree_scroll);
                 self.tree_followed_row = active.and_then(|ix| rows.follow_identity(ix, review));
             }
         }
@@ -545,8 +548,12 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         self.vim_tree_path = Some(path.clone());
-        self.tree_scroll
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+        if let Some(review) = &self.review {
+            review
+                .tree_motion
+                .borrow_mut()
+                .reveal_row(index, &self.tree_scroll);
+        }
         if is_file {
             self.reveal_tree_file(&path, window, cx);
         }
@@ -595,25 +602,34 @@ impl GitPanel {
             let (directory, path) = TreeRows::identity(&rows[row], &review.detail.files);
             (directory, path.to_owned())
         });
-        let frame = review.tree_motion.borrow_mut().frame(
-            &rows,
-            |row| match row {
-                Row::Folder { path, .. } => Ok(path.clone()),
-                Row::File { ix, .. } => Err(*ix),
-            },
-            self.filter.is_empty(),
-            window,
-            cx,
-        );
+        let (frame, mut reveal_row) = {
+            let mut motion = review.tree_motion.borrow_mut();
+            let frame = motion.frame(
+                &rows,
+                |row| match row {
+                    Row::Folder { path, .. } => Ok(path.clone()),
+                    Row::File { ix, .. } => Err(*ix),
+                },
+                self.filter.is_empty(),
+                window,
+                cx,
+            );
+            let reveal_row = motion.row_to_reveal(&self.tree_scroll, frame.is_some());
+            (frame, reveal_row)
+        };
         // Reveal the target at its final height so expanding rows stay in view.
         if frame.is_none() && self.tree_followed_row != selected_identity {
             self.tree_followed_row.clone_from(&selected_identity);
-            if let Some(row) = target {
-                self.tree_scroll
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            if reveal_row.is_none() && target.is_some() {
+                self.tree_scroll.0.borrow_mut().deferred_scroll_to_item = None;
+                reveal_row = target;
             }
         }
         let row_height = tree_motion::row_height(window);
+        let reveal_span = reveal_row.and_then(|row| match &frame {
+            Some(frame) => frame.row_span(row),
+            None => (row < rows.len()).then_some((row_height * row, row_height)),
+        });
         let selected_row = target.and_then(|row| {
             let top = match &frame {
                 Some(frame) => frame.row_top(row)?,
@@ -623,6 +639,9 @@ impl GitPanel {
         });
         let total = review.detail.files.len();
         let count = rows.len();
+        let content_height = frame
+            .as_ref()
+            .map_or(row_height * count, |frame| frame.height());
         let detail = review.detail.clone();
         let counts = review.counts.clone();
         let stats = review.stats.clone();
@@ -897,6 +916,11 @@ impl GitPanel {
                             })
                             .on_click(move |_, window, cx| {
                                 _ = select_view.update(cx, |this, cx| {
+                                    if let Some(review) = &this.review {
+                                        review.tree_motion.borrow_mut().clear_row_reveal();
+                                    }
+                                    // The clicked row is already visible in the tree.
+                                    this.tree_followed_row = Some((false, select_path.clone()));
                                     this.reveal_tree_file(&select_path, window, cx)
                                 });
                             })
@@ -1152,12 +1176,28 @@ impl GitPanel {
                     .w_full()
                     .when(count > 0, |panel| {
                         panel
-                            .when_some(selected_row, |panel, (row, row_top)| {
+                            .when(reveal_span.is_some() || selected_row.is_some(), |panel| {
                                 let scroll = self.tree_scroll.clone();
                                 panel.child(
                                     canvas(
                                         move |bounds, _, _| {
                                             let handle = scroll.0.borrow().base_handle.clone();
+                                            if let Some((top, row_size)) = reveal_span {
+                                                let height = bounds.size.height;
+                                                let context = row_height * 2.;
+                                                scroll_row_with_context(
+                                                    &handle,
+                                                    top..top + row_size,
+                                                    height,
+                                                    (content_height - height).max(px(0.)),
+                                                    px(0.),
+                                                    (context, context),
+                                                );
+                                                return;
+                                            }
+                                            let Some((row, row_top)) = selected_row else {
+                                                return;
+                                            };
                                             let top = row_top + handle.offset().y;
                                             let bottom = top + row_height;
                                             // Keep the selected row visible if the tree shrinks.

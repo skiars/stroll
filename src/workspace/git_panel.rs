@@ -2759,21 +2759,33 @@ mod tests {
         });
         draw(visual);
         assert_eq!(tree(visual).offset().y, px(0.));
-        visual.update(|_, cx| {
-            panel.read(cx).diff.clone().update(cx, |diff, cx| {
-                diff.scroll_to_file(target, cx);
+        let follow = |visual: &mut VisualTestContext, path| {
+            visual.update(|_, cx| {
+                panel.read(cx).diff.clone().update(cx, |diff, cx| {
+                    diff.scroll_to_file(path, cx);
+                });
             });
-        });
-        crate::workspace::finish_scroll_navigation(visual);
-        assert_eq!(active(visual).as_deref(), Some(target));
+            crate::workspace::finish_scroll_navigation(visual);
+            assert_eq!(active(visual).as_deref(), Some(path));
+        };
+        let assert_context = |visual: &mut VisualTestContext, index| {
+            let viewport = tree(visual).bounds();
+            let target_row = row(visual, index);
+            let context = target_row.size.height * 2. - px(1.);
+            assert!(
+                target_row.top() - viewport.top() >= context
+                    && viewport.bottom() - target_row.bottom() >= context,
+                "row {index} at {target_row:?} needs two rows of context in {viewport:?}"
+            );
+        };
+        follow(visual, target);
         assert!(tree(visual).offset().y < px(0.));
-        let viewport = tree(visual).bounds();
-        let target_row = row(visual, 29);
-        assert!(
-            target_row.top() >= viewport.top() - px(1.)
-                && target_row.bottom() <= viewport.bottom() + px(1.),
-            "target row {target_row:?} is outside the tree {viewport:?}"
-        );
+        assert_context(visual, 29);
+        let lower_offset = tree(visual).offset().y;
+        follow(visual, "folder/12.txt");
+        assert!(tree(visual).offset().y > lower_offset);
+        assert_context(visual, 13);
+        follow(visual, target);
 
         let scroll_tree_to_top = |visual: &mut VisualTestContext| {
             let position = tree(visual).bounds().center();
@@ -2851,6 +2863,33 @@ mod tests {
                 Some("folder/00.txt")
             );
         });
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.toggle_vim_mode(window, cx));
+            panel.update(cx, |panel, cx| panel.focus_vim_file_tree(window, cx));
+        });
+        draw(visual);
+        let keyboard_path = |visual: &mut VisualTestContext| {
+            visual.update(|_, cx| panel.read(cx).vim_tree_path.clone())
+        };
+        visual.simulate_keystrokes(&["j"; 27].join(" "));
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder/27.txt"));
+        assert_context(visual, 28);
+        visual.simulate_keystrokes(&["k"; 15].join(" "));
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder/12.txt"));
+        assert_context(visual, 13);
+
+        visual.simulate_keystrokes("shift-g");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("outside.txt"));
+        let scroll = tree(visual);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        visual.simulate_keystrokes(&["ctrl-u"; 8].join(" "));
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder"));
+        assert_eq!(tree(visual).offset().y, px(0.));
     }
 
     // The staging slot extends past the indicator. Hover and clicks stay in

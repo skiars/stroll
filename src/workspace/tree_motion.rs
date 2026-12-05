@@ -64,6 +64,10 @@ impl<R: Clone + 'static> TreeMotion<R> {
         self.row_reveal = Some((scroll.clone(), index));
     }
 
+    pub(super) fn clear_row_reveal(&mut self) {
+        self.row_reveal = None;
+    }
+
     pub(super) fn row_to_reveal(
         &mut self,
         scroll: &UniformListScrollHandle,
