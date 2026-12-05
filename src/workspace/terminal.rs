@@ -34,7 +34,7 @@ use super::{
     WorkspaceView, compact_icon_button, icon_button,
 };
 
-gpui::actions!(workspace, [ToggleTerminalMaximized]);
+gpui::actions!(workspace, [NewTerminal, ToggleTerminalMaximized]);
 use surface::{Session, SessionEvent, Status};
 
 const DEFAULT_HEIGHT: f32 = 300.;
@@ -195,6 +195,15 @@ impl Workspace {
         // GPUI dispatches shortcuts before the terminal's key-down handler.
         cx.bind_keys([
             KeyBinding::new("ctrl-`", ToggleTerminal, Some("!Locator")),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-shift-t"
+                } else {
+                    "ctrl-shift-t"
+                },
+                NewTerminal,
+                Some("Terminal && !Locator && !RepoPicker && !SettingsPage"),
+            ),
             KeyBinding::new(
                 "ctrl-shift-m",
                 ToggleTerminalMaximized,
@@ -878,7 +887,8 @@ impl Workspace {
             )
             .child(self.terminal_tab_strip(panel, colors, cx))
             .child(
-                icon_button("terminal-add", IconName::Plus, t!("terminal.new"))
+                super::toolbar_icon_button("terminal-add", IconName::Plus, t!("terminal.new"))
+                    .tooltip_with_action(t!("terminal.new"), &NewTerminal, Some("Terminal"))
                     .size(px(22.))
                     .disabled(panel.tabs.len() >= MAX_SESSIONS)
                     .on_click(cx.listener(|this, _, window, cx| this.create_terminal(window, cx))),
@@ -950,6 +960,16 @@ impl Workspace {
                 .min_w_0()
                 .track_focus(&panel.focus)
                 .key_context("Terminal")
+                .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
+                    if !this.repository_overlay_open()
+                        && this.repository_ui.opening.is_none()
+                        && !this.confirming_close
+                        && !window.has_active_dialog(cx)
+                        && !this.terminal_composing(cx)
+                    {
+                        this.create_terminal(window, cx);
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                     this.cycle_terminal_tabs(true, window, cx);
                 }))

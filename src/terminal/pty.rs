@@ -55,12 +55,17 @@ pub(crate) enum Command {
     Resize(PtySize),
 }
 
+pub(crate) enum ExitStatus {
+    Exited(u32),
+    Aborted(u32),
+}
+
 pub(crate) enum Event {
     Output(Vec<u8>),
     Title(Title),
     #[cfg(feature = "desktop")]
     DirectoryChanged,
-    Exit(u32),
+    Exit(ExitStatus),
     Error(String),
 }
 
@@ -174,13 +179,17 @@ impl Process {
         commands: mpsc::Receiver<Command>,
         events: async_channel::Sender<Event>,
     ) -> io::Result<Self> {
-        use crate::remote::{Request, TERMINAL_DIRECTORY_VERSION, TERMINAL_TITLE_VERSION};
+        use crate::remote::{
+            Request, TERMINAL_DIRECTORY_VERSION, TERMINAL_EXIT_STATUS_VERSION,
+            TERMINAL_TITLE_VERSION,
+        };
 
         let reported = Arc::new(Mutex::new(None));
         let current = reported.clone();
         let mut process = Self::spawn(events, move |output, stopping| {
             let supports = |version| ssh.call::<u32>(Request::Hello(version)).ok() == Some(version);
-            let request = if supports(TERMINAL_TITLE_VERSION) {
+            let reports_exit_status = supports(TERMINAL_EXIT_STATUS_VERSION);
+            let request = if reports_exit_status || supports(TERMINAL_TITLE_VERSION) {
                 Request::TerminalOpenWithTitle(size, directory)
             } else if supports(TERMINAL_DIRECTORY_VERSION) {
                 Request::TerminalOpenAt(size, directory)
@@ -188,7 +197,16 @@ impl Process {
                 Request::TerminalOpen(size)
             };
             let id = ssh.call(request).map_err(io::Error::other)?;
-            remote_run(ssh, id, &current, commands, output, stopping).map_err(io::Error::other)
+            remote_run(
+                ssh,
+                id,
+                reports_exit_status,
+                &current,
+                commands,
+                output,
+                stopping,
+            )
+            .map_err(io::Error::other)
         })?;
         process.remote_directory = Some(reported);
         Ok(process)
@@ -196,7 +214,7 @@ impl Process {
 
     fn spawn(
         events: async_channel::Sender<Event>,
-        run: impl FnOnce(&async_channel::Sender<Event>, &AtomicBool) -> io::Result<Option<u32>>
+        run: impl FnOnce(&async_channel::Sender<Event>, &AtomicBool) -> io::Result<Option<ExitStatus>>
         + Send
         + 'static,
     ) -> io::Result<Self> {
@@ -261,7 +279,7 @@ fn run(
     events: &async_channel::Sender<Event>,
     stopping: &AtomicBool,
     title_shell: Option<&std::ffi::OsStr>,
-) -> io::Result<Option<u32>> {
+) -> io::Result<Option<ExitStatus>> {
     // Keep ConPTY's synchronous input and output pipes on separate threads.
     // Output is bounded so an unbounded producer cannot starve the UI or fill memory.
     let reader_stop = Arc::new(AtomicBool::new(false));
@@ -319,7 +337,7 @@ fn drive(
     stopping: &AtomicBool,
     events: &async_channel::Sender<Event>,
     title_shell: Option<&std::ffi::OsStr>,
-) -> io::Result<Option<u32>> {
+) -> io::Result<Option<ExitStatus>> {
     let mut last_title = None;
     let mut next_title_sample = Instant::now();
     while !stopping.load(Ordering::Relaxed) {
@@ -414,11 +432,12 @@ fn write_input(mut writer: impl Write, commands: mpsc::Receiver<Vec<u8>>) {
 fn remote_run(
     ssh: crate::remote::SshSession,
     id: u64,
+    reports_exit_status: bool,
     directory: &Mutex<Option<PathBuf>>,
     commands: mpsc::Receiver<Command>,
     output: &async_channel::Sender<Event>,
     stopping: &AtomicBool,
-) -> anyhow::Result<Option<u32>> {
+) -> anyhow::Result<Option<ExitStatus>> {
     use std::collections::VecDeque;
 
     use crate::remote::{Bytes, PendingCall, Request, TerminalEvent};
@@ -448,7 +467,17 @@ fn remote_run(
                                 return Ok(None);
                             }
                         }
-                        TerminalEvent::Exit(code) => return Ok(Some(code)),
+                        TerminalEvent::Exit(code) => {
+                            // Older helpers used the same event for Unix signals and shell exits.
+                            return Ok(Some(if !reports_exit_status && code >= 128 {
+                                ExitStatus::Aborted(code)
+                            } else {
+                                ExitStatus::Exited(code)
+                            }));
+                        }
+                        TerminalEvent::Aborted(code) => {
+                            return Ok(Some(ExitStatus::Aborted(code)));
+                        }
                         TerminalEvent::Error(error) => anyhow::bail!("{error}"),
                         TerminalEvent::Directory(path) => {
                             *directory.lock().unwrap() = Some(path);
@@ -487,7 +516,12 @@ fn remote_run(
                 }
             }
             if poll.is_none() && Instant::now() >= next_poll {
-                if let Ok(call) = ssh.try_terminal_call(Request::TerminalPoll(id))? {
+                let request = if reports_exit_status {
+                    Request::TerminalPollWithExitStatus(id)
+                } else {
+                    Request::TerminalPoll(id)
+                };
+                if let Ok(call) = ssh.try_terminal_call(request)? {
                     poll = Some(call);
                     next_poll = Instant::now() + POLL_INTERVAL;
                 }
@@ -552,9 +586,12 @@ exec /bin/sh "$@"
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             match events.try_recv() {
-                Ok(Event::Exit(code)) => {
+                Ok(Event::Exit(ExitStatus::Exited(code))) => {
                     assert_eq!(code, 0);
                     return Ok(());
+                }
+                Ok(Event::Exit(ExitStatus::Aborted(code))) => {
+                    anyhow::bail!("Terminal aborted with status {code}");
                 }
                 Ok(Event::Error(error)) => anyhow::bail!("{error}"),
                 Ok(Event::Output(_) | Event::Title(_) | Event::DirectoryChanged) => continue,

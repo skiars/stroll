@@ -72,6 +72,7 @@ pub(crate) const UNTRACKED_STATS_VERSION: u32 = 47;
 pub(crate) const LSP_LANGUAGE_OVERRIDE_VERSION: u32 = 48;
 pub(crate) const TERMINAL_TITLE_VERSION: u32 = 49;
 pub(crate) const WORKTREE_TRACKING_VERSION: u32 = 50;
+pub(crate) const TERMINAL_EXIT_STATUS_VERSION: u32 = 51;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -375,6 +376,7 @@ pub(crate) enum Request {
     TerminalInput(u64, Bytes),
     TerminalResize(u64, pty::PtySize),
     TerminalPoll(u64),
+    TerminalPollWithExitStatus(u64),
     TerminalClose(u64),
     LspSetupStatus(LspLaunch),
     RemoteLspProject(RepoPath, Vec<crate::language::LanguageServer>, Vec<String>),
@@ -401,6 +403,7 @@ pub(crate) enum TerminalEvent {
     Directory(PathBuf),
     Title(pty::Title),
     Exit(u32),
+    Aborted(u32),
     Error(String),
 }
 

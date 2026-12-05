@@ -802,6 +802,7 @@ impl Connection {
             Request::TerminalInput(..)
             | Request::TerminalResize(..)
             | Request::TerminalPoll(_)
+            | Request::TerminalPollWithExitStatus(_)
             | Request::TerminalClose(_) => Some(Duration::from_secs(5)),
             Request::Locator(_)
             | Request::LocatorPaths

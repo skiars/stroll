@@ -435,6 +435,56 @@ fn helper_opens_a_login_shell_on_a_pty() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn helper_distinguishes_shell_exit_from_signal_termination() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let repo = fixture();
+    let mut helper = Helper::start_with(
+        Command::new(env!("CARGO_BIN_EXE_stroll-remote")).env("SHELL", "/bin/sh"),
+    );
+    assert_eq!(helper.ok(json!({ "Hello": 51 })), 51);
+    helper.ok(json!({ "OpenWorkspace": repo.path() }));
+    for (input, poll, expected) in [
+        (
+            "exit 137\n",
+            "TerminalPollWithExitStatus",
+            json!({ "Exit": 137 }),
+        ),
+        (
+            "kill -KILL $$\n",
+            "TerminalPollWithExitStatus",
+            json!({ "Aborted": 137 }),
+        ),
+        ("kill -KILL $$\n", "TerminalPoll", json!({ "Exit": 137 })),
+    ] {
+        let terminal = helper.ok(json!({ "TerminalOpen": {
+            "cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16
+        } }));
+        helper.ok(json!({ "TerminalInput": [terminal, STANDARD.encode(input)] }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = helper.ok(json!({ (poll): terminal }));
+            let events = events.as_array().unwrap();
+            if let Some(status) = events
+                .iter()
+                .find(|event| event.get("Exit").is_some() || event.get("Aborted").is_some())
+            {
+                assert_eq!(*status, expected);
+                break;
+            }
+            assert!(events.iter().all(|event| event.get("Error").is_none()));
+            assert!(Instant::now() < deadline, "Terminal did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn helper_reports_and_restores_the_terminal_directory() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{

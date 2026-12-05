@@ -306,6 +306,7 @@ impl Server {
                             | super::LSP_LANGUAGE_OVERRIDE_VERSION
                             | super::TERMINAL_TITLE_VERSION
                             | super::WORKTREE_TRACKING_VERSION
+                            | super::TERMINAL_EXIT_STATUS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -999,7 +1000,8 @@ impl Server {
                 drop(terminal);
                 value(())
             }
-            Request::TerminalPoll(id) => {
+            Request::TerminalPoll(id) | Request::TerminalPollWithExitStatus(id) => {
+                let reports_exit_status = matches!(request, Request::TerminalPollWithExitStatus(_));
                 let mut terminals = self.terminals.lock().unwrap();
                 let terminal = terminals
                     .get_mut(&id)
@@ -1015,9 +1017,16 @@ impl Server {
                         pty::Event::Title(title) => TerminalEvent::Title(title),
                         #[cfg(feature = "desktop")]
                         pty::Event::DirectoryChanged => continue,
-                        pty::Event::Exit(code) => {
+                        pty::Event::Exit(status) => {
                             exited = true;
-                            TerminalEvent::Exit(code)
+                            match status {
+                                pty::ExitStatus::Aborted(code) if reports_exit_status => {
+                                    TerminalEvent::Aborted(code)
+                                }
+                                pty::ExitStatus::Exited(code) | pty::ExitStatus::Aborted(code) => {
+                                    TerminalEvent::Exit(code)
+                                }
+                            }
                         }
                         pty::Event::Error(error) => {
                             exited = true;
@@ -1206,6 +1215,7 @@ pub fn serve() -> Result<()> {
                 | Request::TerminalInput(..)
                 | Request::TerminalResize(..)
                 | Request::TerminalPoll(_)
+                | Request::TerminalPollWithExitStatus(_)
                 | Request::TerminalClose(_) => &terminals,
                 _ => &jobs,
             };

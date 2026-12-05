@@ -8,7 +8,7 @@ use std::{
     ptr,
 };
 
-use super::{PtySize, ShellMode, Title};
+use super::{ExitStatus, PtySize, ShellMode, Title};
 
 #[repr(C)]
 struct Handles {
@@ -122,11 +122,18 @@ impl Pty {
         }
     }
 
-    pub(super) fn exited(&mut self) -> io::Result<Option<u32>> {
+    pub(super) fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
         let mut code = 0;
         let exited =
             unsafe { reader_conpty_exited(self.handles.as_mut().unwrap(), &mut code) } != 0;
-        Ok(exited.then_some(code))
+        Ok(exited.then(|| {
+            // Unhandled exceptions and console control termination use error NTSTATUS codes.
+            if code >= 0xc000_0000 {
+                ExitStatus::Aborted(code)
+            } else {
+                ExitStatus::Exited(code)
+            }
+        }))
     }
 
     pub(super) fn close(&mut self) {

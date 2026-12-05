@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{PtySize, ShellMode, Title};
+use super::{ExitStatus, PtySize, ShellMode, Title};
 
 pub(super) struct Pty {
     master: File,
@@ -323,7 +323,7 @@ impl Pty {
         Ok(())
     }
 
-    pub(super) fn exited(&mut self) -> io::Result<Option<u32>> {
+    pub(super) fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
         let pid = self.child.as_ref().unwrap().id() as libc::pid_t;
         // Preserve the session leader PID until its jobs have been reclaimed.
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
@@ -344,12 +344,13 @@ impl Pty {
         if unsafe { info.si_pid() } == 0 {
             return Ok(None);
         }
-        let code = if info.si_code == libc::CLD_EXITED {
-            unsafe { info.si_status() as u32 }
+        let code = unsafe { info.si_status() as u32 };
+        let status = if info.si_code == libc::CLD_EXITED {
+            ExitStatus::Exited(code)
         } else {
-            128 + unsafe { info.si_status() as u32 }
+            ExitStatus::Aborted(128 + code)
         };
-        Ok(Some(code))
+        Ok(Some(status))
     }
 
     pub(super) fn close(&mut self) {

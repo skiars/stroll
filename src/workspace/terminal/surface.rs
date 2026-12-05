@@ -19,7 +19,7 @@ use super::super::{toast, tree_transfer::TreeDrag};
 use crate::remote::{RepoPath, SshSession};
 use crate::session::TerminalTab;
 use crate::terminal::{
-    Command, Emulator, Event, Frame, Link, LinkTarget, MouseAction, Process, PtySize,
+    Command, Emulator, Event, ExitStatus, Frame, Link, LinkTarget, MouseAction, Process, PtySize,
     SelectionAction, Title, bounded_scrollback,
 };
 
@@ -467,8 +467,9 @@ impl Session {
                     title_changed = true;
                 }
                 Event::DirectoryChanged => title_changed = true,
-                Event::Exit(0) => cx.emit(SessionEvent::Exited),
-                Event::Exit(code) => {
+                // EOF can return the last command's status, including nonzero codes.
+                Event::Exit(ExitStatus::Exited(_)) => cx.emit(SessionEvent::Exited),
+                Event::Exit(ExitStatus::Aborted(code)) => {
                     if let Some(emulator) = &mut self.emulator {
                         emulator.finish_sync();
                         self.dirty = true;
@@ -823,7 +824,11 @@ impl Session {
         self.scroll_remainder -= lines as f32;
         if lines != 0 {
             self.forward_deferred_file_press();
-            let tracking = event.source == ScrollSource::Pointer
+            let tracking = (event.source == ScrollSource::Pointer
+                || self
+                    .emulator
+                    .as_ref()
+                    .is_some_and(Emulator::in_alternate_screen))
                 && !event.modifiers.shift
                 && (0..lines.unsigned_abs().min(30)).fold(false, |_, _| {
                     self.mouse(
@@ -1449,8 +1454,9 @@ mod tests {
     use gpui::{
         AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
         Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Keystroke,
-        Modifiers, MouseButton, ParentElement as _, Pixels, Render, Styled, TestAppContext,
-        TestDispatcher, VisualTestContext, Window, div, point, px, rgb, size,
+        Modifiers, MouseButton, ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent,
+        ScrollSource, Styled, TestAppContext, TestDispatcher, VisualTestContext, Window, div,
+        point, px, rgb, size,
     };
     use gpui_component::{ActiveTheme as _, Root};
 
@@ -2044,6 +2050,165 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn terminal_shortcut_requires_terminal_focus_and_shell_eof_closes_tabs() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let config_path = temp.path().join("config.toml");
+        let note = temp.path().join("note.txt");
+        let shell = temp.path().join("shell");
+        fs::write(&note, "note\n")?;
+        fs::write(
+            &shell,
+            r#"#!/bin/sh
+if [ "$1" = -lc ]; then
+    exec /bin/sh -c "$2"
+fi
+printf 'Ready\n'
+IFS= read -r line || exit 130
+[ "$line" = exit ]
+"#,
+        )?;
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755))?;
+        fs::write(
+            &config_path,
+            format!("[terminal]\nshell = {shell:?}\n[lsp]\nenabled = false\n"),
+        )?;
+        let store = Arc::new(Store::new(temp.path().join("state"))?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        let handle = app.update(|cx| {
+            gpui_component::init(cx);
+            Workspace::bind_terminal_keys(cx);
+            Workspace::open_standalone_files(
+                store,
+                ConfigFile::load(Some(config_path)),
+                vec![note],
+                None,
+                Some(WorkspaceView::Editor),
+                true,
+                cx,
+            )
+        })?;
+        app.run_until_parked();
+        let workspace = app.update_window(handle, |root, _, cx| {
+            root.downcast::<Root>()
+                .unwrap()
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap()
+        })?;
+        let mut visual = VisualTestContext::from_window(handle, &mut app);
+        let wait = |visual: &mut VisualTestContext,
+                    description: &str,
+                    ready: &dyn Fn(&Workspace, &gpui::App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                visual.executor().advance_clock(Duration::from_millis(10));
+                visual.run_until_parked();
+                if visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    ready(workspace.read(cx), cx)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Timed out waiting for {description}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-t"
+        } else {
+            "ctrl-shift-t"
+        };
+        let editor_focus = visual.update(|window, cx| {
+            let focus = workspace
+                .read(cx)
+                .active_file()
+                .unwrap()
+                .editor
+                .read(cx)
+                .focus_handle(cx);
+            focus.focus(window, cx);
+            focus
+        });
+        visual.simulate_keystrokes(shortcut);
+        visual.update(|window, cx| {
+            assert!(editor_focus.is_focused(window));
+            assert!(workspace.read(cx).current_terminal().is_none());
+        });
+        visual.simulate_keystrokes("ctrl-`");
+        let first = visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.terminal_focused(window, cx));
+            let panel = view.current_terminal().unwrap();
+            assert_eq!(panel.tabs.len(), 1);
+            panel.tabs[0].session.clone()
+        });
+        wait(&mut visual, "the first shell to start", &|_, cx| {
+            matches!(first.read(cx).status, super::Status::Running)
+        });
+
+        visual.update(|window, cx| editor_focus.focus(window, cx));
+        visual.simulate_keystrokes(shortcut);
+        visual.update(|window, cx| {
+            assert!(editor_focus.is_focused(window));
+            assert_eq!(workspace.read(cx).current_terminal().unwrap().tabs.len(), 1);
+            first.read(cx).focus.clone().focus(window, cx);
+        });
+
+        visual.simulate_keystrokes(shortcut);
+        let second = visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.terminal_focused(window, cx));
+            let panel = view.current_terminal().unwrap();
+            assert_eq!(panel.tabs.len(), 2);
+            assert_eq!(panel.active, 1);
+            panel.tabs[1].session.clone()
+        });
+        wait(&mut visual, "the second shell to start", &|_, cx| {
+            matches!(second.read(cx).status, super::Status::Running)
+        });
+        visual.simulate_keystrokes("ctrl-d");
+        wait(
+            &mut visual,
+            "Ctrl+D to close the second terminal",
+            &|view, _| view.current_terminal().unwrap().tabs.len() == 1,
+        );
+        visual.update(|window, cx| {
+            assert!(first.read(cx).focus.is_focused(window));
+            assert!(second.read(cx).process.is_none());
+        });
+
+        visual.update(|_, cx| {
+            first
+                .read(cx)
+                .commands
+                .send(Command::Input(b"exit\n".to_vec()))
+        })?;
+        wait(
+            &mut visual,
+            "exit to close the first terminal",
+            &|view, _| !view.terminal_open(),
+        );
+        visual.update(|window, cx| {
+            let view = workspace.read(cx);
+            assert!(view.current_terminal().unwrap().tabs.is_empty());
+            assert!(editor_focus.is_focused(window));
+        });
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn standalone_terminal_starts_at_home_and_ends_with_the_window() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -2435,6 +2600,58 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         (terminal, input, cx)
+    }
+
+    #[gpui::test]
+    fn fullscreen_terminal_reports_scroll_from_wheels_and_gestures(cx: &mut TestAppContext) {
+        let (terminal, input, cx) = terminal_fixture(
+            cx,
+            "\x1b[?1049h\x1b[?1007l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h",
+        );
+        let geometry = cx.update(|_, cx| terminal.read(cx).geometry);
+        let position = geometry.origin(1, 1) + point(px(1.), px(1.));
+        let input_bytes = || {
+            input
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Input(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        input_bytes();
+        for source in [
+            ScrollSource::Pointer,
+            ScrollSource::PreciseWheel,
+            ScrollSource::Touchpad,
+            ScrollSource::TimedTouchpad(123),
+            ScrollSource::Touch,
+        ] {
+            for (rows, report) in [(3., b"\x1b[<64;2;2M"), (-3., b"\x1b[<65;2;2M")] {
+                let delta = if source == ScrollSource::Pointer {
+                    ScrollDelta::Lines(point(0., rows / 3.))
+                } else {
+                    ScrollDelta::Pixels(point(px(0.), geometry.cell.height * rows))
+                };
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta,
+                    source,
+                    ..Default::default()
+                });
+                assert_eq!(input_bytes(), vec![report.to_vec(); 3], "{source:?}");
+            }
+        }
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(input_bytes().is_empty());
     }
 
     #[gpui::test]
