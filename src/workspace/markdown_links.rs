@@ -130,7 +130,7 @@ impl HoverProvider for MarkdownHover {
         let documentation = self.documentation.clone();
         window.spawn(cx, async move |cx| {
             if let Some((range, content)) = load.await {
-                let preview = cx.update(|window, cx| links.preview(content, window, cx))?;
+                let preview = cx.update(|window, cx| links.preview(content, false, window, cx))?;
                 return Ok(Some(EditorHover::Preview(range, preview)));
             }
             let hover = cx.update(|window, cx| documentation.hover(&text, offset, window, cx))?;

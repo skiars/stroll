@@ -255,6 +255,7 @@ impl LinkPreviewSource {
     pub(crate) fn preview(
         &self,
         content: LinkContent,
+        copy_inset: bool,
         window: &Window,
         cx: &mut App,
     ) -> HoverPreview {
@@ -344,6 +345,7 @@ impl LinkPreviewSource {
                 code_lines,
                 code_languages,
                 code_font,
+                copy_inset,
                 images,
                 path,
                 source: self.clone(),
@@ -388,7 +390,7 @@ impl LinkPreviewSource {
         window.spawn(cx, async move |cx| {
             let result = load.await;
             cx.update(|window, cx| {
-                let content = result.map(|content| source.preview(content, window, cx));
+                let content = result.map(|content| source.preview(content, true, window, cx));
                 cx.new(|_| LinkTooltip {
                     path_label: label.into(),
                     content,
@@ -577,6 +579,7 @@ struct TextBody {
     code_lines: Option<(usize, Option<usize>)>,
     code_languages: Option<gpui_component::text::CodeLanguages>,
     code_font: SharedString,
+    copy_inset: bool,
     images: Option<DocumentImages>,
     path: Option<PathBuf>,
     source: LinkPreviewSource,
@@ -595,7 +598,7 @@ impl Render for TextBody {
                     &self.text,
                     self.code_font.clone(),
                     self.code_lines,
-                    true,
+                    self.copy_inset,
                     cx,
                 )
                 .code_languages(self.code_languages.clone())

@@ -13,6 +13,8 @@ use super::*;
 
 type CardBounds = Cell<Option<Bounds<Pixels>>>;
 
+const BRANCH_COPY_INSET: Pixels = px(8.);
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct ArrowHover {
     side: Placement,
@@ -573,62 +575,18 @@ impl Render for Card {
                         v_flex()
                             .min_w_0()
                             .flex_1()
-                            .child(div().font_semibold().child(self.info.title.clone()))
+                            .child(
+                                div()
+                                    .debug_selector(|| "hover-info-heading".into())
+                                    .font_semibold()
+                                    .child(self.info.title.clone()),
+                            )
                             .children(
                                 self.dimensions
                                     .iter()
                                     .map(|size| div().text_color(muted).child(size.clone())),
                             ),
-                    )
-                    .when(self.info.branch_to_copy.is_some(), |header| {
-                        header.child(
-                            div()
-                                .id("branch-copy-control")
-                                .capture_any_mouse_down(|event, window, _| {
-                                    if event.button == MouseButton::Left {
-                                        window.prevent_default();
-                                    }
-                                })
-                                .debug_selector(|| "hover-copy-branch".into())
-                                // A managed tooltip here would replace the interactive branch card.
-                                .tooltip(|_, cx| cx.new(|_| CopyBranchTooltip).into())
-                                .child(
-                                    compact_icon_control(
-                                        "hover-copy-branch",
-                                        if self.copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        },
-                                        t!("hover.copy_branch"),
-                                    )
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            if let Some(branch) = &this.info.branch_to_copy {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    branch.to_string(),
-                                                ));
-                                                this.copied = true;
-                                                let timer = cx
-                                                    .background_executor()
-                                                    .timer(Duration::from_millis(1500));
-                                                this.copy_feedback =
-                                                    cx.spawn(async move |this, cx| {
-                                                        timer.await;
-                                                        _ = this.update(cx, |this, cx| {
-                                                            this.copied = false;
-                                                            cx.notify();
-                                                        });
-                                                    });
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )),
-                                ),
-                        )
-                    }),
+                    ),
             )
             .children(
                 self.info
@@ -662,5 +620,52 @@ impl Render for Card {
                             .child(value.clone()),
                     )
             }))
+            .when(self.info.branch_to_copy.is_some(), |card| {
+                card.child(
+                    div()
+                        .absolute()
+                        .top(BRANCH_COPY_INSET)
+                        .right(BRANCH_COPY_INSET)
+                        .id("branch-copy-control")
+                        .capture_any_mouse_down(|event, window, _| {
+                            if event.button == MouseButton::Left {
+                                window.prevent_default();
+                            }
+                        })
+                        .debug_selector(|| "hover-copy-branch".into())
+                        // A managed tooltip here would replace the interactive branch card.
+                        .tooltip(|_, cx| cx.new(|_| CopyBranchTooltip).into())
+                        .child(
+                            compact_icon_control(
+                                "hover-copy-branch",
+                                if self.copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                },
+                                t!("hover.copy_branch"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(branch) = &this.info.branch_to_copy {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        branch.to_string(),
+                                    ));
+                                    this.copied = true;
+                                    let timer =
+                                        cx.background_executor().timer(Duration::from_millis(1500));
+                                    this.copy_feedback = cx.spawn(async move |this, cx| {
+                                        timer.await;
+                                        _ = this.update(cx, |this, cx| {
+                                            this.copied = false;
+                                            cx.notify();
+                                        });
+                                    });
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            })),
+                        ),
+                )
+            })
     }
 }

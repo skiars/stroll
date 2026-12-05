@@ -1301,20 +1301,25 @@ fn lsp_hover_stays_open_during_pointer_handoff_and_copies_documentation(
 
         let copy = cx.debug_bounds("hover-copy-documentation").unwrap();
         let popup = cx.debug_bounds("hover-popover-content").unwrap();
-        assert!((copy.top() - popup.top() - px(10.)).abs() <= px(1.));
-        assert_eq!(popup.right() - copy.right(), px(11.));
-        assert!(copy.top() < docs.bottom() && copy.bottom() > docs.top());
+        let top_inset = copy.top() - popup.top();
+        let right_inset = popup.right() - copy.right();
+        assert!((top_inset - right_inset).abs() <= px(1.));
+        assert!((copy.center().y - docs.top() - px(18.)).abs() <= px(2.));
         assert_eq!(copy.size, size(px(20.), px(20.)));
+        let copy_has_background = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == copy.scale(scale)
+                        && quad.corner_radii == Corners::all(px(3.).scale(scale))
+                        && quad.background.as_solid().is_some_and(|color| color.a > 0.)
+                })
+            })
+        };
+        assert!(!copy_has_background(cx));
         cx.simulate_mouse_move(copy.center(), None, Default::default());
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            let scale = window.scale_factor();
-            assert!(window.painted_quads().iter().any(|quad| {
-                quad.bounds == copy.scale(scale)
-                    && quad.corner_radii == Corners::all(px(3.).scale(scale))
-                    && quad.background.as_solid().is_some_and(|color| color.a > 0.)
-            }));
-        });
+        assert!(copy_has_background(cx));
         cx.simulate_click(copy.center(), Default::default());
         assert_eq!(clipboard_text(cx), expected);
 

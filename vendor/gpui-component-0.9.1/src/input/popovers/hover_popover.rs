@@ -30,6 +30,7 @@ use crate::{
 type MarkdownExtensionFactory = fn(&str, WeakEntity<TextViewState>) -> MarkdownExtensions;
 
 const COPY_BUTTON_SIZE: Pixels = px(20.);
+const COPY_BUTTON_INSET: Pixels = px(8.);
 
 struct HoverMarkdownExtensions(MarkdownExtensionFactory);
 
@@ -258,7 +259,7 @@ impl Render for HoverPopover {
             .hover_provider
             .as_ref()
             .and_then(|provider| provider.code_languages());
-        let floating_copy = documentation.is_some() && copy_text.is_some();
+        let has_copy = copy_text.is_some();
         let can_fix = self.editor.read(cx).can_open_code_actions();
 
         let mut popover = Popover::new(
@@ -277,7 +278,7 @@ impl Render for HoverPopover {
                         last,
                         diagnostic,
                         (can_fix && index == 0).then(|| editor.clone()),
-                        floating_copy && index == 0,
+                        has_copy && index == 0,
                         cx,
                     ));
                 }
@@ -298,10 +299,6 @@ impl Render for HoverPopover {
                             .py(px(8.))
                             .child(
                                 render_hover_markdown(state, &code_font, &editor, cx)
-                                    .when(
-                                        floating_copy && diagnostics.is_empty() && !has_actions,
-                                        |view| view.first_block_right_inset(px(24.)),
-                                    )
                                     .code_languages(code_languages.clone())
                                     .markdown_extensions(extensions.clone()),
                             )
@@ -391,10 +388,8 @@ fn hover_surface(
         let label = t!("Input.Copy Documentation");
         div()
             .absolute()
-            .top(px(10.))
-            .right(px(10.))
-            .rounded(px(3.))
-            .bg(cx.theme().popover)
+            .top(COPY_BUTTON_INSET)
+            .right(COPY_BUTTON_INSET)
             .debug_selector(|| "hover-copy-documentation".into())
             .child(
                 Clipboard::new(id.clone())
@@ -624,7 +619,7 @@ fn render_diagnostic(
     last: bool,
     diagnostic: &DiagnosticEntry,
     editor: Option<gpui::WeakEntity<EditorState>>,
-    copy_inset: bool,
+    copy_visible: bool,
     cx: &App,
 ) -> impl IntoElement {
     let tone = diagnostic_foreground(diagnostic.severity, cx);
@@ -639,13 +634,38 @@ fn render_diagnostic(
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('\n', "<br>");
+    let quick_fix = editor.map(|editor| {
+        let range = diagnostic.range.clone();
+        div()
+            .flex_none()
+            .debug_selector(|| "diagnostic-quick-fix-button".into())
+            .child(
+                quick_fix_button(
+                    ("diagnostic-quick-fix", index),
+                    t!("Input.Quick Fix").into(),
+                    tone,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = editor.update(cx, |editor, cx| {
+                        editor.focus(window, cx);
+                        editor.open_code_actions(range.clone(), window, cx);
+                    });
+                }),
+            )
+    });
+    // The floating copy control occupies the trailing corner of the first row.
+    let (leading_fix, trailing_fix) = if copy_visible {
+        (quick_fix, None)
+    } else {
+        (None, quick_fix)
+    };
     let mut row = div()
         .id(("hover-diagnostic", index))
         .flex()
         .flex_col()
         .flex_none()
         .px(px(12.))
-        .when(copy_inset, |row| row.pr(px(36.)))
         .py(px(10.))
         .bg(linear_gradient(
             90.,
@@ -658,6 +678,7 @@ fn render_diagnostic(
                 .items_start()
                 .gap(px(8.))
                 .child(div().flex_none().pt(px(2.)).child(icon))
+                .children(leading_fix)
                 .child(
                     TextView::html(("diagnostic-message", index), message)
                         .w_full()
@@ -667,26 +688,7 @@ fn render_diagnostic(
                         .line_height(relative(1.6))
                         .selectable(true),
                 )
-                .children(editor.map(|editor| {
-                    let range = diagnostic.range.clone();
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "diagnostic-quick-fix-button".into())
-                        .child(
-                            quick_fix_button(
-                                ("diagnostic-quick-fix", index),
-                                t!("Input.Quick Fix").into(),
-                                tone,
-                                cx,
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = editor.update(cx, |editor, cx| {
-                                    editor.focus(window, cx);
-                                    editor.open_code_actions(range.clone(), window, cx);
-                                });
-                            }),
-                        )
-                })),
+                .children(trailing_fix),
         );
     // The scroll viewport clips to a rectangle. Keep the filled corners
     // within the popup's ten-pixel radius and one-pixel border.

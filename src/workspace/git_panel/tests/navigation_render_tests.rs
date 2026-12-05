@@ -2696,7 +2696,16 @@ fn git_ref_picker_keeps_checkout_first_and_browses_remote_refs_and_annotated_tag
     assert!(visual.debug_bounds("hover-copy-branch").is_some());
     settle(visual);
     let hover_copy = |visual: &mut VisualTestContext| {
+        let card = visual.debug_bounds("hover-info").unwrap();
+        let title = visual.debug_bounds("hover-info-heading").unwrap();
         let copy = visual.debug_bounds("hover-copy-branch").unwrap();
+        let top_inset = copy.top() - card.top();
+        let right_inset = card.right() - copy.right();
+        assert!((top_inset - right_inset).abs() <= px(1.));
+        assert!((copy.center().y - title.center().y).abs() <= px(4.));
+        let title_left_inset = title.left() - card.left();
+        let title_right_inset = card.right() - title.right();
+        assert!((title_left_inset - title_right_inset).abs() <= px(1.));
         assert_eq!(copy.size, size(px(24.), px(24.)));
         assert!(visual.debug_bounds("copy-branch-tooltip-label").is_none());
         visual.simulate_mouse_move(copy.center(), None, Modifiers::default());

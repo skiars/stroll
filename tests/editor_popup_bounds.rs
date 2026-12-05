@@ -197,7 +197,7 @@ fn long_hover_fits_the_editor_pane_and_keeps_copy_available_while_scrolling(
     assert!(docs.size.height > pane.size.height * 0.5);
     assert!(popup.top() >= pane.top() && popup.bottom() <= pane.bottom());
     assert_eq!(docs.top(), popup.top() + px(1.));
-    assert!((copy.top() - popup.top() - px(10.)).abs() <= px(1.));
+    assert!(((copy.top() - popup.top()) - (popup.right() - copy.right())).abs() <= px(1.));
 
     let target = docs.center();
     visual.simulate_mouse_move(target, None, Default::default());
