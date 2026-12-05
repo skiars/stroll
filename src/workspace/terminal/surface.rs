@@ -3301,6 +3301,113 @@ IFS= read -r line || exit 130
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Google Sans Code Nerd Font and HarmonyOS Sans SC"]
+    fn terminal_shapes_fullwidth_punctuation_with_and_without_code_ligatures() -> anyhow::Result<()>
+    {
+        use gpui::{FontFallbacks, HeadlessAppContext};
+        use gpui_component::{Theme, ThemeMode};
+
+        struct TerminalView {
+            session: Entity<Session>,
+            ligatures: bool,
+        }
+
+        impl Render for TerminalView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .bg(rgb(0xffffff))
+                    .font_family("Google Sans Code Nerd Font")
+                    .font_features(crate::workspace::code_font_features(self.ligatures))
+                    .text_size(px(13.))
+                    .child(self.session.clone())
+            }
+        }
+
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::apply_theme(ThemeMode::Light, cx);
+            Theme::global_mut(cx).font_fallbacks =
+                Some(FontFallbacks::from_fonts(vec!["HarmonyOS Sans SC".into()]));
+        });
+
+        for ligatures in [false, true] {
+            let mut terminal = None;
+            let window = app
+                .open_window(size(px(320.), px(120.)), |window, cx| {
+                    let session = cx.new(|cx| {
+                        let mut session = Session::new(
+                            crate::session::TerminalTab::default(),
+                            Path::new("."),
+                            "shell".into(),
+                            None,
+                            window,
+                            cx,
+                        );
+                        session.pending = None;
+                        session.emulator = Some(Emulator::new(
+                            PtySize {
+                                cols: 2,
+                                rows: 1,
+                                cell_width: 8,
+                                cell_height: 16,
+                            },
+                            session.commands.clone(),
+                        ));
+                        session
+                    });
+                    terminal = Some(session.clone());
+                    let view = cx.new(|_| TerminalView { session, ligatures });
+                    cx.new(|cx| Root::new(view, window, cx))
+                })?
+                .into();
+            let terminal = terminal.unwrap();
+            app.simulate_scale_factor_change(window, 2.)?;
+            let geometry = app.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                terminal.update(cx, |terminal, cx| {
+                    let text = "\x1b[?25l（中）X\r\n（    X\r\n(     X";
+                    terminal.output(vec![Event::Output(text.as_bytes().to_vec())], cx);
+                });
+                window.draw(cx).clear(cx);
+                terminal.read(cx).geometry
+            })?;
+            let screenshot = app.capture_screenshot(window)?;
+            let ink = |start, end, row| {
+                let left = geometry.origin(start, row);
+                let right = geometry.origin(end, row + 1);
+                let device = |value: Pixels| (value.as_f32() * 2.).round() as u32;
+                (device(left.x)..device(right.x))
+                    .find(|&x| {
+                        (device(left.y)..device(right.y)).any(|y| {
+                            screenshot.get_pixel(x, y).0[..3]
+                                .iter()
+                                .all(|&channel| channel < 140)
+                        })
+                    })
+                    .map(|x| x - device(left.x))
+                    .expect("expected visible glyph ink")
+            };
+            let bracket = ink(0, 2, 0);
+            assert!(
+                bracket > 13,
+                "fullwidth opening bracket should use its wider form"
+            );
+            assert_eq!(bracket, ink(0, 2, 1), "isolated and grouped brackets agree");
+            assert!(ink(0, 1, 2) < 9, "ASCII parenthesis stays in one column");
+            assert_eq!(ink(6, 7, 0), ink(6, 7, 1));
+            assert_eq!(ink(6, 7, 0), ink(6, 7, 2));
+        }
+        Ok(())
+    }
+
     #[gpui::test]
     fn fractional_terminal_columns_align_cursor_selection_mouse_and_pty(cx: &mut TestAppContext) {
         struct TerminalView {

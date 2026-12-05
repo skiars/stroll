@@ -94,6 +94,13 @@ impl Session {
         let (base, font_size) = Self::grid_font(window);
         let font_features = window.text_style().font_features;
         let ligatures = font_features.is_calt_enabled() == Some(true);
+        let mut wide_font = base.clone();
+        // Wide text uses the font's contextual forms even with code ligatures off.
+        wide_font.features = if ligatures {
+            font_features.clone()
+        } else {
+            FontFeatures(vec![("calt".into(), 1), ("liga".into(), 0), ("clig".into(), 0)].into())
+        };
         let physical_scale = window.scale_factor();
         let font_id = window.text_system().resolve_font(&base);
         let ascent = window.text_system().ascent(font_id, font_size);
@@ -206,35 +213,40 @@ impl Session {
                             .or_insert_with(|| readable(fg, bg, faint));
                     }
                     let faint_weight = faint && physical_scale >= 2.;
-                    if ligatures && x >= shaped_until && block_column != Some(x) {
-                        shaped_until = x + row[x..]
-                            .iter()
+                    let cell_font = if cells > 1 { &wide_font } else { &base };
+                    if (ligatures || cells > 1) && x >= shaped_until && block_column != Some(x) {
+                        let count = row[x..]
+                            .chunks_exact(cells)
                             .enumerate()
-                            .take_while(|(offset, (next, text))| {
+                            .take_while(|(offset, columns)| {
+                                let (next, text) = &columns[0];
                                 next == cell
-                                    && next.width == 1
-                                    && block_column != Some(x + offset)
-                                    && ligature_character(text)
+                                    && block_column != Some(x + offset * cells)
+                                    && run_character(text)
                             })
                             .count();
-                        if shaped_until > x + 1 {
+                        shaped_until = x + count * cells;
+                        if count > 1 {
                             let text: SharedString = row[x..shaped_until]
                                 .iter()
+                                .step_by(cells)
                                 .map(|(_, text)| text.as_str())
                                 .collect::<String>()
                                 .into();
-                            let mut run = text_run(&base, *cell, fg, faint_weight, text.len());
-                            run.font.features = font_features.clone();
+                            let mut run = text_run(cell_font, *cell, fg, faint_weight, text.len());
+                            if cells == 1 {
+                                run.font.features = font_features.clone();
+                            }
                             let line =
                                 window
                                     .text_system()
                                     .shape_line(text, font_size, &[run], None);
                             if let Some(segments) =
-                                ligature_segments(&line.text, &line, geometry.cell.width)
+                                grid_segments(&line.text, &line, geometry.cell.width, cells)
                             {
                                 if paint_bg {
                                     window.paint_quad(fill(
-                                        grid_bounds(geometry, x + 1, shaped_until, y),
+                                        grid_bounds(geometry, x + cells, shaped_until, y),
                                         rgb(bg.hex()),
                                     ));
                                 }
@@ -279,7 +291,7 @@ impl Session {
                             window.text_system().shape_line(
                                 SharedString::from(text.to_owned()),
                                 font_size,
-                                &[text_run(&base, *cell, fg, faint_weight, text.len())],
+                                &[text_run(cell_font, *cell, fg, faint_weight, text.len())],
                                 None,
                             )
                         });
@@ -457,17 +469,18 @@ fn is_grid_graphic(ch: char) -> bool {
     ch.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&ch)
 }
 
-fn ligature_character(text: &str) -> bool {
+fn run_character(text: &str) -> bool {
     let mut chars = text.chars();
     chars
         .next()
         .is_some_and(|ch| !is_grid_graphic(ch) && !ch.is_control() && chars.next().is_none())
 }
 
-fn ligature_segments(
+fn grid_segments(
     text: &str,
     layout: &LineLayout,
     cell_width: Pixels,
+    columns_per_char: usize,
 ) -> Option<Vec<(usize, usize)>> {
     let mut glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
     if glyphs.next()?.index != 0 {
@@ -475,7 +488,11 @@ fn ligature_segments(
     }
     // Each cluster starts at a terminal column and can occupy several columns.
     // Keep the per-cell renderer for bidirectional or otherwise reordered glyphs.
-    let mut columns = text.char_indices().enumerate().skip(1);
+    let mut columns = text
+        .char_indices()
+        .enumerate()
+        .skip(1)
+        .map(|(index, (byte, _))| (index * columns_per_char, byte));
     let mut segments = Vec::new();
     let mut previous = 0;
     let mut start_column = 0;
@@ -485,8 +502,8 @@ fn ligature_segments(
             continue;
         }
         let (column, _) = columns
-            .find(|&(_, (byte, _))| byte >= glyph.index)
-            .filter(|&(_, (byte, _))| byte == glyph.index)?;
+            .find(|&(_, byte)| byte >= glyph.index)
+            .filter(|&(_, byte)| byte == glyph.index)?;
         let grid_x = cell_width * (column - start_column) as f32;
         // Keep clusters together when advances already match the grid.
         if (glyph.position.x - start_x - grid_x).abs() > px(0.001) {
@@ -496,7 +513,7 @@ fn ligature_segments(
         }
         previous = glyph.index;
     }
-    segments.push((text.len(), text.chars().count()));
+    segments.push((text.len(), text.chars().count() * columns_per_char));
     Some(segments)
 }
 
@@ -579,7 +596,7 @@ mod tests {
         FontId, FontStyle, FontWeight, GlyphId, LineLayout, ShapedGlyph, ShapedRun, font, point, px,
     };
 
-    use super::{Cell, Rgb, ligature_segments, text_run};
+    use super::{Cell, Rgb, grid_segments, text_run};
 
     #[test]
     fn terminal_bold_uses_semibold_with_or_without_faint() {
@@ -595,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_ligature_segments_keep_the_original_columns() {
+    fn terminal_shaping_keeps_the_original_columns() {
         let layout = |glyphs: &[(usize, f32)]| LineLayout {
             runs: vec![ShapedRun {
                 font_id: FontId(0),
@@ -614,24 +631,29 @@ mod tests {
         let text = "é=>x";
         let width = px(8.);
         assert_eq!(
-            ligature_segments(text, &layout(&[(0, 0.), (2, 8.), (4, 24.)]), width),
+            grid_segments(text, &layout(&[(0, 0.), (2, 8.), (4, 24.)]), width, 1),
             Some(vec![(5, 4)]),
         );
         assert_eq!(
-            ligature_segments(
+            grid_segments(
                 text,
                 &layout(&[(0, 0.), (2, 8.), (2, 12.), (4, 20.)]),
-                width
+                width,
+                1,
             ),
             Some(vec![(4, 3), (5, 4)]),
         );
         assert_eq!(
-            ligature_segments(text, &layout(&[(0, 0.), (4, 8.), (2, 16.)]), width),
+            grid_segments(text, &layout(&[(0, 0.), (4, 8.), (2, 16.)]), width, 1),
             None
         );
         assert_eq!(
-            ligature_segments(text, &layout(&[(0, 0.), (1, 8.)]), width),
+            grid_segments(text, &layout(&[(0, 0.), (1, 8.)]), width, 1),
             None
+        );
+        assert_eq!(
+            grid_segments("（中）", &layout(&[(0, 0.), (3, 13.), (6, 26.)]), width, 2),
+            Some(vec![(3, 2), (6, 4), (9, 6)]),
         );
     }
 }
