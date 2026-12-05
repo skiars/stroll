@@ -1212,6 +1212,7 @@ impl Workspace {
                             .child(label),
                     ),
             )
+            .flex_1()
             .max_w(px(280.))
             .min_w_0(),
         )

@@ -31,6 +31,7 @@ type MarkdownExtensionFactory = fn(&str, WeakEntity<TextViewState>) -> MarkdownE
 
 const COPY_BUTTON_SIZE: Pixels = px(20.);
 const COPY_BUTTON_INSET: Pixels = px(8.);
+const COPY_REVEAL_PADDING: Pixels = px(4.);
 
 struct HoverMarkdownExtensions(MarkdownExtensionFactory);
 
@@ -371,6 +372,7 @@ pub fn render_link_hover(
         scroll,
         (viewport.height * 0.5).min(px(360.)).max(px(1.)),
         copy.as_ref(),
+        false,
         cx,
     )
     .w(width)
@@ -382,22 +384,36 @@ fn hover_surface(
     scroll: &ScrollHandle,
     max_height: Pixels,
     copy: Option<&(ElementId, SharedString)>,
+    dim_copy: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let control = copy.map(|(id, text)| {
         let label = t!("Input.Copy Documentation");
+        let padding = if dim_copy {
+            COPY_REVEAL_PADDING
+        } else {
+            Pixels::ZERO
+        };
         div()
+            .id("hover-copy-reveal")
             .absolute()
-            .top(COPY_BUTTON_INSET)
-            .right(COPY_BUTTON_INSET)
-            .debug_selector(|| "hover-copy-documentation".into())
+            .top(COPY_BUTTON_INSET - padding)
+            .right(COPY_BUTTON_INSET - padding)
+            .p(padding)
+            .when(dim_copy, |control| {
+                control.opacity(0.25).hover(|style| style.opacity(1.))
+            })
             .child(
-                Clipboard::new(id.clone())
-                    .with_size(COPY_BUTTON_SIZE)
-                    .button_style(DOCUMENTATION_FONT_SIZE, px(3.))
-                    .value(text.clone())
-                    .tooltip(label.clone())
-                    .accessibility_label(label),
+                div()
+                    .debug_selector(|| "hover-copy-documentation".into())
+                    .child(
+                        Clipboard::new(id.clone())
+                            .with_size(COPY_BUTTON_SIZE)
+                            .button_style(DOCUMENTATION_FONT_SIZE, px(3.))
+                            .value(text.clone())
+                            .tooltip(label.clone())
+                            .accessibility_label(label),
+                    ),
             )
     });
     // Block layout measures the scroll body at its final width after wrapping.
@@ -861,6 +877,7 @@ impl Element for Popover {
             &self.scroll,
             max_height,
             self.copy_documentation.as_ref(),
+            true,
             cx,
         )
         .max_w(max_width)

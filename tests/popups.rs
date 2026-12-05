@@ -3114,6 +3114,37 @@ fn editor_hover_appends_documentation_to_web_diagnostics() -> anyhow::Result<()>
     assert_rows(&mut cx, true);
     let (combined_shell, combined_row) = popup(&mut cx)?;
 
+    let scale = cx.update_window(window, |_, window, _| window.scale_factor())?;
+    let copy_center = point(
+        px(combined_shell.right().0 / scale - 19.),
+        px(combined_shell.top().0 / scale + 19.),
+    );
+    let scaled_center = copy_center.scale(scale);
+    let (x, y) = (
+        scaled_center.x.0.round() as u32,
+        scaled_center.y.0.round() as u32,
+    );
+    let icon_contrast = |image: &image::RgbaImage| {
+        let background = image.get_pixel(x + 8, y).0[0];
+        (y - 5..=y + 5)
+            .flat_map(|row| (x - 5..=x + 5).map(move |col| (col, row)))
+            .map(|(col, row)| image.get_pixel(col, row).0[0].abs_diff(background))
+            .max()
+            .unwrap()
+    };
+    let idle = icon_contrast(&cx.capture_screenshot(window)?);
+    // The pointer is just outside the button, inside its reveal area.
+    move_to(&mut cx, copy_center - point(px(12.), px(0.)))?;
+    popup(&mut cx)?;
+    let near = icon_contrast(&cx.capture_screenshot(window)?);
+    assert!(
+        idle > 0 && u16::from(near) > u16::from(idle) * 2,
+        "{idle} -> {near}"
+    );
+    move_to(&mut cx, symbol.center())?;
+    popup(&mut cx)?;
+    assert_eq!(icon_contrast(&cx.capture_screenshot(window)?), idle);
+
     // Leaving while the provider is running must discard its response.
     move_to(&mut cx, point(px(750.), px(550.)))?;
     delay.set(Duration::from_millis(300));

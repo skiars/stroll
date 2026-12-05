@@ -9,6 +9,7 @@ mod config_watch;
 mod document_translation;
 mod documents;
 mod edit_history;
+mod editor_diagnostics;
 mod editor_git;
 mod editor_preview;
 mod file_details;
@@ -192,6 +193,7 @@ impl Render for PaneDrag {
 const TOPBAR_HEIGHT: Pixels = px(36.);
 const FILE_TOOLBAR_HEIGHT: Pixels = px(36.);
 const TAB_BAR_BUTTON_SIZE: Pixels = px(22.);
+const STATUS_BUTTON_HEIGHT: Pixels = px(22.);
 const PANE_RESIZE_GUTTER: Pixels = px(5.);
 const PANE_RESIZE_HIT_WIDTH: Pixels = px(4.);
 const PANE_SHADOW_OPACITY: f32 = 0.09;
@@ -739,7 +741,7 @@ fn reveal_editor_range(
     range: std::ops::Range<usize>,
     leading_block: Option<usize>,
     animate: bool,
-    window: &mut Window,
+    focus_window: Option<&mut Window>,
     cx: &mut Context<EditorState>,
 ) {
     use gpui_component::input::RopeExt as _;
@@ -748,14 +750,16 @@ fn reveal_editor_range(
         editor.unfold_at(editor.text().offset_to_position(range.end), cx);
     }
     editor.set_selected_range(range, cx);
-    editor.focus(window, cx);
+    if let Some(window) = focus_window {
+        editor.focus(window, cx);
+    }
     editor.scroll_to_caret_with_context(EDITOR_JUMP_CONTEXT_LINES, leading_block, cx);
     if animate {
         editor.animate_pending_scroll();
     }
 }
 
-fn flash_locator_result(
+fn flash_editor_range(
     editor: &mut EditorState,
     range: std::ops::Range<usize>,
     cx: &mut Context<EditorState>,
@@ -1029,6 +1033,7 @@ pub struct Workspace {
     untitled_titles: HashMap<PathBuf, String>,
     standalone_watched_dirs: BTreeSet<PathBuf>,
     language_picker: language_picker::LanguagePicker,
+    editor_diagnostics: editor_diagnostics::EditorDiagnostics,
     #[cfg(not(target_os = "macos"))]
     app_menu: app_menu::InlineAppMenu,
     docs_tree_width: Pixels,
@@ -1187,6 +1192,7 @@ impl Workspace {
         let repository_mode = !standalone;
         Self::bind_git_history_keys(cx);
         Self::bind_source_navigation_keys(cx);
+        Self::bind_diagnostic_keys(cx);
         let find_context = Some(
             "WorkspaceEditor > ((Input && mode == editor && !Locator) || (Reader && !Locator))",
         );
@@ -1292,6 +1298,7 @@ impl Workspace {
             untitled_titles: HashMap::new(),
             standalone_watched_dirs: BTreeSet::new(),
             language_picker: language_picker::LanguagePicker::new(cx),
+            editor_diagnostics: editor_diagnostics::EditorDiagnostics::new(cx),
             #[cfg(not(target_os = "macos"))]
             app_menu: app_menu::InlineAppMenu::new(cx),
             docs_tree_width: px(240.),
@@ -3330,7 +3337,7 @@ impl Workspace {
                 let file = self.files.get_mut(&path).unwrap();
                 file.restore_position = None;
                 file.editor.update(cx, |editor, cx| {
-                    reveal_editor_range(editor, offset..offset, None, animate, window, cx);
+                    reveal_editor_range(editor, offset..offset, None, animate, Some(window), cx);
                 });
             }
         }
@@ -3358,12 +3365,12 @@ impl Workspace {
                 if modal {
                     file.vim.locate(editor, range.start, window, cx);
                     let caret = editor.cursor();
-                    reveal_editor_range(editor, caret..caret, None, animate, window, cx);
+                    reveal_editor_range(editor, caret..caret, None, animate, Some(window), cx);
                     if !range.is_empty() {
-                        flash_locator_result(editor, range, cx);
+                        flash_editor_range(editor, range, cx);
                     }
                 } else {
-                    reveal_editor_range(editor, range, None, animate, window, cx);
+                    reveal_editor_range(editor, range, None, animate, Some(window), cx);
                 }
                 true
             });
@@ -3490,7 +3497,7 @@ impl Workspace {
         file.editor.update(cx, |editor, cx| {
             let text = editor.text();
             let offset = text.line_start_offset(row.min(text.lines_len().saturating_sub(1)));
-            reveal_editor_range(editor, offset..offset, None, animate, window, cx);
+            reveal_editor_range(editor, offset..offset, None, animate, Some(window), cx);
         });
     }
 
@@ -6650,6 +6657,8 @@ impl Workspace {
                         }),
                     )
                     .on_action(cx.listener(Self::show_signature_help))
+                    .on_action(cx.listener(Self::next_diagnostic))
+                    .on_action(cx.listener(Self::previous_diagnostic))
                     .capture_key_down(cx.listener(Self::dismiss_signature_help))
                     .capture_action(cx.listener(|this, action: &Enter, window, cx| {
                         if !action.secondary && !action.shift {
@@ -6911,6 +6920,7 @@ impl Workspace {
                             )),
                     )
                 })
+                .children(self.status_diagnostics(file, window, cx, colors))
                 .child(
                     baseline_aligned(
                         cx,
@@ -7100,8 +7110,8 @@ impl Workspace {
             .debug_selector(|| "status-editor-wrap".into())
             .child(
                 quiet_button("editor-wrap")
-                    .with_size(px(22.))
-                    .size(px(22.))
+                    .with_size(STATUS_BUTTON_HEIGHT)
+                    .size(STATUS_BUTTON_HEIGHT)
                     .p_0()
                     .icon_size(px(14.))
                     .icon(Icon::default().data(icon).text_color(color))
@@ -7395,6 +7405,7 @@ impl Render for Workspace {
         } else {
             None
         };
+        self.sync_diagnostic_list(window, cx);
         self.restore_file_viewport(window, cx);
         let scan = self.docs_scan_pending && self.view == WorkspaceView::Docs;
         let watch = self.repository_watch_pending
@@ -8006,10 +8017,10 @@ fn tab_bar_icon_control(
         .icon_size(px(15.))
 }
 
-fn status_button(id: &'static str) -> Button {
+fn status_button(id: impl Into<ElementId>) -> Button {
     quiet_button(id)
         .with_size(px(16.))
-        .h(px(22.))
+        .h(STATUS_BUTTON_HEIGHT)
         .px(px(5.))
         .content_gap(px(4.))
         .label_size(px(11.))
@@ -8746,7 +8757,10 @@ mod layout_tests {
         let check_status_group = |visual: &mut VisualTestContext, ending| {
             let ending = visual.debug_bounds(ending).unwrap();
             let wrap_button = visual.debug_bounds("status-editor-wrap").unwrap();
+            let language = visual.debug_bounds("status-file-language").unwrap();
             let lsp = visual.debug_bounds("status-language-service").unwrap();
+            assert_eq!(language.size.height, wrap_button.size.height);
+            assert_eq!(language.center().y, wrap_button.center().y);
             assert!((wrap_button.left() - ending.right() - px(4.)).abs() <= px(1.));
             let section_gap = visual.update(|window, _| window.rem_size() * 0.75);
             assert!((lsp.left() - wrap_button.right() - section_gap).abs() <= px(1.));

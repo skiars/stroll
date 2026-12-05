@@ -12,8 +12,8 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::{
-    OpenFile, Palette, SelectLanguage, Workspace, WorkspaceView, baseline_aligned, icon,
-    quiet_button, text_base_size,
+    OpenFile, Palette, STATUS_BUTTON_HEIGHT, SelectLanguage, Workspace, WorkspaceView,
+    baseline_aligned, icon, quiet_button, text_base_size,
 };
 use crate::language::resources::LanguageOption;
 
@@ -244,7 +244,7 @@ impl Workspace {
         let scroll = self.language_picker.scroll.clone();
         let trigger = quiet_button("status-file-language")
             .with_size(px(status_size + 4.))
-            .h(px(status_size + 4.))
+            .h(STATUS_BUTTON_HEIGHT)
             .px(px(4.))
             .py_0()
             .font_normal()

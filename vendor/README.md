@@ -4,7 +4,8 @@
   its reading preview's math, Mermaid, alert, and task table extensions in the
   hover, including rich Markdown in paired translations. The copy button
   floats in the top-right corner with a transparent resting background and
-  leaves the content width available to documentation and diagnostics. Run
+  leaves the content width available to documentation and diagnostics. Its
+  icon stays faint until the pointer approaches the control. Run
   `cargo test --release --locked --lib workspace_lsp_hover_renders` and the
   `popups` and `editor_popup_bounds` integration tests.
 - Markdown source and the reading view share previews for local Markdown
