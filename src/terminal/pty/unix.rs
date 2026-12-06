@@ -259,24 +259,7 @@ impl Pty {
         if stopping.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut master = -1;
-        let mut slave = -1;
-        let mut initial = winsize(size);
-        // openpty returns two owned descriptors. The parent never keeps a slave open.
-        unsafe {
-            check(libc::openpty(
-                &mut master,
-                &mut slave,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                std::ptr::addr_of_mut!(initial),
-            ))?;
-        }
-        let master = unsafe { File::from_raw_fd(master) };
-        let slave = unsafe { File::from_raw_fd(slave) };
-        for file in [&master, &slave] {
-            check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
-        }
+        let (master, slave) = open_pty(size)?;
         let reader = master.try_clone()?;
         let writer = master.try_clone()?;
         // The terminal descriptors make a login shell interactive.
@@ -380,6 +363,44 @@ impl Drop for Pty {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_pty(size: PtySize) -> io::Result<(File, File)> {
+    // Set close-on-exec as each descriptor is created so concurrent child processes
+    // cannot inherit a PTY endpoint before a later fcntl call.
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let master = unsafe { File::from_raw_fd(check(libc::posix_openpt(flags))?) };
+    let master_fd = master.as_raw_fd();
+    check(unsafe { libc::grantpt(master_fd) })?;
+    check(unsafe { libc::unlockpt(master_fd) })?;
+    let slave =
+        unsafe { File::from_raw_fd(check(libc::ioctl(master_fd, libc::TIOCGPTPEER, flags))?) };
+    let initial = winsize(size);
+    check(unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const initial) })?;
+    Ok((master, slave))
+}
+
+#[cfg(target_os = "macos")]
+fn open_pty(size: PtySize) -> io::Result<(File, File)> {
+    let mut master = -1;
+    let mut slave = -1;
+    let mut initial = winsize(size);
+    unsafe {
+        check(libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            std::ptr::addr_of_mut!(initial),
+        ))?;
+    }
+    let master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    for file in [&master, &slave] {
+        check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok((master, slave))
+}
+
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result == -1 {
         Err(io::Error::last_os_error())
@@ -431,4 +452,74 @@ fn process_ids() -> Vec<libc::pid_t> {
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
     pids.truncate(count.max(0) as usize);
     pids
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    const SIZE: PtySize = PtySize {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    #[test]
+    fn pty_allocation_does_not_leak_into_concurrent_children() -> io::Result<()> {
+        thread::scope(|scope| {
+            let (running, shutdown) = std::sync::mpsc::channel::<()>();
+            let allocator = scope.spawn(move || -> io::Result<()> {
+                while let Err(std::sync::mpsc::TryRecvError::Empty) = shutdown.try_recv() {
+                    open_pty(SIZE)?;
+                }
+                Ok(())
+            });
+            for _ in 0..128 {
+                let status = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        r#"
+for fd in /proc/$$/fd/*; do
+    case ${fd##*/} in
+        0|1|2) ;;
+        *) if [ -t "${fd##*/}" ]; then exit 1; fi ;;
+    esac
+done
+"#,
+                    ])
+                    .status()?;
+                assert!(status.success(), "A concurrent child inherited a PTY");
+            }
+            drop(running);
+            allocator.join().expect("The PTY allocator panicked")
+        })
+    }
+
+    #[test]
+    fn pty_hangs_up_while_an_unrelated_child_is_still_running() -> io::Result<()> {
+        let (master, slave) = open_pty(SIZE)?;
+        for file in [&master, &slave] {
+            let flags = check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) })?;
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+        drop(slave);
+
+        let mut wait = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = check(unsafe { libc::poll(&mut wait, 1, 1000) });
+        let child_status = child.try_wait();
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+
+        assert!(child_status?.is_none(), "The unrelated child exited early");
+        assert_eq!(ready?, 1, "Timed out waiting for the PTY to hang up");
+        assert_ne!(wait.revents & libc::POLLHUP, 0);
+        Ok(())
+    }
 }
