@@ -47,6 +47,13 @@ pub(crate) struct CommitState {
     pub blocked: bool,
 }
 
+#[cfg(feature = "desktop")]
+impl CommitState {
+    pub(crate) fn branch(&self) -> Option<&str> {
+        self.checkout.reference.strip_prefix("ref: refs/heads/")
+    }
+}
+
 pub(crate) fn commit_state(root: &Path) -> Result<CommitState> {
     let checkout = checkout(root)?;
     let entries = read(root, ["ls-files", "--stage", "-z"])?;

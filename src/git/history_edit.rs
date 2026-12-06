@@ -18,8 +18,7 @@ use super::Backend;
 use super::{capture_repository, command, commit_state, head, object_id, read, text};
 use super::{operations::OperationLock, repo::git_dir};
 use backup::BackupPhase;
-use integration::IntegrationOperation;
-pub(crate) use integration::{Integration, PullDiverged};
+pub(crate) use integration::{Integration, IntegrationOperation, PullDiverged};
 pub(crate) use rewrite::{RewriteKind, RewriteRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +51,9 @@ pub(crate) struct HistoryPlan {
     oldest: String,
     pub entries: Vec<HistoryEntry>,
     pub rewrite: Option<RewriteKind>,
+    #[cfg(feature = "desktop")]
+    #[serde(skip)]
+    pub reordered: usize,
 }
 
 impl HistoryPlan {
@@ -163,6 +165,29 @@ pub(crate) struct HistoryProgress {
 
 #[cfg(feature = "desktop")]
 impl HistoryProgress {
+    pub(crate) fn tip(&self) -> &HistoryTip {
+        &self.owner.tip
+    }
+
+    pub(crate) fn integration(&self) -> Option<(IntegrationOperation, &str)> {
+        match &self.owner.operation {
+            Operation::Integrate(operation, target) => Some((*operation, target)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_rebase(&self) -> bool {
+        matches!(self.owner.operation, Operation::Rebase)
+    }
+
+    pub(crate) fn cherry_pick_targets(&self) -> &[String] {
+        match &self.owner.operation {
+            Operation::CherryPick(oid) => std::slice::from_ref(oid),
+            Operation::CherryPickSequence(oids) => oids,
+            _ => &[],
+        }
+    }
+
     pub fn is_cherry_pick(&self) -> bool {
         self.owner.operation.is_cherry_pick()
     }
@@ -627,6 +652,8 @@ fn take_entry(root: &Path, tip: &HistoryTip, oldest: &str) -> Result<HistoryPlan
         base,
         entries,
         rewrite: None,
+        #[cfg(feature = "desktop")]
+        reordered: 0,
     })
 }
 

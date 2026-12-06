@@ -8,6 +8,7 @@ mod history_preview;
 mod history_rows;
 mod inline_arrow;
 mod management;
+mod messages;
 mod operations;
 mod ref_picker;
 mod review;
@@ -967,6 +968,7 @@ impl GitPanel {
                 .unwrap_or(false);
             let task = cx.background_spawn(async move {
                 let recovery = recover.then(|| backend.recover_history_backup());
+                let restored = matches!(&recovery, Some(Ok(true)));
                 let check_commit = recovery.is_some_and(|result| !matches!(result, Ok(false)));
                 let history = backend.history()?;
                 if !versions.is_empty() {
@@ -990,13 +992,28 @@ impl GitPanel {
                 } else {
                     backend.rewrite_record(history.checkout.as_deref(), history.head.as_deref())
                 };
-                Ok::<_, anyhow::Error>((history, counts, paths, progress, rewrite, check_commit))
+                Ok::<_, anyhow::Error>((
+                    history,
+                    counts,
+                    paths,
+                    progress,
+                    rewrite,
+                    check_commit,
+                    restored,
+                ))
             });
             let result = task.await;
             _ = this.update_in(cx, move |this, window, cx| {
                 this.history_loading = false;
                 match result {
-                    Ok((history, counts, paths, progress, rewrite, check_commit)) => {
+                    Ok((history, counts, paths, progress, rewrite, check_commit, restored)) => {
+                        if restored && let Some(branch) = &history.checkout {
+                            super::toast::post(
+                                messages::backup_restored(branch, history.head.as_deref()),
+                                window,
+                                cx,
+                            );
+                        }
                         if check_commit {
                             this.refresh_commit_state(window, cx);
                         }

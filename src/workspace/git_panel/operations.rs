@@ -492,16 +492,29 @@ impl GitPanel {
         self.staging = true;
         self.stage_error = None;
         self.commit_state_task = Task::ready(());
-        let work = cx.background_spawn(async move { backend.create_commit(expected, message) });
+        let branch = expected.branch().map(str::to_owned);
+        let work = cx.background_spawn(async move {
+            let result = backend.create_commit(expected, message);
+            let commit = result
+                .as_ref()
+                .ok()
+                .and_then(|oid| backend.commit(oid).ok());
+            (result, commit)
+        });
         self.stage_task = cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let (result, commit) = work.await;
             _ = this.update_in(cx, |panel, window, cx| {
                 panel.staging = false;
+                super::super::toast::post(
+                    messages::commit_message(branch.as_deref(), &result, commit.as_ref()),
+                    window,
+                    cx,
+                );
                 match result {
                     Ok(_) => panel.commit_message.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     }),
-                    Err(error) => panel.report_operation_error(error, window, cx),
+                    Err(error) => panel.stage_error = Some(error.to_string()),
                 }
                 panel.refresh(window, cx);
                 cx.notify();

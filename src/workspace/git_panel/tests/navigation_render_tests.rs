@@ -2141,9 +2141,14 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     cx.update(gpui_component::init);
     let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
     let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
-    let (workspace, visual) = cx.add_window_view(|window, cx| {
-        Workspace::with_config(store, config, WorkspaceView::Git, window, cx)
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
     });
+    let workspace = workspace.unwrap();
     visual.simulate_resize(size(px(520.), px(600.)));
     visual.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
@@ -2270,6 +2275,25 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
         .unwrap();
     assert_eq!(show.stdout, "staged content\n".repeat(40).into_bytes());
 
+    assert!(visual.debug_bounds("notification-message").is_none());
+    assert!(visual.debug_bounds("messages-unread-dot").is_some());
+    let bell = visual.debug_bounds("open-messages").unwrap().center();
+    visual.simulate_click(bell, Modifiers::default());
+    settle(visual);
+    assert!(visual.debug_bounds("message-detail:1").is_some());
+    let copy = visual.debug_bounds("copy-message:1").unwrap().center();
+    visual.simulate_click(copy, Modifiers::default());
+    let copied = visual.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.starts_with(&format!(
+        "{}\n\nmain · {}\nInitial commit\nExplanation 0",
+        t!("git.message_committed"),
+        git::short(&oid),
+    )));
+    assert!(copied.ends_with('…'));
+    assert!(!copied.contains("Explanation 41"));
+    visual.simulate_click(bell, Modifiers::default());
+    settle(visual);
+
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
             panel.load_review(Selection::Commit(oid, None), false, window, cx);
@@ -2311,6 +2335,156 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     visual.simulate_click(details.center(), Modifiers::default());
     settle(visual);
     assert_eq!(visual.debug_bounds("git-commit-message"), Some(preview));
+}
+
+#[::core::prelude::v1::test]
+fn branch_integration_records_fast_forward_no_change_and_conflict_details() -> Result<()> {
+    use crate::git::{HistoryEdit, HistoryResolution, Integration};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-qb", "main"]);
+    git(&root, &["config", "user.name", "Reviewer"]);
+    git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    let write_files = |text| -> Result<()> {
+        for path in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(root.join(path), text)?;
+        }
+        Ok(())
+    };
+    write_files("base\n")?;
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Base"]);
+    let base = git::head(&root)?.unwrap();
+    git(&root, &["switch", "-qc", "topic"]);
+    write_files("topic\n")?;
+    git(&root, &["commit", "-qam", "Topic"]);
+    let topic = git::head(&root)?.unwrap();
+    git(&root, &["switch", "-qc", "incoming", &base]);
+    write_files("incoming\n")?;
+    git(&root, &["commit", "-qam", "Incoming"]);
+    let incoming = git::head(&root)?.unwrap();
+    git(&root, &["switch", "-q", "main"]);
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1100.), px(760.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            )
+        });
+    });
+    settle(visual);
+    let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+    let integrate = |visual: &mut VisualTestContext, branch: &str, oid: &str, rebase| {
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let tip = panel.integration_tip().unwrap();
+                let request = Integration::Branch {
+                    reference: format!("refs/heads/{branch}"),
+                    oid: oid.to_owned(),
+                    rebase,
+                };
+                panel.start_history_edit(HistoryEdit::Integrate(tip, request), window, cx);
+            });
+        });
+        settle(visual);
+    };
+    let copy = |visual: &mut VisualTestContext, selector| {
+        assert!(visual.debug_bounds("notification-message").is_none());
+        let bell = visual.debug_bounds("open-messages").unwrap().center();
+        visual.simulate_click(bell, Modifiers::default());
+        settle(visual);
+        let row = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(row, Modifiers::default());
+        let text = visual.read_from_clipboard().unwrap().text().unwrap();
+        visual.simulate_click(bell, Modifiers::default());
+        settle(visual);
+        text
+    };
+
+    integrate(visual, "topic", &topic, true);
+    let fast_forward = copy(visual, "copy-message:1");
+    assert_eq!(
+        fast_forward,
+        format!(
+            "{}\n\ntopic → main · {} → {}",
+            t!("git.message_fast_forwarded"),
+            git::short(&base),
+            git::short(&topic)
+        )
+    );
+    integrate(visual, "topic", &topic, false);
+    let up_to_date = copy(visual, "copy-message:2");
+    assert_eq!(
+        up_to_date,
+        format!(
+            "{}\n\ntopic → main · {}",
+            t!("git.message_up_to_date"),
+            git::short(&topic)
+        )
+    );
+
+    integrate(visual, "incoming", &incoming, false);
+    let paused = copy(visual, "copy-message:3");
+    assert!(paused.starts_with(&format!(
+        "{}\n\nincoming → main · {}\n{}\n",
+        t!("git.integration_merge_paused"),
+        git::short(&topic),
+        t!("git.message_stopped_at", oid = git::short(&incoming))
+    )));
+    assert!(paused.contains(t!("git.message_conflicts", count = 3).as_ref()));
+    assert!(paused.ends_with("+1"));
+    let progress = visual.update(|_, cx| panel.read(cx).history_progress.clone().unwrap());
+    write_files("resolution\n")?;
+    git(&root, &["add", "."]);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.start_history_edit(
+                HistoryEdit::Resume(progress, HistoryResolution::Continue),
+                window,
+                cx,
+            )
+        });
+    });
+    settle(visual);
+    let merged = git::head(&root)?.unwrap();
+    let completed = copy(visual, "copy-message:4");
+    assert_eq!(
+        completed,
+        format!(
+            "{}\n\n{} → main · {} → {}",
+            t!("git.message_merged"),
+            git::short(&incoming),
+            git::short(&topic),
+            git::short(&merged)
+        )
+    );
+    assert_eq!(git::commit(&root, &merged)?.parents, [topic, incoming]);
+    Ok(())
 }
 
 #[::core::prelude::v1::test]

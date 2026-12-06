@@ -575,36 +575,23 @@ impl GitPanel {
         cx.notify();
     }
 
-    fn notify_rewrite(&self, record: RewriteRecord, window: &mut Window, cx: &mut Context<Self>) {
-        use super::super::toast::{self, Message, MessageAction};
-        use gpui_component::notification::NotificationType;
-
-        let message = match record.kind {
-            RewriteKind::Squash => t!("git.history_rewrite_squashed"),
-            RewriteKind::Rebase => t!("git.history_rewrite_rebased"),
-            RewriteKind::Amend => t!("git.history_rewrite_amended"),
-            RewriteKind::CherryPick => t!("git.history_rewrite_cherry_picked"),
-        };
+    fn rewrite_undo(
+        record: RewriteRecord,
+        cx: &Context<Self>,
+    ) -> super::super::toast::MessageAction {
+        use super::super::toast::{self, MessageAction};
         let owner = cx.weak_entity();
-        toast::post(
-            Message::new(NotificationType::Success, message).actions(vec![MessageAction::new(
-                "git-history-rewrite-undo",
-                t!("git.history_rewrite_undo_action"),
-                true,
-                move |id, window, cx| {
-                    toast::remove(id, window, cx);
-                    _ = owner.update(cx, |panel, cx| {
-                        panel.start_history_edit(
-                            HistoryEdit::UndoRewrite(record.clone()),
-                            window,
-                            cx,
-                        );
-                    });
-                },
-            )]),
-            window,
-            cx,
-        );
+        MessageAction::new(
+            "git-history-rewrite-undo",
+            t!("git.history_rewrite_undo_action"),
+            true,
+            move |id, window, cx| {
+                toast::remove(id, window, cx);
+                _ = owner.update(cx, |panel, cx| {
+                    panel.start_history_edit(HistoryEdit::UndoRewrite(record.clone()), window, cx);
+                });
+            },
+        )
     }
 
     pub(super) fn start_history_edit(
@@ -699,6 +686,7 @@ impl GitPanel {
                 )
             );
         let backend = self.backend.clone();
+        let previous_progress = self.history_progress.clone();
         self.cancel_ai_commit();
         self.staging = true;
         self.stage_error = None;
@@ -710,10 +698,15 @@ impl GitPanel {
                 backend.edit_history(edit.clone())
             };
             let progress = backend.history_progress();
-            (result, progress, edit)
+            let commit = if amend && let Ok((Some(oid), _)) = &result {
+                backend.commit(oid).ok()
+            } else {
+                None
+            };
+            (result, progress, edit, commit)
         });
         self.stage_task = cx.spawn_in(window, async move |this, cx| {
-            let (result, progress, edit) = task.await;
+            let (result, progress, edit, commit) = task.await;
             _ = this.update_in(cx, |panel, window, cx| {
                 panel.staging = false;
                 if result
@@ -731,7 +724,20 @@ impl GitPanel {
                     cx.notify();
                     return;
                 }
-                let completed = result.is_ok();
+                let message = messages::history_message(
+                    &edit,
+                    &result,
+                    progress.as_ref().ok().and_then(Option::as_ref),
+                    previous_progress.as_ref(),
+                    commit.as_ref(),
+                );
+                let posted = message.is_some();
+                if let Some(mut message) = message {
+                    if let Ok((_, Some(record))) = &result {
+                        message = message.actions(vec![Self::rewrite_undo(record.clone(), cx)]);
+                    }
+                    super::super::toast::post(message, window, cx);
+                }
                 if result
                     .as_ref()
                     .is_err_and(|error| error.is::<PullDiverged>())
@@ -762,16 +768,22 @@ impl GitPanel {
                     panel.refresh(window, cx);
                     return;
                 }
+                let completed = result.is_ok();
                 if amend && completed {
                     panel.clear_commit_amend(window, cx);
-                }
-                if let Ok((_, Some(record))) = &result {
-                    panel.notify_rewrite(record.clone(), window, cx);
                 }
                 if let Err(error) = &result
                     && !matches!(&progress, Ok(Some(progress)) if !progress.conflicts.is_empty())
                 {
-                    panel.report_operation_error(anyhow::anyhow!(error.to_string()), window, cx);
+                    if posted {
+                        panel.stage_error = Some(error.to_string());
+                    } else {
+                        panel.report_operation_error(
+                            anyhow::anyhow!(error.to_string()),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 let entered = if let Ok(progress) = progress {
                     let entered = progress.as_ref().is_some_and(|next| {
@@ -1309,7 +1321,18 @@ impl HistoryDialog {
                 plan.entries[0].message = input.read(cx).value().to_string();
                 HistoryEdit::Rebase(plan.clone())
             }
-            DialogContent::Plan { plan, messages, .. } => {
+            DialogContent::Plan {
+                plan,
+                original,
+                messages,
+                ..
+            } => {
+                plan.reordered = plan
+                    .entries
+                    .iter()
+                    .zip(original)
+                    .filter(|(row, original)| row.oid != **original)
+                    .count();
                 for row in &mut plan.entries {
                     if row.action == HistoryAction::Reword
                         && let Some(input) = messages.get(&row.oid)

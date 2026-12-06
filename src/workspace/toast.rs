@@ -121,6 +121,7 @@ pub(super) struct Message {
     key: Option<SharedString>,
     actions: Vec<MessageAction>,
     occlude_background: bool,
+    show_toast: bool,
 }
 
 impl Message {
@@ -133,11 +134,17 @@ impl Message {
             key: None,
             actions: Vec::new(),
             occlude_background: true,
+            show_toast: true,
         }
     }
 
     pub(super) fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub(super) fn center_only(mut self) -> Self {
+        self.show_toast = false;
         self
     }
 
@@ -287,7 +294,7 @@ impl Messages {
 
         self.next_id += 1;
         let id = self.next_id;
-        let show = !self.open && !self.do_not_disturb;
+        let show = message.show_toast && !self.open && !self.do_not_disturb;
         if self.entries.len() == HISTORY_LIMIT {
             self.entries.pop_front();
         }
@@ -414,7 +421,9 @@ pub(super) fn file_failure(
 
 pub(super) fn post(message: Message, window: &mut Window, cx: &mut App) {
     let Some(entity) = Messages::for_window(window, cx) else {
-        window.push_notification(message.notification(None).placement(PLACEMENT), cx);
+        if message.show_toast {
+            window.push_notification(message.notification(None).placement(PLACEMENT), cx);
+        }
         return;
     };
     let now = cx.background_executor().now();
