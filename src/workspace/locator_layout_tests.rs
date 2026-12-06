@@ -5,7 +5,7 @@ use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     Point, TestAppContext, TestDispatcher, VisualTestContext, point, px, size,
 };
-use gpui_component::Root;
+use gpui_component::{ActiveTheme as _, Root, ThemeMode};
 use rust_i18n::t;
 
 use super::{Entry, LocatorLayout, Preview, Results, Workspace, WorkspaceView};
@@ -411,5 +411,181 @@ fn locator_keeps_the_results_and_preview_pixels_while_replacing_a_file_query() -
         frame(&mut app)? != before,
         "the ready replacement should be painted"
     );
+    Ok(())
+}
+
+#[test]
+fn locator_query_aligns_leading_search_icon_and_trailing_options() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let (workspace, visual) = workspace_window(
+        cx,
+        Arc::new(Store::new(temp.path().join("state"))?),
+        ConfigFile::load(Some(temp.path().join("config.toml"))),
+        test_repository(temp.path())?,
+    );
+    let assert_leading_inset = |visual: &mut VisualTestContext| {
+        let field = bounds(visual, "locator-query");
+        let icon = bounds(visual, "locator-query-icon");
+        let left_inset = icon.left() - field.left();
+        let top_inset = icon.top() - field.top();
+        let bottom_inset = field.bottom() - icon.bottom();
+        assert!(
+            (left_inset - top_inset).abs() <= px(0.5)
+                && (left_inset - bottom_inset).abs() <= px(0.5),
+            "expected equal icon insets, got left={left_inset:?}, top={top_inset:?}, bottom={bottom_inset:?}"
+        );
+    };
+
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    visual.update(|window, cx| workspace.update(cx, |this, cx| this.open_locator(window, cx)));
+    redraw(visual);
+    assert_leading_inset(visual);
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator_activate_tab(super::Mode::Text, window, cx)
+        })
+    });
+    redraw(visual);
+    assert_leading_inset(visual);
+    let field = bounds(visual, "locator-query");
+    let regex = bounds(visual, "find-regex");
+    assert!(
+        ((field.right() - regex.right()) - px(3.)).abs() <= px(0.5),
+        "expected trailing inset matching find bar (3 px from border), got {:?}",
+        field.right() - regex.right()
+    );
+
+    visual.simulate_resize(size(px(475.), px(650.)));
+    redraw(visual);
+    assert_leading_inset(visual);
+    let field = bounds(visual, "locator-query");
+    let trigger = bounds(visual, "find-options-trigger");
+    assert!(
+        ((field.right() - trigger.right()) - px(3.)).abs() <= px(0.5),
+        "expected narrow trigger inset matching find bar (3 px from border), got {:?}",
+        field.right() - trigger.right()
+    );
+    Ok(())
+}
+
+#[test]
+fn locator_result_actions_float_compactly_and_reveal_on_hover() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
+    std::fs::write(
+        repository
+            .root
+            .join("very_long_file_name_to_overlap_floating_actions.rs"),
+        "fn main() {}\n",
+    )?;
+    std::fs::write(repository.root.join("second_file.rs"), "fn helper() {}\n")?;
+    let (workspace, visual) = workspace_window(
+        cx,
+        Arc::new(Store::new(temp.path().join("state"))?),
+        ConfigFile::load(Some(temp.path().join("config.toml"))),
+        repository,
+    );
+
+    visual.simulate_resize(size(px(900.), px(600.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert!(this.show_locator(super::Mode::Files, window, cx));
+            this.locator.results_current = true;
+            this.locator_tab_mut().query.query = "file".into();
+            let page = Results {
+                items: vec![
+                    Entry::file("very_long_file_name_to_overlap_floating_actions.rs".into()),
+                    Entry::file("second_file.rs".into()),
+                ],
+                ..Results::default()
+            };
+            this.locator_apply_search_page(Ok(page), true, false, window, cx);
+        })
+    });
+    visual.run_until_parked();
+    redraw(visual);
+
+    let row = bounds(visual, "locator-result:0");
+    let content = bounds(visual, "locator-result-content:0");
+    let actions = bounds(visual, "locator-result-actions:0");
+    let reveal = bounds(visual, "locator-result-reveal:0");
+    let open = bounds(visual, "locator-result-open:0");
+    assert!(
+        ((row.right() - content.right()) - px(10.)).abs() <= px(0.5),
+        "expected result text to use full row width, row={row:?}, content={content:?}"
+    );
+    assert!(
+        content.right() > actions.left(),
+        "expected floating actions to overlay text area without reserving width"
+    );
+    assert_eq!(reveal.size, size(px(20.), px(20.)));
+    assert_eq!(open.size, size(px(20.), px(20.)));
+
+    let pill_alpha = |visual: &mut VisualTestContext, mode: ThemeMode| -> Option<f32> {
+        let pill = bounds(visual, "locator-result-actions:0");
+        visual.update(|window, cx| {
+            let scale = window.scale_factor();
+            let scaled = pill.scale(scale);
+            let elevated = super::Palette::for_mode(mode).elevated;
+            let _ = cx.theme();
+            window.painted_quads().iter().find_map(|quad| {
+                let bg = quad.background.as_solid()?;
+                let same_bounds = (quad.bounds.left() - scaled.left()).0.abs() <= 1.5
+                    && (quad.bounds.top() - scaled.top()).0.abs() <= 1.5
+                    && (quad.bounds.size.width - scaled.size.width).0.abs() <= 1.5
+                    && (quad.bounds.size.height - scaled.size.height).0.abs() <= 1.5;
+                let same_rgb = (bg.h - elevated.h).abs() < 0.01
+                    && (bg.s - elevated.s).abs() < 0.01
+                    && (bg.l - elevated.l).abs() < 0.01;
+                (same_bounds && same_rgb).then_some(bg.a)
+            })
+        })
+    };
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|_, cx| crate::workspace::apply_theme(mode, cx));
+        visual.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+        redraw(visual);
+        assert!(
+            pill_alpha(visual, mode).is_none_or(|alpha| alpha <= 0.01),
+            "{mode:?}: expected actions hidden when pointer is outside row"
+        );
+
+        let row_hover = point(row.left() + px(24.), row.center().y);
+        visual.simulate_mouse_move(row_hover, None, Modifiers::none());
+        redraw(visual);
+        let faint_alpha = pill_alpha(visual, mode)
+            .unwrap_or_else(|| panic!("{mode:?}: missing floating pill backdrop on row hover"));
+        assert!(
+            (faint_alpha - 0.92 * super::LOCATOR_ACTIONS_ROW_HOVER_OPACITY).abs() < 0.03,
+            "{mode:?}: expected semi-transparent pill on row hover, got {faint_alpha}"
+        );
+
+        visual.simulate_mouse_move(reveal.center(), None, Modifiers::none());
+        redraw(visual);
+        let full_alpha = pill_alpha(visual, mode)
+            .unwrap_or_else(|| panic!("{mode:?}: missing floating pill backdrop on icon hover"));
+        assert!(
+            (full_alpha - 0.92).abs() < 0.03 && full_alpha > faint_alpha + 0.3,
+            "{mode:?}: expected opaque-ish pill on icon hover, got {full_alpha} vs {faint_alpha}"
+        );
+    }
+
+    visual.simulate_click(open.center(), Modifiers::none());
+    visual.run_until_parked();
+    redraw(visual);
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(!this.locator.open);
+        assert_eq!(
+            this.active_file().map(|file| file.path.as_path()),
+            Some(Path::new(
+                "very_long_file_name_to_overlap_floating_actions.rs"
+            ))
+        );
+    });
     Ok(())
 }

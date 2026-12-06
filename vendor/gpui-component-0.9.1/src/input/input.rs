@@ -899,24 +899,26 @@ impl RenderOnce for Input {
                 this.child(state.clone().into_any_element())
             })
             .when(has_suffix, |this| {
-                this.pr(if show_clear_button && suffix.is_none() {
-                    let height = match self.height {
-                        Some(DefiniteLength::Absolute(height)) => height,
-                        _ => self.size.control_height(),
-                    }
-                    .to_pixels(window.rem_size());
-                    let border = if self.appearance && self.bordered {
-                        px(1.)
+                this.when(self.style.padding.right.is_none(), |this| {
+                    this.pr(if show_clear_button && suffix.is_none() {
+                        let height = match self.height {
+                            Some(DefiniteLength::Absolute(height)) => height,
+                            _ => self.size.control_height(),
+                        }
+                        .to_pixels(window.rem_size());
+                        let border = if self.appearance && self.bordered {
+                            px(1.)
+                        } else {
+                            px(0.)
+                        };
+                        // The button is vertically centered. Match its top and bottom
+                        // insets at the trailing edge, which already includes the border.
+                        ((height - clear_button_size) / 2. - border).max(px(0.))
+                    } else if self.compact_field {
+                        px(2.)
                     } else {
-                        px(0.)
-                    };
-                    // The button is vertically centered. Match its top and bottom
-                    // insets at the trailing edge, which already includes the border.
-                    ((height - clear_button_size) / 2. - border).max(px(0.))
-                } else if self.compact_field {
-                    px(2.)
-                } else {
-                    self.size.input_px()
+                        self.size.input_px()
+                    })
                 })
                 .child(
                     h_flex()

@@ -21,6 +21,11 @@
   headless test checks hover geometry, clicking outside the icon, and focus
   returning to the input.
 
+- `Input` preserves explicit trailing padding (`padding.right`) supplied by the
+  caller when rendering a suffix. Run
+  `cargo test --release --locked --lib workspace::locator::layout_tests` to
+  check the locator query insets.
+
 - Settings navigation uses the full sidebar width for its scrollbar overlay.
   Individual navigation rows retain their existing padding, placing the thin
   scrollbar in the right gutter. Settings pages can override their group

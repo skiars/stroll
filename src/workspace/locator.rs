@@ -44,8 +44,8 @@ use crate::{
 };
 
 use super::{
-    FileOpen, Palette, Workspace, WorkspaceView, file_name, file_type_icon, icon, icon_button,
-    pane_resize_handle,
+    FileOpen, Palette, Workspace, WorkspaceView, compact_icon_button, file_name, file_type_icon,
+    icon, icon_button, pane_resize_handle,
 };
 
 #[cfg(test)]
@@ -56,6 +56,11 @@ const LOCATOR_MARGIN: Pixels = px(12.);
 const DEFAULT_SPLIT: f32 = 0.43;
 const MIN_RESULTS_WIDTH: Pixels = px(220.);
 const MIN_PREVIEW_WIDTH: Pixels = px(300.);
+const LOCATOR_SEARCH_ICON_SIZE: Pixels = px(14.);
+const LOCATOR_QUERY_TRAILING_INSET: Pixels = px(2.);
+const LOCATOR_ACTION_BUTTON_SIZE: Pixels = px(20.);
+const LOCATOR_ACTION_ICON_SIZE: Pixels = px(13.);
+const LOCATOR_ACTIONS_ROW_HOVER_OPACITY: f32 = 0.45;
 
 struct LocatorGeometry {
     bounds: Bounds<Pixels>,
@@ -3328,11 +3333,29 @@ impl Workspace {
         let mode = self.locator.mode;
         let invalid_pattern = mode == Mode::Text
             && self.locator.error.as_deref() == Some(t!("locator.invalid_regex").as_ref());
+        let leading_inset =
+            ((window.rem_size() * 2. - LOCATOR_SEARCH_ICON_SIZE) / 2. - px(1.)).max(px(0.));
         Input::new(&self.locator.inputs().query)
             .w_full()
             .min_w_0()
+            .pl(leading_inset)
+            .pr(if mode == Mode::Text {
+                LOCATOR_QUERY_TRAILING_INSET
+            } else {
+                leading_inset
+            })
             .focus_bordered(false)
-            .prefix(icon(IconName::Search, colors.muted, 14.))
+            .prefix(
+                div()
+                    .flex()
+                    .items_center()
+                    .debug_selector(|| "locator-query-icon".into())
+                    .child(icon(
+                        IconName::Search,
+                        colors.muted,
+                        LOCATOR_SEARCH_ICON_SIZE.as_f32(),
+                    )),
+            )
             .when(invalid_pattern, |input| input.border_color(colors.danger))
             .when(mode == Mode::Text, |input| {
                 let query = &self.locator_tab().query;
@@ -3769,6 +3792,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .id(("locator-result", index))
+                    .debug_selector(move || format!("locator-result:{index}"))
                     .role(Role::ListBoxOption)
                     .aria_label(subtitle.clone())
                     .aria_selected(selected)
@@ -3776,9 +3800,7 @@ impl Workspace {
                     .group("locator-result")
                     .flex_shrink_0()
                     .relative()
-                    .gap_2()
-                    .pl(px(10.))
-                    .pr_1()
+                    .px(px(10.))
                     .py(px(5.))
                     .rounded(px(6.))
                     .hover(|style| style.bg(colors.hover))
@@ -3795,6 +3817,7 @@ impl Workspace {
                     })
                     .child(
                         v_flex()
+                            .debug_selector(move || format!("locator-result-content:{index}"))
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
@@ -3818,57 +3841,90 @@ impl Workspace {
                                     .child(subtitle),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when(!selected, |actions| {
-                                actions
-                                    .opacity(0.)
-                                    .group_hover("locator-result", |style| style.opacity(1.))
-                            })
-                            .when(can_reveal, |actions| {
-                                actions.child(
-                                    icon_button(
-                                        ("locator-result-reveal", index),
-                                        IconName::CircleDot,
-                                        super::shortcuts::hint(
-                                            t!("locator.reveal_in_tree").as_ref(),
-                                            "locator.reveal",
-                                            cx,
-                                        ),
-                                    )
-                                    .debug_selector(move || {
-                                        format!("locator-result-reveal:{index}")
-                                    })
-                                    .with_size(px(16.))
-                                    .tab_stop(selected)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.locator_reveal_row(index, window, cx)
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(!is_directory, |actions| {
-                                actions.child(
-                                    icon_button(
-                                        ("locator-result-open", index),
-                                        IconName::LogIn,
-                                        t!("locator.open").into_owned(),
-                                    )
-                                    .with_size(px(16.))
-                                    .tab_stop(selected)
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.locator_open_row(index, window, cx)
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
+                    .when(can_reveal || !is_directory, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(6.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .id(("locator-result-actions", index))
+                                        .debug_selector(move || {
+                                            format!("locator-result-actions:{index}")
+                                        })
+                                        .gap(px(2.))
+                                        .p(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(colors.elevated.alpha(0.92))
+                                        .border_1()
+                                        .border_color(colors.border.alpha(0.75))
+                                        .opacity(0.)
+                                        .group_hover("locator-result", |style| {
+                                            style.opacity(LOCATOR_ACTIONS_ROW_HOVER_OPACITY)
+                                        })
+                                        .hover(|style| style.opacity(1.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .when(can_reveal, |actions| {
+                                            actions.child(
+                                                compact_icon_button(
+                                                    ("locator-result-reveal", index),
+                                                    IconName::CircleDot,
+                                                    super::shortcuts::hint(
+                                                        t!("locator.reveal_in_tree").as_ref(),
+                                                        "locator.reveal",
+                                                        cx,
+                                                    ),
+                                                )
+                                                .debug_selector(move || {
+                                                    format!("locator-result-reveal:{index}")
+                                                })
+                                                .size(LOCATOR_ACTION_BUTTON_SIZE)
+                                                .icon_size(LOCATOR_ACTION_ICON_SIZE)
+                                                .rounded(px(4.))
+                                                .tab_stop(selected)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.locator_reveal_row(index, window, cx)
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .when(!is_directory, |actions| {
+                                            actions.child(
+                                                compact_icon_button(
+                                                    ("locator-result-open", index),
+                                                    IconName::LogIn,
+                                                    t!("locator.open").into_owned(),
+                                                )
+                                                .debug_selector(move || {
+                                                    format!("locator-result-open:{index}")
+                                                })
+                                                .size(LOCATOR_ACTION_BUTTON_SIZE)
+                                                .icon_size(LOCATOR_ACTION_ICON_SIZE)
+                                                .rounded(px(4.))
+                                                .tab_stop(selected)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.locator_open_row(index, window, cx)
+                                                    },
+                                                )),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.click_count() >= 2 {
                             this.locator_open_row(index, window, cx);
