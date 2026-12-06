@@ -849,12 +849,12 @@ mod tests {
     }
 
     #[test]
-    fn osc8_targets_take_precedence_and_are_limited_to_web_urls() {
+    fn osc8_web_targets_take_precedence_and_unsupported_targets_hide_their_labels() {
         let (mut terminal, _) = terminal(80, 5);
         terminal.write(
             concat!(
                 "\x1b]8;;HTTPS://target.test/real\x1b\\https://label.test\x1b]8;;\x1b\\\r\n",
-                "\x1b]8;;file:///var/log\x1b\\https://label.test\x1b]8;;\x1b\\\r\n",
+                "\x1b]8;;file://other.example/var/log\x1b\\https://label.test\x1b]8;;\x1b\\\r\n",
                 "\x1b]8;;https:///bad.test\x1b\\malformed\x1b]8;;\x1b\\\r\n",
                 "\x1b]8;;http://[::1]:3000\x1b\\中\x1b]8;;\x1b\\ （https://a.test.）\r\n",
                 "\x1b[8mhttps://hidden.test\x1b[0m",
@@ -877,6 +877,92 @@ mod tests {
         assert_eq!(frame.link_at(0, 3), frame.link_at(1, 3));
         assert_eq!(frame.link_at(5, 3).unwrap().target.text(), "https://a.test");
         assert!(frame.link_at(0, 4).is_none());
+    }
+
+    #[test]
+    fn osc8_file_links_from_agy_keep_the_label_cells_and_open_at_the_start_line() {
+        // Replay agy's OSC 8 labels, including the per-character underline, under a portable root.
+        let root = std::path::Path::new(if cfg!(windows) {
+            r"C:\work\lace"
+        } else {
+            "/work/lace"
+        });
+        let skill = ".agents/skills/codex-orchestrator/SKILL.md";
+        let script = ".agents/skills/codex-orchestrator/scripts/run-codex.sh";
+        let width = 32;
+        let mut frame = Frame::default();
+        for (path, fragment, suffix, start) in [
+            (skill, None, "", None),
+            (skill, Some("L32"), ":32", Some(31)),
+            (script, Some("L127-L138"), ":127-138", Some(126)),
+        ] {
+            let label = format!("{path}{suffix}");
+            let styled_label: String = label
+                .chars()
+                .map(|ch| format!("\x1b[4;4m{ch}\x1b[m"))
+                .collect();
+            let path = root.join(path);
+            let mut uri = url::Url::from_file_path(&path).unwrap();
+            uri.set_fragment(fragment);
+            let (mut terminal, _) = terminal(width, 4);
+            terminal.write(
+                format!(" \x1b]8;id=agy-reference;{uri}\x1b\\{styled_label}\x1b]8;;\x1b\\、下一项")
+                    .as_bytes(),
+            );
+            terminal.frame(&mut frame);
+
+            assert_eq!(frame.links.len(), 1);
+            assert_eq!(
+                frame.links[0].target,
+                LinkTarget::FileUrl {
+                    uri: uri.as_str().into(),
+                    path: path.into(),
+                    position: start.map(|line| lsp_types::Position::new(line, 0)),
+                },
+            );
+            let last = label.len() as u16;
+            assert!(frame.link_at(0, 0).is_none());
+            assert_eq!(frame.link_at(1, 0), Some(&frame.links[0]));
+            assert_eq!(
+                frame.link_at(last % width, last / width),
+                Some(&frame.links[0])
+            );
+            let after = last + 1;
+            assert!(frame.link_at(after % width, after / width).is_none());
+        }
+    }
+
+    #[test]
+    fn osc8_file_links_decode_local_paths_and_validate_line_fragments() {
+        let path = std::path::Path::new(if cfg!(windows) {
+            r"C:\work\章节 #1.rs"
+        } else {
+            "/work/章节 #1.rs"
+        });
+        let uri = url::Url::from_file_path(path).unwrap();
+        let localhost = format!("file://localhost{}#L127", uri.path());
+        let (mut terminal, _) = terminal(40, 7);
+        for target in [
+            localhost.clone(),
+            format!("{uri}#L0"),
+            format!("{uri}#L127-L126"),
+            format!("{uri}#L127-138"),
+            format!("{uri}#L127-L0"),
+            format!("file://other.example{}#L127", uri.path()),
+        ] {
+            terminal.write(format!("\x1b]8;;{target}\x07src/label.rs\x1b]8;;\x07\r\n").as_bytes());
+        }
+        let mut frame = Frame::default();
+        terminal.frame(&mut frame);
+        assert_eq!(frame.links.len(), 1);
+        assert_eq!(
+            frame.links[0].target,
+            LinkTarget::FileUrl {
+                uri: localhost.into(),
+                path: path.into(),
+                position: Some(lsp_types::Position::new(126, 0)),
+            },
+        );
     }
 
     #[test]
@@ -931,5 +1017,109 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn file_links_exclude_chinese_separators_and_markdown_backticks() {
+        let skill = ".agents/skills/codex-orchestrator/SKILL.md";
+        let codex = ".agents/codex.md";
+        let positioned_skill = format!("{skill}:32");
+        let (mut terminal, _) = terminal(100, 4);
+        terminal.write(
+            format!(
+                "我通读了 {skill}、配套模板，还有 {codex}。\r\n\
+                 {skill}、{codex}\r\n\
+                 `{skill}`、``{positioned_skill}``"
+            )
+            .as_bytes(),
+        );
+        let mut frame = Frame::default();
+        terminal.frame(&mut frame);
+        assert_eq!(
+            frame
+                .links
+                .iter()
+                .map(|link| link.target.text())
+                .collect::<Vec<_>>(),
+            [skill, codex, skill, codex, skill, positioned_skill.as_str()],
+        );
+
+        let separator = skill.len() as u16;
+        assert!(frame.link_at(separator, 1).is_none());
+        assert!(frame.link_at(separator + 1, 1).is_none());
+        assert_eq!(frame.link_at(separator + 2, 1), Some(&frame.links[3]));
+        assert!(frame.link_at(0, 2).is_none());
+        assert_eq!(frame.link_at(1, 2), Some(&frame.links[4]));
+        assert!(frame.link_at(separator + 1, 2).is_none());
+        assert_eq!(
+            frame.links[5].target,
+            LinkTarget::File {
+                text: positioned_skill.into(),
+                path_end: skill.len(),
+                position: Some(lsp_types::Position::new(31, 0)),
+            },
+        );
+    }
+
+    #[test]
+    fn file_link_line_ranges_point_to_the_start_and_keep_the_full_click_target() {
+        let mut frame = Frame::default();
+        let width = 20;
+        for (path, range, line) in [
+            (
+                ".agents/skills/codex-orchestrator/scripts/run-codex.sh",
+                "127-138",
+                127,
+            ),
+            (
+                ".agents/skills/codex-orchestrator/resources/preamble.md",
+                "15-19",
+                15,
+            ),
+            (
+                ".agents/skills/codex-orchestrator/scripts/audit-task.sh",
+                "53-180",
+                53,
+            ),
+            (".agents/skills/codex-orchestrator/SKILL.md", "55-56", 55),
+            (
+                ".agents/skills/codex-orchestrator/scripts/audit-task.sh",
+                "63-66",
+                63,
+            ),
+            (r"C:\src\main.rs", "7-7", 7),
+        ] {
+            let (mut terminal, _) = terminal(width, 5);
+            let text = format!("{path}:{range}");
+            terminal.write(format!("`{text}`、下一项").as_bytes());
+            terminal.frame(&mut frame);
+            assert_eq!(frame.links.len(), 1, "{text}");
+            let last = text.len() as u16;
+            let closing_backtick = last + 1;
+            assert!(frame.link_at(0, 0).is_none());
+            assert_eq!(frame.link_at(1, 0), Some(&frame.links[0]));
+            assert_eq!(
+                frame.link_at(last % width, last / width),
+                Some(&frame.links[0]),
+            );
+            assert!(
+                frame
+                    .link_at(closing_backtick % width, closing_backtick / width)
+                    .is_none()
+            );
+            assert_eq!(
+                frame.links[0].target,
+                LinkTarget::File {
+                    text: text.into(),
+                    path_end: path.len(),
+                    position: Some(lsp_types::Position::new(line - 1, 0)),
+                },
+            );
+        }
+
+        let (mut terminal, _) = terminal(100, 2);
+        terminal.write(b"foo.rs:0-3 foo.rs:3-0 foo.rs:3-2 foo.rs:1-a foo.rs:1-2:3 foo.rs:1-2-3");
+        terminal.frame(&mut frame);
+        assert!(frame.links.is_empty());
     }
 }

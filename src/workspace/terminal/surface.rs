@@ -3149,7 +3149,9 @@ IFS= read -r line || exit 130
             terminal.update(cx, |session, cx| {
                 session.output(
                     vec![Event::Output(
-                        b"\x1b[?1049hsample.txt:2:3\r\n../src/sample.txt:3".to_vec(),
+                        "\x1b[?1049hsample.txt:2-3、当前文件\r\n`../src/sample.txt:2:3`"
+                            .as_bytes()
+                            .to_vec(),
                     )],
                     cx,
                 );
@@ -3265,9 +3267,9 @@ IFS= read -r line || exit 130
             assert_eq!(view.tabs.active(), Some(path));
             assert!(!view.tabs.is_preview(path));
             let editor = view.files[path].editor.read(cx);
-            assert_eq!(editor.cursor(), source.find("target").unwrap());
+            assert_eq!(editor.cursor(), source.find('😀').unwrap());
             assert!(editor.focus_handle(cx).is_focused(window));
-            terminal.read(cx).geometry.origin(0, 1) + point(px(1.), px(1.))
+            terminal.read(cx).geometry.origin(1, 1) + point(px(1.), px(1.))
         });
 
         visual.simulate_mouse_down(second, MouseButton::Right, Modifiers::none());
@@ -3276,9 +3278,36 @@ IFS= read -r line || exit 130
         visual.run_until_parked();
         visual.update(|window, cx| {
             let editor = workspace.read(cx).files[path].editor.read(cx);
-            assert_eq!(editor.cursor(), source.find("last").unwrap());
+            assert_eq!(editor.cursor(), source.find("target").unwrap());
             assert!(editor.focus_handle(cx).is_focused(window));
         });
+
+        let mut uri = url::Url::from_file_path(root.join(path)).unwrap();
+        for (fragment, line_start) in [("L3-L4", "last"), ("L1", "first")] {
+            uri.set_fragment(Some(fragment));
+            let click = visual.update(|window, cx| {
+                terminal.update(cx, |session, cx| {
+                    session.output(
+                        vec![Event::Output(
+                            format!("\x1b[H\x1b[2J\x1b]8;;{uri}\x1b\\source\x1b]8;;\x1b\\")
+                                .into_bytes(),
+                        )],
+                        cx,
+                    );
+                });
+                window.draw(cx).clear(cx);
+                terminal.read(cx).geometry.origin(0, 0) + point(px(1.), px(1.))
+            });
+            visual.simulate_click(click, primary);
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let view = workspace.read(cx);
+                assert_eq!(view.tabs.active(), Some(path));
+                let editor = view.files[path].editor.read(cx);
+                assert_eq!(editor.cursor(), source.find(line_start).unwrap());
+                assert!(editor.focus_handle(cx).is_focused(window));
+            });
+        }
         Ok(())
     }
 

@@ -28,6 +28,10 @@ impl Session {
                 path: PathBuf::from(&text[..*path_end]),
                 position: *position,
             }),
+            LinkTarget::FileUrl { path, position, .. } => cx.emit(SessionEvent::OpenFile {
+                path: path.to_path_buf(),
+                position: *position,
+            }),
         }
     }
 
@@ -36,11 +40,13 @@ impl Session {
     }
 
     pub(super) fn captures_file_link(&self, link: &Link) -> bool {
-        matches!(link.target, LinkTarget::File { .. })
-            && self
-                .emulator
-                .as_ref()
-                .is_some_and(|emulator| emulator.in_alternate_screen() && emulator.reports_mouse())
+        matches!(
+            link.target,
+            LinkTarget::File { .. } | LinkTarget::FileUrl { .. }
+        ) && self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.in_alternate_screen() && emulator.reports_mouse())
     }
 
     pub(super) fn link_at(&self, position: Point<Pixels>) -> Option<&Link> {

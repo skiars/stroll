@@ -1,5 +1,6 @@
 use std::{
     ops::{Range, RangeInclusive},
+    path::Path,
     rc::Rc,
     sync::LazyLock,
 };
@@ -20,8 +21,10 @@ static WEB_URL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"[^\s\p{Cc}<>"'«»“”‘’〈〉《》「」『』【】（）［］｛｝，。！？；：()\[\]{},;=|]+"#)
-        .expect("valid terminal path token pattern")
+    Regex::new(
+        r#"[^\s\p{Cc}<>"'`«»“”‘’〈〉《》「」『』【】（）［］｛｝、，。！？；：()\[\]{},;=|]+"#,
+    )
+    .expect("valid terminal path token pattern")
 });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,12 +41,18 @@ pub(crate) enum LinkTarget {
         path_end: usize,
         position: Option<lsp_types::Position>,
     },
+    FileUrl {
+        uri: Rc<str>,
+        path: Rc<Path>,
+        position: Option<lsp_types::Position>,
+    },
 }
 
 impl LinkTarget {
     pub(crate) fn text(&self) -> &str {
         match self {
             Self::Web(text) | Self::File { text, .. } => text,
+            Self::FileUrl { uri, .. } => uri,
         }
     }
 }
@@ -120,7 +129,7 @@ impl Emulator {
                     *last = end;
                 } else {
                     if let Some((previous, start, end)) = explicit.take()
-                        && let Some(target) = web_target(previous.uri())
+                        && let Some(target) = explicit_target(previous.uri())
                     {
                         add_link(target, start, end);
                     }
@@ -141,7 +150,7 @@ impl Emulator {
                     .contains(Flags::WRAPLINE)
             {
                 if let Some((link, start, end)) = explicit.take()
-                    && let Some(target) = web_target(link.uri())
+                    && let Some(target) = explicit_target(link.uri())
                 {
                     add_link(target, start, end);
                 }
@@ -173,6 +182,45 @@ impl Emulator {
             }
         }
     }
+}
+
+fn explicit_target(text: &str) -> Option<LinkTarget> {
+    let (scheme, rest) = text.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return web_target(text);
+    }
+    if !rest.contains('/')
+        || rest.starts_with("//")
+        || text.contains('\\')
+        || text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let uri = Url::parse(text).ok()?;
+    // Url normalizes the localhost authority to an empty host for file URLs.
+    if uri.has_host() || uri.query().is_some() {
+        return None;
+    }
+    let path = uri.to_file_path().ok()?;
+    if path.to_str()?.chars().any(char::is_control) {
+        return None;
+    }
+    let position = match uri.fragment() {
+        Some(fragment) if !fragment.is_empty() => {
+            let lines = fragment.strip_prefix('L')?;
+            let line = match lines.split_once("-L") {
+                Some((start, end)) => line_range_start(start, end)?,
+                None => position_index(lines)?,
+            };
+            Some(lsp_types::Position::new(line, 0))
+        }
+        _ => None,
+    };
+    Some(LinkTarget::FileUrl {
+        uri: text.into(),
+        path: path.into(),
+        position,
+    })
 }
 
 fn web_target(text: &str) -> Option<LinkTarget> {
@@ -209,17 +257,14 @@ fn file_target(text: &str) -> Option<LinkTarget> {
     let path_start = if has_drive { 2 } else { 0 };
     let (path, position) = match text[path_start..].split_once(':') {
         Some((path, suffix)) => {
-            let (line, column) = suffix.split_once(':').unwrap_or((suffix, "1"));
-            let index = |value: &str| {
-                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
+            let position = match suffix.split_once('-') {
+                Some((start, end)) => lsp_types::Position::new(line_range_start(start, end)?, 0),
+                None => {
+                    let (line, column) = suffix.split_once(':').unwrap_or((suffix, "1"));
+                    lsp_types::Position::new(position_index(line)?, position_index(column)?)
                 }
-                value.parse::<u32>().ok()?.checked_sub(1)
             };
-            (
-                &text[..path_start + path.len()],
-                Some(lsp_types::Position::new(index(line)?, index(column)?)),
-            )
+            (&text[..path_start + path.len()], Some(position))
         }
         None => (text, None),
     };
@@ -235,6 +280,18 @@ fn file_target(text: &str) -> Option<LinkTarget> {
         path_end: path.len(),
         position,
     })
+}
+
+fn position_index(value: &str) -> Option<u32> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok()?.checked_sub(1)
+}
+
+fn line_range_start(start: &str, end: &str) -> Option<u32> {
+    let start = position_index(start)?;
+    (position_index(end)? >= start).then_some(start)
 }
 
 fn trim_punctuation(mut text: &str) -> &str {
