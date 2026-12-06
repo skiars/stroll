@@ -1223,13 +1223,48 @@ fn clearing_commit_search_restores_history_and_preserves_explicit_picks() -> Res
     search(visual, "Buried");
     let buried = choose(visual, "Buried commit", Modifiers::default());
     let input = visual.debug_bounds("git-commit-search").unwrap();
-    visual.simulate_click(
-        point(input.right() - px(20.), input.center().y),
+    let button_size = px(20.);
+    let inset = (input.size.height - button_size) / 2.;
+    let clear_edge = point(input.right() - inset - px(2.), input.center().y);
+    let clear_bounds = Bounds::new(
+        point(input.right() - inset - button_size, input.top() + inset),
+        size(button_size, button_size),
+    );
+    let clear_hover_painted = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds == clear_bounds.scale(scale)
+                    && quad.corner_radii == Corners::all(px(6.).scale(scale))
+                    && !quad.background.is_transparent()
+            })
+        })
+    };
+    assert!(!clear_hover_painted(visual));
+    visual.simulate_mouse_move(clear_edge, None, Modifiers::default());
+    assert!(clear_hover_painted(visual));
+    visual.simulate_mouse_move(
+        point(input.right() - inset / 2., input.center().y),
+        None,
         Modifiers::default(),
     );
+    assert!(!clear_hover_painted(visual));
+    visual.simulate_click(clear_edge, Modifiers::default());
     visual.executor().advance_clock(Duration::from_millis(300));
     draw(visual);
-    visual.update(|_, cx| assert!(panel.read(cx).query.is_empty()));
+    visual.update(|window, cx| {
+        let panel = panel.read(cx);
+        assert!(panel.query.is_empty());
+        assert!(
+            panel
+                .commit_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
     assert_revealed(visual, &buried);
     visual.update(|_, cx| assert!(panel.read(cx).commits.len() > 31 * git::PAGE_SIZE));
 

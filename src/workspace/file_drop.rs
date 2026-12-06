@@ -1,4 +1,6 @@
-use gpui_component::notification::Notification;
+use gpui_component::notification::NotificationType;
+
+use super::toast::{self, Message};
 use rust_i18n::t;
 
 use super::*;
@@ -222,10 +224,10 @@ impl Workspace {
                     this.sync_standalone_title(window, cx);
                 }
                 if !errors.is_empty() {
-                    window.push_notification(
-                        Notification::error(errors.join("\n"))
-                            .title(t!("workspace.drop_failed"))
-                            .autohide(false),
+                    toast::post(
+                        Message::new(NotificationType::Error, t!("workspace.drop_failed"))
+                            .detail(errors.join("\n")),
+                        window,
                         cx,
                     );
                 }

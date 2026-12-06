@@ -105,8 +105,7 @@ impl Workspace {
         if active {
             self.pause_document_images(true, cx);
             self.doc = None;
-            self.doc_task = Task::ready(());
-            self.doc_loading = None;
+            self.cancel_document_open(window, cx);
             self.doc_open_failed = false;
             self.doc_reload_warning = None;
             if let Some(next) = self.session.document.clone() {
@@ -643,7 +642,7 @@ mod tests {
         clear(visual);
         visual.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.open_doc("missing.md".into(), None, window, cx)
+                this.open_doc("another-missing.md".into(), None, window, cx)
             });
         });
         wait(visual, &|this, _, count| {

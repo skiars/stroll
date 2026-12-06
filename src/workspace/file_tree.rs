@@ -943,6 +943,7 @@ impl Workspace {
                     WorkspaceView::Editor,
                     None,
                     Some(path),
+                    true,
                     window,
                     cx,
                 );

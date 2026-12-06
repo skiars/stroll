@@ -83,6 +83,10 @@ fn source_history_replays_files_jumps_and_worktree_positions() -> Result<()> {
         root.join(guide),
         "# Guide\n\n<table><tr><td id='Entry'>Target</td></tr></table>\n\n<span id='Details'>Details</span>\n\nSee [source](alpha.txt#L42).\n",
     )?;
+    fs::write(
+        root.join("diagram.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0086ff"/></svg>"##,
+    )?;
     git(&["add", "."])?;
     git(&[
         "-c",
@@ -475,8 +479,26 @@ fn source_history_replays_files_jumps_and_worktree_positions() -> Result<()> {
         workspace.follow_document_link(Path::new("guide.md"), "#Details", window, cx);
     });
     wait_for(visual, |cx| reading(cx, guide, Some("Details")))?;
+    let before = visual.update(|_, cx| reopened.read(cx).document_history_location(cx));
+    for missing in ["missing.txt#L42", "missing.png"] {
+        visual.update(|window, cx| {
+            reopened.update(cx, |workspace, cx| {
+                workspace.follow_document_link(guide, missing, window, cx);
+                assert_eq!(workspace.view, WorkspaceView::Docs);
+                assert!(workspace.loading_file.is_some());
+            });
+        });
+        wait_for(visual, |cx| reopened.read(cx).loading_file.is_none())?;
+        visual.update(|_, cx| {
+            let workspace = reopened.read(cx);
+            assert_eq!(workspace.view, WorkspaceView::Docs);
+            assert_eq!(workspace.document_history_location(cx), before);
+        });
+    }
     navigate(visual, |workspace, window, cx| {
         workspace.follow_document_link(Path::new("guide.md"), "beta.txt#L42", window, cx);
+        assert_eq!(workspace.view, WorkspaceView::Docs);
+        assert!(workspace.loading_file.is_some());
     });
     wait_for(visual, |cx| {
         let workspace = reopened.read(cx);
@@ -589,5 +611,17 @@ fn source_history_replays_files_jumps_and_worktree_positions() -> Result<()> {
     })?;
     visual.simulate_keystrokes("alt-right");
     wait_for(visual, |cx| reading(cx, readme, None))?;
+    navigate(visual, |workspace, window, cx| {
+        workspace.follow_document_link(Path::new("README.md"), "diagram.svg", window, cx);
+        assert_eq!(workspace.view, WorkspaceView::Docs);
+        assert!(workspace.loading_file.is_some());
+    });
+    wait_for(visual, |cx| {
+        let workspace = reopened.read(cx);
+        workspace.view == WorkspaceView::Editor
+            && workspace
+                .active_image_tab()
+                .is_some_and(|(path, image)| path == Path::new("diagram.svg") && image.has_image())
+    })?;
     Ok(())
 }

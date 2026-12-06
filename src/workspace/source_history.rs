@@ -269,7 +269,7 @@ impl Workspace {
         };
         if index == history.index && self.view == location.view() {
             self.cancel_file_open();
-            self.cancel_document_navigation(cx);
+            self.cancel_document_navigation(window, cx);
             cx.notify();
             return;
         }
@@ -323,7 +323,7 @@ impl Workspace {
             self.open_history_document(path, index, document, window, cx);
         } else {
             if self.view != WorkspaceView::Editor {
-                self.cancel_document_navigation(cx);
+                self.cancel_document_navigation(window, cx);
                 self.switch_view(WorkspaceView::Editor, window, cx);
             }
             if self.view == WorkspaceView::Editor {
@@ -351,8 +351,7 @@ impl Workspace {
         match view {
             WorkspaceView::Docs => {
                 self.capture_document_position(cx);
-                self.doc_task = Task::ready(());
-                self.doc_loading = None;
+                self.cancel_document_open(window, cx);
                 self.doc = None;
                 self.doc_open_failed = false;
                 self.doc_reload_warning = None;
@@ -361,7 +360,7 @@ impl Workspace {
             }
             WorkspaceView::Editor => {
                 self.capture_active_file_position(cx);
-                self.cancel_document_navigation(cx);
+                self.cancel_document_navigation(window, cx);
                 let previous = self.tabs.deselect();
                 if self.view == view {
                     self.finish_tab_selection(previous.as_deref(), window, cx);

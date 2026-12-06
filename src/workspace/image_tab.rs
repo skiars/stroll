@@ -68,9 +68,40 @@ fn stepped_zoom(current: f32, steps: i32) -> Option<f32> {
     }
 }
 
-struct ImageData {
+pub(super) struct ImageData {
     image: Arc<RenderImage>,
     transparent: bool,
+}
+
+impl ImageData {
+    pub(super) fn read(
+        format: ImageFormat,
+        repo: Option<&Repository>,
+        path: &Path,
+        svg_source: Option<Rope>,
+        renderer: SvgRenderer,
+    ) -> Result<Self> {
+        let bytes = if let Some(text) = svg_source {
+            text.to_string().into_bytes()
+        } else {
+            let cache = ResourceCache::for_desktop();
+            if let Some(repo) = repo {
+                repo.read_workspace_image(path, true, cache.as_ref())?
+            } else {
+                crate::repository::resources::read_local_resource(path, true, cache.as_ref())?
+            }
+        };
+        let image = Image::from_bytes(format, bytes).to_image_data(renderer)?;
+        let dimensions = image.size(0);
+        anyhow::ensure!(
+            dimensions.width.0 > 0 && dimensions.height.0 > 0,
+            t!("image.open_failed")
+        );
+        let transparent = (0..image.frame_count())
+            .filter_map(|index| image.as_bytes(index))
+            .any(|bytes| bytes.chunks_exact(4).any(|pixel| pixel[3] < 255));
+        Ok(Self { image, transparent })
+    }
 }
 
 impl ImageTab {
@@ -104,7 +135,6 @@ impl ImageTab {
         self.zoom
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn has_image(&self) -> bool {
         matches!(self.loaded, Some(Ok(_)))
     }
@@ -187,6 +217,18 @@ fn clamp_offset(
 }
 
 impl Workspace {
+    pub(super) fn install_loaded_image_tab(
+        &mut self,
+        path: &Path,
+        data: ImageData,
+        window: &mut Window,
+    ) {
+        self.remove_image_tab(path, window);
+        let mut tab = ImageTab::new();
+        tab.loaded = Some(Ok(data));
+        self.images.insert(path.to_owned(), tab);
+    }
+
     pub(super) fn load_image_tab(
         &mut self,
         path: PathBuf,
@@ -246,30 +288,7 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = if let Some(text) = snapshot {
-                        text.to_string().into_bytes()
-                    } else {
-                        let cache = ResourceCache::for_desktop();
-                        if let Some(repo) = repo {
-                            repo.read_workspace_image(&source, true, cache.as_ref())?
-                        } else {
-                            crate::repository::resources::read_local_resource(
-                                &source,
-                                true,
-                                cache.as_ref(),
-                            )?
-                        }
-                    };
-                    let image = Image::from_bytes(format, bytes).to_image_data(renderer)?;
-                    let dimensions = image.size(0);
-                    anyhow::ensure!(
-                        dimensions.width.0 > 0 && dimensions.height.0 > 0,
-                        t!("image.open_failed")
-                    );
-                    let transparent = (0..image.frame_count())
-                        .filter_map(|index| image.as_bytes(index))
-                        .any(|bytes| bytes.chunks_exact(4).any(|pixel| pixel[3] < 255));
-                    Ok::<_, anyhow::Error>(ImageData { image, transparent })
+                    ImageData::read(format, repo.as_deref(), &source, snapshot, renderer)
                 })
                 .await
                 .map_err(|error| SharedString::from(format!("{error:#}")));

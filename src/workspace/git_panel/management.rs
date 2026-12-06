@@ -2,7 +2,7 @@ use gpui_component::{
     Icon, ThemeMode, WindowExt as _,
     button::{ButtonCustomVariant, DropdownButton},
     dialog::Dialog,
-    notification::Notification,
+    notification::NotificationType,
     window_paddings,
 };
 
@@ -1742,10 +1742,8 @@ impl GitPanel {
                         this.follow_next_checkout = true;
                         this.selection = None;
                     }
-                    window.push_notification(
-                        Notification::success(success).placement(super::super::toast::PLACEMENT),
-                        cx,
-                    );
+                    use super::super::toast::{self, Message};
+                    toast::post(Message::new(NotificationType::Success, success), window, cx);
                 }
                 this.refresh(window, cx);
                 cx.notify();

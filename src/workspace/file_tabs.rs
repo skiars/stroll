@@ -17,8 +17,8 @@ use gpui_kit_assets::IconName;
 use crate::{docs, paths};
 
 use super::{
-    FILE_TOOLBAR_HEIGHT, Palette, TAB_BAR_BUTTON_SIZE, Workspace, file_type_icon,
-    tab_bar_icon_button,
+    FILE_TOOLBAR_HEIGHT, Palette, TAB_BAR_BUTTON_SIZE, TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_ICON_SIZE,
+    Workspace, file_type_icon, tab_bar_icon_button,
 };
 
 const TAB_BAR_GAP: Pixels = px(6.);
@@ -677,14 +677,14 @@ fn tab_close_button(
         .debug_selector(move || format!("close-tab-slot:{path_text}"))
         .group(close_group.clone())
         .flex_shrink_0()
-        .size(px(20.))
+        .size(TAB_CLOSE_BUTTON_SIZE)
         .rounded(px(6.))
         .cursor_pointer()
         .hover(|style| style.bg(colors.danger.opacity(0.12)))
         .child(
             Button::new(button_id)
                 .text()
-                .size(px(20.))
+                .size(TAB_CLOSE_BUTTON_SIZE)
                 .p_0()
                 .accessibility_label(label.clone())
                 .tooltip(label)
@@ -708,7 +708,7 @@ fn tab_close_button(
                             div()
                                 .id(icon_focus_id)
                                 .group_hover(close_group, |style| style.text_color(colors.danger))
-                                .child(Icon::new(IconName::X).size(px(14.))),
+                                .child(Icon::new(IconName::X).size(TAB_CLOSE_ICON_SIZE)),
                         ),
                 ),
         )

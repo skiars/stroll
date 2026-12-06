@@ -16,6 +16,7 @@ pub(super) enum EditorLoad {
     Text(FileBuffer, Option<ServerProject>),
     LargePaged(LargeFileTarget),
     Details(FileInformation),
+    Image(image_tab::ImageData),
 }
 
 #[derive(Clone)]
@@ -139,6 +140,10 @@ impl Workspace {
                 self.file_information.insert(path.to_owned(), details);
             }
             EditorLoad::Details(_) => {}
+            EditorLoad::Image(data) => {
+                self.file_information.remove(path);
+                self.install_loaded_image_tab(path, data, window);
+            }
         }
     }
 

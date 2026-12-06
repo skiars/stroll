@@ -1,9 +1,9 @@
 use std::{
     any::TypeId,
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -15,8 +15,8 @@ use gpui::{
     relative,
 };
 use gpui_base::{
-    Toast as BaseToast, ToastManager, ToastMotion, ToastOptions, ToastStack, ToastStackState,
-    ToastTransitionStatus,
+    PopupFrame, Toast as BaseToast, ToastManager, ToastMotion, ToastOptions, ToastStack,
+    ToastStackState, ToastTransitionStatus,
 };
 
 use crate::{
@@ -31,6 +31,9 @@ const NOTIFICATION_TRANSITION_DURATION: Duration = Duration::from_millis(400);
 const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(200);
 const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(96.);
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
+const STACK_EXIT_DURATION: Duration = Duration::from_millis(180);
+const STACK_EXIT_TRAVEL: Pixels = px(6.);
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTIFICATION_ADVANCE_INTERVAL: Duration = Duration::from_millis(50);
 struct DismissRequest;
 
@@ -125,6 +128,8 @@ pub struct Notification {
     placement: Option<Anchor>,
     delivery: Option<NotificationDelivery>,
     autohide: bool,
+    stack_retention: Option<Duration>,
+    skip_enter: bool,
     occlude_background: bool,
     action_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
     content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
@@ -187,6 +192,8 @@ impl Notification {
             placement: None,
             delivery: None,
             autohide: true,
+            stack_retention: None,
+            skip_enter: false,
             occlude_background: true,
             action_builder: None,
             content_builder: None,
@@ -352,6 +359,14 @@ impl Notification {
         self
     }
 
+    /// Stroll's window-local stack uses an idle timeout and retains recent cards
+    /// for the next arrival. Other notifications use their individual timeout.
+    #[doc(hidden)]
+    pub fn stack_retention(mut self, duration: Duration) -> Self {
+        self.stack_retention = Some(duration);
+        self
+    }
+
     /// Called when the user closes the toast with its close button or a middle click.
     pub fn on_user_dismiss(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_user_dismiss = Some(Rc::new(callback));
@@ -438,6 +453,7 @@ impl Render for Notification {
 
         let transition_status = self.transition_status;
         let closing = transition_status == ToastTransitionStatus::Ending;
+        let skip_enter = self.skip_enter;
         let icon = match self.type_ {
             None => self.icon.clone(),
             Some(type_) => Some(type_.icon(cx)),
@@ -478,6 +494,7 @@ impl Render for Notification {
                 v_flex()
                     .flex_1()
                     .overflow_hidden()
+                    .when(action.is_none(), |this| this.pr_4())
                     .when(has_icon, |this| this.pl_6())
                     .when_some(self.title.clone(), |this, title| {
                         this.child(
@@ -505,14 +522,12 @@ impl Render for Notification {
                     .top_1()
                     .right_1()
                     .debug_selector(|| "notification-close".into())
-                    .invisible()
-                    .group_hover("", |this| this.visible())
                     .child(
                         Button::new("close")
                             .icon(IconName::Close)
                             .accessibility_label("Close")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.dismiss_by_user(window, cx);
@@ -530,54 +545,66 @@ impl Render for Notification {
                     view.dismiss_by_user(window, cx);
                 }
             }))
-            .with_animation(
-                ElementId::NamedInteger("slide-down".into(), closing as u64),
-                Animation::new(if closing {
-                    NOTIFICATION_EXIT_DURATION
-                } else {
-                    NOTIFICATION_TRANSITION_DURATION
-                })
-                .with_easing(cubic_bezier(0.25, 0.1, 0.25, 1.)),
-                move |this, delta| {
-                    if closing {
-                        let opacity = 1. - delta;
-                        let that = this.opacity(opacity).shadow(toast_shadow(opacity.powi(3)));
-                        let y_offset = match placement {
-                            Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
-                                -delta * NOTIFICATION_TRANSITION_OFFSET
+            .map(|toast| {
+                if skip_enter && !closing {
+                    return toast.into_any_element();
+                }
+                toast
+                    .with_animation(
+                        ElementId::NamedInteger("slide-down".into(), closing as u64),
+                        Animation::new(if closing {
+                            NOTIFICATION_EXIT_DURATION
+                        } else {
+                            NOTIFICATION_TRANSITION_DURATION
+                        })
+                        .with_easing(cubic_bezier(0.25, 0.1, 0.25, 1.)),
+                        move |this, delta| {
+                            if closing {
+                                let opacity = 1. - delta;
+                                let that =
+                                    this.opacity(opacity).shadow(toast_shadow(opacity.powi(3)));
+                                let y_offset = match placement {
+                                    Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
+                                        -delta * NOTIFICATION_TRANSITION_OFFSET
+                                    }
+                                    Anchor::BottomLeft
+                                    | Anchor::BottomRight
+                                    | Anchor::BottomCenter => {
+                                        delta * NOTIFICATION_TRANSITION_OFFSET
+                                    }
+                                    _ => px(0.),
+                                };
+                                that.top(y_offset)
+                            } else {
+                                let y_offset = match placement {
+                                    Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
+                                        -NOTIFICATION_TRANSITION_OFFSET
+                                            + delta * NOTIFICATION_TRANSITION_OFFSET
+                                    }
+                                    Anchor::BottomLeft
+                                    | Anchor::BottomRight
+                                    | Anchor::BottomCenter => {
+                                        NOTIFICATION_TRANSITION_OFFSET
+                                            - delta * NOTIFICATION_TRANSITION_OFFSET
+                                    }
+                                    _ => px(0.),
+                                };
+                                let opacity = delta;
+                                // GPUI paints a drop shadow *under* the card and has no
+                                // group compositing, so a card that is still translucent
+                                // does not hide its own shadow and it shows through as a
+                                // dark slab. Ramping the ink by the cube of the fade
+                                // keeps it out of sight until the card can cover it —
+                                // where this used to drop the shadow outright past a
+                                // threshold, which popped.
+                                this.top(px(0.) + y_offset)
+                                    .opacity(opacity)
+                                    .shadow(toast_shadow(opacity.powi(3)))
                             }
-                            Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => {
-                                delta * NOTIFICATION_TRANSITION_OFFSET
-                            }
-                            _ => px(0.),
-                        };
-                        that.top(y_offset)
-                    } else {
-                        let y_offset = match placement {
-                            Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
-                                -NOTIFICATION_TRANSITION_OFFSET
-                                    + delta * NOTIFICATION_TRANSITION_OFFSET
-                            }
-                            Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => {
-                                NOTIFICATION_TRANSITION_OFFSET
-                                    - delta * NOTIFICATION_TRANSITION_OFFSET
-                            }
-                            _ => px(0.),
-                        };
-                        let opacity = delta;
-                        // GPUI paints a drop shadow *under* the card and has no
-                        // group compositing, so a card that is still translucent
-                        // does not hide its own shadow and it shows through as a
-                        // dark slab. Ramping the ink by the cube of the fade
-                        // keeps it out of sight until the card can cover it —
-                        // where this used to drop the shadow outright past a
-                        // threshold, which popped.
-                        this.top(px(0.) + y_offset)
-                            .opacity(opacity)
-                            .shadow(toast_shadow(opacity.powi(3)))
-                    }
-                },
-            )
+                        },
+                    )
+                    .into_any_element()
+            })
     }
 }
 
@@ -746,6 +773,42 @@ struct AnchorStack {
     focus_handle: FocusHandle,
 }
 
+struct RecentToast {
+    id: NotificationId,
+    notification: Entity<Notification>,
+    expires_at: Instant,
+}
+
+/// A shared, reversible transition for the recent stack.
+#[derive(Clone, Copy)]
+struct StackMotion {
+    started: Instant,
+    from: f32,
+    opening: bool,
+}
+
+impl StackMotion {
+    fn sample(self, now: Instant, reduce_motion: bool) -> (f32, bool) {
+        let target = f32::from(self.opening);
+        let duration = if self.opening {
+            STACK_EXIT_DURATION.mul_f32(1. - self.from)
+        } else {
+            STACK_EXIT_DURATION
+        };
+        let elapsed = now.saturating_duration_since(self.started);
+        if reduce_motion || elapsed >= duration {
+            return (target, false);
+        }
+        let t = elapsed.as_secs_f32() / duration.as_secs_f32();
+        let eased = if self.opening {
+            1. - (1. - t).powi(3)
+        } else {
+            t * t
+        };
+        (self.from + (target - self.from) * eased, true)
+    }
+}
+
 /// A list of notifications.
 pub struct NotificationList {
     /// Notifications that will be auto hidden.
@@ -754,6 +817,11 @@ pub struct NotificationList {
     focus_handle: FocusHandle,
     /// Mounted notifications that hide themselves after a timeout.
     autohide_ids: HashSet<NotificationId>,
+    /// Recent cards can outlive their mounted toast and return on the next arrival.
+    recent: VecDeque<RecentToast>,
+    /// Last clock sample and remaining time before the recent stack fades.
+    stack_idle: Option<(Instant, Duration)>,
+    stack_motion: Option<StackMotion>,
     /// Whether the lifecycle clock is running. The loop clears it as it exits.
     is_advancing: bool,
     _subscriptions: HashMap<NotificationId, Subscription>,
@@ -766,6 +834,9 @@ impl NotificationList {
             stacks: Vec::new(),
             focus_handle: cx.focus_handle().tab_stop(true),
             autohide_ids: HashSet::new(),
+            recent: VecDeque::new(),
+            stack_idle: None,
+            stack_motion: None,
             is_advancing: false,
             _subscriptions: HashMap::new(),
         }
@@ -805,12 +876,15 @@ impl NotificationList {
     /// Whether a mounted notification is in transition or counting down to
     /// autohide. A paused countdown still needs its last sample kept current.
     fn needs_clock(&self) -> bool {
-        self.notifications
-            .iter()
-            .any(|(id, _, status)| match status {
-                ToastTransitionStatus::Present => self.autohide_ids.contains(id),
-                ToastTransitionStatus::Starting | ToastTransitionStatus::Ending => true,
-            })
+        self.stack_idle.is_some()
+            || self.stack_motion.is_some()
+            || self
+                .notifications
+                .iter()
+                .any(|(id, _, status)| match status {
+                    ToastTransitionStatus::Present => self.autohide_ids.contains(id),
+                    ToastTransitionStatus::Starting | ToastTransitionStatus::Ending => true,
+                })
     }
 
     fn is_expanded(&self) -> bool {
@@ -884,11 +958,73 @@ impl NotificationList {
         }
 
         let id = notification.id.clone();
+        let retention = notification.stack_retention;
         let autohide = notification.autohide;
-        let window_id = window.window_handle().window_id();
-
+        let now = cx.background_executor().now();
         let notification = cx.new(|_| notification);
+        self.forget_recent(&id);
+        if let Some(retention) = retention {
+            if let Some(motion) = self.stack_motion.filter(|motion| !motion.opening) {
+                let (opacity, running) = motion.sample(now, cx.reduce_motion());
+                if running {
+                    self.stack_motion = Some(StackMotion {
+                        started: now,
+                        from: opacity,
+                        opening: true,
+                    });
+                } else {
+                    self.finish_stack_exit(window, cx);
+                }
+            }
+            if !self.is_expanded() {
+                self.expire_recent(now, cx);
+            }
+            self.recent.push_back(RecentToast {
+                id,
+                notification,
+                expires_at: now + retention,
+            });
+            let limit = cx.theme().notification.max_items.max(1);
+            while self.recent.len() > limit {
+                let oldest = self.recent.pop_front().unwrap();
+                self.hide(&oldest.id, now, cx);
+            }
+            self.stack_idle = Some((now, NOTIFICATION_TIMEOUT));
+            let to_mount: Vec<_> = self
+                .recent
+                .iter()
+                .filter(|item| {
+                    item.expires_at > now
+                        && (self.notifications.get(&item.id) != Some(&item.notification)
+                            || item.notification.read(cx).transition_status
+                                == ToastTransitionStatus::Ending)
+                })
+                .map(|item| (item.id.clone(), item.notification.clone()))
+                .collect();
+            for (id, notification) in to_mount {
+                self.mount(id, notification, false, now, window, cx);
+            }
+        } else {
+            self.mount(id, notification, autohide, now, window, cx);
+        }
+        self.start_advancing(window, cx);
+        cx.notify();
+    }
 
+    fn mount(
+        &mut self,
+        id: NotificationId,
+        notification: Entity<Notification>,
+        autohide: bool,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recovering = self.stack_motion.is_some_and(|motion| motion.opening);
+        notification.update(cx, |note, _| {
+            note.skip_enter = recovering && note.stack_retention.is_some();
+            note.transition_status = ToastTransitionStatus::Starting;
+        });
         let dismiss_id = id.clone();
         self._subscriptions.insert(
             id.clone(),
@@ -896,16 +1032,7 @@ impl NotificationList {
                 &notification,
                 window,
                 move |view, _, _: &DismissRequest, window, cx| {
-                    if view
-                        .notifications
-                        .dismiss(&dismiss_id, cx.background_executor().now())
-                    {
-                        if let Some(note) = view.notifications.get(&dismiss_id) {
-                            note.update(cx, |note, cx| note.begin_close(cx));
-                        }
-                        SystemNotificationRegistry::dismiss(cx, &dismiss_id, window_id);
-                        view.start_advancing(window, cx);
-                    }
+                    view.close(dismiss_id.clone(), window, cx);
                 },
             ),
         );
@@ -914,17 +1041,48 @@ impl NotificationList {
         } else {
             self.autohide_ids.remove(&id);
         }
-
         self.notifications.push(
             id,
             notification,
             ToastOptions {
-                timeout: autohide.then_some(Duration::from_secs(5)),
+                timeout: autohide.then_some(NOTIFICATION_TIMEOUT),
             },
-            cx.background_executor().now(),
+            now,
         );
-        self.start_advancing(window, cx);
-        cx.notify();
+    }
+
+    fn forget_recent(&mut self, id: &NotificationId) {
+        self.recent.retain(|item| &item.id != id);
+        if self.recent.is_empty() {
+            self.stack_idle = None;
+        }
+    }
+
+    fn expire_recent(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let mut expired = Vec::new();
+        self.recent.retain(|item| {
+            if item.expires_at <= now {
+                expired.push(item.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in expired {
+            self.hide(&id, now, cx);
+        }
+        if self.recent.is_empty() {
+            self.stack_idle = None;
+        }
+    }
+
+    fn hide(&mut self, id: &NotificationId, now: Instant, cx: &mut Context<Self>) {
+        if self.notifications.dismiss(id, now) {
+            if let Some(note) = self.notifications.get(id) {
+                note.update(cx, |note, cx| note.begin_close(cx));
+            }
+            cx.notify();
+        }
     }
 
     /// Post the notification to the OS notification center and register the
@@ -952,10 +1110,65 @@ impl NotificationList {
         });
     }
 
+    fn unmount(&mut self, id: &NotificationId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(note) = self.notifications.remove(id) {
+            self.complete_removal(id, note, window, cx);
+        }
+    }
+
+    fn complete_removal(
+        &mut self,
+        id: &NotificationId,
+        note: Entity<Notification>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions.remove(id);
+        self.autohide_ids.remove(id);
+        note.update(cx, |note, cx| note.complete_close(window, cx));
+    }
+
+    fn finish_stack_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stack_motion = None;
+        let ids: Vec<_> = self.recent.iter().map(|item| item.id.clone()).collect();
+        for id in ids {
+            self.unmount(&id, window, cx);
+        }
+        cx.notify();
+    }
+
     fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changes = self
-            .notifications
-            .advance(cx.background_executor().now(), self.is_expanded());
+        let now = cx.background_executor().now();
+        let expanded = self.is_expanded();
+        if let Some((last, remaining)) = &mut self.stack_idle {
+            let deadline = *last + *remaining;
+            if !expanded {
+                *remaining = remaining.saturating_sub(now.saturating_duration_since(*last));
+            }
+            *last = now;
+            if remaining.is_zero() {
+                self.stack_idle = None;
+                self.stack_motion = Some(StackMotion {
+                    started: deadline,
+                    from: 1.,
+                    opening: false,
+                });
+                cx.notify();
+            } else if !expanded {
+                self.expire_recent(now, cx);
+            }
+        }
+        if let Some(motion) = self.stack_motion
+            && !motion.sample(now, cx.reduce_motion()).1
+        {
+            if motion.opening {
+                self.stack_motion = None;
+                cx.notify();
+            } else {
+                self.finish_stack_exit(window, cx);
+            }
+        }
+        let changes = self.notifications.advance(now, expanded);
         for id in changes.presented {
             if let Some(note) = self.notifications.get(&id) {
                 note.update(cx, |note, cx| note.complete_enter(cx));
@@ -967,9 +1180,7 @@ impl NotificationList {
             }
         }
         for (id, note) in changes.removed {
-            self._subscriptions.remove(&id);
-            self.autohide_ids.remove(&id);
-            note.update(cx, |note, cx| note.complete_close(window, cx));
+            self.complete_removal(&id, note, window, cx);
         }
         if changes.changed {
             cx.notify();
@@ -986,13 +1197,15 @@ impl NotificationList {
         // Unconditional: a system-only notification has no toast to dismiss,
         // but its system counterpart must still be retracted.
         SystemNotificationRegistry::dismiss(cx, &id, window.window_handle().window_id());
-        if self
-            .notifications
-            .dismiss(&id, cx.background_executor().now())
-        {
-            if let Some(n) = self.notifications.get(&id) {
-                n.update(cx, |note, cx| note.begin_close(cx))
-            }
+        let fading = self.stack_motion.is_some_and(|motion| !motion.opening)
+            && self.recent.iter().any(|item| item.id == id);
+        self.forget_recent(&id);
+        if fading {
+            self.unmount(&id, window, cx);
+        } else {
+            self.hide(&id, cx.background_executor().now(), cx);
+        }
+        if self.needs_clock() {
             self.start_advancing(window, cx);
         }
         cx.notify();
@@ -1011,6 +1224,12 @@ impl NotificationList {
             type_id,
             window.window_handle().window_id(),
         );
+        self.recent.retain(|item| match &item.id {
+            NotificationId::Id(t) | NotificationId::IdAndElementId(t, _) => *t != type_id,
+        });
+        if self.recent.is_empty() {
+            self.stack_idle = None;
+        }
         let matched: Vec<_> = self
             .notifications
             .iter()
@@ -1034,6 +1253,11 @@ impl NotificationList {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stack_motion.is_some() {
+            self.finish_stack_exit(window, cx);
+        }
+        self.recent.clear();
+        self.stack_idle = None;
         SystemNotificationRegistry::dismiss_all(cx, window.window_handle().window_id());
         for id in self
             .notifications
@@ -1070,6 +1294,14 @@ impl Render for NotificationList {
         self.stacks
             .retain(|(anchor, _)| groups.iter().any(|(a, _, _)| a == anchor));
 
+        let sample = self.stack_motion.map(|motion| {
+            let (opacity, running) =
+                motion.sample(cx.background_executor().now(), cx.reduce_motion());
+            if running {
+                window.request_animation_frame();
+            }
+            (opacity, !motion.opening)
+        });
         let default_focus_handle = self.focus_handle.clone();
         let stacks = groups.into_iter().map(|(anchor, stack_id, items)| {
             let stack_ix = self
@@ -1092,31 +1324,77 @@ impl Render for NotificationList {
                 });
             let stack = &self.stacks[stack_ix].1;
 
-            items
+            let (opacity, closing) = sample
+                .filter(|_| {
+                    items
+                        .iter()
+                        .any(|(_, item)| item.read(cx).stack_retention.is_some())
+                })
+                .unwrap_or((1., false));
+            let travel = (1. - opacity) * STACK_EXIT_TRAVEL;
+            let mixed = (closing || opacity < 1.)
+                && items
+                    .iter()
+                    .any(|(_, item)| item.read(cx).stack_retention.is_none());
+            let item_travel = match anchor {
+                Anchor::LeftCenter | Anchor::RightCenter => px(0.),
+                _ => travel,
+            };
+            let (stack_opacity, travel) = if mixed {
+                (1., px(0.))
+            } else {
+                (opacity, travel)
+            };
+            let stack = items
                 .into_iter()
                 .fold(
                     ToastStack::new(stack_id, stack.state.clone()),
-                    |stack, (id, item)| stack.item(format!("{id:?}"), item),
+                    |stack, (id, item)| {
+                        if mixed && item.read(cx).stack_retention.is_some() {
+                            stack.item(
+                                format!("{id:?}"),
+                                PopupFrame::new(
+                                    div()
+                                        .w_full()
+                                        .relative()
+                                        .top(item_travel)
+                                        .opacity(opacity)
+                                        .child(item),
+                                    closing,
+                                ),
+                            )
+                        } else {
+                            stack.item(format!("{id:?}"), item)
+                        }
+                    },
                 )
                 .placement(anchor)
+                .freeze_layout(closing)
+                .opacity(stack_opacity)
                 .focus_handle(stack.focus_handle.clone())
                 .v_flex()
                 .w(width)
                 .max_h(size.height)
                 .absolute()
                 .map(|this| match anchor {
-                    Anchor::TopLeft => this.top(margins.top).left(margins.left),
-                    Anchor::TopRight => this.top(margins.top).right(margins.right),
-                    Anchor::TopCenter => this.top(margins.top).left(relative(0.5)).ml(-width / 2.),
-                    Anchor::BottomLeft => this.bottom(margins.bottom).left(margins.left),
-                    Anchor::BottomRight => this.bottom(margins.bottom).right(margins.right),
+                    Anchor::TopLeft => this.top(margins.top + travel).left(margins.left),
+                    Anchor::TopRight => this.top(margins.top + travel).right(margins.right),
+                    Anchor::TopCenter => this
+                        .top(margins.top + travel)
+                        .left(relative(0.5))
+                        .ml(-width / 2.),
+                    Anchor::BottomLeft => this.bottom(margins.bottom - travel).left(margins.left),
+                    Anchor::BottomRight => {
+                        this.bottom(margins.bottom - travel).right(margins.right)
+                    }
                     Anchor::BottomCenter => this
-                        .bottom(margins.bottom)
+                        .bottom(margins.bottom - travel)
                         .left(relative(0.5))
                         .ml(-width / 2.),
                     Anchor::LeftCenter => this.left(margins.left).top_0().bottom_0().my_auto(),
                     Anchor::RightCenter => this.right(margins.right).top_0().bottom_0().my_auto(),
-                })
+                });
+            PopupFrame::new(stack, closing && !mixed)
         });
 
         div().size_full().children(stacks)

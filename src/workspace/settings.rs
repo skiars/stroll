@@ -637,6 +637,14 @@ impl Workspace {
             self.reset_vim(cx);
         }
         let config = self.config.current();
+        if previous.notifications != config.notifications {
+            super::toast::Messages::set_do_not_disturb(
+                &self.messages,
+                config.notifications.do_not_disturb,
+                window,
+                cx,
+            );
+        }
         if previous.files != config.files {
             let associations = &self.config.file_associations;
             for (path, file) in &self.files {

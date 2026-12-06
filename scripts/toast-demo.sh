@@ -142,7 +142,7 @@ Checklist
    repository, and it can be closed.
 
 Every toast sits in the bottom-right corner, leaves the editor layout
-untouched, and closes with its hover button or a middle click.
+untouched, and closes with its close button or a middle click.
 CHECKLIST
 
 echo

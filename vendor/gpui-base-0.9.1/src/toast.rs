@@ -68,6 +68,22 @@ pub struct ToastStackState {
     width: Rc<std::cell::Cell<Pixels>>,
     hovered: Rc<std::cell::Cell<bool>>,
     focused: Rc<std::cell::Cell<bool>>,
+    layout: Rc<RefCell<StackLayout>>,
+}
+
+#[derive(Debug, Default)]
+struct StackLayout {
+    height: Option<Pixels>,
+    expanded: bool,
+    items: std::collections::HashMap<ElementId, StackItemLayout>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StackItemLayout {
+    offset: Pixels,
+    inset: Pixels,
+    opacity: f32,
+    hidden: bool,
 }
 
 impl ToastStackState {
@@ -194,6 +210,13 @@ impl<I: Clone + Eq, T> ToastManager<I, T> {
         replaced
     }
 
+    /// Detach a toast whose containing stack has finished its exit.
+    #[doc(hidden)]
+    pub fn remove(&mut self, id: &I) -> Option<T> {
+        let index = self.entries.iter().position(|entry| &entry.id == id)?;
+        self.entries.remove(index).map(|entry| entry.value)
+    }
+
     /// Begin a toast's exit transition, returning whether its state changed.
     pub fn dismiss(&mut self, id: &I, now: Instant) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|entry| &entry.id == id) else {
@@ -287,6 +310,7 @@ pub struct ToastStack {
     motion: ToastMotion,
     placement: Anchor,
     focus_handle: Option<FocusHandle>,
+    freeze_layout: bool,
     children: Vec<(ElementId, AnyElement)>,
 }
 
@@ -302,6 +326,7 @@ impl ToastStack {
             motion: ToastMotion::sonner(),
             placement: Anchor::TopRight,
             focus_handle: None,
+            freeze_layout: false,
             children: Vec::new(),
         }
     }
@@ -321,6 +346,13 @@ impl ToastStack {
     /// Set the viewport edge used to anchor stack geometry.
     pub fn placement(mut self, placement: Anchor) -> Self {
         self.placement = placement;
+        self
+    }
+
+    /// Use the last rendered card positions while the stack itself exits.
+    #[doc(hidden)]
+    pub fn freeze_layout(mut self, freeze: bool) -> Self {
+        self.freeze_layout = freeze;
         self
     }
 
@@ -413,12 +445,18 @@ fn stack_geometry(
 
 impl RenderOnce for ToastStack {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focused = self
-            .focus_handle
-            .as_ref()
-            .is_some_and(|handle| handle.contains_focused(window, cx));
-        self.state.focused.set(focused);
-        let expanded = self.state.is_expanded();
+        let mut layout = self.state.layout.borrow_mut();
+        let frozen = self.freeze_layout && layout.height.is_some();
+        let expanded = if frozen {
+            layout.expanded
+        } else {
+            let focused = self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.contains_focused(window, cx));
+            self.state.focused.set(focused);
+            self.state.is_expanded()
+        };
         let keys = self
             .children
             .iter()
@@ -466,17 +504,25 @@ impl RenderOnce for ToastStack {
         // snap on settling, so it is a transient, not a resting error.
         let geometry = Spring::new(self.motion.duration).with_epsilon(0.1);
         let fade = Spring::new(self.motion.duration);
-        let stack_height = spring(
-            (self.id.clone(), "height"),
-            if expanded {
-                expanded_height
-            } else {
-                collapsed_height
-            },
-            geometry,
-            window,
-            cx,
-        );
+        let stack_height = if frozen {
+            layout.height.unwrap()
+        } else {
+            let height = spring(
+                (self.id.clone(), "height"),
+                if expanded {
+                    expanded_height
+                } else {
+                    collapsed_height
+                },
+                geometry,
+                window,
+                cx,
+            );
+            layout.height = Some(height);
+            layout.expanded = expanded;
+            layout.items.retain(|id, _| keys.contains(id));
+            height
+        };
         let items = self
             .children
             .into_iter()
@@ -492,49 +538,63 @@ impl RenderOnce for ToastStack {
                 } else {
                     collapsed_offset
                 };
-                let offset = spring(
-                    (item_id.clone(), "offset"),
-                    target_offset,
-                    geometry,
-                    window,
-                    cx,
-                );
-                let target_inset = if expanded {
-                    px(0.)
+                let snapshot = if frozen {
+                    layout.items.get(&item_id).copied()
                 } else {
-                    stack_width * (scale_step * rank.min(collapsed_visible - 1) as f32 / 2.)
+                    None
                 };
-                let inset = spring(
-                    (item_id.clone(), "inset"),
-                    target_inset,
-                    geometry,
-                    window,
-                    cx,
-                );
-                let opacity = spring(
-                    (item_id.clone(), "visibility"),
-                    if expanded || rank < collapsed_visible {
-                        1.
+                let item = snapshot.unwrap_or_else(|| {
+                    let offset = spring(
+                        (item_id.clone(), "offset"),
+                        target_offset,
+                        geometry,
+                        window,
+                        cx,
+                    );
+                    let target_inset = if expanded {
+                        px(0.)
                     } else {
-                        0.
-                    },
-                    fade,
-                    window,
-                    cx,
-                );
+                        stack_width * (scale_step * rank.min(collapsed_visible - 1) as f32 / 2.)
+                    };
+                    let inset = spring(
+                        (item_id.clone(), "inset"),
+                        target_inset,
+                        geometry,
+                        window,
+                        cx,
+                    );
+                    let opacity = spring(
+                        (item_id.clone(), "visibility"),
+                        if expanded || rank < collapsed_visible {
+                            1.
+                        } else {
+                            0.
+                        },
+                        fade,
+                        window,
+                        cx,
+                    );
+                    StackItemLayout {
+                        offset,
+                        inset,
+                        opacity,
+                        hidden: !expanded && rank >= collapsed_visible,
+                    }
+                });
+                if !frozen {
+                    layout.items.insert(item_id.clone(), item);
+                }
                 div()
                     .id(item_id.clone())
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    .top(offset)
-                    .left(inset)
-                    .right(inset)
-                    .opacity(opacity)
-                    .when(!expanded && rank >= collapsed_visible, |this| {
-                        this.invisible()
-                    })
+                    .top(item.offset)
+                    .left(item.inset)
+                    .right(item.inset)
+                    .opacity(item.opacity)
+                    .when(item.hidden, |this| this.invisible())
                     .on_prepaint(move |bounds, _, cx| {
                         let mut heights = measured.borrow_mut();
                         if heights.get(&measured_id).copied() != Some(bounds.size.height) {
@@ -543,7 +603,8 @@ impl RenderOnce for ToastStack {
                         }
                     })
                     .child(child)
-            });
+            })
+            .collect::<Vec<_>>();
 
         let hovered_state = self.state.hovered.clone();
         let measured_width = self.state.width.clone();

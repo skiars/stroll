@@ -799,6 +799,7 @@ impl RenderOnce for Input {
             && !presentation.is_loading()
             && state.text(cx).len() > 0
             && !presentation.is_multi_line();
+        let clear_button_size = px(20.);
         let has_suffix =
             suffix.is_some() || presentation.is_loading() || self.mask_toggle || show_clear_button;
 
@@ -898,7 +899,21 @@ impl RenderOnce for Input {
                 this.child(state.clone().into_any_element())
             })
             .when(has_suffix, |this| {
-                this.pr(if self.compact_field {
+                this.pr(if show_clear_button && suffix.is_none() {
+                    let height = match self.height {
+                        Some(DefiniteLength::Absolute(height)) => height,
+                        _ => self.size.control_height(),
+                    }
+                    .to_pixels(window.rem_size());
+                    let border = if self.appearance && self.bordered {
+                        px(1.)
+                    } else {
+                        px(0.)
+                    };
+                    // The button is vertically centered. Match its top and bottom
+                    // insets at the trailing edge, which already includes the border.
+                    ((height - clear_button_size) / 2. - border).max(px(0.))
+                } else if self.compact_field {
                     px(2.)
                 } else {
                     self.size.input_px()
@@ -917,13 +932,21 @@ impl RenderOnce for Input {
                             this.child(Self::render_toggle_mask_button(&state, cx))
                         })
                         .when(show_clear_button, |this| {
-                            this.child(clear_button(cx).on_click({
-                                let state = state.clone();
-                                move |_, window, cx| {
-                                    state.clean(window, cx);
-                                    state.focus(window, cx);
-                                }
-                            }))
+                            this.child(
+                                clear_button(cx)
+                                    .ghost()
+                                    .with_size(clear_button_size)
+                                    .icon(gpui_kit_assets::IconName::X)
+                                    .icon_size(px(14.))
+                                    .rounded(px(6.))
+                                    .on_click({
+                                        let state = state.clone();
+                                        move |_, window, cx| {
+                                            state.clean(window, cx);
+                                            state.focus(window, cx);
+                                        }
+                                    }),
+                            )
                         })
                         .children(suffix),
                 )

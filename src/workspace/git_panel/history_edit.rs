@@ -576,7 +576,9 @@ impl GitPanel {
     }
 
     fn notify_rewrite(&self, record: RewriteRecord, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_component::notification::Notification;
+        use super::super::toast::{self, Message, MessageAction};
+        use gpui_component::notification::NotificationType;
+
         let message = match record.kind {
             RewriteKind::Squash => t!("git.history_rewrite_squashed"),
             RewriteKind::Rebase => t!("git.history_rewrite_rebased"),
@@ -584,29 +586,23 @@ impl GitPanel {
             RewriteKind::CherryPick => t!("git.history_rewrite_cherry_picked"),
         };
         let owner = cx.weak_entity();
-        window.push_notification(
-            Notification::success(message)
-                .placement(super::super::toast::PLACEMENT)
-                .action(move |_, _, cx| {
-                    let owner = owner.clone();
-                    let record = record.clone();
-                    action_button("git-history-rewrite-undo")
-                        .debug_selector(|| "git-history-rewrite-undo".into())
-                        .small()
-                        .secondary()
-                        .label(t!("git.history_rewrite_undo_action"))
-                        .on_click(cx.listener(move |notification, _, window, cx| {
-                            notification.dismiss(window, cx);
-                            _ = owner.update(cx, |panel, cx| {
-                                panel.start_history_edit(
-                                    HistoryEdit::UndoRewrite(record.clone()),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }))
-                })
-                .autohide(true),
+        toast::post(
+            Message::new(NotificationType::Success, message).actions(vec![MessageAction::new(
+                "git-history-rewrite-undo",
+                t!("git.history_rewrite_undo_action"),
+                true,
+                move |id, window, cx| {
+                    toast::remove(id, window, cx);
+                    _ = owner.update(cx, |panel, cx| {
+                        panel.start_history_edit(
+                            HistoryEdit::UndoRewrite(record.clone()),
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )]),
+            window,
             cx,
         );
     }

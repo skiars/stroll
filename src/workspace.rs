@@ -82,9 +82,12 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fs,
+    future::{Future, poll_fn},
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 
@@ -194,6 +197,8 @@ impl Render for PaneDrag {
 const TOPBAR_HEIGHT: Pixels = px(36.);
 const FILE_TOOLBAR_HEIGHT: Pixels = px(36.);
 const TAB_BAR_BUTTON_SIZE: Pixels = px(22.);
+const TAB_CLOSE_BUTTON_SIZE: Pixels = px(20.);
+const TAB_CLOSE_ICON_SIZE: Pixels = px(14.);
 const STATUS_BUTTON_HEIGHT: Pixels = px(22.);
 const PANE_RESIZE_GUTTER: Pixels = px(5.);
 const PANE_RESIZE_HIT_WIDTH: Pixels = px(4.);
@@ -996,6 +1001,7 @@ pub struct Workspace {
     _vim_key_interceptor: Subscription,
     ai: crate::ai::Service,
     settings: Option<SettingsWindow>,
+    messages: Entity<toast::Messages>,
     startup_lsp: Lsp,
     lsp_window: AnyWindowHandle,
     editor_font: Option<SharedString>,
@@ -1227,6 +1233,8 @@ impl Workspace {
             })
             .detach();
         let config = config_watch::subscribe(config, window, cx);
+        let messages =
+            toast::Messages::attach(config.current().notifications.do_not_disturb, window, cx);
         ui_scale::apply(config.current().appearance.ui_scale_percent, window, cx);
         let editor_font = Self::configured_editor_font(config.current(), cx);
         let terminal_font = Self::configured_terminal_font(config.current(), cx);
@@ -1243,6 +1251,7 @@ impl Workspace {
             vim: Default::default(),
             _vim_key_interceptor: vim_key_interceptor,
             settings: None,
+            messages,
             startup_lsp,
             lsp_window: window.window_handle(),
             editor_font,
@@ -1902,8 +1911,7 @@ impl Workspace {
         self.dismiss_repository_picker(window, cx);
         self.repository_ui.menu_open = false;
         self.repository_ui.reset_worktrees();
-        self.doc_task = Task::ready(());
-        self.doc_loading = None;
+        self.cancel_document_open(window, cx);
         self.pause_document_images(false, cx);
         self.doc_open_failed = false;
         self.doc_reload_warning = None;
@@ -2086,8 +2094,7 @@ impl Workspace {
         self.git_edit.clear();
         self.git_watch = Task::ready(());
         self.doc = None;
-        self.doc_task = Task::ready(());
-        self.doc_loading = None;
+        self.cancel_document_open(window, cx);
         self.doc_open_failed = false;
         self.doc_reload_warning = None;
         self.open_documents_list = false;
@@ -2377,7 +2384,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.switch_view_with_tree_target(view, document, None, window, cx);
+        self.switch_view_with_tree_target(view, document, None, true, window, cx);
     }
 
     fn switch_view_with_tree_target(
@@ -2385,6 +2392,7 @@ impl Workspace {
         view: WorkspaceView,
         document: Option<(PathBuf, Option<Task<Result<docs::PreparedDocument>>>)>,
         tree_target: Option<PathBuf>,
+        restore_editor_file: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2409,7 +2417,7 @@ impl Workspace {
         }
         self.queue_drafts(window, cx);
         self.capture_session(cx);
-        self.cancel_document_navigation(cx);
+        self.cancel_document_navigation(window, cx);
         self.cancel_file_open();
         self.tree_scroll = UniformListScrollHandle::new();
         self.tree_horizontal = Default::default();
@@ -2467,7 +2475,7 @@ impl Workspace {
             if let Some(path) = tree_target {
                 self.reveal_in_file_tree(path, false, false, true, window, cx);
                 self.restore_active_file_preserving_tree(window, cx);
-            } else {
+            } else if restore_editor_file {
                 self.restore_active_file(window, cx);
             }
         }
@@ -2587,14 +2595,20 @@ impl Workspace {
         }
     }
 
-    fn cancel_document_navigation(&mut self, cx: &mut Context<Self>) {
+    fn cancel_document_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc_loading.take().is_some() {
+            self.doc_task = Task::ready(());
+            toast::set_document_loading(false, window, cx);
+        }
+    }
+
+    fn cancel_document_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .doc_loading
             .as_ref()
             .is_some_and(|open| open.navigation.is_some())
         {
-            self.doc_loading = None;
-            self.doc_task = Task::ready(());
+            self.cancel_document_open(window, cx);
             self.pause_document_images(false, cx);
             cx.notify();
         }
@@ -2670,6 +2684,9 @@ impl Workspace {
         {
             return;
         }
+        if matches!(self.loading_file, Some((_, FileOpen::DocumentLink { .. }))) {
+            self.cancel_file_open();
+        }
         if prepared.is_none() {
             if let Some(pending) = &mut self.doc_loading
                 && pending.path == path
@@ -2685,8 +2702,7 @@ impl Workspace {
                 && doc.read(cx).path == path
             {
                 if navigation.is_some() && self.doc_loading.is_some() {
-                    self.doc_loading = None;
-                    self.doc_task = Task::ready(());
+                    self.cancel_document_open(window, cx);
                     self.pause_document_images(false, cx);
                     cx.notify();
                 }
@@ -2720,6 +2736,7 @@ impl Workspace {
                 return;
             }
         }
+        self.cancel_document_open(window, cx);
         let repo = self.repository.clone();
         let standalone = self.standalone;
         let local_text = self.local_document_text(&path);
@@ -2746,7 +2763,7 @@ impl Workspace {
             || path.parent().unwrap_or(Path::new("")).to_owned(),
             |repo| repo.root.clone(),
         );
-        let load = prepared.unwrap_or_else(|| {
+        let mut load = prepared.unwrap_or_else(|| {
             let path = path.clone();
             cx.background_spawn(async move {
                 Self::prepare_document(repo.as_deref(), &path, &store, local_text)
@@ -2760,8 +2777,21 @@ impl Workspace {
             fragment,
             position,
         });
+        let mut progress_delay = cx.background_executor().timer(Duration::from_millis(200));
         self.doc_task = cx.spawn_in(window, async move |this, cx| {
-            let result = load.await;
+            let ready = poll_fn(|cx| match Pin::new(&mut load).poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => Pin::new(&mut progress_delay).poll(cx).map(|()| None),
+            })
+            .await;
+            let result = if let Some(result) = ready {
+                result
+            } else {
+                _ = this.update_in(cx, |_, window, cx| {
+                    toast::set_document_loading(true, window, cx);
+                });
+                load.await
+            };
             _ = this.update_in(cx, move |this, window, cx| {
                 let Some(DocumentOpen {
                     navigation,
@@ -2772,6 +2802,7 @@ impl Workspace {
                 else {
                     return;
                 };
+                toast::set_document_loading(false, window, cx);
                 let refresh = this.doc_refresh_after_open.take().as_ref() == Some(&path);
                 match result {
                     Ok(document) => {
@@ -2850,7 +2881,14 @@ impl Workspace {
                         } else {
                             this.doc_open_failed =
                                 this.view == WorkspaceView::Docs && this.doc.is_none();
-                            toast::warning(window, cx, format!("{error:#}"));
+                            toast::file_failure(
+                                this,
+                                toast::FileOperation::OpenDocument,
+                                &path,
+                                error,
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -2917,11 +2955,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view == WorkspaceView::Docs
-            && let Some(from) = self.document_history_location(cx)
-        {
-            self.switch_view(WorkspaceView::Editor, window, cx);
-            if self.view == WorkspaceView::Editor {
+        if self.view == WorkspaceView::Docs {
+            if !self.confirming_close && !self.repository_overlay_open() {
+                let from = self
+                    .document_history_location(cx)
+                    .unwrap_or_else(|| SourceLocation::empty(WorkspaceView::Docs));
                 self.request_file(path, FileOpen::DocumentLink { from, line }, window, cx);
             }
         } else {
@@ -3009,16 +3047,22 @@ impl Workspace {
             {
                 self.cancel_tree_operation_reveal();
             }
-            self.cancel_document_navigation(cx);
+            self.cancel_document_navigation(window, cx);
         }
         if !matches!(request, FileOpen::Startup | FileOpen::Restore { .. })
+            && !matches!(request, FileOpen::DocumentLink { .. })
             && self.terminal_maximized()
         {
             self.restore_terminal_split();
             cx.notify();
         }
+        let is_svg = PreviewKind::for_path(&path) == Some(PreviewKind::Svg);
         if let Some((loading, pending)) = &mut self.loading_file
             && loading == &path
+            && !(is_svg
+                && matches!(pending, FileOpen::DocumentLink { .. })
+                && matches!(request, FileOpen::DocumentLink { .. })
+                && pending.is_image_browse() != request.is_image_browse())
         {
             match request {
                 _ if matches!(pending, FileOpen::Background) => *pending = request,
@@ -3053,7 +3097,6 @@ impl Workspace {
             }
             return;
         }
-        let is_svg = PreviewKind::for_path(&path) == Some(PreviewKind::Svg);
         if self.loading_file.is_none()
             && self.tabs.active() == Some(&path)
             && (self.files.contains_key(&path)
@@ -3078,16 +3121,23 @@ impl Workspace {
             self.select_loaded_file(path, request, window, cx);
             return;
         }
-        if crate::image_viewer::is_image(&path)
-            && (self.repository.is_some() || path.is_absolute())
-            && (!is_svg || request.is_image_browse())
-        {
-            self.file_information.remove(&path);
-            if !self.images.contains_key(&path) {
-                self.load_image_tab(path.clone(), window, cx);
+        let image_format = crate::image_viewer::format(&path).filter(|_| {
+            (self.repository.is_some() || path.is_absolute())
+                && (!is_svg || request.is_image_browse())
+        });
+        if image_format.is_some() {
+            if !matches!(request, FileOpen::DocumentLink { .. }) {
+                self.file_information.remove(&path);
+                if !self.images.contains_key(&path) {
+                    self.load_image_tab(path.clone(), window, cx);
+                }
+                self.select_loaded_file(path, request, window, cx);
+                return;
             }
-            self.select_loaded_file(path, request, window, cx);
-            return;
+            if self.images.get(&path).is_some_and(|tab| tab.has_image()) {
+                self.select_loaded_file(path, request, window, cx);
+                return;
+            }
         }
         if self.repository.is_none()
             && !(self.standalone && (path.is_absolute() || untitled::is_untitled(&path)))
@@ -3098,7 +3148,15 @@ impl Workspace {
             let path = path.clone();
             let repo = self.repository.clone();
             let store = self.store.clone();
-            cx.background_spawn(async move { EditorLoad::read(repo.as_deref(), &path, &store) })
+            let image = image_format.map(|format| (format, cx.svg_renderer()));
+            cx.background_spawn(async move {
+                if let Some((format, renderer)) = image {
+                    image_tab::ImageData::read(format, repo.as_deref(), &path, None, renderer)
+                        .map(EditorLoad::Image)
+                } else {
+                    EditorLoad::read(repo.as_deref(), &path, &store)
+                }
+            })
         };
         self.loading_file = Some((path, request));
         self.file_task = cx.spawn_in(window, async move |this, cx| {
@@ -3115,6 +3173,18 @@ impl Workspace {
                     }
                     Err(error) => {
                         if matches!(request, FileOpen::Background) {
+                            cx.notify();
+                            return;
+                        }
+                        if matches!(request, FileOpen::DocumentLink { .. }) {
+                            toast::file_failure(
+                                this,
+                                toast::FileOperation::OpenDocument,
+                                &path,
+                                error,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                             return;
                         }
@@ -3170,16 +3240,18 @@ impl Workspace {
                             | FileOpen::ImageBrowse
                             | FileOpen::Jump { .. }
                             | FileOpen::Locate { .. }
+                            | FileOpen::DocumentLink { .. }
                             | FileOpen::Background
                             | FileOpen::History { .. } => {}
-                            FileOpen::DocumentLink { .. } => {
-                                this.switch_view(WorkspaceView::Docs, window, cx);
-                                toast::warning(window, cx, format!("{error:#}"));
-                                cx.notify();
-                                return;
-                            }
                         }
-                        this.show_error(error, window, cx);
+                        toast::file_failure(
+                            this,
+                            toast::FileOperation::Open,
+                            &path,
+                            error,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     }
                 }
@@ -3199,6 +3271,12 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if matches!(request, FileOpen::DocumentLink { .. }) {
+            self.switch_view_with_tree_target(WorkspaceView::Editor, None, None, false, window, cx);
+            if self.view != WorkspaceView::Editor {
+                return;
+            }
+        }
         let navigate = self.view == WorkspaceView::Editor
             && !matches!(
                 request,
@@ -3208,6 +3286,7 @@ impl Workspace {
         let explicit_jump = source_jump || matches!(&request, FileOpen::Locate { .. });
         let paged_line = match &request {
             FileOpen::Locate { paged_line, .. } => *paged_line,
+            FileOpen::DocumentLink { line, .. } => *line,
             _ => None,
         };
         let reveal_tree = !matches!(
@@ -4292,7 +4371,14 @@ impl Workspace {
                 let saved_path = match result {
                     Ok(path) => path,
                     Err(error) => {
-                        this.show_error(error, window, cx);
+                        toast::file_failure(
+                            this,
+                            toast::FileOperation::Save,
+                            &dest,
+                            error,
+                            window,
+                            cx,
+                        );
                         if close_after && this.confirming_close {
                             this.cancel_tab_close(window, cx);
                         }
@@ -4939,7 +5025,14 @@ impl Workspace {
                                 }
                             }
                         }
-                        Err(error) => this.show_error(error, window, cx),
+                        Err(error) => toast::file_failure(
+                            this,
+                            toast::FileOperation::Save,
+                            &path,
+                            error,
+                            window,
+                            cx,
+                        ),
                     }
                 }
                 cx.notify();
@@ -5783,19 +5876,7 @@ impl Workspace {
                     )
                     .child(self.theme_button(cx, colors))
             })
-            .child(
-                icon_button(
-                    "open-settings",
-                    Icon::new(IconName::Settings).text_color(colors.topbar_action_icon),
-                    t!("common.settings"),
-                )
-                .when(self.config.load_error.is_some(), |button| {
-                    button.tooltip(t!("workspace.settings_read_failed"))
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_settings(&ToggleSettings, window, cx)
-                })),
-            )
+            .child(self.messages_button(cx, colors))
     }
 
     pub(super) fn theme_button(&self, cx: &Context<Self>, colors: Palette) -> Button {
@@ -7343,20 +7424,14 @@ impl Workspace {
             .when(!self.standalone, |pane| {
                 pane.child(self.document_toolbar(window, cx, colors))
             })
-            .when(self.doc_loading.is_some(), |el| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_color(colors.muted)
-                        .child(t!("workspace.opening_doc")),
-                )
-            })
             .when_some(self.doc.clone(), |el, reader| {
                 el.child(reader.cached(div().w_full().flex_1().min_w_0().min_h_0().style().clone()))
             })
             .when(
-                !self.standalone && self.doc.is_none() && self.doc_loading.is_none(),
+                !self.standalone
+                    && self.doc.is_none()
+                    && self.doc_loading.is_none()
+                    && !self.docs_tree_loading,
                 |el| {
                     el.child(
                         h_flex()
@@ -7364,9 +7439,7 @@ impl Workspace {
                             .items_center()
                             .justify_center()
                             .text_color(colors.muted)
-                            .child(if self.docs_tree_loading {
-                                t!("workspace.opening_doc")
-                            } else if self.docs_tree.initial.is_some() {
+                            .child(if self.docs_tree.initial.is_some() {
                                 t!("docs.select_from_tree")
                             } else {
                                 t!("workspace.no_docs")

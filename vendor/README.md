@@ -1,5 +1,26 @@
 # GPUI patches
 
+- After Stroll's shared notification timeout, the stack keeps its sampled card
+  positions and fades while moving down 6 px over 180 ms. A new card reverses
+  the fade from its current opacity. The
+  `stack_exit_translates_together_and_recovers_from_its_current_opacity`
+  headless test checks the rendered positions and opacity. A persistent card
+  in the same stack stays opaque and stationary during the idle fade. The
+  `persistent_toast_stays_visible_during_the_shared_idle_fade` test covers
+  the mixed stack.
+
+- Stroll's in-app message stack opts into a shared idle timeout and per-message
+  recent lifetimes. The notification list revives recent cards after idle
+  fade, pauses the stack on hover or focus, and forgets explicitly closed cards.
+  Run the `workspace::toast::tests` headless tests for timing and dismissal.
+
+- Existing text input clear buttons match the file tab close geometry with a
+  20 px click target, a 14 px X icon, and a 6 px corner radius. A trailing clear
+  button has equal top, bottom, and right insets. The
+  `clearing_commit_search_restores_history_and_preserves_explicit_picks`
+  headless test checks hover geometry, clicking outside the icon, and focus
+  returning to the input.
+
 - Settings navigation uses the full sidebar width for its scrollbar overlay.
   Individual navigation rows retain their existing padding, placing the thin
   scrollbar in the right gutter. Settings pages can override their group
@@ -34,6 +55,9 @@
 - The Marksman installation toast opts into pointer passthrough for its
   background. Its buttons still handle their own clicks, so the notice can
   coexist with the controls in the Markdown source editor.
+- Notification close buttons stay visible and reserve room beside the message.
+  The `only_explicit_toast_closure_calls_user_dismiss` headless test clicks the
+  close button without a preceding hover.
 
 The patched crates are the crates.io releases selected in Cargo.lock.
 The published Apache-2.0 licenses are included. The local manifests omit

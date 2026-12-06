@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 
-use gpui_component::{
-    WindowExt as _,
-    notification::{Notification, NotificationDelivery},
-    progress::Progress as ProgressBar,
-};
+use gpui_component::{notification::NotificationType, progress::Progress as ProgressBar};
+
+use super::super::toast::{self, Message, MessageAction};
 
 use super::*;
 use crate::{
@@ -44,8 +42,6 @@ impl PromptKey {
         format!("{}:{}", self.server.id(), self.install.host).into()
     }
 }
-
-struct SetupPrompt;
 
 #[derive(Default)]
 struct SetupRegistry {
@@ -411,55 +407,34 @@ impl Workspace {
         let occlude_background = prompt.server != LanguageServer::Marksman;
         cx.defer(move |cx| {
             _ = handle.update(cx, |_, window, cx| {
-                let notification = Notification::info(message)
+                let dismiss_key = prompt.element_id();
+                let host = prompt.install.host.clone();
+                let server = prompt.server.id();
+                let message = Message::new(NotificationType::Info, message)
+                    .key(prompt.element_id())
                     .occlude_background(occlude_background)
-                    .delivery(NotificationDelivery::InApp)
-                    .id1::<SetupPrompt>(prompt.element_id())
-                    .content(move |_, _, _| {
-                        let (store, workspace, key, prompt) = (
-                            store.clone(),
-                            workspace.clone(),
-                            key.clone(),
-                            prompt.clone(),
-                        );
-                        let dismiss_id = prompt.element_id();
-                        let host = prompt.install.host.clone();
-                        let server = prompt.server.id();
-                        h_flex()
-                            .mt_2()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                action_button("dismiss-language-server-toast")
-                                    .debug_selector(|| "dismiss-language-server-toast".into())
-                                    .small()
-                                    .ghost()
-                                    .label(t!("lsp.dismiss"))
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        _ = store.dismiss_lsp_prompt(&host, server);
-                                        window.remove_notification1::<SetupPrompt>(
-                                            dismiss_id.clone(),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                action_button("install-language-server-toast")
-                                    .debug_selector(|| "install-language-server-toast".into())
-                                    .small()
-                                    .secondary()
-                                    .label(t!("lsp.install"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        _ = workspace.update(cx, |this, cx| {
-                                            this.install_language_tools(&key, Some(&prompt), cx)
-                                        });
-                                    }),
-                            )
-                            .into_any_element()
-                    });
-                super::super::toast::push(notification, window, cx);
+                    .actions(vec![
+                        MessageAction::new(
+                            "dismiss-language-server-toast",
+                            t!("lsp.dismiss"),
+                            false,
+                            move |_, window, cx| {
+                                _ = store.dismiss_lsp_prompt(&host, server);
+                                toast::remove_key(&dismiss_key, window, cx);
+                            },
+                        ),
+                        MessageAction::new(
+                            "install-language-server-toast",
+                            t!("lsp.install"),
+                            true,
+                            move |_, _, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.install_language_tools(&key, Some(&prompt), cx)
+                                });
+                            },
+                        ),
+                    ]);
+                toast::post(message, window, cx);
             });
         });
     }
@@ -505,9 +480,7 @@ impl Workspace {
             .collect::<Vec<_>>();
         cx.defer(move |cx| {
             for (id, handle) in prompts {
-                _ = handle.update(cx, |_, window, cx| {
-                    window.remove_notification1::<SetupPrompt>(id, cx)
-                });
+                _ = handle.update(cx, |_, window, cx| toast::remove_key(&id, window, cx));
             }
         });
         let (update, updates) = async_channel::unbounded();
