@@ -56,6 +56,7 @@ use crate::{
 
 use super::{
     Palette, Workspace, action_button, compact_icon_button, git_time, icon, icon_button,
+    input_icon_inset,
     project_gradient::{self, PaneGradient, ProjectGradient},
     quiet_button, text_base_size,
 };
@@ -2175,9 +2176,16 @@ impl GitPanel {
                                 div().debug_selector(|| "git-commit-search".into()).child(
                                     Input::new(&self.commit_input)
                                         .w_full()
+                                        .pl(input_icon_inset(window, px(13.)))
                                         .bg(ref_picker::field_background(cx))
                                         .cleanable(true)
-                                        .prefix(icon(IconName::Search, colors.muted, 13.)),
+                                        .prefix(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .debug_selector(|| "git-commit-search-icon".into())
+                                                .child(icon(IconName::Search, colors.muted, 13.)),
+                                        ),
                                 ),
                             )
                     }),

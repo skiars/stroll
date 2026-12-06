@@ -694,6 +694,7 @@ impl ManagementDialog {
         form: &Form,
         colors: Palette,
         viewport_height: Pixels,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let field = |index: usize, label: Cow<'static, str>| {
@@ -704,7 +705,7 @@ impl ManagementDialog {
         };
         let mut body = v_flex().min_h_0().gap_2();
         body = match form {
-            Form::Tree(tree) => body.child(self.tree_fields(tree, colors, cx)),
+            Form::Tree(tree) => body.child(self.tree_fields(tree, colors, window, cx)),
             Form::Branch(branch) => body.child(field(0, t!("git.branch_name"))).child(message(
                 t!("git.branch_starting_from", branch = &branch.label),
                 colors.muted,
@@ -1102,7 +1103,7 @@ impl Render for ManagementDialog {
                 body.child(message(t!("git.management_loading"), colors.muted))
             })
             .when_some(form, |body, form| {
-                body.child(self.form_body(form, colors, viewport_height, cx))
+                body.child(self.form_body(form, colors, viewport_height, window, cx))
             })
             .when(
                 form.is_none() && self.page == Page::RemoteBranches,

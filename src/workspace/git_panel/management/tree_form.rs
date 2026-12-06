@@ -545,7 +545,13 @@ impl ManagementDialog {
         cx.notify();
     }
 
-    pub(super) fn tree_fields(&self, tree: &TreeForm, colors: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn tree_fields(
+        &self,
+        tree: &TreeForm,
+        colors: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let disabled = self.loading || self.pending || !tree.ready;
         let mode = tree.mode;
         let reference_label = if mode == Mode::Existing {
@@ -632,32 +638,41 @@ impl ManagementDialog {
                     .capture_key_down(cx.listener(Self::tree_ref_key))
                     .child(reference_label.clone())
                     .child(
-                        Input::new(&self.fields[0])
-                            .aria_label(reference_label)
-                            .disabled(disabled)
-                            .suffix(
-                                icon_button(
-                                    "git-worktree-suggestions-toggle",
-                                    IconName::ChevronDown,
-                                    t!("git.worktree_search_branch"),
-                                )
-                                .disabled(disabled)
-                                .tab_stop(false)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        if let Some(Form::Tree(tree)) = &mut this.form {
-                                            tree.show_suggestions = !tree.show_suggestions;
-                                            tree.cursor = None;
-                                            this.fields[0]
-                                                .read(cx)
-                                                .focus_handle(cx)
-                                                .focus(window, cx);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                    }),
-                                ),
+                        div()
+                            .debug_selector(|| "git-worktree-reference-input".into())
+                            .child(
+                                Input::new(&self.fields[0])
+                                    .aria_label(reference_label)
+                                    .disabled(disabled)
+                                    .pr(input_icon_inset(window, px(20.)))
+                                    .suffix(
+                                        compact_icon_button(
+                                            "git-worktree-suggestions-toggle",
+                                            IconName::ChevronDown,
+                                            t!("git.worktree_search_branch"),
+                                        )
+                                        .debug_selector(|| "git-worktree-suggestions-toggle".into())
+                                        .size(px(20.))
+                                        .icon_size(px(14.))
+                                        .rounded(px(6.))
+                                        .disabled(disabled)
+                                        .tab_stop(false)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                if let Some(Form::Tree(tree)) = &mut this.form {
+                                                    tree.show_suggestions = !tree.show_suggestions;
+                                                    tree.cursor = None;
+                                                    this.fields[0]
+                                                        .read(cx)
+                                                        .focus_handle(cx)
+                                                        .focus(window, cx);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .when_some(

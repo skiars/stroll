@@ -174,6 +174,7 @@ impl Settings {
         state: &Entity<SettingsState>,
         filter: &SettingsFilter,
         footer: Option<gpui::AnyElement>,
+        window: &Window,
         cx: &mut App,
     ) -> impl IntoElement {
         let selected_index = state.read(cx).selected_index;
@@ -181,6 +182,7 @@ impl Settings {
         let control_text = StyleRefinement::default()
             .text_size(self.font_size)
             .line_height(CONTROL_LINE_HEIGHT);
+        let search_inset = ((window.rem_size() * 2. - self.font_size) / 2. - px(1.)).max(px(0.));
 
         Sidebar::new("settings-sidebar")
             .w(relative(1.))
@@ -211,9 +213,22 @@ impl Settings {
                         }
                     })
                     .child(
-                        Input::new(&search_input)
-                            .prefix(IconName::Search)
-                            .refine_style(&control_text),
+                        div()
+                            .w_full()
+                            .debug_selector(|| "settings-search-field".into())
+                            .child(
+                                Input::new(&search_input)
+                                    .prefix(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .debug_selector(|| "settings-search-icon".into())
+                                            .child(Icon::new(IconName::Search)),
+                                    )
+                                    .refine_style(&control_text)
+                                    .pl(search_inset)
+                                    .pr(search_inset),
+                            ),
                     ),
             )
             .child(
@@ -502,7 +517,7 @@ impl RenderOnce for Settings {
         let sidebar_size_range = self.sidebar_size_range.clone();
         let sidebar_footer = self.sidebar_footer.take();
         let sidebar = self
-            .render_sidebar(&state, &filter, sidebar_footer, cx)
+            .render_sidebar(&state, &filter, sidebar_footer, window, cx)
             .into_any_element();
 
         h_resizable(self.id.clone())

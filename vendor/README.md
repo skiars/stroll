@@ -22,9 +22,11 @@
   returning to the input.
 
 - `Input` preserves explicit trailing padding (`padding.right`) supplied by the
-  caller when rendering a suffix. Run
-  `cargo test --release --locked --lib workspace::locator::layout_tests` to
-  check the locator query insets.
+  caller when rendering a suffix, and `Settings` aligns its sidebar search
+  icon's horizontal inset with its vertical insets inside the input border.
+  Run `cargo test --release --locked --lib workspace::locator::layout_tests` and
+  `cargo test --release --locked --lib workspace::settings::tests` to check the
+  search-input insets.
 
 - Settings navigation uses the full sidebar width for its scrollbar overlay.
   Individual navigation rows retain their existing padding, placing the thin

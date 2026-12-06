@@ -3425,6 +3425,18 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
     assert_eq!(trees.top(), local.top());
     assert_eq!(local.top(), remote.top());
     click(visual, "git-management-new");
+    let ref_input = visual.debug_bounds("git-worktree-reference-input").unwrap();
+    let toggle = visual
+        .debug_bounds("git-worktree-suggestions-toggle")
+        .unwrap();
+    assert_eq!(toggle.size, size(px(20.), px(20.)));
+    let right_inset = ref_input.right() - toggle.right();
+    let top_inset = toggle.top() - ref_input.top();
+    let bottom_inset = ref_input.bottom() - toggle.bottom();
+    assert!(
+        (right_inset - top_inset).abs() <= px(0.5) && (right_inset - bottom_inset).abs() <= px(0.5),
+        "worktree reference toggle insets: right={right_inset:?}, top={top_inset:?}, bottom={bottom_inset:?}"
+    );
     assert!(
         visual
             .debug_bounds("git-worktree-option:refs/heads/main")

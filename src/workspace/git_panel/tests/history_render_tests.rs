@@ -891,6 +891,22 @@ fn compares_outside_the_selected_branch_from_both_toolbar_entries() -> Result<()
                     );
                 });
             }
+            for (field_selector, icon_selector) in [
+                ("git-commit-search", "git-commit-search-icon"),
+                ("git-file-filter", "git-file-filter-icon"),
+            ] {
+                let field = visual.debug_bounds(field_selector).unwrap();
+                let icon = visual.debug_bounds(icon_selector).unwrap();
+                let left = icon.left() - field.left();
+                let top = icon.top() - field.top();
+                let bottom = field.bottom() - icon.bottom();
+                let vertical = (top + bottom) / 2.;
+                assert!(
+                    (left - vertical).abs() <= px(0.51 / scale)
+                        && (top - bottom).abs() <= px(1.01 / scale),
+                    "{icon_selector} insets at {size}px and {scale}x: left={left:?}, top={top:?}, bottom={bottom:?}"
+                );
+            }
             let width = visual.debug_bounds("git-select-parent").unwrap().size.width;
             assert!(
                 width > previous_width,

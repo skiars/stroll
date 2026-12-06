@@ -2959,6 +2959,18 @@ mod tests {
             });
         };
         settle(visual);
+        let assert_search_insets = |visual: &mut VisualTestContext| {
+            let field = visual.debug_bounds("settings-search-field").unwrap();
+            let icon = visual.debug_bounds("settings-search-icon").unwrap();
+            let left = icon.left() - field.left();
+            let top = icon.top() - field.top();
+            let bottom = field.bottom() - icon.bottom();
+            assert!(
+                (left - top).abs() <= px(0.5) && (left - bottom).abs() <= px(0.5),
+                "settings search icon insets: left={left:?}, top={top:?}, bottom={bottom:?}"
+            );
+        };
+        assert_search_insets(visual);
         assert!(
             visual
                 .debug_bounds("settings-code-preview-sample")
@@ -3003,6 +3015,7 @@ mod tests {
             preview_title_size
         );
         visual.update(|window, _| assert_eq!(window.rem_size(), px(UI_FONT_SIZE_MAX as f32)));
+        assert_search_insets(visual);
 
         Ok(())
     }

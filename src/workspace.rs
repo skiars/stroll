@@ -8059,6 +8059,12 @@ fn compact_icon_control(
         .size(px(24.))
 }
 
+/// Aligns a prefix icon or compact suffix control inside a default bordered `Input`
+/// with its vertical top and bottom insets inside the 1 px border.
+pub(crate) fn input_icon_inset(window: &Window, size: Pixels) -> Pixels {
+    ((window.rem_size() * 2. - size) / 2. - px(1.)).max(px(0.))
+}
+
 fn tab_bar_icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,

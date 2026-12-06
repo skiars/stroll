@@ -1138,8 +1138,15 @@ impl GitPanel {
                         div().debug_selector(|| "git-file-filter".into()).child(
                             Input::new(&self.filter_input)
                                 .w_full()
+                                .pl(input_icon_inset(window, px(13.)))
                                 .cleanable(true)
-                                .prefix(icon(IconName::Search, colors.muted, 13.)),
+                                .prefix(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .debug_selector(|| "git-file-filter-icon".into())
+                                        .child(icon(IconName::Search, colors.muted, 13.)),
+                                ),
                         ),
                     )
                     .when(matching_count != total, |row| {

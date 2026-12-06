@@ -45,7 +45,7 @@ use crate::{
 
 use super::{
     FileOpen, Palette, Workspace, WorkspaceView, compact_icon_button, file_name, file_type_icon,
-    icon, icon_button, pane_resize_handle,
+    icon, icon_button, input_icon_inset, pane_resize_handle,
 };
 
 #[cfg(test)]
@@ -3333,8 +3333,7 @@ impl Workspace {
         let mode = self.locator.mode;
         let invalid_pattern = mode == Mode::Text
             && self.locator.error.as_deref() == Some(t!("locator.invalid_regex").as_ref());
-        let leading_inset =
-            ((window.rem_size() * 2. - LOCATOR_SEARCH_ICON_SIZE) / 2. - px(1.)).max(px(0.));
+        let leading_inset = input_icon_inset(window, LOCATOR_SEARCH_ICON_SIZE);
         Input::new(&self.locator.inputs().query)
             .w_full()
             .min_w_0()
