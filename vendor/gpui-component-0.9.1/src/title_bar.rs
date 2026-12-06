@@ -1,15 +1,14 @@
 use std::rc::Rc;
 
 use crate::{
-    ActiveTheme, Colorize as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
-    StyledExt, h_flex,
+    ActiveTheme, Colorize as _, Icon, IconName, InteractiveElementExt as _, StyledExt, h_flex,
 };
 use gpui::{
     AnyElement, App, Background, ClickEvent, Context, Decorations, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Rgba,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, TitlebarOptions, Window,
-    WindowControlArea, WindowOptions, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, TitlebarOptions, Transformation,
+    Window, WindowControlArea, WindowOptions, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, rems, size,
 };
 use gpui_base::TestSupportExt as _;
 use smallvec::SmallVec;
@@ -166,33 +165,27 @@ impl ControlIcon {
         matches!(self, Self::Close { .. })
     }
 
-    #[inline]
-    fn hover_bg(&self, cx: &App) -> Hsla {
+    fn interaction_backgrounds(&self, cx: &App) -> (Hsla, Hsla) {
+        let theme = cx.theme();
         if self.is_close() {
-            cx.theme().danger
-        } else if cx.theme().mode.is_dark() {
-            cx.theme().title_bar.darken(0.45)
+            (theme.danger, theme.danger_active)
+        } else if theme.mode.is_dark() {
+            (
+                theme.foreground.mix_oklab(theme.title_bar, 0.25),
+                theme.foreground.mix_oklab(theme.title_bar, 0.35),
+            )
         } else {
-            cx.theme().secondary_hover.darken(0.06)
-        }
-    }
-
-    #[inline]
-    fn active_bg(&self, cx: &App) -> Hsla {
-        if self.is_close() {
-            cx.theme().danger_active
-        } else {
-            self.hover_bg(cx).darken(0.10)
+            let hover = theme.foreground.mix_oklab(theme.secondary_hover, 0.24);
+            (hover, hover.darken(0.10))
         }
     }
 }
 
 impl RenderOnce for ControlIcon {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let is_linux = cfg!(target_os = "linux");
         let is_windows = cfg!(target_os = "windows");
-        let hover_bg = self.hover_bg(cx);
-        let active_bg = self.active_bg(cx);
+        let (hover_bg, active_bg) = self.interaction_backgrounds(cx);
         let interaction_fg = if self.is_close() && cx.theme().mode.is_dark() {
             cx.theme().background
         } else {
@@ -200,6 +193,23 @@ impl RenderOnce for ControlIcon {
         };
         let id = self.id();
         let icon = self.clone();
+        let icon_size = rems(0.875).to_pixels(window.rem_size());
+        // Share the highlight's layout bounds so the SVG and circle snap together.
+        let icon_scale = icon_size / WINDOW_CONTROL_HIGHLIGHT_SIZE;
+        let icon_transform = if matches!(self, Self::Minimize) {
+            // At 1×, spread the thin stroke across the two center pixel rows.
+            let (stroke_scale, raster_offset) = if window.scale_factor() == 1. {
+                (1.1, px(0.01))
+            } else {
+                (1., px(0.))
+            };
+            // The minimize stroke is centered at y=11.2 in the 24-unit viewBox.
+            let offset = icon_size * (0.8 / 24. * stroke_scale) + raster_offset;
+            Transformation::scale(size(icon_scale, icon_scale * stroke_scale))
+                .with_translation(point(px(0.), offset))
+        } else {
+            Transformation::scale(size(icon_scale, icon_scale))
+        };
         let on_close_window = match &self {
             ControlIcon::Close { on_close_window } => on_close_window.clone(),
             _ => None,
@@ -250,7 +260,7 @@ impl RenderOnce for ControlIcon {
                     .rounded_full()
                     .group_hover(id, |style| style.bg(hover_bg).text_color(interaction_fg))
                     .group_active(id, |style| style.bg(active_bg).text_color(interaction_fg))
-                    .child(Icon::new(self.icon()).small()),
+                    .child(Icon::new(self.icon()).size_full().transform(icon_transform)),
             )
     }
 }

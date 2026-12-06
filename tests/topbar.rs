@@ -25,6 +25,22 @@ fn move_pointer(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
     window.draw(cx).clear(cx);
 }
 
+fn contrast_ratio(first: Hsla, second: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let rgb = color.to_rgb();
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    };
+    let (first, second) = (luminance(first), luminance(second));
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
 #[test]
 fn titlebar_ignores_pointer_reentry_after_a_missing_mouse_up() -> anyhow::Result<()> {
     struct EmptyTitleBar;
@@ -256,8 +272,8 @@ fn compact_topbar_highlights_and_clicks_from_the_outer_hit_area() -> anyhow::Res
                 if name == "close" {
                     assert_eq!(color, cx.theme().danger);
                 } else {
-                    assert!(color.l < cx.theme().secondary_hover.l);
-                    assert!(color.l < gpui::Hsla::from(rgb(bar_color)).l);
+                    assert!(contrast_ratio(color, rgb(bar_color).into()) >= 1.5);
+                    assert!(contrast_ratio(color, cx.theme().foreground) >= 4.5);
                 }
             })?;
             if let Some(output) = &screenshots {
@@ -307,6 +323,165 @@ fn compact_topbar_highlights_and_clicks_from_the_outer_hit_area() -> anyhow::Res
     })?;
     cx.run_until_parked();
     assert!(cx.update(|cx| cx.windows().is_empty()));
+    Ok(())
+}
+
+#[test]
+fn standalone_window_controls_center_glyphs_and_show_dark_interaction_states() -> anyhow::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("example.txt");
+    fs::write(&file, "Standalone file\n")?;
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit_assets::AllAssets),
+        || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
+    );
+    let handle = cx.update(|cx| {
+        gpui_component::init(cx);
+        Workspace::open_standalone_files(
+            Arc::new(Store::new(temp.path().join("state"))?),
+            ConfigFile::load(Some(temp.path().join("config.toml"))),
+            vec![file],
+            None,
+            Some(WorkspaceView::Editor),
+            true,
+            cx,
+        )
+    })?;
+    cx.run_until_parked();
+
+    let bar_color = Hsla::from(rgb(0x141518));
+    cx.update(|cx| apply_theme(ThemeMode::Dark, cx));
+    let title_bar = |window: &Window| {
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| {
+                (quad.bounds.size.height - px(36.).scale(scale)).0.abs() <= 1.
+                    && quad.bounds.size.width > px(400.).scale(scale)
+                    && quad.background.as_solid() == Some(bar_color)
+            })
+            .expect("standalone title bar")
+            .bounds
+    };
+    for percent in [100, 125, 150, 175, 200] {
+        cx.simulate_scale_factor_change(handle, percent as f32 / 100.)?;
+        cx.run_until_parked();
+        let (bar, scale) = cx.update_window(handle, |_, window, cx| {
+            move_pointer(window, cx, point(px(100.), px(120.)));
+            (title_bar(window), window.scale_factor())
+        })?;
+        let idle = cx.capture_screenshot(handle)?;
+        for (name, inset) in [("minimize", 85.), ("maximize", 51.), ("close", 17.)] {
+            let circle = cx.update_window(handle, |_, window, cx| {
+                let button = point(bar.right() - px(inset).scale(scale), bar.center().y);
+                move_pointer(
+                    window,
+                    cx,
+                    button.map(|coordinate| px(coordinate.0 / scale)),
+                );
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| {
+                        let offset = quad.bounds.center() - button;
+                        let width = quad.bounds.size.width - px(22.).scale(scale);
+                        let height = quad.bounds.size.height - px(22.).scale(scale);
+                        offset.x.0.abs() <= 1.
+                            && offset.y.0.abs() <= 1.
+                            && width.0.abs() <= 1.
+                            && height.0.abs() <= 1.
+                    })
+                    .unwrap_or_else(|| panic!("{name} hover is missing at {percent}%"))
+                    .bounds
+            })?;
+            let x = circle.left().0 as u32;
+            let y = circle.top().0 as u32;
+            let background = f32::from(idle.get_pixel(x, y)[0]);
+            let center = circle.center();
+            // Weight each pixel by its coverage, including the anti-aliased edges.
+            let mut ink = 0.;
+            let mut moment = point(0., 0.);
+            for row in y..circle.bottom().0 as u32 {
+                for column in x..circle.right().0 as u32 {
+                    let coverage = (f32::from(idle.get_pixel(column, row)[0]) - background).max(0.);
+                    ink += coverage;
+                    moment.x += (column as f32 + 0.5 - center.x.0) * coverage;
+                    moment.y += (row as f32 + 0.5 - center.y.0) * coverage;
+                }
+            }
+            assert!(ink > 0., "{name} glyph must be visible at {percent}%");
+            let offset = moment.map(|coordinate| coordinate / ink);
+            let tolerance = if percent == 100 { 0.1 } else { 0.3 };
+            assert!(
+                offset.x.abs() <= tolerance && offset.y.abs() <= tolerance,
+                "{name} at {percent}% is off-center by {offset:?} device pixels"
+            );
+        }
+    }
+
+    let (bar, scale) = cx.update_window(handle, |_, window, _| {
+        (title_bar(window), window.scale_factor())
+    })?;
+    let center = |inset| point(bar.right() - px(inset).scale(scale), bar.center().y);
+    for (name, center) in [("minimize", center(85.)), ("maximize", center(51.))] {
+        cx.update_window(handle, |_, window, cx| {
+            let position = center.map(|coordinate| px(coordinate.0 / scale));
+            let highlight = |window: &Window| {
+                let side = px(22.).scale(scale);
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| {
+                        quad.bounds.center() == center && quad.bounds.size == size(side, side)
+                    })
+                    .and_then(|quad| quad.background.as_solid())
+                    .unwrap_or_else(|| panic!("{name} highlight is missing"))
+            };
+            move_pointer(window, cx, position);
+            let hover = highlight(window);
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            let pressed = highlight(window);
+            for (state, color) in [("hover", hover), ("pressed", pressed)] {
+                assert!(
+                    contrast_ratio(color, bar_color) >= 1.5,
+                    "{name} {state} against title bar"
+                );
+                assert!(
+                    contrast_ratio(color, cx.theme().foreground) >= 4.5,
+                    "{name} glyph on {state}"
+                );
+            }
+            assert!(
+                contrast_ratio(hover, pressed) >= 1.15,
+                "{name} press feedback"
+            );
+
+            // Release away from the control to avoid a native window action on the test platform.
+            let away = point(position.x, position.y + px(30.));
+            move_pointer(window, cx, away);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: away,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })?;
+    }
     Ok(())
 }
 
@@ -412,7 +587,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
         (ThemeMode::Light, "light", [255, 255, 255, 255]),
         (ThemeMode::Dark, "dark", [20, 21, 24, 255]),
     ] {
-        let (edge, top, nav, bar_x, bar) = cx.update_window(handle.into(), |_, window, cx| {
+        let (edge, top, nav, right, bar) = cx.update_window(handle.into(), |_, window, cx| {
             apply_theme(mode, cx);
             window.refresh();
             window.draw(cx).clear(cx);
@@ -525,7 +700,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
                 edge.0 as u32,
                 corner.bounds.top().0 as u32,
                 navigation.bounds,
-                bar_end.bounds.right().0 as u32 - 24,
+                bar_end.bounds.right().0 as u32,
                 bar.bounds,
             )
         })?;
@@ -536,6 +711,7 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
             assert_eq!(screenshot.get_pixel(edge + 9, top + 20).0, base);
             assert_eq!(screenshot.get_pixel(edge - 12, top + 246).0, base);
             if mode == ThemeMode::Light {
+                let bar_x = right - 24;
                 let tint = screenshot.get_pixel(bar_x, top - 1).0;
                 let content = screenshot.get_pixel(bar_x, top + 1).0;
                 assert_eq!(screenshot.get_pixel(bar_x, top - 8).0, tint);
@@ -573,6 +749,26 @@ fn project_gradient_joins_the_file_tree_at_the_editor_corner() -> anyhow::Result
                 white.opacity(open),
             );
         })?;
+
+        if capture {
+            let center = point(px(right as f32 / 2. - 85.), px(bar.center().y.0 / 2.));
+            let (x, y) = (
+                center.x.scale(2.).0 as u32 - 17,
+                center.y.scale(2.).0 as u32,
+            );
+            let before = cx.capture_screenshot(handle.into())?;
+            cx.update_window(handle.into(), |_, window, cx| {
+                move_pointer(window, cx, center)
+            })?;
+            let after = cx.capture_screenshot(handle.into())?;
+            let color = |pixel: &image::Rgba<u8>| gpui::rgba(u32::from_be_bytes(pixel.0)).into();
+            let contrast =
+                contrast_ratio(color(before.get_pixel(x, y)), color(after.get_pixel(x, y)));
+            assert!(
+                contrast >= 1.5,
+                "{theme} gradient title bar hover contrast: {contrast}"
+            );
+        }
     }
 
     let click = |window: &mut gpui::Window, cx: &mut gpui::App, position| {
