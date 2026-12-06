@@ -30,7 +30,7 @@ use crate::{
     async_util::Sender,
     input::Selection,
     text::TextViewMultiClickKind,
-    text::node::LinkMark,
+    text::node::{LinkMark, ScriptPosition},
     text::range_highlight::RevealAt,
     text::selection::word_range_at,
     text::stream_fade::TextLeafKey,
@@ -52,18 +52,25 @@ pub(super) struct InlineHighlight {
     pub(super) style: HighlightStyle,
     pub(super) font_family: Option<SharedString>,
     pub(super) font_size_scale: Option<f32>,
+    pub(super) script: Option<ScriptPosition>,
     /// Typography and box refinements for an inline code span.
     pub(super) code_style: Option<StyleRefinement>,
 }
 
 impl InlineHighlight {
     pub(super) fn font_size(&self, body: Pixels, rem_size: Pixels) -> Pixels {
-        self.code_style
+        let size = self
+            .code_style
             .as_ref()
             .and_then(|style| style.text.font_size)
             .map(|size| size.to_pixels(rem_size))
             .filter(|size| size.as_f32().is_finite() && *size > Pixels::ZERO)
-            .unwrap_or(body * self.font_size_scale.unwrap_or(1.))
+            .unwrap_or(body * self.font_size_scale.unwrap_or(1.));
+        if self.script.is_some() {
+            size * 0.75
+        } else {
+            size
+        }
     }
 
     /// Insets used by shaping, wrapping, painting, and table measurement alike.
@@ -118,6 +125,7 @@ impl InlineHighlight {
         if other.font_size_scale.is_some() {
             self.font_size_scale = other.font_size_scale;
         }
+        self.script = other.script.or(self.script);
         if other.code_style.is_some() {
             self.code_style = other.code_style.clone();
         }
@@ -130,8 +138,7 @@ impl From<HighlightStyle> for InlineHighlight {
         Self {
             style,
             font_family: None,
-            font_size_scale: None,
-            code_style: None,
+            ..Default::default()
         }
     }
 }
@@ -160,7 +167,7 @@ pub(super) fn combine_highlights(
             highlights.push(highlight);
         }
     }
-    endpoints.sort_unstable_by_key(|(position, _, _)| *position);
+    endpoints.sort_unstable_by_key(|&(position, id, _)| (position, id));
 
     let mut combined = Vec::new();
     let mut active: Vec<usize> = Vec::new();
@@ -331,35 +338,37 @@ pub(super) fn text_size_ranges(
     font_size: Pixels,
     rem_size: Pixels,
 ) -> Vec<(Range<usize>, f32)> {
-    let mut ranges: Vec<(Range<usize>, f32, bool)> = Vec::new();
-    let mut push = |range: Range<usize>, scale: f32, code: bool| {
+    let mut ranges: Vec<(Range<usize>, f32, bool, Option<ScriptPosition>)> = Vec::new();
+    let mut push = |range: Range<usize>, scale: f32, code: bool, script| {
         if range.is_empty() {
             return;
         }
-        if let Some((last, last_scale, last_code)) = ranges.last_mut()
+        if let Some((last, last_scale, last_code, last_script)) = ranges.last_mut()
             && *last_scale == scale
             && *last_code == code
+            && *last_script == script
             && last.end == range.start
         {
             last.end = range.end;
         } else {
-            ranges.push((range, scale, code));
+            ranges.push((range, scale, code, script));
         }
     };
     let mut cursor = 0;
     for (range, highlight) in highlights {
-        push(cursor..range.start, 1., false);
+        push(cursor..range.start, 1., false, None);
         push(
             range.clone(),
             highlight.font_size(font_size, rem_size) / font_size,
             highlight.font_size_scale.is_some(),
+            highlight.script,
         );
         cursor = range.end;
     }
-    push(cursor..text_len, 1., false);
+    push(cursor..text_len, 1., false, None);
     ranges
         .into_iter()
-        .map(|(range, scale, _)| (range, scale))
+        .map(|(range, scale, _, _)| (range, scale))
         .collect()
 }
 
@@ -592,15 +601,17 @@ struct PaintedSelectionLayout {
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     len: usize,
+    align: TextAlign,
 }
 
 impl PaintedSelectionLayout {
-    fn new(layout: &TextLayout) -> Self {
+    fn new(layout: &TextLayout, align: TextAlign) -> Self {
         Self {
             lines: layout.line_layouts(),
             bounds: layout.bounds(),
             line_height: layout.line_height(),
             len: layout.len(),
+            align,
         }
     }
 
@@ -613,7 +624,23 @@ impl PaintedSelectionLayout {
                 break;
             }
             if index <= end {
-                return Some(origin + line.position_for_index(index - start, self.line_height)?);
+                let local = index - start;
+                if self.align == TextAlign::Left {
+                    return Some(origin + line.position_for_index(local, self.line_height)?);
+                }
+                let row = line.wrap_boundaries.partition_point(|boundary| {
+                    let layout = &line.unwrapped_layout;
+                    layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index <= local
+                });
+                let (start, end) = wrapped_row_extent(line, row);
+                let left = aligned_row_left(self.align, self.bounds.size.width, end - start);
+                return Some(
+                    origin
+                        + point(
+                            left + line.unwrapped_layout.x_for_index(local) - start,
+                            self.line_height * row as f32,
+                        ),
+                );
             }
             origin.y += line.size(self.line_height).height;
             start = end + 1;
@@ -1025,8 +1052,9 @@ impl Inline {
         layout: &TextLayout,
         links: &'a [(Range<usize>, LinkMark)],
         position: Point<Pixels>,
+        align: TextAlign,
     ) -> Option<&'a (Range<usize>, LinkMark)> {
-        let offset = layout.index_for_position(position).ok()?;
+        let offset = aligned_index_for_position(layout, position, align)?;
         links.iter().find(|(range, _)| range.contains(&offset))
     }
 
@@ -1066,6 +1094,7 @@ impl Inline {
         &self,
         text_layout: &TextLayout,
         bounds: &Bounds<Pixels>,
+        align: TextAlign,
         cx: &mut App,
     ) -> (bool, bool, Option<Selection>) {
         let Some(text_view_state) = GlobalState::global(cx).text_view_state() else {
@@ -1120,6 +1149,7 @@ impl Inline {
                     *bounds,
                     selection.pos,
                     selection.kind,
+                    align,
                 )
                 .map(Selection::from),
             );
@@ -1129,17 +1159,24 @@ impl Inline {
         else {
             return (is_selectable, false, None);
         };
-        (
-            true,
-            true,
+        let selection = if align == TextAlign::Left {
             project_selection(
                 &self.text,
                 text_layout,
                 self.selection_bounds,
                 selection_start,
                 selection_end,
-            ),
-        )
+            )
+        } else {
+            project_selection(
+                &self.text,
+                &PaintedSelectionLayout::new(text_layout, align),
+                self.selection_bounds,
+                selection_start,
+                selection_end,
+            )
+        };
+        (true, true, selection)
     }
 
     /// One box per laid-out row, from the row's start to its last character,
@@ -1170,26 +1207,21 @@ impl Inline {
         let mut row_ix = 0;
         let mut y = origin.y;
         for line in lines {
-            let layout = &line.unwrapped_layout;
-            let mut row_start = 0;
-            let row_ends = line
-                .wrap_boundaries
-                .iter()
-                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
-                .chain([line.len()]);
-            for row_end in row_ends {
-                let mut width = layout.x_for_index(row_end) - layout.x_for_index(row_start);
+            for row in 0..=line.wrap_boundaries.len() {
+                let (start, end) = wrapped_row_extent(line, row);
+                let mut width = end - start;
+                let left =
+                    aligned_row_left(text_layout.align, text_layout.bounds.size.width, width);
                 row_ix += 1;
                 if row_ix < row_count {
                     width += line_height.half();
                 }
-                let bounds = Bounds::new(point(origin.x, y), size(width, line_height))
+                let bounds = Bounds::new(point(origin.x + left, y), size(width, line_height))
                     .intersect(&mask_bounds);
                 if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
                     line_bounds.push(bounds);
                 }
                 y += line_height;
-                row_start = row_end;
             }
         }
         line_bounds
@@ -1200,22 +1232,13 @@ impl Inline {
     fn selection_edges(
         selection: &Selection,
         text_layout: &TextLayout,
+        align: TextAlign,
     ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
         let (start, end) = (
             selection.start.min(selection.end),
             selection.start.max(selection.end),
         );
-        let line_height = text_layout.line_height();
-        Some((
-            crate::touch_selection::caret_line_box(
-                text_layout.position_for_index(start)?,
-                line_height,
-            ),
-            crate::touch_selection::caret_line_box(
-                text_layout.position_for_index(end)?,
-                line_height,
-            ),
-        ))
+        range_carets(text_layout, &(start..end), None, align)
     }
 
     /// Paint each range highlight behind the text of its range.
@@ -1352,15 +1375,16 @@ impl Element for Inline {
             return;
         }
         let text_layout = self.styled_text.layout().clone();
+        let align = window.text_style().text_align;
         self.paint_line_numbers(&text_layout, window, cx);
+        _ = text_layout.paint_background(window, cx);
         if !self.range_backgrounds.is_empty() {
             self.paint_range_highlights(&text_layout, window);
         }
-        _ = text_layout.paint_background(window, cx);
 
         // layout selections
         let (is_selectable, is_selection, selection) =
-            self.layout_selections(&text_layout, &bounds, cx);
+            self.layout_selections(&text_layout, &bounds, align, cx);
 
         if self.reading_leaf.is_some()
             && let Some(view) = GlobalState::global(cx).text_view_state()
@@ -1396,7 +1420,7 @@ impl Element for Inline {
         // whenever the pointer moved anywhere.
         let hovered_link = hitbox
             .is_hovered(window)
-            .then(|| Self::link_at(&text_layout, &self.links, window.mouse_position()))
+            .then(|| Self::link_at(&text_layout, &self.links, window.mouse_position(), align))
             .flatten();
         let tooltip_view = (!self.links.is_empty())
             .then(|| GlobalState::global(cx).text_view_state())
@@ -1438,7 +1462,7 @@ impl Element for Inline {
                 &mut state.selection_rows,
                 |rect| window.paint_text_highlight(gpui::fill(rect, color)),
             );
-            if let Some((start, end)) = Self::selection_edges(&selection, &text_layout)
+            if let Some((start, end)) = Self::selection_edges(&selection, &text_layout, align)
                 && let Some(text_view_state) = GlobalState::global(cx).text_view_state()
             {
                 text_view_state
@@ -1454,7 +1478,7 @@ impl Element for Inline {
 
         if is_selectable {
             if let Some(text_view_state) = GlobalState::global(cx).text_view_state() {
-                let copy_layout = PaintedSelectionLayout::new(&text_layout);
+                let copy_layout = PaintedSelectionLayout::new(&text_layout, align);
                 let text_bounds = Self::text_line_bounds(
                     &copy_layout,
                     text_layout.line_height(),
@@ -1536,10 +1560,12 @@ impl Element for Inline {
                         hitbox.bounds,
                         event.position,
                         kind,
+                        align,
                     ) else {
                         return;
                     };
-                    let Some(carets) = range_carets(&text_layout, &range, line_bounds) else {
+                    let Some(carets) = range_carets(&text_layout, &range, line_bounds, align)
+                    else {
                         return;
                     };
 
@@ -1581,7 +1607,7 @@ impl Element for Inline {
                     }
                     let link = hitbox
                         .is_hovered(window)
-                        .then(|| Self::link_at(&text_layout, &links, event.position))
+                        .then(|| Self::link_at(&text_layout, &links, event.position, align))
                         .flatten();
                     let updated = link.map(|(range, _)| range.clone());
                     if hovered_link != updated {
@@ -1644,7 +1670,9 @@ impl Element for Inline {
                         return;
                     }
 
-                    if let Some((_, link)) = Self::link_at(&text_layout, &links, event.position) {
+                    if let Some((_, link)) =
+                        Self::link_at(&text_layout, &links, event.position, align)
+                    {
                         TextSelection::end(window, cx);
                         cx.stop_propagation();
                         let click = ClickEvent::Mouse(MouseClickEvent {
@@ -1794,18 +1822,64 @@ fn range_boxes(glyphs: &[GlyphBox], range: Range<usize>) -> Vec<(usize, Pixels, 
     boxes
 }
 
+fn wrapped_row_extent(line: &gpui::WrappedLineLayout, row: usize) -> (Pixels, Pixels) {
+    let layout = &line.unwrapped_layout;
+    let x = |boundary: &gpui::WrapBoundary| {
+        layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+            .position
+            .x
+    };
+    let start = row
+        .checked_sub(1)
+        .map_or(Pixels::ZERO, |previous| x(&line.wrap_boundaries[previous]));
+    (start, line.wrap_boundaries.get(row).map_or(layout.width, x))
+}
+
+fn aligned_index_for_position(
+    layout: &TextLayout,
+    position: Point<Pixels>,
+    align: TextAlign,
+) -> Option<usize> {
+    if align == TextAlign::Left {
+        return layout.index_for_position(position).ok();
+    }
+
+    let bounds = layout.bounds();
+    let height = layout.line_height();
+    let mut local = position - bounds.origin;
+    if local.y < Pixels::ZERO || height <= Pixels::ZERO {
+        return None;
+    }
+    let mut start = 0;
+    for line in layout.line_layouts() {
+        let row = (local.y / height) as usize;
+        if row <= line.wrap_boundaries.len() {
+            let (row_start, row_end) = wrapped_row_extent(&line, row);
+            local.x -= aligned_row_left(align, bounds.size.width, row_end - row_start);
+            return line
+                .index_for_position(local, height)
+                .ok()
+                .map(|index| start + index);
+        }
+        local.y -= line.size(height).height;
+        start += line.len() + 1;
+    }
+    None
+}
+
 fn selection_for_multi_click(
     text: &str,
     text_layout: &TextLayout,
     bounds: Bounds<Pixels>,
     pos: Point<Pixels>,
     kind: TextViewMultiClickKind,
+    align: TextAlign,
 ) -> Option<std::ops::Range<usize>> {
     if !bounds.contains(&pos) {
         return None;
     }
 
-    let offset = text_layout.index_for_position(pos).ok()?;
+    let offset = aligned_index_for_position(text_layout, pos, align)?;
 
     match kind {
         TextViewMultiClickKind::Word => word_range_at(text, offset),
@@ -1824,9 +1898,15 @@ fn range_carets(
     text_layout: &TextLayout,
     range: &Range<usize>,
     row: Option<Bounds<Pixels>>,
+    align: TextAlign,
 ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    let aligned =
+        (align != TextAlign::Left).then(|| PaintedSelectionLayout::new(text_layout, align));
     let caret = |index| {
-        let position = text_layout.position_for_index(index)?;
+        let position = match &aligned {
+            Some(layout) => layout.position_for_index(index)?,
+            None => text_layout.position_for_index(index)?,
+        };
         Some(match row {
             Some(row) => crate::touch_selection::caret_line_box(
                 point(position.x, row.top()),
@@ -2163,7 +2243,7 @@ mod line_bounds_tests {
                     );
                     element.prepaint_at(origin, window, cx);
                     let line_height = layout.line_height();
-                    let painted_layout = PaintedSelectionLayout::new(&layout);
+                    let painted_layout = PaintedSelectionLayout::new(&layout, TextAlign::Left);
                     for mask in [mask, clipped] {
                         let expected = by_character(text, &layout, line_height, mask);
                         let actual = Inline::text_line_bounds(&painted_layout, line_height, mask);
@@ -2647,8 +2727,7 @@ mod tests {
         InlineHighlight {
             style,
             font_family: Some(SharedString::from("Mono")),
-            font_size_scale: None,
-            code_style: None,
+            ..Default::default()
         }
     }
 

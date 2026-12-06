@@ -1283,6 +1283,12 @@ fn layout_measured_flow(
                             shaped_line.ascent + shaped_line.descent + insets.top + insets.bottom,
                         );
                         let baseline = shaped_line.ascent + insets.top;
+                        let script = highlights.iter().find_map(|(_, h)| h.script);
+                        let baseline_shift = match script {
+                            Some(super::node::ScriptPosition::Super) => font_size * 0.33,
+                            Some(super::node::ScriptPosition::Sub) => -font_size * 0.2,
+                            None => Pixels::ZERO,
+                        };
                         let code_background = is_code
                             .then(|| {
                                 code_background(
@@ -1296,6 +1302,7 @@ fn layout_measured_flow(
                                 )
                             })
                             .flatten();
+                        let baseline = baseline + baseline_shift;
                         line_ascent = line_ascent.max(baseline - body_overflow_above);
                         line_descent =
                             line_descent.max(glyph_size.height - baseline - body_overflow_below);
@@ -1890,7 +1897,7 @@ fn push_text_wrap_fragments<'a>(
     let font_size = text_style.font_size.to_pixels(window.rem_size());
     let mut cursor = range.start;
     for (highlight_range, highlight) in highlights {
-        if highlight.font_family.is_none() {
+        if highlight.font_family.is_none() && highlight.script.is_none() {
             continue;
         }
         let start = highlight_range.start.max(cursor);
@@ -2347,8 +2354,7 @@ mod tests {
         let code_highlight = InlineHighlight {
             style: HighlightStyle::default(),
             font_family: Some(SharedString::from(MONO)),
-            font_size_scale: None,
-            code_style: None,
+            ..Default::default()
         };
         let items = vec![
             MeasureItem::Text {
@@ -2548,6 +2554,7 @@ mod tests {
                         background_color: Some(gpui::green()),
                         ..Default::default()
                     },
+                    ..Default::default()
                 };
                 let items = vec![MeasureItem::Text {
                     text: "before code after".into(),

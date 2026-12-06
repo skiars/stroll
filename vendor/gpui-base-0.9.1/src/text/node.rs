@@ -91,7 +91,7 @@ pub enum BlockNode {
         children: Vec<BlockNode>,
         ordered: bool,
         /// The first ordinal for an ordered list. HTML lists leave this unset.
-        start: Option<u32>,
+        start: Option<i64>,
         span: Option<Span>,
     },
     ListItem {
@@ -507,6 +507,39 @@ impl BlockNode {
                 children.iter().find_map(|block| block.html_anchor(id))
             }
             _ => None,
+        }
+    }
+
+    /// HTML parsing provides no inline source offsets. Use the enclosing
+    /// Markdown block and traversal order to identify its rendered text.
+    pub(super) fn assign_html_text_keys(&mut self, start: usize, ordinal: &mut usize) {
+        let assign = |paragraph: &mut Paragraph, ordinal: &mut usize| {
+            paragraph.html_text_key = Some(TextLeafKey::html(start, *ordinal));
+            *ordinal += 1;
+        };
+        match self {
+            Self::Paragraph(paragraph)
+            | Self::Heading {
+                children: paragraph,
+                ..
+            } => {
+                assign(paragraph, ordinal);
+            }
+            Self::Table(table) => {
+                for cell in table.children.iter_mut().flat_map(|row| &mut row.children) {
+                    assign(&mut cell.children, ordinal);
+                }
+            }
+            Self::Root { children, .. }
+            | Self::HtmlBox { children, .. }
+            | Self::Blockquote { children, .. }
+            | Self::List { children, .. }
+            | Self::ListItem { children, .. } => {
+                for child in children {
+                    child.assign_html_text_keys(start, ordinal);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -928,6 +961,21 @@ pub struct LinkMark {
     pub title: Option<SharedString>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptPosition {
+    Super,
+    Sub,
+}
+
+impl ScriptPosition {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Super => "sup",
+            Self::Sub => "sub",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TextMark {
     pub bold: bool,
@@ -935,6 +983,10 @@ pub struct TextMark {
     pub strikethrough: bool,
     pub underline: bool,
     pub code: bool,
+    pub keyboard: bool,
+    pub script: Option<ScriptPosition>,
+    pub color: Option<Hsla>,
+    pub background: Option<Hsla>,
     /// Highlight (`<mark>`) the text with this background color.
     ///
     /// `None` means the text is not highlighted.
@@ -968,6 +1020,16 @@ impl TextMark {
         self
     }
 
+    pub(super) fn keyboard(mut self) -> Self {
+        self.keyboard = true;
+        self
+    }
+
+    pub(super) fn script(mut self, position: ScriptPosition) -> Self {
+        self.script = Some(position);
+        self
+    }
+
     /// Mark the text as highlighted (`<mark>`) with the given background color.
     pub fn highlight(mut self, color: Hsla) -> Self {
         self.highlight = Some(color);
@@ -985,11 +1047,33 @@ impl TextMark {
         self.strikethrough |= other.strikethrough;
         self.underline |= other.underline;
         self.code |= other.code;
+        self.keyboard |= other.keyboard;
+        self.script = other.script.or(self.script);
+        self.color = other.color.or(self.color);
+        self.background = other.background.or(self.background);
         if other.highlight.is_some() {
             self.highlight = other.highlight;
         }
         if let Some(link) = other.link {
             self.link = Some(link);
+        }
+    }
+}
+
+impl InlineNode {
+    /// Layer a parent tag under its descendant marks.
+    pub(super) fn apply_outer_mark(&mut self, mut mark: TextMark) {
+        if mark == TextMark::default() {
+            return;
+        }
+        let len = self.text.len();
+        if let [(range, inner)] = self.marks.as_mut_slice()
+            && *range == (0..len)
+        {
+            mark.merge(std::mem::take(inner));
+            *inner = mark;
+        } else {
+            self.marks.insert(0, (0..len, mark));
         }
     }
 }
@@ -1212,6 +1296,29 @@ pub(crate) fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
     if mark.code {
         out = format!("`{}`", out);
     }
+    if mark.keyboard {
+        out = format!("<kbd>{out}</kbd>");
+    }
+    if let Some(script) = mark.script {
+        let tag = script.tag();
+        out = format!("<{tag}>{out}</{tag}>");
+    }
+    if mark.color.is_some() || mark.background.is_some() {
+        let mut style = String::new();
+        if let Some(color) = mark.color {
+            style.push_str(&format!(
+                "color: #{:08x};",
+                u32::from(gpui::Rgba::from(color))
+            ));
+        }
+        if let Some(color) = mark.background {
+            style.push_str(&format!(
+                "background-color: #{:08x};",
+                u32::from(gpui::Rgba::from(color))
+            ));
+        }
+        out = format!(r#"<span style="{style}">{out}</span>"#);
+    }
     if mark.italic {
         out = format!("*{}*", out);
     }
@@ -1284,6 +1391,19 @@ impl MarkdownSource {
         }
         if mark.italic {
             layers.push(TextMark::default().italic());
+        }
+        if mark.color.is_some() || mark.background.is_some() {
+            layers.push(TextMark {
+                color: mark.color,
+                background: mark.background,
+                ..Default::default()
+            });
+        }
+        if let Some(script) = mark.script {
+            layers.push(TextMark::default().script(script));
+        }
+        if mark.keyboard {
+            layers.push(TextMark::default().keyboard());
         }
         if mark.code {
             layers.push(TextMark::default().code());
@@ -1576,7 +1696,7 @@ fn quoted_source(header: Option<String>, text: &str) -> String {
 fn list_selected_source(
     children: &[BlockNode],
     ordered: bool,
-    start: Option<u32>,
+    start: Option<i64>,
     indent: &str,
 ) -> String {
     let mut out = String::new();
@@ -1736,6 +1856,7 @@ pub struct Paragraph {
     /// A Markdown table cell whose hard lines are compact list items.
     pub(crate) table_list: bool,
     pub(super) span: Option<Span>,
+    pub(super) html_text_key: Option<TextLeafKey>,
     pub(super) is_surface_title: bool,
     pub(super) children: Vec<InlineNode>,
     pub(super) html_anchors: Vec<(SharedString, usize)>,
@@ -1795,6 +1916,7 @@ struct ParagraphRender {
 impl PartialEq for Paragraph {
     fn eq(&self, other: &Self) -> bool {
         self.span == other.span
+            && self.html_text_key == other.html_text_key
             && self.is_surface_title == other.is_surface_title
             && self.table_list == other.table_list
             && self.children == other.children
@@ -1807,6 +1929,7 @@ impl Paragraph {
     pub(crate) fn new(text: String) -> Self {
         Self {
             span: None,
+            html_text_key: None,
             table_list: false,
             is_surface_title: false,
             children: vec![InlineNode::new(&text)],
@@ -2552,6 +2675,7 @@ impl Paragraph {
             self,
             Paragraph {
                 span: None,
+                html_text_key: None,
                 table_list: false,
                 is_surface_title: false,
                 children: vec![],
@@ -3164,7 +3288,8 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
         });
     }
     let mut font_family = None;
-    if mark.code {
+    let code_box = mark.code || mark.keyboard;
+    if code_box {
         highlight = highlight.highlight(node_cx.style.inline_code_highlight());
         let style = node_cx.style.inline_code_style();
         highlight = highlight.highlight(HighlightStyle {
@@ -3194,11 +3319,20 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
             highlight.color = Some(mark_text_color(color, cx.theme().tokens.colors.background));
         }
     }
+    highlight.color = mark.color.or(highlight.color);
+    highlight.background_color = mark.background.or(highlight.background_color);
+    let mut code_style = code_box.then(|| node_cx.style.inline_code_style().clone());
+    if let Some(style) = &mut code_style
+        && let Some(background) = mark.background
+    {
+        style.background = Some(background.into());
+    }
     InlineHighlight {
         style: highlight,
         font_family,
-        font_size_scale: mark.code.then_some(0.875),
-        code_style: mark.code.then(|| node_cx.style.inline_code_style().clone()),
+        font_size_scale: code_box.then_some(0.875),
+        script: mark.script,
+        code_style,
     }
 }
 
@@ -3249,6 +3383,12 @@ impl Paragraph {
 
     fn render_identity(&self) -> usize {
         Arc::as_ptr(&self.state) as usize
+    }
+
+    pub(super) fn text_key(&self) -> Option<TextLeafKey> {
+        self.span
+            .map(|span| TextLeafKey::block(span.start))
+            .or(self.html_text_key)
     }
 
     fn anchor_reveal(&self, node_cx: &NodeContext) -> Option<RevealAt> {
@@ -3405,10 +3545,12 @@ impl Paragraph {
         }
         self.children.iter().any(|child| child.custom.is_some())
             || (has_image && has_text)
-            || self
-                .children
-                .iter()
-                .any(|child| child.marks.iter().any(|(_, mark)| mark.code))
+            || self.children.iter().any(|child| {
+                child
+                    .marks
+                    .iter()
+                    .any(|(_, mark)| mark.code || mark.keyboard || mark.script.is_some())
+            })
     }
 
     fn inline_flow_items(
@@ -4885,7 +5027,8 @@ impl BlockNode {
                 let content = cell.map(|cell| {
                     let fade_key = table
                         .span
-                        .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal));
+                        .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal))
+                        .or(cell.children.html_text_key);
                     cell_ordinal += 1;
                     cell.children.render(fade_key, node_cx, window, cx)
                 });
@@ -4917,11 +5060,7 @@ impl BlockNode {
                             .min_w(px(column.min))
                             .max_w(px(column.max))
                             .overflow_hidden()
-                            // Align the content box, not its text: GPUI
-                            // paints `text_align` with an offset that
-                            // `TextLayout` hit-testing leaves out, so
-                            // aligned text could not be selected where it
-                            // shows.
+                            // Align the content box within the cell's slack.
                             .when(align == ColumnumnAlign::Center, |this| {
                                 this.flex().flex_col().items_center()
                             })
@@ -5015,12 +5154,15 @@ impl BlockNode {
             .unwrap_or_else(|| window.text_style().text_align);
         let content = window.with_text_style(Some(refinement.text.clone()), |window| {
             if let Some((paragraph, span)) = heading {
-                return vec![paragraph.render(
-                    span.map(|span| TextLeafKey::block(span.start)),
-                    node_cx,
-                    window,
-                    cx,
-                )];
+                return vec![
+                    paragraph.render(
+                        span.map(|span| TextLeafKey::block(span.start))
+                            .or(paragraph.html_text_key),
+                        node_cx,
+                        window,
+                        cx,
+                    ),
+                ];
             }
             children
                 .iter()
@@ -5095,15 +5237,11 @@ impl BlockNode {
                 }))
                 .into_any_element(),
             BlockNode::Paragraph(paragraph) => {
-                let content = paragraph.render(
-                    paragraph.span.map(|span| TextLeafKey::block(span.start)),
-                    node_cx,
-                    window,
-                    cx,
-                );
-                let suffix = node_cx
-                    .markdown_extensions
-                    .render_prose_suffix(paragraph.span, window, cx);
+                let content = paragraph.render(paragraph.text_key(), node_cx, window, cx);
+                let suffix =
+                    node_cx
+                        .markdown_extensions
+                        .render_prose_suffix(paragraph.span, window, cx);
                 if let Some(suffix) = suffix {
                     gapped(div().child(content).child(suffix).into_any_element(), mb)
                 } else if paragraph.is_empty() && !paragraph.html_anchors.is_empty() {
@@ -5169,7 +5307,8 @@ impl BlockNode {
                 let heading_cx = context_menu
                     .map(|(span, show)| node_cx.with_heading_context_menu(span.start, show));
                 let content = children.render(
-                    span.map(|span| TextLeafKey::block(span.start)),
+                    span.map(|span| TextLeafKey::block(span.start))
+                        .or(children.html_text_key),
                     heading_cx.as_ref().unwrap_or(node_cx),
                     window,
                     cx,

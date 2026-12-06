@@ -1,3 +1,5 @@
+use crate::text::node::TextMark;
+
 use gpui::{
     AbsoluteLength, BorderStyle, DefiniteLength, FontFallbacks, FontStyle, FontWeight, Hsla,
     Length, Rgba, StyleRefinement, TextAlign, px, relative,
@@ -219,6 +221,37 @@ pub(super) fn declarations(css: &str) -> impl Iterator<Item = (&str, &str)> {
     })
     .filter_map(|part| part.split_once(':'))
     .map(|(name, value)| (name.trim(), value.trim()))
+}
+
+/// Text-run CSS shared by Markdown inline tags and raw HTML spans.
+pub(super) fn span_mark(css: &str) -> TextMark {
+    let mut mark = TextMark::default();
+    for (name, value) in declarations(css) {
+        match name.to_ascii_lowercase().as_str() {
+            "color" => assign(&mut mark.color, color(value)),
+            "background" | "background-color" => assign(&mut mark.background, color(value)),
+            "text-decoration" | "text-decoration-line" => {
+                let mut underline = false;
+                let mut line_through = false;
+                let mut valid = value.eq_ignore_ascii_case("none");
+                for word in value.split_ascii_whitespace() {
+                    if word.eq_ignore_ascii_case("underline") {
+                        underline = true;
+                        valid = true;
+                    } else if word.eq_ignore_ascii_case("line-through") {
+                        line_through = true;
+                        valid = true;
+                    }
+                }
+                if valid {
+                    mark.underline = underline;
+                    mark.strikethrough = line_through;
+                }
+            }
+            _ => {}
+        }
+    }
+    mark
 }
 
 fn assign<T>(slot: &mut Option<T>, value: Option<T>) {

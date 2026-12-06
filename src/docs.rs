@@ -2598,6 +2598,274 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_html_aligned_wrap_keeps_find_and_drag_on_the_painted_word(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+
+        let example = include_str!("../examples/html-rendering.md");
+        cx.update(gpui_component::init);
+        for (align, color) in [("center", rgb(0xffe4b6)), ("right", rgb(0xd5eef1))] {
+            let marker = format!(r#"<p style="text-align: {align}">"#);
+            let start = example.find(&marker).unwrap();
+            let end = start + example[start..].find("</p>").unwrap() + "</p>".len();
+            let source =
+                example[start..end].replacen("text-align:", "background: #eff5fa; text-align:", 1);
+            let (root, visual) = cx.add_window_view(|window, cx| {
+                let reader = cx.new(|cx| {
+                    DocReader::new(
+                        PathBuf::new(),
+                        "html-rendering.md".into(),
+                        PreparedDocument::new(source).unwrap(),
+                        None,
+                        WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                });
+                gpui_component::Root::new(reader, window, cx)
+            });
+            let reader = root.read_with(visual, |root, _| {
+                root.view().clone().downcast::<DocReader>().unwrap()
+            });
+            visual.simulate_resize(size(px(310.), px(460.)));
+            draw_scroll_test_frame(visual);
+            visual.update(|window, cx| {
+                reader.update(cx, |reader, cx| reader.find(window, cx));
+            });
+            draw_scroll_test_frame(visual);
+            visual.simulate_input("lantern");
+            draw_scroll_test_frame(visual);
+
+            let (start, end) = visual.update(|window, cx| {
+                assert!(reader.read(cx).search.read(cx).has_matches());
+                let quads = window.painted_quads();
+                let find_quad = |color| {
+                    quads
+                        .iter()
+                        .find(|quad| quad.background.as_solid() == Some(color))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{align} is missing {color:?}; painted colors: {:?}",
+                                quads
+                                    .iter()
+                                    .filter_map(|quad| quad.background.as_solid())
+                                    .collect::<Vec<_>>()
+                            )
+                        })
+                };
+                let background = find_quad(color.into());
+                let found = find_quad(cx.theme().accent.opacity(0.48));
+                let paragraph = find_quad(rgb(0xeff5fa).into());
+                assert!(found.bounds.top() > paragraph.bounds.top() + found.bounds.size.height);
+                assert!(
+                    (found.bounds.left() - background.bounds.left())
+                        .as_f32()
+                        .abs()
+                        <= 1.
+                );
+                assert!(
+                    (found.bounds.right() - background.bounds.right())
+                        .as_f32()
+                        .abs()
+                        <= 1.
+                );
+                assert_eq!(found.bounds.top(), background.bounds.top());
+                assert!(
+                    found.order > background.order,
+                    "the opaque span must not hide Find"
+                );
+                let scale = window.scale_factor();
+                let bounds = found.bounds.map(|p| px(p.as_f32() / scale));
+                (
+                    point(bounds.left() + px(0.5), bounds.center().y),
+                    point(bounds.right() - px(0.5), bounds.center().y),
+                )
+            });
+            let modifiers = Modifiers::default();
+            visual.simulate_mouse_move(start, None, modifiers);
+            visual.simulate_mouse_down(start, MouseButton::Left, modifiers);
+            visual.simulate_mouse_move(end, MouseButton::Left, modifiers);
+            draw_scroll_test_frame(visual);
+            visual.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            draw_scroll_test_frame(visual);
+            visual.update(|_, cx| {
+                assert_eq!(
+                    reader.read(cx).text.read(cx).selected_text().trim(),
+                    "lantern",
+                    "{align}"
+                );
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_html_ordered_list_keeps_its_start_in_source_copy(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        use gpui_base::text::SelectionFormat;
+
+        cx.update(gpui_component::init);
+        for (start, expected) in [("4", "4."), ("0", "0."), ("-1", "-1."), ("invalid", "1.")] {
+            let source =
+                format!(r#"<ol start="{start}"><li>First item</li><li>Second item</li></ol>"#);
+            let (root, visual) = cx.add_window_view(|window, cx| {
+                let reader = cx.new(|cx| {
+                    DocReader::new(
+                        PathBuf::new(),
+                        "list.md".into(),
+                        PreparedDocument::new(source).unwrap(),
+                        None,
+                        WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                });
+                gpui_component::Root::new(reader, window, cx)
+            });
+            let reader = root.read_with(visual, |root, _| {
+                root.view().clone().downcast::<DocReader>().unwrap()
+            });
+            let targets = [
+                ("First item", rgb(0x326736)),
+                ("Second item", rgb(0x7a3342)),
+            ];
+            visual.update(|_, cx| {
+                reader.read(cx).text.clone().update(cx, |state, cx| {
+                    let rendered = state.rendered_text();
+                    state
+                        .set_range_highlights(
+                            targets.map(|(needle, color)| {
+                                let start = rendered.as_str().find(needle).unwrap();
+                                RangeHighlight::new(start..start + needle.len(), color)
+                            }),
+                            cx,
+                        )
+                        .unwrap();
+                });
+            });
+            draw_scroll_test_frame(visual);
+            let [first, second] = visual.update(|window, _| {
+                let quads = window.painted_quads();
+                targets.map(|(_, color)| {
+                    quads
+                        .iter()
+                        .find(|quad| quad.background.as_solid() == Some(color.into()))
+                        .expect("each list item has a distinct Find target")
+                        .bounds
+                        .map(|p| px(p.as_f32() / window.scale_factor()))
+                })
+            });
+            let from = point(first.left() + px(0.5), first.center().y);
+            let to = point(second.right() - px(0.5), second.center().y);
+            let modifiers = Modifiers::default();
+            visual.simulate_mouse_move(from, None, modifiers);
+            visual.simulate_mouse_down(from, MouseButton::Left, modifiers);
+            visual.simulate_mouse_move(to, MouseButton::Left, modifiers);
+            draw_scroll_test_frame(visual);
+            visual.simulate_mouse_up(to, MouseButton::Left, modifiers);
+            draw_scroll_test_frame(visual);
+            visual.update(|_, cx| {
+                let copied = reader.read(cx).text.clone().update(cx, |state, cx| {
+                    state.set_selection_format(SelectionFormat::Source, cx);
+                    state.selected_text()
+                });
+                assert!(
+                    copied.starts_with(&format!("{expected} First item")),
+                    "{copied:?}"
+                );
+                let next = expected.trim_end_matches('.').parse::<i32>().unwrap() + 1;
+                assert!(
+                    copied.contains(&format!("{next}. Second item")),
+                    "{copied:?}"
+                );
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn markdown_html_inline_tags_paint_native_text() -> Result<()> {
+        use gpui_component::{Root, ThemeMode};
+        use gpui_wgpu::WgpuHeadlessRenderer;
+
+        const INLINE: &str = r##"A <span style="color: #cf1846">H</span><sup><span style="color: #127943">H</span></sup><sub><span style="color: #214bcf">H</span></sub> <kbd><span style="color: #75228e">Keys</span></kbd> <span style="text-decoration: underline">line</span>"##;
+        for source in [INLINE.to_string(), format!("<p>{INLINE}</p>")] {
+            let platform = gpui_platform::current_platform(true);
+            let mut app = HeadlessAppContext::with_platform(
+                platform.text_system(),
+                Arc::new(gpui_kit_assets::AllAssets),
+                || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+            );
+            app.update(|cx| {
+                gpui_component::init(cx);
+                crate::workspace::apply_theme(ThemeMode::Light, cx);
+            });
+            let window = app
+                .open_window(size(px(520.), px(210.)), |window, cx| {
+                    let reader = cx.new(|cx| {
+                        let mut reader = DocReader::new(
+                            PathBuf::new(),
+                            "inline-html.md".into(),
+                            PreparedDocument::new(source).unwrap(),
+                            None,
+                            WeakEntity::new_invalid(),
+                            window,
+                            cx,
+                        );
+                        reader.set_typography(
+                            crate::config::Docs {
+                                body_font_size: 29.,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        assert!(
+                            reader
+                                .text
+                                .read(cx)
+                                .rendered_text()
+                                .as_str()
+                                .contains("A HHH Keys line")
+                        );
+                        reader
+                    });
+                    cx.new(|cx| Root::new(reader, window, cx))
+                })?
+                .into();
+            app.run_until_parked();
+            app.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    !window.painted_underlines().is_empty(),
+                    "CSS underline is painted"
+                );
+            })?;
+            let image = app.capture_screenshot(window)?;
+            let ink = |expected: [u8; 3]| {
+                let mut pixels = image.enumerate_pixels().filter_map(|(_, y, pixel)| {
+                    pixel.0[..3]
+                        .iter()
+                        .zip(expected)
+                        .all(|(&value, target)| value.abs_diff(target) <= 4)
+                        .then_some(y)
+                });
+                let first = pixels.next().expect("the styled foreground paints ink");
+                let (top, bottom) = pixels.fold((first, first), |(top, bottom), y| {
+                    (top.min(y), bottom.max(y))
+                });
+                top..bottom + 1
+            };
+            let body = ink([0xcf, 0x18, 0x46]);
+            let sup = ink([0x12, 0x79, 0x43]);
+            let sub = ink([0x21, 0x4b, 0xcf]);
+            assert!(sup.end < body.end && sup.len() < body.len());
+            assert!(sub.end > body.end && sub.len() < body.len());
+            assert!(!ink([0x75, 0x22, 0x8e]).is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn markdown_html_card_and_inline_svg_paint_offscreen() -> Result<()> {
         use gpui_component::{Root, ThemeMode};

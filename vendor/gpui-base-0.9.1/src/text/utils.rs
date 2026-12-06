@@ -6,22 +6,23 @@ use gpui::{Image, ImageFormat};
 const BULLETS: [&str; 5] = ["•", "◦", "▪", "‣", "⁃"];
 
 /// Returns an ordered-list item's ordinal, defaulting omitted starts to one.
-pub(super) fn ordered_list_ordinal(start: Option<u32>, ix: usize) -> u32 {
+pub(super) fn ordered_list_ordinal(start: Option<i64>, ix: usize) -> i64 {
     start
         .unwrap_or(1)
-        .saturating_add(u32::try_from(ix).unwrap_or(u32::MAX))
+        .saturating_add(i64::try_from(ix).unwrap_or(i64::MAX))
+        .min(i64::from(u32::MAX))
 }
 
 /// Returns the prefix for a list item.
 pub(super) fn list_item_prefix(
     ix: usize,
-    start: Option<u32>,
+    start: Option<i64>,
     ordered: bool,
     depth: usize,
 ) -> String {
     if ordered {
         let ordinal = ordered_list_ordinal(start, ix);
-        if depth == 0 || start == Some(0) {
+        if depth == 0 || start.is_some_and(|start| start <= 0) {
             return format!("{ordinal}. ");
         }
 

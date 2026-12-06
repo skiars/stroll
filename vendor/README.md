@@ -141,7 +141,15 @@ example and benchmark targets. The application tests live in `tests/`.
   colors, common text properties, and opacity. The text stays in the
   document's native selection flow. Inline SVG blocks use the existing
   image pipeline and support vector shapes, text, and local SVG definitions.
-  Run `markdown_html_card_and_inline_svg_paint_offscreen`.
+  A `span` supports foreground color, solid backgrounds, underline, and
+  line-through in Markdown prose and raw HTML. The renderer uses the native
+  monospace box for `kbd` and shifts smaller text for `sup` and `sub`.
+  HTML ordered lists accept a signed integer `start`. Wrapped center- and
+  right-aligned text uses the painted row positions for selection and click
+  targeting. Find can reveal text inside raw HTML blocks in Markdown and
+  paints matches above inline backgrounds.
+  See [the HTML rendering example](../examples/html-rendering.md) and run the
+  `markdown_html_` reader tests.
 
 - Markdown prose companions render below native paragraphs, headings, and
   table cells at their source offsets. The companion stays outside the

@@ -466,13 +466,14 @@ impl IndexBuilder {
                 return;
             }
             BlockNode::Paragraph(paragraph) => {
-                self.push_paragraph(
-                    paragraph,
-                    paragraph.span.map(|span| TextLeafKey::block(span.start)),
-                );
+                self.push_paragraph(paragraph, paragraph.text_key());
             }
             BlockNode::Heading { children, span, .. } => {
-                self.push_paragraph(children, span.map(|span| TextLeafKey::block(span.start)));
+                self.push_paragraph(
+                    children,
+                    span.map(|span| TextLeafKey::block(span.start))
+                        .or(children.html_text_key),
+                );
             }
             BlockNode::Table(table) => {
                 let mut ordinal = 0;
@@ -485,7 +486,8 @@ impl IndexBuilder {
                             &cell.children,
                             table
                                 .span
-                                .map(|span| TextLeafKey::table_cell(span.start, ordinal)),
+                                .map(|span| TextLeafKey::table_cell(span.start, ordinal))
+                                .or(cell.children.html_text_key),
                         );
                         ordinal += 1;
                     }

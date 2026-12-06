@@ -96,13 +96,14 @@ impl TextViewMotion {
 }
 
 /// Identifies one run of rendered text across re-parses: the source start of
-/// the block that owns it, plus the cell ordinal inside a table.
+/// the block that owns it, plus the ordinal of a table cell or text in an HTML fragment.
 ///
 /// Keys order as their leaves appear in the document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) struct TextLeafKey {
     block_start: usize,
     ordinal: usize,
+    html: bool,
 }
 
 /// The key as an element id, for a leaf that needs element state or an
@@ -113,6 +114,7 @@ impl From<TextLeafKey> for ElementId {
         let mut bytes = [0; 20];
         bytes[..8].copy_from_slice(&(key.block_start as u64).to_le_bytes());
         bytes[8..16].copy_from_slice(&(key.ordinal as u64).to_le_bytes());
+        bytes[16] = u8::from(key.html);
         ElementId::OpaqueId(bytes)
     }
 }
@@ -122,6 +124,7 @@ impl TextLeafKey {
         Self {
             block_start: start,
             ordinal: 0,
+            html: false,
         }
     }
 
@@ -129,6 +132,15 @@ impl TextLeafKey {
         Self {
             block_start: table_start,
             ordinal: ordinal + 1,
+            html: false,
+        }
+    }
+
+    pub(crate) fn html(block_start: usize, ordinal: usize) -> Self {
+        Self {
+            block_start,
+            ordinal,
+            html: true,
         }
     }
 
@@ -139,14 +151,18 @@ impl TextLeafKey {
     /// The index of the table cell the leaf is, among all the cells of its
     /// table, or `None` when it is not a cell.
     pub(crate) fn cell_ix(&self) -> Option<usize> {
-        self.ordinal.checked_sub(1)
+        if self.html {
+            None
+        } else {
+            self.ordinal.checked_sub(1)
+        }
     }
 
     /// The same leaf in its block moved to start at `block_start`.
     pub(crate) fn moved_to(self, block_start: usize) -> Self {
         Self {
             block_start,
-            ordinal: self.ordinal,
+            ..self
         }
     }
 }
@@ -399,21 +415,18 @@ impl TextLeaf<'_> {
 pub(super) fn text_leaves<'a>(block: &'a BlockNode, out: &mut Vec<(TextLeafKey, TextLeaf<'a>)>) {
     match block {
         BlockNode::Paragraph(paragraph) => {
-            if let Some(span) = paragraph.span {
-                out.push((
-                    TextLeafKey::block(span.start),
-                    TextLeaf::Paragraph(paragraph),
-                ));
+            if let Some(key) = paragraph.text_key() {
+                out.push((key, TextLeaf::Paragraph(paragraph)));
             }
         }
-        BlockNode::Heading {
-            children,
-            span: Some(span),
-            ..
-        } => out.push((
-            TextLeafKey::block(span.start),
-            TextLeaf::Paragraph(children),
-        )),
+        BlockNode::Heading { children, span, .. } => {
+            if let Some(key) = span
+                .map(|span| TextLeafKey::block(span.start))
+                .or(children.html_text_key)
+            {
+                out.push((key, TextLeaf::Paragraph(children)));
+            }
+        }
         BlockNode::CodeBlock(code_block) => {
             if let Some(span) = code_block.span {
                 out.push((
@@ -423,13 +436,14 @@ pub(super) fn text_leaves<'a>(block: &'a BlockNode, out: &mut Vec<(TextLeafKey, 
             }
         }
         BlockNode::Table(table) => {
-            if let Some(span) = table.span {
-                let cells = table.children.iter().flat_map(|row| row.children.iter());
-                for (ordinal, cell) in cells.enumerate() {
-                    out.push((
-                        TextLeafKey::table_cell(span.start, ordinal),
-                        TextLeaf::Paragraph(&cell.children),
-                    ));
+            let cells = table.children.iter().flat_map(|row| row.children.iter());
+            for (ordinal, cell) in cells.enumerate() {
+                if let Some(key) = table
+                    .span
+                    .map(|span| TextLeafKey::table_cell(span.start, ordinal))
+                    .or(cell.children.html_text_key)
+                {
+                    out.push((key, TextLeaf::Paragraph(&cell.children)));
                 }
             }
         }

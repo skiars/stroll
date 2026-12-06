@@ -3467,6 +3467,18 @@ mod tests {
             ["3.", "4."]
         );
 
+        for format in [Format::Html, Format::Markdown] {
+            for (start, expected) in [
+                ("4", ["4.", "5."]),
+                ("-1", ["-1.", "0."]),
+                ("0", ["0.", "1."]),
+                ("invalid", ["1.", "2."]),
+            ] {
+                let source = format!(r#"<ol start="{start}"><li>one</li><li>two</li></ol>"#);
+                assert_eq!(shaped_markers(format, &source), expected);
+            }
+        }
+
         let nested_starts_at_four = "1. outer\n\n   4. nested\n   5. again";
         assert_eq!(
             shaped_markers(Format::Markdown, nested_starts_at_four),

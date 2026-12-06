@@ -26,7 +26,7 @@ pub(crate) struct NodeRenderOptions {
     pub(crate) in_list: bool,
     pub(crate) todo: bool,
     pub(crate) ordered: bool,
-    pub(crate) list_start: Option<u32>,
+    pub(crate) list_start: Option<i64>,
     pub(crate) depth: usize,
     /// Width available for responsive tables in a scrollable document.
     pub(crate) table_width: Option<Pixels>,

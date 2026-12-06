@@ -17,12 +17,12 @@ use html5ever::{
 };
 use markup5ever_rcdom::{Node, NodeData, RcDom, SerializableHandle};
 
-use super::html_style::{HtmlStyle, TextTransform, declarations};
+use super::html_style::{HtmlStyle, TextTransform, declarations, span_mark};
 
 use crate::text::document::ParsedDocument;
 use crate::text::node::{
     self, BlockNode, HtmlBoxKind, HtmlTableRow, HtmlTableSection, ImageNode, InlineNode, LinkMark,
-    NodeContext, Paragraph, Table, TableRow, TextMark,
+    NodeContext, Paragraph, ScriptPosition, Table, TableRow, TextMark,
 };
 
 const BLOCK_ELEMENTS: [&str; 35] = [
@@ -472,15 +472,7 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
         }
         let mut node = InlineNode::new(text).marks(marks);
         if let Some(new_mark) = new_mark {
-            let len = node.text.len();
-            if let Some(last) = node.marks.last_mut()
-                && last.0.start == 0
-                && last.0.end == len
-            {
-                last.1.merge(new_mark);
-            } else {
-                node.marks.push((0..node.text.len(), new_mark));
-            }
+            node.apply_outer_mark(new_mark);
         }
         paragraph.push(node);
     }
@@ -546,11 +538,27 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
             }
             local_name!("span") => {
                 let style = attr_value(attrs, local_name!("style")).unwrap_or_default();
+                let mark = span_mark(&style);
                 let style = HtmlStyle::parse(&style, None);
                 let previous = paragraph.transform;
                 paragraph.transform = style.text_transform.unwrap_or(previous);
-                merge_children_with_mark(node, paragraph, None);
+                merge_children_with_mark(node, paragraph, Some(mark));
                 paragraph.transform = previous;
+            }
+            local_name!("kbd") => {
+                merge_children_with_mark(node, paragraph, Some(TextMark::default().keyboard()));
+            }
+            local_name!("sup") | local_name!("sub") => {
+                let position = if name.local == local_name!("sup") {
+                    ScriptPosition::Super
+                } else {
+                    ScriptPosition::Sub
+                };
+                merge_children_with_mark(
+                    node,
+                    paragraph,
+                    Some(TextMark::default().script(position)),
+                );
             }
             local_name!("em") | local_name!("i") => {
                 merge_children_with_mark(node, paragraph, Some(TextMark::default().italic()));
@@ -938,11 +946,18 @@ fn parse_node_content(
             }
             local_name!("ul") | local_name!("ol") => {
                 let ordered = name.local == local_name!("ol");
+                let start = if ordered {
+                    attr_value(attrs, local_name!("start"))
+                        .and_then(|value| value.trim().parse::<i32>().ok())
+                        .map(i64::from)
+                } else {
+                    None
+                };
                 let children = consume_children_nodes(node, paragraph, cx);
                 Some(BlockNode::List {
                     children,
                     ordered,
-                    start: None,
+                    start,
                     span: None,
                 })
             }

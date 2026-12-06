@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use gpui::SharedString;
+
+use super::html_style::span_mark;
 use markdown::{
     ParseOptions,
     mdast::{self, Node},
@@ -12,7 +14,7 @@ use crate::text::{
     markdown_ext::{MarkdownExtensions, MarkdownParseContext},
     node::{
         self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph,
-        SourceSegment, Span, Table, TableRow, TextMark,
+        ScriptPosition, SourceSegment, Span, Table, TableRow, TextMark,
     },
 };
 
@@ -228,6 +230,31 @@ fn inline_html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
 
 fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
     Some(match name {
+        "span" => {
+            let style = inline_html_attr(attrs, "style").unwrap_or_default();
+            if style.contains('&') {
+                let mut decoded = String::new();
+                let mut rest = style;
+                while let Some(entity) = rest.find('&') {
+                    decoded.push_str(&rest[..entity]);
+                    rest = &rest[entity..];
+                    if let Some((value, len)) = decoded_entity(rest) {
+                        decoded.push_str(&value);
+                        rest = &rest[len..];
+                    } else {
+                        decoded.push('&');
+                        rest = &rest[1..];
+                    }
+                }
+                decoded.push_str(rest);
+                span_mark(&decoded)
+            } else {
+                span_mark(style)
+            }
+        }
+        "kbd" => TextMark::default().keyboard(),
+        "sup" => TextMark::default().script(ScriptPosition::Super),
+        "sub" => TextMark::default().script(ScriptPosition::Sub),
         "strong" | "b" => TextMark::default().bold(),
         "em" | "i" => TextMark::default().italic(),
         "u" => TextMark::default().underline(),
@@ -349,8 +376,7 @@ fn table_cell_is_list(source: &str, children: &[Node]) -> bool {
 /// Push a text run with its existing `marks` plus `new_mark` across the full
 /// run.
 ///
-/// If the last mark already covers the full run, merge into it. Otherwise add a
-/// new full-run mark. Empty runs are skipped so callers can flush freely.
+/// Empty runs are skipped so callers can flush freely.
 fn push_merged(
     paragraph: &mut Paragraph,
     text: String,
@@ -365,15 +391,7 @@ fn push_merged(
     let mut node = InlineNode::new(text)
         .marks(marks)
         .source_segments(source_segments);
-    let len = node.text.len();
-    if let Some(last) = node.marks.last_mut()
-        && last.0.start == 0
-        && last.0.end == len
-    {
-        last.1.merge(new_mark);
-    } else {
-        node.marks.push((0..len, new_mark));
-    }
+    node.apply_outer_mark(new_mark);
     paragraph.push(node);
 }
 
@@ -417,11 +435,7 @@ fn merge_children_with_mark(
                     std::mem::take(&mut merged_source_segments),
                     mark.clone(),
                 );
-                if let Some((_, existing)) = node.marks.first_mut() {
-                    existing.merge(mark.clone());
-                } else {
-                    node.marks.push((0..node.text.len(), mark.clone()));
-                }
+                node.apply_outer_mark(mark.clone());
                 paragraph.push(node);
                 continue;
             }
@@ -1393,7 +1407,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
                 .collect();
             BlockNode::List {
                 ordered: list.ordered,
-                start: list.start,
+                start: list.start.map(i64::from),
                 children,
                 span: new_span(list.position, cx),
             }
@@ -1444,10 +1458,16 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             )
         }
         Node::Html(val) => match super::html::parse(&val.value, cx) {
-            Ok(el) => BlockNode::Root {
-                children: Arc::unwrap_or_clone(el.blocks),
-                span: new_span(val.position, cx),
-            },
+            Ok(el) => {
+                let mut block = BlockNode::Root {
+                    children: Arc::unwrap_or_clone(el.blocks),
+                    span,
+                };
+                if let Some(span) = span {
+                    block.assign_html_text_keys(span.start, &mut 0);
+                }
+                block
+            }
             Err(err) => {
                 if cfg!(debug_assertions) {
                     tracing::warn!("error parsing html: {:#?}", err);
