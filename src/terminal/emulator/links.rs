@@ -268,10 +268,17 @@ fn file_target(text: &str) -> Option<LinkTarget> {
         }
         None => (text, None),
     };
-    let name = path.rsplit(['/', '\\']).next()?;
-    if matches!(name, "" | "." | "..")
-        || !path.chars().any(|ch| ch.is_alphabetic() || ch == '_')
-        || !(position.is_some() || path.contains(['/', '\\']) || name.contains('.'))
+    let directory = path.ends_with(['/', '\\']);
+    let name = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()?;
+    if name.is_empty()
+        || (directory && position.is_some())
+        || (!directory
+            && (matches!(name, "." | "..")
+                || !path.chars().any(|ch| ch.is_alphabetic() || ch == '_')
+                || !(position.is_some() || path.contains(['/', '\\']) || name.contains('.'))))
     {
         return None;
     }

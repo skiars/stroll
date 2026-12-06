@@ -46,7 +46,7 @@ pub(super) enum SessionEvent {
     Exited,
     StatusChanged,
     TitleChanged,
-    OpenFile {
+    OpenPath {
         path: PathBuf,
         position: Option<lsp_types::Position>,
     },
@@ -2343,7 +2343,7 @@ IFS= read -r line || exit 130
 
         visual.update(|_, cx| {
             first.update(cx, |_, cx| {
-                cx.emit(super::SessionEvent::OpenFile {
+                cx.emit(super::SessionEvent::OpenPath {
                     path: "linked.txt".into(),
                     position: Some(lsp_types::Position::new(1, 0)),
                 });
@@ -3097,6 +3097,10 @@ IFS= read -r line || exit 130
         let path = Path::new("src/sample.txt");
         let directory = root.join("src");
         fs::create_dir(&directory)?;
+        for name in ["nested", "plain", "linked"] {
+            fs::create_dir(directory.join(name))?;
+            fs::write(directory.join(name).join("child.txt"), "child")?;
+        }
         let source = "first\n😀中target\nlast\n";
         fs::write(root.join(path), source)?;
         fs::write(root.join("sample.txt"), "file in the repository root\n")?;
@@ -3306,6 +3310,49 @@ IFS= read -r line || exit 130
                 let editor = view.files[path].editor.read(cx);
                 assert_eq!(editor.cursor(), source.find(line_start).unwrap());
                 assert!(editor.focus_handle(cx).is_focused(window));
+            });
+        }
+
+        let directory_uri = url::Url::from_directory_path(directory.join("linked")).unwrap();
+        let linked = format!("\x1b]8;;{directory_uri}\x1b\\directory\x1b]8;;\x1b\\");
+        for (name, label) in [
+            ("nested", "nested/"),
+            ("plain", "./plain"),
+            ("linked", &linked),
+        ] {
+            let click = visual.update(|window, cx| {
+                workspace.update(cx, |view, _| view.set_file_tree_visible(false));
+                terminal.update(cx, |session, cx| {
+                    session.output(
+                        vec![Event::Output(format!("\x1b[H\x1b[2J{label}").into_bytes())],
+                        cx,
+                    );
+                });
+                window.draw(cx).clear(cx);
+                terminal.read(cx).geometry.origin(0, 0) + point(px(1.), px(1.))
+            });
+            visual.simulate_click(click, primary);
+            let target = Path::new("src").join(name);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                visual.executor().advance_clock(Duration::from_millis(20));
+                visual.run_until_parked();
+                if visual.update(|_, cx| workspace.read(cx).tree_keyboard_path == target) {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Directory {name} was not revealed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            visual.update(|window, cx| {
+                let view = workspace.read(cx);
+                assert!(view.session.panels.editor_tree);
+                assert!(view.tree_focus.is_focused(window));
+                assert!(view.expanded.contains(&target));
+                assert_eq!(view.tabs.active(), Some(path));
+                assert_eq!(view.tabs.paths().len(), 1);
             });
         }
         Ok(())

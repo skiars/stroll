@@ -24,11 +24,11 @@ impl Session {
                 text,
                 path_end,
                 position,
-            } => cx.emit(SessionEvent::OpenFile {
+            } => cx.emit(SessionEvent::OpenPath {
                 path: PathBuf::from(&text[..*path_end]),
                 position: *position,
             }),
-            LinkTarget::FileUrl { path, position, .. } => cx.emit(SessionEvent::OpenFile {
+            LinkTarget::FileUrl { path, position, .. } => cx.emit(SessionEvent::OpenPath {
                 path: path.to_path_buf(),
                 position: *position,
             }),

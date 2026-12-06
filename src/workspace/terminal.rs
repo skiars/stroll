@@ -544,7 +544,7 @@ impl Workspace {
                     this.close_terminal(worktree.as_deref(), number, take_focus, window, cx);
                 }
                 SessionEvent::StatusChanged | SessionEvent::TitleChanged => cx.notify(),
-                SessionEvent::OpenFile { path, position } => {
+                SessionEvent::OpenPath { path, position } => {
                     if this.terminal_worktree_key() != worktree.as_deref()
                         || this.view != WorkspaceView::Editor
                         || this.confirming_close
@@ -554,15 +554,20 @@ impl Workspace {
                         return;
                     }
                     let session = session.read(cx);
+                    let reveal_directory = position.is_none() && !this.standalone;
                     let path = match &this.repository {
-                        Some(repo) => terminal_file_key(repo, path, session),
+                        Some(repo) => terminal_path_key(repo, path, session, reveal_directory),
                         None => Self::resolve_standalone_path(
                             &this.store,
                             session.local_file_path(path),
-                        ),
+                        )
+                        .map(|path| (path, false)),
                     };
                     match path {
-                        Ok(path) => this.request_file(
+                        Ok((path, true)) => {
+                            this.reveal_in_file_tree(path, true, true, true, window, cx);
+                        }
+                        Ok((path, false)) => this.request_file(
                             path,
                             FileOpen::Select {
                                 preview: false,
@@ -1196,9 +1201,26 @@ impl Workspace {
     }
 }
 
-fn terminal_file_key(repo: &Repository, path: &Path, session: &Session) -> anyhow::Result<PathBuf> {
+fn terminal_path_key(
+    repo: &Repository,
+    path: &Path,
+    session: &Session,
+    reveal_directory: bool,
+) -> anyhow::Result<(PathBuf, bool)> {
     if repo.ssh.is_none() {
-        return repo.local_file_key(&session.local_file_path(path));
+        let path = session.local_file_path(path);
+        if reveal_directory && path.is_dir() {
+            let path = path.canonicalize()?;
+            let relative = path
+                .strip_prefix(&repo.root)
+                .map_err(|_| anyhow::anyhow!(t!("common.path_outside_repo")))?;
+            anyhow::ensure!(
+                relative.components().all(|part| part.as_os_str() != ".git"),
+                t!("common.path_outside_repo")
+            );
+            return Ok((relative.to_owned(), true));
+        }
+        return repo.local_file_key(&path).map(|path| (path, false));
     }
     let root = SshTarget::parse(&repo.root)?
         .ok_or_else(|| anyhow::anyhow!(t!("ssh.absolute_repo_path")))?;
@@ -1217,7 +1239,18 @@ fn terminal_file_key(repo: &Repository, path: &Path, session: &Session) -> anyho
     } else {
         session.reported_directory()
     };
-    remote_terminal_file_key(root, path, directory.as_deref().and_then(Path::to_str))
+    let relative =
+        remote_terminal_file_key(root, path, directory.as_deref().and_then(Path::to_str))?;
+    let directory = reveal_directory
+        && (path.ends_with('/')
+            || relative.parent().is_some_and(|parent| {
+                repo.children.get(parent).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.directory && entry.path == relative)
+                })
+            }));
+    Ok((relative, directory))
 }
 
 fn remote_terminal_file_key(

@@ -1062,6 +1062,24 @@ mod tests {
     }
 
     #[test]
+    fn terminal_directory_links_keep_the_trailing_separator() {
+        let (mut terminal, _) = terminal(100, 2);
+        terminal.write("`src/`、./docs ../../work/ C:\\src\\ ./ ../ / files/:7".as_bytes());
+        let mut frame = Frame::default();
+        terminal.frame(&mut frame);
+        assert_eq!(
+            frame
+                .links
+                .iter()
+                .map(|link| link.target.text())
+                .collect::<Vec<_>>(),
+            ["src/", "./docs", "../../work/", r"C:\src\", "./", "../"],
+        );
+        assert_eq!(frame.link_at(4, 0), Some(&frame.links[0]));
+        assert!(frame.link_at(5, 0).is_none());
+    }
+
+    #[test]
     fn file_link_line_ranges_point_to_the_start_and_keep_the_full_click_target() {
         let mut frame = Frame::default();
         let width = 20;
