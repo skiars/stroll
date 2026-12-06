@@ -746,6 +746,21 @@ impl WindowTextSystem {
         }
     }
 
+    /// Shape a line with additional space between adjacent glyph clusters.
+    pub fn shape_line_with_spacing(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        spacing: Pixels,
+    ) -> ShapedLine {
+        let mut line = self.shape_line(text, font_size, runs, None);
+        if spacing != px(0.) {
+            line.layout = Arc::new(line.layout.with_spacing(spacing));
+        }
+        line
+    }
+
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
     /// Subsets of the text can be styled independently with the `runs` parameter.
     /// If `wrap_width` is provided, the line breaks will be adjusted to fit within the given width.
@@ -756,6 +771,18 @@ impl WindowTextSystem {
         runs: &[TextRun],
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_with_spacing(text, font_size, runs, wrap_width, line_clamp, px(0.))
+    }
+
+    pub(crate) fn shape_text_with_spacing(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        spacing: Pixels,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
@@ -817,13 +844,15 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self.line_layout_cache.layout_wrapped_line(
-                &line_text,
-                font_size,
-                &font_runs,
-                wrap_width,
-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
-            );
+            let max_lines = max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines));
+            let layout = if spacing == px(0.) {
+                self.line_layout_cache
+                    .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, max_lines)
+            } else {
+                self.line_layout_cache.layout_spaced_line(
+                    &line_text, font_size, &font_runs, wrap_width, max_lines, spacing,
+                )
+            };
             wrapped_lines += layout.wrap_boundaries.len();
 
             lines.push(WrappedLine {

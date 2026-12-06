@@ -374,6 +374,7 @@ pub(super) struct Inline {
     /// The resolved style from a parent deferred layout, when there is one.
     text_style: Option<TextStyle>,
     paint_origin: Option<Point<Pixels>>,
+    bullet: bool,
     selection_bounds: Option<Bounds<Pixels>>,
     selection_source: Option<(Arc<Mutex<InlineState>>, Range<usize>)>,
     /// Range highlight backgrounds, painted behind the text.
@@ -766,6 +767,7 @@ impl Inline {
             styled_text: StyledText::new(text),
             text_style: None,
             paint_origin: None,
+            bullet: false,
             selection_bounds: None,
             selection_source: None,
             range_backgrounds: Vec::new(),
@@ -798,6 +800,32 @@ impl Inline {
     pub(super) fn paint_origin(mut self, origin: Point<Pixels>) -> Self {
         self.paint_origin = Some(origin);
         self
+    }
+
+    /// Draw a list dot while keeping the source hyphen's text and selection range.
+    pub(super) fn bullet(mut self, bullet: bool) -> Self {
+        self.bullet = bullet;
+        self
+    }
+
+    fn paint_foreground(
+        &self,
+        layout: &TextLayout,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.bullet {
+            let color = self
+                .text_style
+                .as_ref()
+                .map_or_else(|| window.text_style().color, |style| style.color);
+            let diameter = (bounds.size.width * 0.52).clamp(px(2.), px(5.));
+            let dot = Bounds::centered_at(bounds.center(), gpui::size(diameter, diameter));
+            window.paint_quad(gpui::fill(dot, color).corner_radii(diameter / 2.));
+        } else {
+            _ = layout.paint_foreground(window, cx);
+        }
     }
 
     pub(super) fn selection_bounds(mut self, bounds: Bounds<Pixels>) -> Self {
@@ -1341,7 +1369,7 @@ impl Element for Inline {
         }
 
         let Ok(mut state) = self.state.lock() else {
-            _ = text_layout.paint_foreground(window, cx);
+            self.paint_foreground(&text_layout, bounds, window, cx);
             return;
         };
 
@@ -1422,7 +1450,7 @@ impl Element for Inline {
             state.selection_rows = None;
         }
 
-        _ = text_layout.paint_foreground(window, cx);
+        self.paint_foreground(&text_layout, bounds, window, cx);
 
         if is_selectable {
             if let Some(text_view_state) = GlobalState::global(cx).text_view_state() {

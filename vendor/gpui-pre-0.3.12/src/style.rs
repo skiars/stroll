@@ -469,6 +469,9 @@ pub struct TextStyle {
     /// The line height to use, in pixels or fractions
     pub line_height: DefiniteLength,
 
+    /// The space added between adjacent glyph clusters. Fractions are relative to font size.
+    pub letter_spacing: DefiniteLength,
+
     /// The font weight, e.g. bold
     pub font_weight: FontWeight,
 
@@ -507,6 +510,7 @@ impl Default for TextStyle {
             font_fallbacks: None,
             font_size: rems(1.).into(),
             line_height: phi(),
+            letter_spacing: px(0.).into(),
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
             background_color: None,

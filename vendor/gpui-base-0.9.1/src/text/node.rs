@@ -10,8 +10,8 @@ use gpui::{
     GlobalElementId, HighlightStyle, Hsla, Image, ImageSource, InspectorElementId,
     InteractiveElement as _, IntoElement, IsZero as _, LayoutId, MouseButton, Overflow,
     ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
-    StatefulInteractiveElement, StyleRefinement, Styled, TextStyleRefinement, WhiteSpace, Window,
-    div, prelude::FluentBuilder as _, px, relative, rems,
+    StatefulInteractiveElement, StyleRefinement, Styled, TextAlign, TextStyleRefinement,
+    WhiteSpace, Window, div, prelude::FluentBuilder as _, px, relative, rems,
 };
 use markdown::mdast;
 
@@ -24,6 +24,7 @@ use crate::{
         LinkClickHandlerFn, MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent,
         TaskToggleHandlerFn,
         document::{NodeRenderOptions, PrevBlock, flow_position},
+        format::html_style::HtmlStyle,
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
@@ -55,6 +56,12 @@ pub enum BlockNode {
     Root {
         children: Vec<BlockNode>,
         span: Option<Span>,
+    },
+    /// A block whose native layout is refined by HTML attributes.
+    HtmlBox {
+        kind: HtmlBoxKind,
+        style: Box<HtmlStyle>,
+        children: Vec<BlockNode>,
     },
     Paragraph(Paragraph),
     Heading {
@@ -118,6 +125,13 @@ pub enum BlockNode {
         span: Option<Span>,
     },
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HtmlBoxKind {
+    Container,
+    Text,
+    Rule,
 }
 
 /// Retained block interaction state, shared with its rendered element.
@@ -485,6 +499,7 @@ impl BlockNode {
                 .flat_map(|row| &row.children)
                 .find_map(|cell| find(&cell.children)),
             Self::Root { children, .. }
+            | Self::HtmlBox { children, .. }
             | Self::Blockquote { children, .. }
             | Self::Surface { children, .. }
             | Self::List { children, .. }
@@ -513,6 +528,7 @@ impl BlockNode {
                 &mut cell.children
             }
             Self::Root { children, .. }
+            | Self::HtmlBox { children, .. }
             | Self::Blockquote { children, .. }
             | Self::Surface { children, .. }
             | Self::List { children, .. }
@@ -557,6 +573,7 @@ impl BlockNode {
     pub fn span(&self) -> Option<Span> {
         match self {
             BlockNode::Root { span, .. } => *span,
+            BlockNode::HtmlBox { .. } => None,
             BlockNode::Paragraph(paragraph) => paragraph.span,
             BlockNode::Heading { span, .. } => *span,
             BlockNode::Blockquote { span, .. } => *span,
@@ -595,6 +612,7 @@ impl BlockNode {
         let mut styles = SelectionStyles::None;
         match self {
             BlockNode::Root { children, .. }
+            | BlockNode::HtmlBox { children, .. }
             | BlockNode::Blockquote { children, .. }
             | BlockNode::Surface { children, .. }
             | BlockNode::List { children, .. }
@@ -635,6 +653,7 @@ impl BlockNode {
         let mut selected = SourceRangeSelection::Unselected;
         match self {
             BlockNode::Root { children, .. }
+            | BlockNode::HtmlBox { children, .. }
             | BlockNode::Blockquote { children, .. }
             | BlockNode::Surface { children, .. }
             | BlockNode::List { children, .. }
@@ -671,7 +690,7 @@ impl BlockNode {
     fn text_by_kind(&self, kind: BlockTextKind) -> String {
         let mut text = String::new();
         match self {
-            BlockNode::Root { children, .. } => {
+            BlockNode::Root { children, .. } | BlockNode::HtmlBox { children, .. } => {
                 let block_text = Self::children_text(children, kind);
                 if !block_text.is_empty() {
                     text.push_str(&block_text);
@@ -841,6 +860,7 @@ impl BlockNode {
     pub(super) fn has_selection(&self) -> bool {
         match self {
             BlockNode::Root { children, .. }
+            | BlockNode::HtmlBox { children, .. }
             | BlockNode::Blockquote { children, .. }
             | BlockNode::Surface { children, .. }
             | BlockNode::List { children, .. }
@@ -869,6 +889,7 @@ impl BlockNode {
     pub(super) fn clear_selection(&self) {
         match self {
             BlockNode::Root { children, .. }
+            | BlockNode::HtmlBox { children, .. }
             | BlockNode::Blockquote { children, .. }
             | BlockNode::Surface { children, .. }
             | BlockNode::List { children, .. }
@@ -989,6 +1010,8 @@ pub struct ImageNode {
     pub alt: Option<SharedString>,
     pub width: Option<DefiniteLength>,
     pub height: Option<DefiniteLength>,
+    /// An SVG taken from parsed HTML, with external images removed.
+    pub(super) inline_svg: bool,
     pub(crate) span: Option<Span>,
     /// The image a `data:` URL carries, decoded on first render and kept for
     /// the node's lifetime so it is not decoded again every frame.
@@ -1040,6 +1063,7 @@ impl PartialEq for ImageNode {
             && self.alt == other.alt
             && self.width == other.width
             && self.height == other.height
+            && self.inline_svg == other.inline_svg
             && self.span == other.span
     }
 }
@@ -1709,6 +1733,8 @@ impl InlineNode {
 /// We are keep the selection state inside this AST Nodes.
 #[derive(Debug, Clone, Default)]
 pub struct Paragraph {
+    /// A Markdown table cell whose hard lines are compact list items.
+    pub(crate) table_list: bool,
     pub(super) span: Option<Span>,
     pub(super) is_surface_title: bool,
     pub(super) children: Vec<InlineNode>,
@@ -1770,6 +1796,7 @@ impl PartialEq for Paragraph {
     fn eq(&self, other: &Self) -> bool {
         self.span == other.span
             && self.is_surface_title == other.is_surface_title
+            && self.table_list == other.table_list
             && self.children == other.children
             && self.html_anchors == other.html_anchors
             && self.link_refs == other.link_refs
@@ -1780,6 +1807,7 @@ impl Paragraph {
     pub(crate) fn new(text: String) -> Self {
         Self {
             span: None,
+            table_list: false,
             is_surface_title: false,
             children: vec![InlineNode::new(&text)],
             html_anchors: Vec::new(),
@@ -2524,6 +2552,7 @@ impl Paragraph {
             self,
             Paragraph {
                 span: None,
+                table_list: false,
                 is_surface_title: false,
                 children: vec![],
                 html_anchors: Vec::new(),
@@ -3044,6 +3073,9 @@ impl NodeContext {
     }
 
     fn image_source(&self, image: &ImageNode) -> ImageSource {
+        if image.inline_svg {
+            return image.source();
+        }
         match &self.image_source {
             Some(resolve) => resolve(&image.url, self.block_index),
             None => image.source(),
@@ -3276,7 +3308,7 @@ impl Paragraph {
         let fades = node_cx.stream_fades(fade_key);
         let backgrounds = node_cx.range_backgrounds(fade_key);
 
-        if self.should_render_inline_flow() {
+        if self.table_list || self.should_render_inline_flow() {
             return InlineFlow::new(
                 self.element_id(fade_key),
                 self.inline_flow_items(fade_key, fades, backgrounds, node_cx, cx),
@@ -3285,6 +3317,7 @@ impl Paragraph {
                 node_cx.image_context_menu_handler.clone(),
             )
             .editor_key(self.leaf_key())
+            .table_list(self.table_list)
             .into_any_element();
         }
 
@@ -3880,7 +3913,7 @@ fn measure_table_columns(
         let header = table.is_header_row(row_ix) || table.is_header_cell(row_ix, ix);
         let style = text_styles.cell_refinement(header).clone();
         let (width, minimum) = window.with_text_style(Some(style), |window| {
-            super::inline_flow::intrinsic_widths(&items, window, cx)
+            super::inline_flow::intrinsic_widths(&items, cell.children.table_list, window, cx)
         });
         let border = if ix + 1 < col_count {
             CELL_BORDER_PX
@@ -3935,6 +3968,22 @@ fn measure_table_text_columns(
             let mut w = 0.0_f32;
             let mut total = 0.;
             let mut line_start = 0;
+            let list_number_width = cell.children.table_list.then(|| {
+                text.lines()
+                    .filter_map(|line| {
+                        let line = line.trim_start();
+                        let (end, _) = super::utils::table_list_prefix(line)?;
+                        let runs = text_runs(end, text_style, &[]);
+                        Some(
+                            window
+                                .text_system()
+                                .layout_line(&line[..end], font_size, &runs, None)
+                                .width,
+                        )
+                    })
+                    .max()
+                    .unwrap_or_default()
+            });
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());
                 let line_end = line_start + line.len();
@@ -3973,6 +4022,16 @@ fn measure_table_text_columns(
                         .text_system()
                         .layout_line(&line[range], font_size * scale, &runs, None)
                         .width;
+                }
+                if let Some(gutter) = list_number_width
+                    && let Some((_, body_start)) = super::utils::table_list_prefix(line)
+                {
+                    let runs = text_runs(body_start, text_style, &[]);
+                    let prefix_width = window
+                        .text_system()
+                        .layout_line(&line[..body_start], font_size, &runs, None)
+                        .width;
+                    line_w += gutter + font_size * 0.3 - prefix_width;
                 }
                 w = w.max(f32::from(line_w));
                 total += f32::from(line_w);
@@ -4061,7 +4120,7 @@ impl BlockNode {
     #[allow(dead_code)]
     pub(crate) fn to_markdown(&self) -> String {
         match self {
-            BlockNode::Root { children, .. } => children
+            BlockNode::Root { children, .. } | BlockNode::HtmlBox { children, .. } => children
                 .iter()
                 .map(|child| child.to_markdown())
                 .collect::<Vec<_>>()
@@ -4384,6 +4443,7 @@ impl BlockNode {
                                     )));
                                 }
                                 BlockNode::Root { .. }
+                                | BlockNode::HtmlBox { .. }
                                 | BlockNode::Heading { .. }
                                 | BlockNode::Blockquote { .. }
                                 | BlockNode::Surface { .. }
@@ -4845,7 +4905,9 @@ impl BlockNode {
                     cells.push(slack(lead).into_any_element());
                 }
                 let reveal_scroll = scroll
-                    .filter(|_| cell.is_some_and(|cell| cell.children.anchor_reveal(node_cx).is_some()))
+                    .filter(|_| {
+                        cell.is_some_and(|cell| cell.children.anchor_reveal(node_cx).is_some())
+                    })
                     .cloned();
                 cells.push(
                     TableCellElement(
@@ -4904,6 +4966,96 @@ impl BlockNode {
         rows
     }
 
+    fn render_html_box(
+        kind: HtmlBoxKind,
+        style: &HtmlStyle,
+        children: &[BlockNode],
+        options: NodeRenderOptions,
+        node_cx: &NodeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let mut refinement = StyleRefinement::default();
+        let heading = match children {
+            [
+                BlockNode::Heading {
+                    level,
+                    children,
+                    span,
+                },
+            ] if kind == HtmlBoxKind::Text => {
+                let (_, line_height, _) = heading_metrics(*level);
+                refinement = refinement
+                    .text_size(heading_size(*level, node_cx, window))
+                    .line_height(relative(line_height))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .refine_style(&node_cx.style.heading(*level));
+                Some((children, *span))
+            }
+            _ => None,
+        };
+        if kind == HtmlBoxKind::Rule {
+            refinement = refinement.border_t_1().border_color(node_cx.style.border());
+        }
+        refinement.refine(&style.refinement);
+        if let Some(font_size) = style.font_size {
+            let rem = window.rem_size();
+            let inherited = window.text_style().font_size.to_pixels(rem);
+            refinement.text.font_size = Some(
+                font_size
+                    .to_pixels(inherited.into(), rem)
+                    .max(px(0.))
+                    .into(),
+            );
+        }
+        let box_options = options.table_width_inside(&refinement, window.rem_size());
+        let align = refinement
+            .text
+            .text_align
+            .unwrap_or_else(|| window.text_style().text_align);
+        let content = window.with_text_style(Some(refinement.text.clone()), |window| {
+            if let Some((paragraph, span)) = heading {
+                return vec![paragraph.render(
+                    span.map(|span| TextLeafKey::block(span.start)),
+                    node_cx,
+                    window,
+                    cx,
+                )];
+            }
+            children
+                .iter()
+                .enumerate()
+                .map(|(ix, child)| {
+                    let (is_first, prev) = flow_position(children, ix);
+                    child.render_block(
+                        NodeRenderOptions {
+                            ix,
+                            prev,
+                            is_first,
+                            is_last: ix + 1 == children.len(),
+                            ..box_options
+                        },
+                        node_cx,
+                        window,
+                        cx,
+                    )
+                })
+                .collect()
+        });
+        div()
+            .min_w_0()
+            .when(kind == HtmlBoxKind::Text, |block| {
+                block
+                    .flex()
+                    .flex_col()
+                    .when(align == TextAlign::Center, |block| block.items_center())
+                    .when(align == TextAlign::Right, |block| block.items_end())
+            })
+            .refine_style(&refinement)
+            .children(content)
+            .into_any_element()
+    }
+
     pub(crate) fn render_block(
         &self,
         options: NodeRenderOptions,
@@ -4914,6 +5066,11 @@ impl BlockNode {
         let mb = block_gap(&options, &node_cx.style);
 
         match self {
+            BlockNode::HtmlBox {
+                kind,
+                style,
+                children,
+            } => Self::render_html_box(*kind, style, children, options, node_cx, window, cx),
             BlockNode::Root { children, .. } => div()
                 .children(children.into_iter().enumerate().map(move |(ix, node)| {
                     // A nested root (an HTML block container) continues the

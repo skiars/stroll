@@ -41,6 +41,7 @@ pub(super) struct InlineFlow {
     /// and atoms are reported to the editor sink as pieces.
     editor_key: Option<u64>,
     centered: bool,
+    table_list: bool,
 }
 
 /// Bytes an image or custom inline node occupies in an editor leaf (one
@@ -160,6 +161,7 @@ struct FlowLayoutKey {
     items: Vec<MeasureItem>,
     image_sizes: Vec<Option<Size<Pixels>>>,
     typography: InlineFlowTypography,
+    table_list: bool,
 }
 
 impl FlowLayoutKey {
@@ -172,6 +174,7 @@ impl FlowLayoutKey {
                 .all(|(item, other)| item.same_layout_input(other))
             && self.image_sizes == other.image_sizes
             && self.typography == other.typography
+            && self.table_list == other.table_list
     }
 }
 
@@ -211,6 +214,7 @@ enum PositionedFragment {
         selection_bounds: Bounds<Pixels>,
         /// The rounded box behind a code span, relative to the flow.
         code_background: Option<CodeBox>,
+        bullet: bool,
     },
     Image {
         item_ix: usize,
@@ -256,6 +260,7 @@ enum LineFragmentKind {
         highlights: Vec<(Range<usize>, InlineHighlight)>,
         /// The code span's box, relative to the fragment.
         code_background: Option<CodeBox>,
+        bullet: bool,
     },
     Image,
 }
@@ -300,6 +305,7 @@ impl InlineFlow {
             image_context_menu_handler,
             editor_key: None,
             centered: false,
+            table_list: false,
         }
     }
 
@@ -313,6 +319,11 @@ impl InlineFlow {
 
     pub(super) fn centered(mut self) -> Self {
         self.centered = true;
+        self
+    }
+
+    pub(super) fn table_list(mut self, table_list: bool) -> Self {
+        self.table_list = table_list;
         self
     }
 
@@ -419,6 +430,7 @@ impl Element for InlineFlow {
             items: measure_items,
             image_sizes,
             typography: typography.clone(),
+            table_list: self.table_list,
         });
         let layout_state = InlineFlowLayoutState {
             typography: typography.clone(),
@@ -455,6 +467,7 @@ impl Element for InlineFlow {
                                 &objects,
                                 &typography.text_style,
                                 wrap_width,
+                                key.table_list,
                                 window,
                                 cx,
                             )
@@ -651,6 +664,7 @@ impl Element for InlineFlow {
                     highlights,
                     selection_bounds,
                     code_background,
+                    bullet,
                 } => {
                     let InlineFlowItem::Text {
                         state: source_state,
@@ -688,6 +702,7 @@ impl Element for InlineFlow {
                         self.link_click_handler.clone(),
                     )
                     .selection_source(source_state.clone(), source_range.clone())
+                    .bullet(*bullet)
                     .range_backgrounds(slice_ranges(
                         backgrounds,
                         source_range.start,
@@ -1004,6 +1019,7 @@ impl MeasureItem {
 /// Intrinsic width and the widest fixed inline object for table sizing.
 pub(super) fn intrinsic_widths(
     items: &[InlineFlowItem],
+    table_list: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> (Pixels, Pixels) {
@@ -1011,9 +1027,27 @@ pub(super) fn intrinsic_widths(
     let images = intrinsic_image_sizes(&items, window, cx);
     let style = window.text_style();
     let objects = prepare_objects(&items, &style, window, cx);
-    let minimum = objects.iter().flatten().map(MeasuredInlineObject::fixed_width)
-        .max().unwrap_or_default();
-    let width = layout_measured_flow(&items, &images, &objects, &style, None, window, cx).size.width;
+    let minimum = objects
+        .iter()
+        .flatten()
+        .map(MeasuredInlineObject::fixed_width)
+        .max()
+        .unwrap_or_default();
+    let markers = if table_list {
+        list_markers(&items, &style, window)
+    } else {
+        Vec::new()
+    };
+    let width = layout_measured_flow(
+        &items, &images, &objects, &style, None, table_list, window, cx,
+    )
+    .size
+    .width;
+    let minimum = if minimum > px(0.) {
+        minimum + list_gutter(&markers)
+    } else {
+        minimum
+    };
     (width, minimum)
 }
 
@@ -1072,6 +1106,7 @@ fn layout_flow(
         &objects,
         text_style,
         wrap_width,
+        false,
         window,
         cx,
     )
@@ -1089,6 +1124,7 @@ fn layout_measured_flow(
     prepared_objects: &[Option<MeasuredInlineObject>],
     text_style: &TextStyle,
     wrap_width: Option<Pixels>,
+    table_list: bool,
     window: &mut Window,
     _cx: &mut App,
 ) -> InlineFlowLayout {
@@ -1101,9 +1137,16 @@ fn layout_measured_flow(
         return InlineFlowLayout::default();
     }
 
+    let markers = if table_list {
+        list_markers(items, text_style, window)
+    } else {
+        Vec::new()
+    };
+    let gutter = list_gutter(&markers);
+    let body_wrap = wrap_width.map(|width| (width - gutter).max(px(1.)));
     let objects = prepared_objects
         .iter()
-        .map(|object| object.clone().map(|object| object.fit_text(wrap_width)))
+        .map(|object| object.clone().map(|object| object.fit_text(body_wrap)))
         .collect::<Vec<_>>();
     let image_sizes = items
         .iter()
@@ -1118,9 +1161,9 @@ fn layout_measured_flow(
                 *intrinsic_size,
                 line_height,
                 rem_size,
-                wrap_width,
+                body_wrap,
             );
-            if let Some(wrap_width) = wrap_width
+            if let Some(wrap_width) = body_wrap
                 && size.width > wrap_width
             {
                 size.height *= wrap_width / size.width;
@@ -1134,7 +1177,8 @@ fn layout_measured_flow(
         &image_sizes,
         &objects,
         text_style,
-        wrap_width,
+        body_wrap,
+        &markers,
         window,
     );
     let font_size = text_style.font_size.to_pixels(rem_size);
@@ -1143,9 +1187,11 @@ fn layout_measured_flow(
     let mut max_width = Pixels::ZERO;
     let mut y = Pixels::ZERO;
 
+    let mut next_marker = markers.iter().peekable();
     for line_range in line_ranges {
+        let marker = next_marker.next_if(|marker| marker.body_start == line_range.start);
         let mut line_fragments = Vec::new();
-        let mut line_width = Pixels::ZERO;
+        let mut line_width = gutter;
         // `LineLayout` is the metric source used by the text paint path. Its
         // descent is normalized positive by native backends, whereas
         // `FontMetrics::descent` remains signed. Start with the same shaped
@@ -1162,6 +1208,22 @@ fn layout_measured_flow(
             (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
         let mut line_ascent = body_baseline;
         let mut line_descent = line_height - body_baseline;
+        if let Some(marker) = marker {
+            line_fragments.push(LineFragmentLayout {
+                item_ix: marker.item_ix,
+                kind: LineFragmentKind::Text {
+                    font_size,
+                    text: marker.text.clone(),
+                    links: Vec::new(),
+                    highlights: Vec::new(),
+                    code_background: None,
+                    bullet: marker.text.as_ref() == "-",
+                },
+                source_range: marker.range.clone(),
+                size: size(marker.width, body_line.ascent + body_line.descent),
+                baseline: body_line.ascent,
+            });
+        }
         let mut item_start = 0;
 
         for (item_ix, item) in items.iter().enumerate() {
@@ -1199,8 +1261,13 @@ fn layout_measured_flow(
                             slice_ranges(links, start, end, |range, link| (range, link.clone()));
                         let runs = text_runs(subtext.len(), text_style, &highlights);
                         let segment_font_size = font_size * scale;
-                        let shaped_line =
-                            shape_line(subtext.clone(), segment_font_size, &runs, window);
+                        let shaped_line = shape_styled_line(
+                            subtext.clone(),
+                            segment_font_size,
+                            &runs,
+                            text_style,
+                            window,
+                        );
                         let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
                         let width = shaped_line.width() + insets.left + insets.right;
@@ -1241,6 +1308,7 @@ fn layout_measured_flow(
                                 links,
                                 highlights,
                                 code_background,
+                                bullet: false,
                             },
                             size: glyph_size,
                             source_range: start..end,
@@ -1295,8 +1363,23 @@ fn layout_measured_flow(
                 ),
             ));
         }
-        let mut x = Pixels::ZERO;
-        for mut fragment in line_fragments {
+        let mut x = gutter;
+        let align_width = wrap_width.map_or(line_width, |width| width.max(line_width));
+        let align_offset = match text_style.text_align {
+            gpui::TextAlign::Left => px(0.),
+            gpui::TextAlign::Center => (align_width - line_width) / 2.,
+            gpui::TextAlign::Right => align_width - line_width,
+        };
+        for (ix, mut fragment) in line_fragments.into_iter().enumerate() {
+            let fragment_x = if ix == 0
+                && let Some(marker) = marker
+            {
+                gutter - marker.gap - marker.width
+            } else {
+                let fragment_x = x;
+                x += fragment.size.width;
+                fragment_x
+            } + align_offset;
             // Give a text run's glyph box equal leading on both sides, as
             // much as the line allows: its glyphs are painted centered in the
             // box, so this keeps them on the line's baseline, and a body run
@@ -1310,9 +1393,9 @@ fn layout_measured_flow(
             };
             fragment.size.height += leading * 2.;
             fragment.baseline += leading;
-            let origin = point(x, y + line_ascent - fragment.baseline);
+            let origin = point(fragment_x, y + line_ascent - fragment.baseline);
             let selection_bounds = Bounds::new(
-                point(x, y),
+                point(fragment_x, y),
                 size(fragment.size.width, line_ascent + line_descent),
             );
             let positioned = match fragment.kind {
@@ -1328,6 +1411,7 @@ fn layout_measured_flow(
                     links,
                     highlights,
                     code_background,
+                    bullet,
                 } => PositionedFragment::Text {
                     item_ix: fragment.item_ix,
                     origin,
@@ -1338,6 +1422,7 @@ fn layout_measured_flow(
                     text,
                     links,
                     highlights,
+                    bullet,
                     code_background: code_background
                         .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
                 },
@@ -1347,11 +1432,14 @@ fn layout_measured_flow(
                     size: fragment.size,
                 },
             };
-            x += fragment.size.width;
             fragments.push(positioned);
         }
 
-        max_width = max_width.max(line_width);
+        max_width = max_width.max(if text_style.text_align == gpui::TextAlign::Left {
+            line_width
+        } else {
+            align_width
+        });
         y += line_ascent + line_descent;
     }
 
@@ -1428,12 +1516,72 @@ fn code_background(
     })
 }
 
+struct ListMarker {
+    line_start: usize,
+    body_start: usize,
+    item_ix: usize,
+    range: Range<usize>,
+    text: SharedString,
+    width: Pixels,
+    gap: Pixels,
+}
+
+fn list_markers(items: &[MeasureItem], style: &TextStyle, window: &mut Window) -> Vec<ListMarker> {
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let mut markers = Vec::new();
+    let mut at_line_start = true;
+    let mut global = 0;
+    for (item_ix, item) in items.iter().enumerate() {
+        if let MeasureItem::Text { text, .. } = item {
+            let mut start = 0;
+            for line in text.split_inclusive('\n') {
+                if at_line_start {
+                    let content = line.trim_start_matches([' ', '\t']);
+                    let leading = line.len() - content.len();
+                    if let Some((marker_end, body_start)) = super::utils::table_list_prefix(content)
+                    {
+                        let label: SharedString = content[..marker_end].to_owned().into();
+                        let runs = text_runs(label.len(), style, &[]);
+                        let width =
+                            shape_styled_line(label.clone(), font_size, &runs, style, window)
+                                .width();
+                        markers.push(ListMarker {
+                            line_start: global + start,
+                            body_start: global + start + leading + body_start,
+                            item_ix,
+                            range: start + leading..start + leading + marker_end,
+                            text: label,
+                            width,
+                            gap: font_size * 0.3,
+                        });
+                    }
+                }
+                at_line_start = line.ends_with('\n');
+                start += line.len();
+            }
+        } else {
+            at_line_start = false;
+        }
+        global += item.len();
+    }
+    markers
+}
+
+fn list_gutter(markers: &[ListMarker]) -> Pixels {
+    markers
+        .iter()
+        .map(|marker| marker.width + marker.gap)
+        .max()
+        .unwrap_or_default()
+}
+
 fn line_ranges(
     items: &[MeasureItem],
     image_sizes: &[Option<Size<Pixels>>],
     objects: &[Option<MeasuredInlineObject>],
     text_style: &TextStyle,
     wrap_width: Option<Pixels>,
+    markers: &[ListMarker],
     window: &mut Window,
 ) -> Vec<Range<usize>> {
     let total_len = items.iter().map(MeasureItem::len).sum::<usize>();
@@ -1452,6 +1600,12 @@ fn line_ranges(
         item_start += item.len();
     }
     hard_lines.push(line_start..total_len);
+    let mut marker = markers.iter().peekable();
+    for line in &mut hard_lines {
+        if let Some(marker) = marker.next_if(|marker| marker.line_start == line.start) {
+            line.start = marker.body_start;
+        }
+    }
 
     let Some(wrap_width) = wrap_width else {
         return hard_lines;
@@ -1650,10 +1804,11 @@ fn shaped_spans(
                             (range, style.clone())
                         });
                         let runs = text_runs(end - start, text_style, &highlights);
-                        let line = Box::new(shape_line(
+                        let line = Box::new(shape_styled_line(
                             SharedString::from(text[start..end].to_string()),
                             font_size * scale,
                             &runs,
+                            text_style,
                             window,
                         ));
                         let insets = code_insets(&highlights, font_size * scale, window.rem_size());
@@ -1888,6 +2043,21 @@ fn shape_line(
     window: &mut Window,
 ) -> ShapedLine {
     window.text_system().shape_line(text, font_size, runs, None)
+}
+
+fn shape_styled_line(
+    text: SharedString,
+    font_size: Pixels,
+    runs: &[TextRun],
+    style: &TextStyle,
+    window: &mut Window,
+) -> ShapedLine {
+    let spacing = style
+        .letter_spacing
+        .to_pixels(font_size.into(), window.rem_size());
+    window
+        .text_system()
+        .shape_line_with_spacing(text, font_size, runs, spacing)
 }
 
 /// The line height GPUI's text layout gives a plain line in `text_style`.

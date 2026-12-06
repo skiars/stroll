@@ -444,7 +444,9 @@ impl IndexBuilder {
     fn push_block(&mut self, block: &BlockNode) {
         let start = self.text.len();
         match block {
-            BlockNode::Root { children, .. } | BlockNode::Blockquote { children, .. } => {
+            BlockNode::Root { children, .. }
+            | BlockNode::HtmlBox { children, .. }
+            | BlockNode::Blockquote { children, .. } => {
                 for child in children {
                     self.push_block(child);
                 }
@@ -617,6 +619,7 @@ fn table_row_source_ends(blocks: &[BlockNode], rows: &mut Vec<(TextLeafKey, Opti
             BlockNode::Root { children, .. }
             | BlockNode::Blockquote { children, .. }
             | BlockNode::Surface { children, .. }
+            | BlockNode::HtmlBox { children, .. }
             | BlockNode::List { children, .. }
             | BlockNode::ListItem { children, .. } => table_row_source_ends(children, rows),
             _ => {}
@@ -1385,6 +1388,7 @@ mod tests {
                 BlockNode::Root { children, .. }
                 | BlockNode::Blockquote { children, .. }
                 | BlockNode::Surface { children, .. }
+                | BlockNode::HtmlBox { children, .. }
                 | BlockNode::List { children, .. }
                 | BlockNode::ListItem { children, .. } => leaf_nodes(children, leaves),
                 BlockNode::Paragraph(paragraph) => leaves.push(LeafNode::Paragraph(paragraph)),

@@ -191,6 +191,29 @@ impl LineLayout {
         (left, right)
     }
 
+    pub(super) fn with_spacing(&self, spacing: Pixels) -> Self {
+        let mut offset = px(0.);
+        let mut cluster: Option<(usize, Pixels)> = None;
+        let mut runs = self.runs.clone();
+        for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            let x = glyph.position.x;
+            if let Some((index, previous_x)) = cluster
+                && index != glyph.index
+            {
+                offset += spacing.max(-(x - previous_x).max(px(0.)));
+            }
+            if cluster.is_none_or(|(index, _)| index != glyph.index) {
+                cluster = Some((glyph.index, x));
+            }
+            glyph.position.x += offset;
+        }
+        Self {
+            runs,
+            width: (self.width + offset).max(px(0.)),
+            ..*self
+        }
+    }
+
     fn compute_wrap_boundaries(
         &self,
         text: &str,
@@ -592,6 +615,33 @@ impl LineLayoutCache {
         current_frame.wrapped_lines.clear();
         current_frame.used_lines.clear();
         current_frame.used_wrapped_lines.clear();
+    }
+
+    pub(super) fn layout_spaced_line(
+        &self,
+        text: &SharedString,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+        spacing: Pixels,
+    ) -> Arc<WrappedLineLayout> {
+        let layout = self
+            .layout_line(text, font_size, runs, None)
+            .with_spacing(spacing);
+        let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
+            layout.compute_wrap_boundaries(
+                text.as_ref(),
+                width,
+                max_lines,
+                &mut self.wrap_scratch.borrow_mut(),
+            )
+        });
+        Arc::new(WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries,
+            wrap_width,
+        })
     }
 
     pub fn layout_wrapped_line<Text>(

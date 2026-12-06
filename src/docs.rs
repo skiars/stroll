@@ -2512,6 +2512,179 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn markdown_table_lists_keep_hanging_indents_and_compact_rows(cx: &mut TestAppContext) {
+        const ORDERED: &str = "Ordered words wrap across the narrow column and remain lined up beside their number on later lines.";
+        const UNORDERED: &str = "Unordered words also wrap across the narrow column and remain lined up beside their bullet on later lines.";
+        let source = format!(
+            "| Work | Checks |\n| --- | --- |\n| 9. {ORDERED}<br/>10. Next step | - {UNORDERED}<br>- Next check |\n| \\- Escaped | Ordinary prose |\n"
+        );
+        cx.update(gpui_component::init);
+        for preview in [false, true] {
+            let document = if preview {
+                PreparedDocument::from_editor(source.clone(), None)
+            } else {
+                PreparedDocument::new(source.clone())
+            }
+            .unwrap();
+            let (reader, visual) = cx.add_window_view(|window, cx| {
+                let mut reader = DocReader::new(
+                    PathBuf::new(),
+                    "compact-list.md".into(),
+                    document,
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                );
+                if preview {
+                    reader.set_editor_preview(false);
+                }
+                reader
+            });
+            visual.simulate_resize(size(px(460.), px(800.)));
+            let colors = [
+                (ORDERED, rgb(0x614201)),
+                (UNORDERED, rgb(0x614202)),
+                ("Next step", rgb(0x614203)),
+                ("Next check", rgb(0x614204)),
+            ];
+            visual.update(|_, cx| {
+                reader.read(cx).text.clone().update(cx, |state, cx| {
+                    let rendered = state.rendered_text();
+                    state
+                        .set_range_highlights(
+                            colors.map(|(needle, color)| {
+                                let start = rendered.as_str().find(needle).unwrap();
+                                RangeHighlight::new(start..start + needle.len(), color)
+                            }),
+                            cx,
+                        )
+                        .unwrap();
+                    state.select_all(cx);
+                })
+            });
+            draw_scroll_test_frame(visual);
+            visual.update(|window, cx| {
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let painted = colors.map(|(_, color)| {
+                    let mut rects: Vec<_> = quads
+                        .iter()
+                        .filter(|quad| quad.background.as_solid() == Some(color.into()))
+                        .map(|quad| quad.bounds.map(|p| px(p.as_f32() / scale)))
+                        .collect();
+                    rects.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+                    rects
+                });
+                for (body, next) in [(&painted[0], &painted[2]), (&painted[1], &painted[3])] {
+                    assert!(body.len() > 1, "body should wrap at the test width");
+                    assert_eq!(next.len(), 1);
+                    assert!(
+                        body.iter()
+                            .all(|line| (line.left() - next[0].left()).abs() <= px(1.))
+                    );
+                    let line_height = body[1].top() - body[0].top();
+                    assert!(
+                        (next[0].top() - body.last().unwrap().top() - line_height).abs() <= px(1.)
+                    );
+                }
+                let copied = reader.read(cx).text.read(cx).selected_text();
+                assert!(copied.contains("9. Ordered") && copied.contains("- Unordered"));
+                assert!(copied.contains("- Escaped"));
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn markdown_html_card_and_inline_svg_paint_offscreen() -> Result<()> {
+        use gpui_component::{Root, ThemeMode};
+        use gpui_wgpu::WgpuHeadlessRenderer;
+        use std::{thread, time::Duration};
+
+        const SOURCE: &str = r##"<div align="left" style="max-width: 320px; margin: 16px auto; padding: 10px 18px; border: 2px solid #853968; border-radius: 12px; text-align: center; font-family: system-ui, sans-serif; background-color: #e0e9ff">
+<h1 style="font-size: 42px; margin: 0; line-height: 1.1; letter-spacing: -.05em">Frond</h1>
+<p style="font-size: 13px; margin: 6px 0; text-transform: uppercase; letter-spacing: .15em">native text</p>
+<hr style="width: 100%; border: 0; border-top: 1px solid #853968; margin: 8px 0">
+</div>
+
+<div align="center">
+<svg width="80" height="48" viewBox="0 0 80 48" role="img">
+<title>Frost illustration</title><desc>A green testing shape.</desc>
+<defs><path id="diamond" d="M40 2L76 24L40 46L4 24Z"/></defs>
+<use href="#diamond" fill="#23b954"/>
+</svg>
+</div>
+
+Body paragraph.
+"##;
+        let platform = gpui_platform::current_platform(true);
+        let mut app = HeadlessAppContext::with_platform(
+            platform.text_system(),
+            Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::apply_theme(ThemeMode::Light, cx);
+        });
+        let window = app
+            .open_window(size(px(640.), px(420.)), |window, cx| {
+                let reader = cx.new(|cx| {
+                    DocReader::new(
+                        PathBuf::new(),
+                        "html-card.md".into(),
+                        PreparedDocument::new(SOURCE.into()).unwrap(),
+                        None,
+                        WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                });
+                let rendered = reader.read(cx).text.read(cx).rendered_text();
+                assert!(rendered.as_str().contains("NATIVE TEXT"));
+                assert!(!rendered.as_str().contains("A green testing shape."));
+                cx.new(|cx| Root::new(reader, window, cx))
+            })?
+            .into();
+        for _ in 0..500 {
+            app.run_until_parked();
+            app.advance_clock(Duration::from_millis(16));
+            let ready = app.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.painted_images().len() == 1
+            })?;
+            if ready {
+                let image = app.capture_screenshot(window)?;
+                let center = image.width() / 2;
+                let background = |x, y| {
+                    let [r, g, b, _] = image.get_pixel(x, y).0;
+                    r.abs_diff(0xe0) < 3 && g.abs_diff(0xe9) < 3 && b.abs_diff(0xff) < 3
+                };
+                let row = (0..image.height())
+                    .find(|y| background(center, *y) && background(center - 64, *y))
+                    .expect("native card background");
+                let left = (0..center).find(|x| background(*x, row)).unwrap();
+                let right = (center..image.width())
+                    .rev()
+                    .find(|x| background(*x, row))
+                    .unwrap();
+                assert!(left.abs_diff(image.width() - 1 - right) <= 3);
+                assert!((right - left) * 10 > image.width() * 4);
+                assert!((right - left) * 10 < image.width() * 6);
+                assert!(image.pixels().any(|pixel| {
+                    let [r, g, b, _] = pixel.0;
+                    r.abs_diff(0x23) < 3 && g.abs_diff(0xb9) < 3 && b.abs_diff(0x54) < 3
+                }));
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::bail!("inline SVG never painted");
+    }
+
     #[gpui::test]
     fn markdown_alerts_keep_body_offsets_and_fall_back_to_quotes(cx: &mut TestAppContext) {
         let source = concat!(

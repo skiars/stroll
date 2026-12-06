@@ -130,8 +130,18 @@ example and benchmark targets. The application tests live in `tests/`.
   the minimum readable column widths or fixed inline elements exceed the
   pane, the grid keeps a single header row and scrolls horizontally within
   its frame. Wrapped inline code counts its insets once per visual line.
-  Run the `markdown_roadmap_table`, `markdown_table_`,
+  Body cells written as numbered or hyphen-prefixed items separated by
+  `<br>` use a shared marker gutter. Continuations align with the item text
+  using the normal cell line height, and plain/source copy preserves the
+  original marks. Run the `markdown_roadmap_table`, `markdown_table_`,
   narrow-table, and wide-block tests with the document suite.
+
+- Static HTML blocks can refine native layout with `align` and inline
+  declarations for dimensions, margins, padding, borders, backgrounds,
+  colors, common text properties, and opacity. The text stays in the
+  document's native selection flow. Inline SVG blocks use the existing
+  image pipeline and support vector shapes, text, and local SVG definitions.
+  Run `markdown_html_card_and_inline_svg_paint_offscreen`.
 
 - Markdown prose companions render below native paragraphs, headings, and
   table cells at their source offsets. The companion stays outside the

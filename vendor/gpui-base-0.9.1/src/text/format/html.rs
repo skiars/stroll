@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,17 +9,20 @@ use gpui::{DefiniteLength, Hsla, SharedString, px, relative};
 use html5ever::tendril::TendrilSink;
 use html5ever::{
     LocalName, ParseOpts, local_name, parse_document,
+    serialize::{SerializeOpts, TraversalScope, serialize},
     tokenizer::{
         BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerResult,
     },
     tree_builder::TreeBuilder,
 };
-use markup5ever_rcdom::{Node, NodeData, RcDom};
+use markup5ever_rcdom::{Node, NodeData, RcDom, SerializableHandle};
+
+use super::html_style::{HtmlStyle, TextTransform, declarations};
 
 use crate::text::document::ParsedDocument;
 use crate::text::node::{
-    self, BlockNode, HtmlTableRow, HtmlTableSection, ImageNode, InlineNode, LinkMark, NodeContext,
-    Paragraph, Table, TableRow, TextMark,
+    self, BlockNode, HtmlBoxKind, HtmlTableRow, HtmlTableSection, ImageNode, InlineNode, LinkMark,
+    NodeContext, Paragraph, Table, TableRow, TextMark,
 };
 
 const BLOCK_ELEMENTS: [&str; 35] = [
@@ -65,9 +69,17 @@ const BLOCK_ELEMENTS: [&str; 35] = [
 struct HtmlParagraph {
     content: Paragraph,
     ends_with_break: bool,
+    transform: TextTransform,
 }
 
 impl HtmlParagraph {
+    fn child(&self) -> Self {
+        Self {
+            transform: self.transform,
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, node: InlineNode) {
         self.content.push(node);
         self.ends_with_break = false;
@@ -75,7 +87,7 @@ impl HtmlParagraph {
 
     fn push_str(&mut self, text: &str) {
         if !text.is_empty() {
-            self.content.push_str(text);
+            self.content.push_str(&self.transform.apply(text));
             self.ends_with_break = false;
         }
     }
@@ -262,21 +274,10 @@ fn parse_mark_color(value: &str) -> Option<Hsla> {
     }
 }
 
-/// Get style properties to HashMap
-/// TODO: Use cssparser to parse style attribute.
 fn style_attrs(css_text: &str) -> HashMap<String, String> {
-    let mut styles = HashMap::new();
-    for decl in css_text.split(';') {
-        let mut parts = decl.splitn(2, ':');
-        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            styles.insert(
-                key.trim().to_lowercase().to_string(),
-                value.trim().to_string(),
-            );
-        }
-    }
-
-    styles
+    declarations(css_text)
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+        .collect()
 }
 
 /// Parse length value from style attribute.
@@ -402,7 +403,7 @@ fn parse_cell_content(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
                     | local_name!("figcaption")
             ) =>
         {
-            let mut block = HtmlParagraph::default();
+            let mut block = paragraph.child();
             block
                 .content
                 .html_anchors
@@ -494,7 +495,7 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
         let mut ends_with_break = None;
 
         for child in node.children.borrow().iter() {
-            let mut child_paragraph = HtmlParagraph::default();
+            let mut child_paragraph = paragraph.child();
             parse_paragraph(&mut child_paragraph, &child);
             if !child_paragraph.content.is_empty() {
                 ends_with_break = Some(child_paragraph.ends_with_break);
@@ -538,6 +539,19 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
             paragraph.push_str(&part);
         }
         NodeData::Element { name, attrs, .. } => match name.local {
+            local_name!("svg") => {
+                if let Some(image) = svg_image(node, attrs) {
+                    paragraph.push_image(image);
+                }
+            }
+            local_name!("span") => {
+                let style = attr_value(attrs, local_name!("style")).unwrap_or_default();
+                let style = HtmlStyle::parse(&style, None);
+                let previous = paragraph.transform;
+                paragraph.transform = style.text_transform.unwrap_or(previous);
+                merge_children_with_mark(node, paragraph, None);
+                paragraph.transform = previous;
+            }
             local_name!("em") | local_name!("i") => {
                 merge_children_with_mark(node, paragraph, Some(TextMark::default().italic()));
             }
@@ -620,7 +634,50 @@ fn parse_node(
     cx: &mut NodeContext,
 ) -> Option<BlockNode> {
     let id = element_id(node);
-    let mut block = parse_node_content(node, paragraph, cx);
+    let mut block = match &node.data {
+        NodeData::Element { name, attrs, .. } if name.local == local_name!("svg") => {
+            svg_block(node, attrs, paragraph)
+        }
+        NodeData::Element { name, attrs, .. } => {
+            let kind = match name.local {
+                local_name!("div")
+                | local_name!("section")
+                | local_name!("figure")
+                | local_name!("figcaption")
+                | local_name!("header")
+                | local_name!("footer")
+                | local_name!("article")
+                | local_name!("aside")
+                | local_name!("main")
+                | local_name!("center") => Some(HtmlBoxKind::Container),
+                local_name!("p") => Some(HtmlBoxKind::Text),
+                local_name!("h1")
+                | local_name!("h2")
+                | local_name!("h3")
+                | local_name!("h4")
+                | local_name!("h5")
+                | local_name!("h6") => Some(HtmlBoxKind::Text),
+                local_name!("hr") => Some(HtmlBoxKind::Rule),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let css = attr_value(attrs, local_name!("style")).unwrap_or_default();
+                let align = attr_value(attrs, local_name!("align"));
+                let align = align
+                    .as_deref()
+                    .or_else(|| (name.local == local_name!("center")).then_some("center"));
+                let style = HtmlStyle::parse(&css, align);
+                if style != HtmlStyle::default() || kind == HtmlBoxKind::Rule {
+                    styled_block(node, paragraph, cx, kind, style)
+                } else {
+                    parse_node_content(node, paragraph, cx)
+                }
+            } else {
+                parse_node_content(node, paragraph, cx)
+            }
+        }
+        _ => parse_node_content(node, paragraph, cx),
+    };
     if let Some(id) = id {
         if let Some(block) = &mut block {
             if !block.prepend_html_anchor(id.clone()) {
@@ -646,6 +703,138 @@ fn parse_node(
         }
     }
     block
+}
+
+fn styled_block(
+    node: &Rc<Node>,
+    paragraph: &mut HtmlParagraph,
+    cx: &mut NodeContext,
+    kind: HtmlBoxKind,
+    style: HtmlStyle,
+) -> Option<BlockNode> {
+    if kind == HtmlBoxKind::Rule && style == HtmlStyle::default() {
+        let mut children = Vec::new();
+        consume_paragraph(&mut children, paragraph);
+        children.push(BlockNode::HorizontalRule { span: None });
+        return Some(
+            BlockNode::Root {
+                children,
+                span: None,
+            }
+            .compact(),
+        );
+    }
+    let mut children = Vec::new();
+    consume_paragraph(&mut children, paragraph);
+    let mut content = paragraph.child();
+    content.transform = style.text_transform.unwrap_or(content.transform);
+    let block = parse_node_content(node, &mut content, cx);
+    let inside = match block {
+        Some(BlockNode::Root { children, .. }) => children,
+        Some(block) => vec![block],
+        None => Vec::new(),
+    };
+    children.push(BlockNode::HtmlBox {
+        kind,
+        style: Box::new(style),
+        children: inside,
+    });
+    Some(
+        BlockNode::Root {
+            children,
+            span: None,
+        }
+        .compact(),
+    )
+}
+
+fn svg_block(
+    node: &Rc<Node>,
+    attrs: &RefCell<Vec<html5ever::Attribute>>,
+    paragraph: &mut HtmlParagraph,
+) -> Option<BlockNode> {
+    let image = svg_image(node, attrs)?;
+    let mut children = Vec::new();
+    consume_paragraph(&mut children, paragraph);
+    paragraph.push_image(image);
+    consume_paragraph(&mut children, paragraph);
+    Some(
+        BlockNode::Root {
+            children,
+            span: None,
+        }
+        .compact(),
+    )
+}
+
+// Inline artwork has no file base. Drop raster image references before
+// serializing a fragment so the SVG image loader cannot resolve local paths.
+fn retain_svg_vectors(node: &Node) {
+    node.children.borrow_mut().retain(|child| {
+        let NodeData::Element { name, .. } = &child.data else {
+            return true;
+        };
+        !matches!(name.local.as_ref(), "image" | "feImage")
+    });
+    for child in node.children.borrow().iter() {
+        retain_svg_vectors(child);
+    }
+}
+
+fn svg_image(node: &Rc<Node>, attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<ImageNode> {
+    retain_svg_vectors(node);
+    let mut bytes = Vec::new();
+    serialize(
+        &mut bytes,
+        &SerializableHandle::from(node.clone()),
+        SerializeOpts {
+            traversal_scope: TraversalScope::IncludeNode,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    if attr_value(attrs, local_name!("xmlns")).is_none() {
+        bytes.splice(
+            4..4,
+            b" xmlns=\"http://www.w3.org/2000/svg\"".iter().copied(),
+        );
+    }
+    let mut url = String::from("data:image/svg+xml,");
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            write!(url, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    let title = node.children.borrow().iter().find_map(|child| {
+        let NodeData::Element { name, .. } = &child.data else {
+            return None;
+        };
+        (name.local == local_name!("title")).then(|| {
+            child
+                .children
+                .borrow()
+                .iter()
+                .filter_map(|child| match &child.data {
+                    NodeData::Text { contents } => Some(contents.borrow().to_string()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+    });
+    let (width, height) = attr_width_height(attrs);
+    Some(ImageNode {
+        url: url.into(),
+        inline_svg: true,
+        alt: attr_value(attrs, local_name!("aria-label"))
+            .or_else(|| title.clone())
+            .map(Into::into),
+        title: title.map(Into::into),
+        width,
+        height,
+        ..Default::default()
+    })
 }
 
 fn parse_node_content(
@@ -691,7 +880,7 @@ fn parse_node_content(
                     .to_digit(10)
                     .unwrap_or(6) as u8;
 
-                let mut paragraph = HtmlParagraph::default();
+                let mut paragraph = paragraph.child();
                 for child in node.children.borrow().iter() {
                     parse_paragraph(&mut paragraph, child);
                 }
@@ -763,7 +952,7 @@ fn parse_node_content(
 
                 let mut ends_with_break = false;
                 for child in node.children.borrow().iter() {
-                    let mut child_paragraph = HtmlParagraph::default();
+                    let mut child_paragraph = paragraph.child();
                     if let Some(child_node) = parse_node(child, &mut child_paragraph, cx) {
                         children.push(child_node);
                         ends_with_break = false;

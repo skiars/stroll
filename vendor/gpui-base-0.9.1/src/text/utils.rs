@@ -42,6 +42,24 @@ pub(super) fn list_item_prefix(
     }
 }
 
+/// Byte length of a table list marker, followed by its body offset.
+pub(super) fn table_list_prefix(line: &str) -> Option<(usize, usize)> {
+    let marker_end = if line.starts_with('-') {
+        1
+    } else {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || line.as_bytes().get(digits) != Some(&b'.') {
+            return None;
+        }
+        digits + 1
+    };
+    let spaces = line[marker_end..]
+        .bytes()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    (spaces > 0).then_some((marker_end, marker_end + spaces))
+}
+
 /// Decodes a `data:` URL whose mime type names an image format GPUI can
 /// decode. Anything else (another scheme, a non-image body, malformed
 /// base64) yields `None`. The default text renderer keeps those URLs

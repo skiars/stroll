@@ -289,7 +289,7 @@ fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: 
     node.children.iter().for_each(|c| {
         match c {
             Node::TableCell(cell) => {
-                parse_table_cell(source, &mut row, cell, cx);
+                parse_table_cell(source, &mut row, cell, table.children.is_empty(), cx);
             }
             _ => {}
         };
@@ -304,16 +304,46 @@ fn parse_table_cell(
     source: &str,
     row: &mut node::TableRow,
     node: &mdast::TableCell,
+    row_is_header: bool,
     cx: &mut NodeContext,
 ) {
     let mut paragraph = Paragraph::default();
     parse_inline_children(source, &mut paragraph, &node.children, cx);
     paragraph.span = new_span(node.position.clone(), cx);
+    paragraph.table_list = !row_is_header && table_cell_is_list(source, &node.children);
     let table_cell = node::TableCell {
         children: paragraph,
         ..Default::default()
     };
     row.children.push(table_cell);
+}
+
+// Promote cells written as a sequence of list items. Inspect the source of
+// each opening text node so escaped or formatted punctuation stays literal.
+fn table_cell_is_list(source: &str, children: &[Node]) -> bool {
+    use crate::text::utils::table_list_prefix;
+
+    let mut at_start = true;
+    for node in children {
+        if at_start {
+            let Node::Text(text) = node else {
+                return false;
+            };
+            let Some(raw) = text
+                .position
+                .as_ref()
+                .and_then(|span| source.get(span.start.offset..span.end.offset))
+            else {
+                return false;
+            };
+            if table_list_prefix(raw.trim_start_matches([' ', '\t'])).is_none() {
+                return false;
+            }
+        }
+        at_start = matches!(node, Node::Break(_))
+            || inline_html_tag(node).is_some_and(|(close, name, _)| !close && name == "br");
+    }
+    !at_start
 }
 
 /// Push a text run with its existing `marks` plus `new_mark` across the full
@@ -742,7 +772,7 @@ fn append_inline_html_blocks(paragraph: &mut Paragraph, blocks: Vec<BlockNode>) 
 
     for block in blocks {
         match block {
-            BlockNode::Root { children, .. } => {
+            BlockNode::Root { children, .. } | BlockNode::HtmlBox { children, .. } => {
                 text.push_str(&append_inline_html_blocks(paragraph, children)?);
             }
             BlockNode::Paragraph(html_paragraph) => {
@@ -1005,7 +1035,11 @@ fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>
     }
 }
 
-fn ast_to_document(source: SharedString, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
+fn ast_to_document(
+    source: SharedString,
+    root: mdast::Node,
+    cx: &mut NodeContext,
+) -> ParsedDocument {
     let mut definitions = BTreeMap::new();
     collect_definitions(&root, &mut definitions);
     for (identifier, definition) in definitions {
