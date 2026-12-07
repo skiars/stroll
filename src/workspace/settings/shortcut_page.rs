@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::search_input;
 use gpui_component::group_box::GroupBoxVariant;
 
 pub(super) struct Recording {
@@ -14,6 +15,7 @@ pub(super) struct Recording {
 impl SettingsPage {
     pub(super) fn shortcuts_page(&self, page: WeakEntity<Self>, cx: &App) -> SettingPage {
         let ids = shortcuts::command_ids(cx);
+        let query = self.shortcut_filter.read(cx).value().trim().to_lowercase();
         let overrides = &self.draft.read(cx).keyboard.shortcuts;
         let active_overrides = &self.base.keyboard.shortcuts;
         let dirty = overrides != active_overrides;
@@ -23,6 +25,70 @@ impl SettingsPage {
             .cloned()
             .collect();
         let has_overrides = ids.iter().any(|id| overrides.contains_key(*id));
+        let mut groups = Vec::new();
+        for (title, prefixes) in [
+            (
+                t!("shortcut.scope.app"),
+                &["app.", "workspace.", "view.", "window.", "file."][..],
+            ),
+            (t!("shortcut.scope.editor"), &["editor."]),
+            (t!("shortcut.scope.tree"), &["tree.", "locator."]),
+            (t!("shortcut.group.preview"), &["large_file.", "image."]),
+            (t!("shortcut.scope.git"), &["git."]),
+            (t!("shortcut.scope.terminal"), &["terminal."]),
+        ] {
+            let items: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| prefixes.iter().any(|prefix| id.starts_with(prefix)))
+                .filter_map(|id| {
+                    let mut keywords: Vec<SharedString> =
+                        vec![id.into(), shortcuts::label(id).into(), title.clone().into()];
+                    for key in self.shortcut_keys(id, cx) {
+                        keywords.push(shortcuts::format_key(&key, cx).into());
+                        keywords.push(key.into());
+                    }
+                    if !query.is_empty()
+                        && !keywords
+                            .iter()
+                            .any(|keyword| keyword.to_lowercase().contains(&query))
+                    {
+                        return None;
+                    }
+                    let page = page.clone();
+                    Some(
+                        SettingItem::render(move |options, window, cx| {
+                            let Some(entity) = page.upgrade() else {
+                                return div().into_any_element();
+                            };
+                            entity
+                                .read(cx)
+                                .shortcut_row(
+                                    id,
+                                    &entity,
+                                    options.font_size(),
+                                    options.layout().is_vertical(),
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element()
+                        })
+                        .keywords(keywords),
+                    )
+                })
+                .collect();
+            if !items.is_empty() {
+                groups.push(
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .gap_0()
+                        .py_2()
+                        .title(title)
+                        .items(items),
+                );
+            }
+        }
+        let no_matches = !query.is_empty() && groups.is_empty();
         let actions = page.clone();
         let header = SettingGroup::new()
             .gap_0()
@@ -56,46 +122,64 @@ impl SettingsPage {
                                     )),
                             )
                         });
-                    notices.when(!options.layout().is_vertical(), |notices| {
-                        notices.child(
-                            shortcut_columns(
-                                false,
-                                div().child(t!("shortcut.command_heading")),
-                                div().child(t!("shortcut.binding_heading")),
-                                div().w(px(28.)),
+                    notices
+                        .when(no_matches, |notices| {
+                            notices.child(
+                                div()
+                                    .debug_selector(|| "shortcut-no-matches".into())
+                                    .px_2()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t!("shortcut.no_matches")),
                             )
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .pb_2(),
-                        )
-                    })
+                        })
+                        .when(!no_matches && !options.layout().is_vertical(), |notices| {
+                            notices.child(
+                                shortcut_columns(
+                                    false,
+                                    div().child(t!("shortcut.command_heading")),
+                                    div().child(t!("shortcut.binding_heading")),
+                                    div().w(px(28.)),
+                                )
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .pb_2(),
+                            )
+                        })
                 })
                 .keywords([t!("shortcut.page")]),
             );
 
-        let groups = [
-            (
-                t!("shortcut.scope.app"),
-                &["app.", "workspace.", "view.", "window.", "file."][..],
-            ),
-            (t!("shortcut.scope.editor"), &["editor."]),
-            (t!("shortcut.scope.tree"), &["tree.", "locator."]),
-            (t!("shortcut.group.preview"), &["large_file.", "image."]),
-            (t!("shortcut.scope.git"), &["git."]),
-            (t!("shortcut.scope.terminal"), &["terminal."]),
-        ];
-        let reset = page.clone();
-        let mut settings = SettingPage::new(t!("shortcut.page"))
+        let filter = self.shortcut_filter.clone();
+        SettingPage::new(t!("shortcut.page"))
             .resettable(false)
-            .title_suffix(move |_, cx| {
-                let reset = reset.clone();
+            .title_suffix(move |window, cx| {
+                let label = t!("shortcut.filter");
+                if filter.read(cx).presentation().placeholder() != label.as_ref() {
+                    filter.update(cx, |input, cx| {
+                        input.set_placeholder(label.clone(), window, cx);
+                    });
+                }
+                let reset = page.clone();
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .justify_end()
+                    .flex_wrap()
                     .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(110.))
+                            .max_w(px(220.))
+                            .debug_selector(|| "shortcut-filter".into())
+                            .child(
+                                search_input(&filter, "shortcut-filter", window, cx)
+                                    .aria_label(label),
+                            ),
+                    )
                     .when(dirty, |header| {
                         header.child(
                             div()
@@ -117,54 +201,8 @@ impl SettingsPage {
                             }),
                     )
             })
-            .group(header);
-        for (title, prefixes) in groups {
-            let mut group = SettingGroup::new()
-                .variant(GroupBoxVariant::Normal)
-                .gap_0()
-                .py_2()
-                .title(title.clone());
-            for id in ids
-                .iter()
-                .copied()
-                .filter(|id| prefixes.iter().any(|prefix| id.starts_with(prefix)))
-            {
-                let mut keywords: Vec<SharedString> =
-                    vec![id.into(), shortcuts::label(id).into(), title.clone().into()];
-                if let Some(keys) = overrides.get(id) {
-                    for key in keys {
-                        keywords.push(key.clone().into());
-                        keywords.push(shortcuts::format_key(key, cx).into());
-                    }
-                } else {
-                    for (key, display) in shortcuts::configured_keys(id, cx) {
-                        keywords.extend([key.into(), display.into()]);
-                    }
-                }
-                let page = page.clone();
-                group = group.item(
-                    SettingItem::render(move |options, window, cx| {
-                        let Some(entity) = page.upgrade() else {
-                            return div().into_any_element();
-                        };
-                        entity
-                            .read(cx)
-                            .shortcut_row(
-                                id,
-                                &entity,
-                                options.font_size(),
-                                options.layout().is_vertical(),
-                                window,
-                                cx,
-                            )
-                            .into_any_element()
-                    })
-                    .keywords(keywords),
-                );
-            }
-            settings = settings.group(group);
-        }
-        settings
+            .group(header)
+            .groups(groups)
     }
 
     fn shortcut_row(
@@ -653,7 +691,10 @@ mod tests {
                 )
             });
             page = Some(settings.clone());
-            let view = cx.new(|_| ShortcutPageView(settings));
+            let view = cx.new(|cx| {
+                cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+                ShortcutPageView(settings)
+            });
             Root::new(view, window, cx)
         });
         let page = page.unwrap();
@@ -709,6 +750,29 @@ mod tests {
         draw(visual);
         assert!(thumb(visual).unwrap().top() > before.top() + px(20.));
 
+        let filter = visual.debug_bounds("shortcut-filter").unwrap();
+        let icon = visual.debug_bounds("shortcut-filter-icon").unwrap();
+        assert!(filter.contains(&icon.center()));
+        visual.update(|window, cx| {
+            let bounds = filter.scale(window.scale_factor());
+            let fill = crate::workspace::search_field_background(cx);
+            assert_eq!(fill.a, 0.48);
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds && quad.background.as_solid() == Some(fill)
+                })
+            );
+        });
+        visual.simulate_click(filter.center(), Modifiers::none());
+        visual.simulate_input("no such shortcut");
+        draw(visual);
+        assert!(visual.debug_bounds("shortcut-no-matches").is_some());
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_input("  OPEN SETTINGS  ");
+        draw(visual);
+        assert!(visual.debug_bounds("shortcut-no-matches").is_none());
+        assert!(visual.debug_bounds("shortcut-actions-app.quit").is_none());
+
         let change = visual
             .debug_bounds("shortcut-change-app.settings-0")
             .expect("shortcut page shows the Settings command");
@@ -744,6 +808,12 @@ mod tests {
         );
 
         draw(visual);
+        let filter = visual.debug_bounds("shortcut-filter").unwrap();
+        visual.simulate_click(filter.center(), Modifiers::none());
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_input("f9");
+        draw(visual);
+        assert!(visual.debug_bounds("shortcut-no-matches").is_none());
         let actions = visual
             .debug_bounds("shortcut-actions-app.settings")
             .unwrap();
@@ -761,6 +831,13 @@ mod tests {
             ConfigFile::load(Some(path)).current().keyboard.shortcuts["app.settings"],
             ["f9", "f6"],
         );
+
+        draw(visual);
+        let filter = visual.debug_bounds("shortcut-filter").unwrap();
+        visual.simulate_click(filter.center(), Modifiers::none());
+        visual.simulate_keystrokes("ctrl-a backspace");
+        draw(visual);
+        assert!(visual.debug_bounds("shortcut-actions-app.quit").is_some());
 
         visual.simulate_resize(size(px(560.), px(400.)));
         visual.update(|window, cx| window.set_ui_scale(1.25, cx));

@@ -208,7 +208,7 @@ impl BranchMenu {
         };
         if let Some(dialog) = dialog.and_then(WeakEntity::upgrade) {
             if let Some((form, fields)) = form {
-                dialog.update(cx, |this, cx| this.start_form(form, fields, window, cx));
+                dialog.update(cx, |this, cx| this.open_form(form, fields, window, cx));
                 return;
             }
             if let Some(operation) = operation {
@@ -219,8 +219,13 @@ impl BranchMenu {
         }
         _ = owner.update(cx, |panel, cx| {
             panel.set_ref_picker_open(false, window, cx);
-            if let Some(form) = form {
-                ManagementDialog::open(panel, Page::Standalone, Some(form), window, cx);
+            if let Some((form, fields)) = form {
+                ManagementDialog::open(
+                    panel,
+                    ManagementContent::Form(form, fields, None),
+                    window,
+                    cx,
+                );
             } else if let Some(operation) = operation {
                 let run =
                     move |panel: &mut GitPanel, window: &mut Window, cx: &mut Context<GitPanel>| {
@@ -270,7 +275,7 @@ impl ManagementDialog {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |popup, _, cx| menu.menu(popup, cx))
     }
 
-    pub(super) fn branch_row(
+    fn branch_row(
         &self,
         index: usize,
         item: &ManagedBranch,
@@ -341,6 +346,32 @@ impl ManagementDialog {
             .shared_layer()
     }
 
+    pub(super) fn local_branch_rows(
+        &self,
+        list: Stateful<Div>,
+        data: &Management,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let query = self.branch_filter.query(cx);
+        let mut rows = data
+            .branches
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.branch.label.to_lowercase().contains(&query))
+            .peekable();
+        let no_matches = !query.is_empty() && rows.peek().is_none();
+        list.children(
+            rows.map(|(index, item)| self.branch_row(index, item, &data.trees, colors, cx)),
+        )
+        .when(no_matches, |list| {
+            list.child(
+                message(t!("git.no_matching_local_branches"), colors.muted)
+                    .debug_selector(|| "git-management-no-matching-branches".into()),
+            )
+        })
+    }
+
     pub(super) fn remote_branch_rows(
         &self,
         list: Stateful<Div>,
@@ -348,7 +379,7 @@ impl ManagementDialog {
         colors: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let query = self.remote_filter.read(cx).value().trim().to_lowercase();
+        let query = self.remote_filter.query(cx);
         let mut groups = BTreeMap::<&str, Vec<&git::Branch>>::new();
         for branch in data.remote_branches() {
             if branch.label.to_lowercase().contains(&query) {

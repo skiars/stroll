@@ -58,7 +58,7 @@ use super::{
     Palette, Workspace, action_button, compact_icon_button, git_time, icon, icon_button,
     input_icon_inset,
     project_gradient::{self, PaneGradient, ProjectGradient},
-    quiet_button, text_base_size,
+    quiet_button, search_field_background, search_input, text_base_size,
 };
 
 const GIT_TEXT_SIZE: Pixels = px(12.);
@@ -2172,22 +2172,9 @@ impl GitPanel {
                     })
                     .when(!scoped, |pane| {
                         pane.child(self.render_ref_picker(window, cx, colors))
-                            .child(
-                                div().debug_selector(|| "git-commit-search".into()).child(
-                                    Input::new(&self.commit_input)
-                                        .w_full()
-                                        .pl(input_icon_inset(window, px(13.)))
-                                        .bg(ref_picker::field_background(cx))
-                                        .cleanable(true)
-                                        .prefix(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .debug_selector(|| "git-commit-search-icon".into())
-                                                .child(icon(IconName::Search, colors.muted, 13.)),
-                                        ),
-                                ),
-                            )
+                            .child(div().debug_selector(|| "git-commit-search".into()).child(
+                                search_input(&self.commit_input, "git-commit-search", window, cx),
+                            ))
                     }),
             )
             .when_some(self.history_error.clone(), |panel, error| {

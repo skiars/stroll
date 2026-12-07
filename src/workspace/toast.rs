@@ -201,6 +201,7 @@ fn action_row(actions: &[MessageAction], id: u64, panel: bool) -> Div {
 struct Entry {
     id: u64,
     message: Message,
+    unread: bool,
     repeats: usize,
     last_seen: Instant,
 }
@@ -212,7 +213,6 @@ pub(super) struct Messages {
     entries: VecDeque<Entry>,
     next_id: u64,
     open: bool,
-    unread: bool,
     do_not_disturb: bool,
     document_loading: bool,
     copied: Option<u64>,
@@ -277,7 +277,6 @@ impl Messages {
     }
 
     fn record(&mut self, message: Message, now: Instant) -> Option<(u64, bool)> {
-        self.unread |= !self.open;
         if let Some(failure) = &message.file_failure
             && let Some(index) = self.entries.iter().rposition(|entry| {
                 entry.message.file_failure.as_ref() == Some(failure)
@@ -285,6 +284,7 @@ impl Messages {
             })
         {
             let mut entry = self.entries.remove(index).unwrap();
+            entry.unread = !self.open;
             entry.repeats += 1;
             entry.last_seen = now;
             entry.message.detail = message.detail;
@@ -301,10 +301,24 @@ impl Messages {
         self.entries.push_back(Entry {
             id,
             message,
+            unread: !self.open,
             repeats: 1,
             last_seen: now,
         });
         Some((id, show))
+    }
+
+    fn unread_dot_color(&self, colors: Palette, cx: &App) -> Option<Hsla> {
+        let mut color = None;
+        for entry in self.entries.iter().filter(|entry| entry.unread) {
+            match entry.message.kind {
+                NotificationType::Warning | NotificationType::Error => return Some(colors.danger),
+                NotificationType::Info | NotificationType::Success => {
+                    color = Some(cx.theme().success);
+                }
+            }
+        }
+        color
     }
 
     pub(super) fn set_do_not_disturb(
@@ -441,7 +455,6 @@ pub(super) fn remove(id: u64, window: &mut Window, cx: &mut App) {
     if let Some(entity) = Messages::for_window(window, cx) {
         entity.update(cx, |messages, cx| {
             messages.entries.retain(|entry| entry.id != id);
-            messages.unread &= !messages.entries.is_empty();
             cx.notify();
         });
     }
@@ -464,12 +477,14 @@ pub(super) fn remove_key(key: &SharedString, window: &mut Window, cx: &mut App) 
 impl Workspace {
     pub(super) fn messages_button(&self, cx: &Context<Self>, colors: Palette) -> impl IntoElement {
         let messages = self.messages.read(cx);
-        let color = if messages.unread {
+        let dot_color = messages.unread_dot_color(colors, cx);
+        let unread = dot_color.is_some();
+        let color = if unread {
             colors.accent
         } else {
             colors.topbar_action_icon
         };
-        let label = match (messages.do_not_disturb, messages.unread) {
+        let label = match (messages.do_not_disturb, unread) {
             (true, true) => t!("messages.muted_unread"),
             (true, false) => t!("messages.muted"),
             (false, true) => t!("messages.unread"),
@@ -488,7 +503,9 @@ impl Workspace {
                 this.messages.update(cx, |messages, cx| {
                     messages.open = open;
                     if open {
-                        messages.unread = false;
+                        for entry in &mut messages.entries {
+                            entry.unread = false;
+                        }
                     }
                     cx.notify();
                 });
@@ -499,14 +516,14 @@ impl Workspace {
             .trigger(
                 icon_button(
                     "open-messages",
-                    messages_bell_icon(messages.do_not_disturb, messages.unread).text_color(color),
+                    messages_bell_icon(messages.do_not_disturb, unread).text_color(color),
                     label,
                 )
                 .icon_size(px(15.))
                 .debug_selector(|| "open-messages".into())
                 .tooltip_placement(Placement::Bottom)
                 .selected(messages.open)
-                .when(messages.unread, |trigger| {
+                .when_some(dot_color, |trigger, dot_color| {
                     trigger.child(
                         div()
                             .absolute()
@@ -516,7 +533,7 @@ impl Workspace {
                             .right(px(7.75))
                             .size(px(5.))
                             .rounded_full()
-                            .bg(colors.danger)
+                            .bg(dot_color)
                             .debug_selector(|| "messages-unread-dot".into()),
                     )
                 }),
@@ -596,7 +613,6 @@ impl Workspace {
                                 .on_click(move |_, _, cx| {
                                     workspace.update(cx, |messages, cx| {
                                         messages.entries.clear();
-                                        messages.unread = false;
                                         cx.notify();
                                     });
                                 }),
@@ -970,8 +986,8 @@ mod tests {
         assert!(visual.debug_bounds("document-loading-toast").is_some());
         visual.update(|_, cx| {
             assert_eq!(reader.read(cx).block_bounds(0, cx), before);
-            assert!(!workspace.read(cx).messages.read(cx).unread);
         });
+        assert!(visual.debug_bounds("messages-unread-dot").is_none());
 
         let bell = visual.debug_bounds("open-messages").unwrap().center();
         visual.simulate_click(bell, Modifiers::default());
@@ -1061,9 +1077,21 @@ mod tests {
                 cx,
             );
             assert_eq!(window.notifications(cx).len(), 1);
-            assert!(state.read(cx).unread);
         });
-        draw_frames(visual);
+        let assert_dot_color = |visual: &mut VisualTestContext, expected: fn(&App) -> Hsla| {
+            draw_frames(visual);
+            let dot = visual.debug_bounds("messages-unread-dot").unwrap().center();
+            visual.update(|window, cx| {
+                let scale = window.scale_factor();
+                let center = point(dot.x.scale(scale), dot.y.scale(scale));
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds.contains(&center) && quad.background == expected(cx).into()
+                }));
+            });
+        };
+        let red = |cx: &App| Palette::for_mode(cx.theme().mode).danger;
+        let green = |cx: &App| cx.theme().success;
+        assert_dot_color(visual, red);
         let bell = visual.debug_bounds("open-messages").unwrap().center();
         let dot = visual.debug_bounds("messages-unread-dot").unwrap().center();
         assert!((dot.x - bell.x - px(3.75)).abs() <= px(0.5));
@@ -1075,7 +1103,6 @@ mod tests {
         assert!(visual.debug_bounds("notification-message").is_none());
         visual.update(|_, cx| {
             let messages = state.read(cx);
-            assert!(!messages.unread);
             assert_eq!(messages.entries.len(), 2);
             assert_eq!(messages.entries[0].repeats, 2);
         });
@@ -1165,12 +1192,25 @@ mod tests {
         assert!(visual.debug_bounds("messages-panel").is_none());
         visual.update(|window, cx| {
             warning(window, cx, "A warning while muted");
+            info(window, cx, "An informational message while muted");
             assert!(window.notifications(cx).is_empty());
-            assert!(state.read(cx).unread);
-            assert_eq!(state.read(cx).entries.len(), 3);
+            assert_eq!(state.read(cx).entries.len(), 4);
         });
+        assert_dot_color(visual, red);
+        visual.update(|window, cx| super::remove(3, window, cx));
+        assert_dot_color(visual, green);
+        visual.update(|window, cx| {
+            super::remove(4, window, cx);
+            post(
+                Message::new(NotificationType::Success, "Success"),
+                window,
+                cx,
+            );
+        });
+        assert_dot_color(visual, green);
+        visual.update(|window, cx| super::remove(5, window, cx));
         draw_frames(visual);
-        assert!(visual.debug_bounds("messages-unread-dot").is_some());
+        assert!(visual.debug_bounds("messages-unread-dot").is_none());
         visual.simulate_click(bell, Modifiers::default());
         draw_frames(visual);
         let clear = visual.debug_bounds("clear-messages").unwrap().center();

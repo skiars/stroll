@@ -1135,19 +1135,14 @@ impl GitPanel {
                             .child(self.file_tree_toggle(true, cx)),
                     )
                     .child(
-                        div().debug_selector(|| "git-file-filter".into()).child(
-                            Input::new(&self.filter_input)
-                                .w_full()
-                                .pl(input_icon_inset(window, px(13.)))
-                                .cleanable(true)
-                                .prefix(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .debug_selector(|| "git-file-filter-icon".into())
-                                        .child(icon(IconName::Search, colors.muted, 13.)),
-                                ),
-                        ),
+                        div()
+                            .debug_selector(|| "git-file-filter".into())
+                            .child(search_input(
+                                &self.filter_input,
+                                "git-file-filter",
+                                window,
+                                cx,
+                            )),
                     )
                     .when(matching_count != total, |row| {
                         row.child(

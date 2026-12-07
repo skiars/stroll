@@ -876,8 +876,13 @@ fn compares_outside_the_selected_branch_from_both_toolbar_entries() -> Result<()
                     (bounds.size.height - px(2. * size as f32)).abs() <= px(0.51 / scale),
                     "{selector} at {size}px and {scale}x"
                 );
-                visual.update(|window, _| {
+                visual.update(|window, cx| {
                     let bounds = bounds.scale(scale);
+                    let fill = matches!(
+                        selector,
+                        "git-branch-picker" | "git-commit-search" | "git-file-filter"
+                    )
+                    .then(|| cx.theme().background.alpha(0.48));
                     assert!(
                         window.painted_quads().iter().any(|quad| {
                             (quad.bounds.size.height.0 - bounds.size.height.0).abs() <= 1.
@@ -886,6 +891,7 @@ fn compares_outside_the_selected_branch_from_both_toolbar_entries() -> Result<()
                                 && (quad.bounds.size.width.0 - bounds.size.width.0).abs() <= 1.
                                 && (quad.border_widths.top.0 > 0.
                                     || !quad.background.is_transparent())
+                                && fill.is_none_or(|fill| quad.background.as_solid() == Some(fill))
                         }),
                         "missing painted frame for {selector} at {scale}x"
                     );

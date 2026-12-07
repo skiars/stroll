@@ -188,6 +188,7 @@ pub(super) struct SettingsPage {
     code_preview_open: bool,
     error: Option<String>,
     save_task: Task<()>,
+    shortcut_filter: Entity<InputState>,
     shortcut_recording: Option<shortcut_page::Recording>,
     shortcut_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -858,6 +859,15 @@ impl SettingsPage {
             }
         });
         let mut subscriptions = vec![changes, activation];
+        let shortcut_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("shortcut.filter")));
+        subscriptions.push(
+            cx.subscribe(&shortcut_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
         if let Some(owner_entity) = owner.upgrade() {
             let owner_changes = cx.observe_in(&owner_entity, window, |page, owner, window, cx| {
                 let config = owner.read(cx).config.clone();
@@ -927,6 +937,7 @@ impl SettingsPage {
             code_preview_open: false,
             error: None,
             save_task: Task::ready(()),
+            shortcut_filter,
             shortcut_recording: None,
             shortcut_error: None,
             _subscriptions: subscriptions,

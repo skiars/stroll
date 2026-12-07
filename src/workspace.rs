@@ -99,7 +99,9 @@ use gpui_component::{
     StyledExt, Theme, ThemeMode, TitleBar, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
-    input::{Editor, EditorState, Enter, IndentInline, InputEvent, Rope, Search},
+    input::{
+        Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState, Rope, Search,
+    },
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     native_menu::NativeMenu,
     resizable::HandleEdge,
@@ -8063,6 +8065,31 @@ fn compact_icon_control(
 /// with its vertical top and bottom insets inside the 1 px border.
 pub(crate) fn input_icon_inset(window: &Window, size: Pixels) -> Pixels {
     ((window.rem_size() * 2. - size) / 2. - px(1.)).max(px(0.))
+}
+
+fn search_field_background(cx: &App) -> Hsla {
+    cx.theme().background.alpha(0.48)
+}
+
+fn search_input(
+    state: &Entity<InputState>,
+    selector: &'static str,
+    window: &Window,
+    cx: &App,
+) -> Input {
+    let colors = Palette::for_mode(cx.theme().mode);
+    Input::new(state)
+        .w_full()
+        .pl(input_icon_inset(window, px(13.)))
+        .bg(search_field_background(cx))
+        .cleanable(true)
+        .prefix(
+            div()
+                .flex()
+                .items_center()
+                .debug_selector(move || format!("{selector}-icon"))
+                .child(icon(IconName::Search, colors.muted, 13.)),
+        )
 }
 
 fn tab_bar_icon_button(

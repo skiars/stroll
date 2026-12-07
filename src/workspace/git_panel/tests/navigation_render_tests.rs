@@ -3183,6 +3183,21 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
         visual.simulate_click(center, Modifiers::default());
         settle(visual);
     };
+    let assert_search_style = |visual: &mut VisualTestContext, field, icon| {
+        let bounds = visual.debug_bounds(field).unwrap();
+        let icon = visual.debug_bounds(icon).unwrap();
+        assert!(bounds.contains(&icon.center()));
+        visual.update(|window, cx| {
+            let bounds = bounds.scale(window.scale_factor());
+            let fill = cx.theme().background.alpha(0.48);
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds && quad.background.as_solid() == Some(fill)
+                }),
+                "missing translucent background for {field}"
+            );
+        });
+    };
     for mode in [
         gpui_component::ThemeMode::Light,
         gpui_component::ThemeMode::Dark,
@@ -3198,6 +3213,11 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
         click(visual, "git-management");
         assert!(visual.debug_bounds("git-management-trees").is_some());
         assert!(visual.debug_bounds("git-management-branches").is_some());
+        assert_search_style(
+            visual,
+            "git-management-tree-filter",
+            "git-management-tree-filter-icon",
+        );
         let remove = visual.debug_bounds("git-worktree-remove:1").unwrap();
         visual.simulate_mouse_move(remove.center(), None, Modifiers::default());
         settle(visual);
@@ -3208,7 +3228,18 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
                 quad.bounds == bounds && quad.background.as_solid() == Some(danger.alpha(0.12))
             }));
         });
+        click(visual, "git-management-remote-branches");
+        assert_search_style(
+            visual,
+            "git-management-remote-filter",
+            "git-management-remote-filter-icon",
+        );
         click(visual, "git-management-branches");
+        assert_search_style(
+            visual,
+            "git-management-branch-filter",
+            "git-management-branch-filter-icon",
+        );
         let current = visual
             .debug_bounds("git-ref-current:refs/heads/main")
             .unwrap();
@@ -3245,8 +3276,8 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
     click(visual, "git-worktree-remove:0");
     assert!(visual.debug_bounds("git-management-apply").is_none());
     click(visual, "git-worktree-remove:1");
-    let clean_confirmation = dialog_bounds(visual);
-    assert_position(clean_confirmation);
+    let clean_confirmation = visual.debug_bounds("dialog-1").unwrap();
+    assert_position(dialog_bounds(visual));
     assert!(
         visual
             .debug_bounds("git-worktree-removal-details")
@@ -3261,8 +3292,8 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
         fs::write(linked.join(format!("extra-{index}.txt")), "untracked\n").unwrap();
     }
     click(visual, "git-management-apply");
-    let updated_confirmation = dialog_bounds(visual);
-    assert_position(updated_confirmation);
+    let updated_confirmation = visual.debug_bounds("dialog-1").unwrap();
+    assert_position(dialog_bounds(visual));
     assert!(updated_confirmation.size.height > clean_confirmation.size.height);
     assert!(untracked.is_file());
     assert!(
@@ -3271,6 +3302,7 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
             .is_some()
     );
     click(visual, "git-management-cancel");
+    assert!(visual.debug_bounds("dialog-1").is_none());
     assert_position(dialog_bounds(visual));
     assert!(untracked.is_file());
     assert!(ignored.is_file());
@@ -3424,6 +3456,31 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
         .unwrap();
     assert_eq!(trees.top(), local.top());
     assert_eq!(local.top(), remote.top());
+    click(visual, "git-management-tree-filter");
+    visual.simulate_input("missing worktree");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-management-no-matching-worktrees")
+            .is_some()
+    );
+    click(visual, "git-management-new");
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    assert!(visual.debug_bounds("git-management-trees").is_some());
+    assert!(
+        visual
+            .debug_bounds("git-management-no-matching-worktrees")
+            .is_some()
+    );
+    visual.simulate_keystrokes("escape");
+    settle(visual);
+    assert!(visual.debug_bounds("dialog-1").is_none());
+    assert!(visual.debug_bounds("git-management-trees").is_some());
+    assert!(
+        visual
+            .debug_bounds("git-management-no-matching-worktrees")
+            .is_some()
+    );
     click(visual, "git-management-new");
     let ref_input = visual.debug_bounds("git-worktree-reference-input").unwrap();
     let toggle = visual
@@ -3464,11 +3521,48 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
     click(visual, "git-worktree-new-branch");
     click(visual, "git-worktree-existing");
     click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-1").is_none());
     assert_eq!(
         checkout(&chosen_path, &["branch", "--show-current"]),
         "topic/free"
     );
     assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+
+    click(visual, "git-management-tree-filter");
+    visual.simulate_input("  CHOSEN PATH  ");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-remove:0").is_none());
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("TOPIC/FREE");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-remove:0").is_none());
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+
+    click(visual, "git-management-branches");
+    assert!(visual.debug_bounds("git-branch-delete:0").is_some());
+    click(visual, "git-management-branch-filter");
+    visual.simulate_input("  TOPIC/FREE  ");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-delete:0").is_none());
+    assert!(visual.debug_bounds("git-branch-delete:1").is_some());
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("missing branch");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-management-no-matching-branches")
+            .is_some()
+    );
+    click(visual, "git-management-trees");
+    assert!(visual.debug_bounds("git-worktree-remove:0").is_none());
+    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+    click(visual, "git-management-branches");
+    let filter = visual.debug_bounds("git-management-branch-filter").unwrap();
+    let clear = point(filter.right() - filter.size.height / 2., filter.center().y);
+    visual.simulate_click(clear, Modifiers::none());
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-delete:0").is_some());
 
     click(visual, "git-management-remote-branches");
     let fetched = "git-management-remote-branch:refs/remotes/origin/main";
@@ -3595,6 +3689,12 @@ fn git_branch_menus_switch_worktrees_and_review_unmerged_deletion() {
     git(&root, &["show-ref", "--verify", "refs/heads/topic"]);
 
     menu(visual, "git-management-branch:1", "down down enter");
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    assert!(
+        visual
+            .debug_bounds("git-management-branch-filter")
+            .is_some()
+    );
     assert!(visual.debug_bounds("git-management-apply").is_some());
     visual.simulate_input("from-topic");
     settle(visual);
@@ -3647,6 +3747,12 @@ fn git_branch_menus_switch_worktrees_and_review_unmerged_deletion() {
     click(visual, "git-management");
     click(visual, "git-management-branches");
     click(visual, "git-branch-delete:0");
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    assert!(
+        visual
+            .debug_bounds("git-management-branch-filter")
+            .is_some()
+    );
     assert!(visual.debug_bounds("git-branch-delete-commits").is_some());
     click(visual, "git-management-apply");
     assert!(

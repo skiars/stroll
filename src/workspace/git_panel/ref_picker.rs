@@ -19,10 +19,6 @@ const ROW_HEIGHT: Pixels = px(29.);
 const RECENT_LIMIT: usize = 32;
 const SYNC_ARROW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 8V2M2.7 4.3 5 2l2.3 2.3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
-pub(super) fn field_background(cx: &App) -> Hsla {
-    cx.theme().background.alpha(0.48)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Local,
@@ -803,7 +799,7 @@ impl GitPanel {
             } else {
                 cx.theme().input
             })
-            .bg(field_background(cx))
+            .bg(search_field_background(cx))
             .px(px(7.))
             .track_focus(&self.ref_picker.trigger)
             .accessibility_label(a11y)
