@@ -342,6 +342,9 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Source editor Up and Down reach the document edges when no visual row remains
   in that direction. The editor editing integration tests verify the boundary
   behavior and column preservation when moving between rows.
+- Keyboard navigation can reveal an offscreen caret in either direction using
+  the shared scroll animation. The workspace Vim restore test covers the first
+  `j` and `k` when the saved caret is outside the saved viewport.
 - Source editors opt into deleting, duplicating, moving and commenting logical lines.
   Commands merge overlapping or adjacent line selections and use a single undo transaction.
   The language provider supplies built-in comment markers. Language extensions can supply

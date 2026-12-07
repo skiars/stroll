@@ -3615,11 +3615,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
+        // Let keyboard movement reveal an offscreen row in either direction.
+        let target_top = row_offset_y + scroll_offset.y;
+        let target_outside_viewport =
+            target_top < px(0.) || target_top + line_height > bounds.size.height;
         let reveal = CaretReveal {
             offset,
             line_end_affinity,
             padding,
-            direction: if retargeting { None } else { direction },
+            direction: if retargeting || (continue_navigation && target_outside_viewport) {
+                None
+            } else {
+                direction
+            },
         };
         scroll_offset.y = reveal.scroll_y(
             self,

@@ -2251,6 +2251,141 @@ fn vim_line_navigation_uses_the_editor_scroll_animation() -> anyhow::Result<()> 
 }
 
 #[::core::prelude::v1::test]
+fn vim_first_vertical_move_reveals_the_caret_after_workspace_restore() -> anyhow::Result<()> {
+    use crate::{
+        repository::Repository,
+        session::{FilePosition, WorktreeSession},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let path = PathBuf::from("source.txt");
+    let text = (0..160)
+        .map(|row| format!("line {row:03}\n"))
+        .collect::<String>();
+    fs::write(root.join(&path), text)?;
+    let config_path = fixture.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[keyboard]\nvim_mode = true\n[editor]\nsoft_wrap = true\n[lsp]\nenabled = false\n",
+    )?;
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let mut repo = Repository::open(&root)?;
+    store.bind_worktree(&mut repo)?;
+    store.remember_repository(&repo)?;
+
+    for (key, saved_row, top_row, target_row) in [("j", 34, 62, 35), ("k", 95, 62, 94)] {
+        let mut session = WorktreeSession {
+            view: Some(WorkspaceView::Editor),
+            ..WorktreeSession::default()
+        };
+        session.tabs.open(path.clone(), false);
+        session.files.insert(
+            path.clone(),
+            FilePosition {
+                selection_start: (saved_row, 0),
+                selection_end: (saved_row, 0),
+                reversed: false,
+                top: (top_row, 0),
+                inset: 0.,
+                horizontal: 0.,
+            },
+        );
+        store.save_session(&repo, &session)?;
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_startup_view(store.clone(), config, None, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(420.)));
+        visual.update(|window, cx| {
+            cx.set_smooth_scrolling(true);
+            cx.set_reduce_motion(false);
+            workspace.update(cx, |this, cx| this.restore_repository(window, cx));
+        });
+        for _ in 0..100 {
+            draw(visual);
+            if visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .is_some_and(|file| file.restore_position.is_none())
+            }) {
+                break;
+            }
+            visual.executor().advance_clock(Duration::from_millis(16));
+        }
+        let (editor, focus) = visual.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let file = workspace
+                .active_file()
+                .expect("workspace restored the source tab");
+            assert!(file.wrap);
+            let editor = file.editor.read(cx);
+            let focus = editor.focus_handle(cx);
+            assert!(focus.is_focused(window));
+            assert_eq!(editor.cursor_position().line, saved_row);
+            assert_eq!(editor.viewport_anchor().unwrap().0.line, top_row);
+            assert!(
+                !editor
+                    .visible_row_range()
+                    .unwrap()
+                    .contains(&(saved_row as usize))
+            );
+            (file.editor.clone(), focus)
+        });
+
+        visual.simulate_keystrokes(key);
+        draw(visual);
+        let first_offset = visual.update(|window, cx| {
+            let editor = editor.read(cx);
+            assert!(focus.is_focused(window));
+            assert_eq!(editor.cursor_position().line, target_row);
+            assert!(
+                editor.is_scroll_navigating(),
+                "{key} should animate the reveal"
+            );
+            editor.scroll_offset().y
+        });
+        for _ in 0..35 {
+            visual.executor().advance_clock(Duration::from_millis(16));
+            draw(visual);
+        }
+        visual.update(|window, cx| {
+            let editor = editor.read(cx);
+            assert!(focus.is_focused(window));
+            assert_eq!(editor.cursor_position().line, target_row);
+            assert!(!editor.is_scroll_navigating());
+            let offset = editor.scroll_offset().y;
+            assert_ne!(offset, first_offset);
+            let caret = editor.cursor_layout().unwrap().0;
+            let viewport = editor.input_bounds();
+            assert!(caret.top() + offset >= viewport.top());
+            assert!(caret.bottom() + offset <= viewport.bottom());
+        });
+    }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn vim_mouse_places_the_caret_on_source_glyphs_around_inlay_hints() -> anyhow::Result<()> {
     use gpui_component::input::InlayHint;
 

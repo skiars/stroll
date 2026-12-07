@@ -209,7 +209,38 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
                         .is_some_and(|file| file.path == std::path::Path::new("notes.txt"))
                 })
             })?;
+            let (alpha_process, beta_process) = visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                assert!(view.lsp_panel.is_none());
+                (
+                    view.language_memory_process(&alpha).unwrap(),
+                    view.language_memory_process(&beta).unwrap(),
+                )
+            });
+            let total =
+                alpha_process.sample().unwrap().bytes + beta_process.sample().unwrap().bytes;
+            let status = t!("lsp.ready_count", count = 2);
+            let label = t!("lsp.tooltip", status = status);
+            let tooltip_selector = format!(
+                "language-service-tooltip: {label} · {}",
+                super::memory_label(Some(total))
+            )
+            .leak();
+            visual.simulate_mouse_move(gpui::point(px(2.), px(2.)), None, Default::default());
+            frame(visual);
+            let trigger = visual.debug_bounds("status-language-service").unwrap();
+            visual.simulate_mouse_move(trigger.center(), None, Default::default());
+            wait(visual, "status tooltip with combined RSS", |visual| {
+                visual.debug_bounds(tooltip_selector).is_some()
+            })?;
+            assert!(visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none()));
+
             click(visual, "status-language-service")?;
+            wait(
+                visual,
+                "status tooltip dismissal on opening the list",
+                |visual| visual.debug_bounds(tooltip_selector).is_none(),
+            )?;
             assert!(visual.debug_bounds("language-service-current").is_none());
 
             let count = t!("lsp.service_count_other", count = 2);

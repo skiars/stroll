@@ -23,7 +23,7 @@ use gpui_component::{
     progress::ProgressCircle,
     scroll::ScrollableElement as _,
     spinner::Spinner,
-    tooltip::{ManagedTooltipExt as _, Tooltip},
+    tooltip::{ManagedTooltipExt as _, Tooltip, TooltipRequest},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -454,10 +454,71 @@ impl LanguageService {
     }
 }
 
+type LanguageServiceMemory = HashMap<ServerKey, (LanguageProcess, ProcessMemory)>;
+
 pub(super) struct LanguageServicePanel {
     selected: Option<ServerKey>,
-    memory: HashMap<ServerKey, (LanguageProcess, ProcessMemory)>,
+    memory: LanguageServiceMemory,
     _poll_memory: Option<Task<()>>,
+}
+
+struct LanguageServiceTooltip {
+    label: String,
+    _sample: Option<Task<()>>,
+}
+
+impl LanguageServiceTooltip {
+    fn request(
+        workspace: WeakEntity<Workspace>,
+        label: String,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> TooltipRequest {
+        let sample = workspace
+            .read_with(cx, Workspace::sample_language_service_memory)
+            .ok();
+        let tooltip = cx.new(|cx: &mut Context<Self>| {
+            let sample = sample.map(|sample| {
+                cx.spawn(async move |tooltip, cx| {
+                    let samples = sample.await;
+                    let total = workspace
+                        .read_with(cx, |workspace, _| {
+                            total_memory(samples.iter().filter_map(|(key, sample)| {
+                                workspace.valid_language_service_memory(key, sample)
+                            }))
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(bytes) = total {
+                        _ = tooltip.update(cx, |tooltip, cx| {
+                            tooltip.label.push_str(" · ");
+                            tooltip.label.push_str(&super::format_binary_size(bytes));
+                            cx.notify();
+                        });
+                    }
+                })
+            });
+            Self {
+                label,
+                _sample: sample,
+            }
+        });
+        let view = Tooltip::element(move |_, _| tooltip.clone()).build(window, cx);
+        TooltipRequest::new(bounds, move |_, _| view.clone())
+    }
+}
+
+impl Render for LanguageServiceTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let label = self.label.clone();
+        div()
+            .debug_selector({
+                let label = label.clone();
+                move || format!("language-service-tooltip: {label}")
+            })
+            .child(label)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -1177,8 +1238,35 @@ impl Workspace {
     }
 
     fn language_service_memory(&self, key: &ServerKey) -> Option<ProcessMemory> {
-        let (process, memory) = self.lsp_panel.as_ref()?.memory.get(key)?;
+        self.valid_language_service_memory(key, self.lsp_panel.as_ref()?.memory.get(key)?)
+    }
+
+    fn valid_language_service_memory(
+        &self,
+        key: &ServerKey,
+        (process, memory): &(LanguageProcess, ProcessMemory),
+    ) -> Option<ProcessMemory> {
         (self.language_memory_process(key).as_ref() == Some(process)).then_some(*memory)
+    }
+
+    fn sample_language_service_memory(&self, cx: &App) -> Task<LanguageServiceMemory> {
+        let processes: Vec<_> = self
+            .language_servers
+            .keys()
+            .filter_map(|key| Some((key.clone(), self.language_memory_process(key)?)))
+            .collect();
+        if processes.is_empty() {
+            return Task::ready(HashMap::new());
+        }
+        cx.background_spawn(async move {
+            processes
+                .into_iter()
+                .filter_map(|(key, process)| {
+                    let sample = process.sample()?;
+                    Some((key, (process, sample)))
+                })
+                .collect()
+        })
     }
 
     fn open_language_service_panel(&mut self, selected: Option<ServerKey>, cx: &mut Context<Self>) {
@@ -1194,27 +1282,11 @@ impl Workspace {
             (self.startup_lsp.enabled && (ProcessMemory::SUPPORTED || remotely)).then(|| {
                 cx.spawn(async move |this, cx| {
                     loop {
-                        let Ok(processes) = this.read_with(cx, |this, _| {
-                            this.language_servers
-                                .keys()
-                                .filter_map(|key| {
-                                    Some((key.clone(), this.language_memory_process(key)?))
-                                })
-                                .collect::<Vec<_>>()
-                        }) else {
+                        let Ok(sample) = this.read_with(cx, Self::sample_language_service_memory)
+                        else {
                             return;
                         };
-                        let samples = cx
-                            .background_spawn(async move {
-                                processes
-                                    .into_iter()
-                                    .filter_map(|(key, process)| {
-                                        let sample = process.sample()?;
-                                        Some((key, (process, sample)))
-                                    })
-                                    .collect()
-                            })
-                            .await;
+                        let samples = sample.await;
                         if this
                             .update(cx, |this, cx| {
                                 if let Some(panel) = &mut this.lsp_panel
@@ -1324,7 +1396,7 @@ impl Workspace {
         let tooltip = t!("lsp.tooltip", status = summary).into_owned();
         let (glyph, color) = signal.style(colors, cx);
         let workspace = cx.weak_entity();
-        Popover::new("language-service")
+        let popover = Popover::new("language-service")
             .dropdown_motion()
             .anchor(Anchor::BottomRight)
             .scrollable(false)
@@ -1348,7 +1420,6 @@ impl Workspace {
                     .min_w(px(48.))
                     .label_size(label_size)
                     .accessibility_label(tooltip.clone())
-                    .tooltip(tooltip)
                     .when(matches!(signal, ServiceSignal::Busy), |button| {
                         button.icon(Spinner::new().color(color))
                     })
@@ -1357,21 +1428,38 @@ impl Workspace {
                     })
                     .label("LSP"),
             )
-            .content(move |state, window, cx| {
-                let focus = state.focus_handle(cx);
-                workspace
-                    .read_with(cx, |this, cx| {
-                        this.language_service_panel(
-                            workspace.clone(),
-                            focus,
-                            window.viewport_size(),
-                            colors,
-                            cx,
-                        )
-                        .into_any_element()
-                    })
-                    .unwrap_or_else(|_| div().into_any_element())
+            .content({
+                let workspace = workspace.clone();
+                move |state, window, cx| {
+                    let focus = state.focus_handle(cx);
+                    workspace
+                        .read_with(cx, |this, cx| {
+                            this.language_service_panel(
+                                workspace.clone(),
+                                focus,
+                                window.viewport_size(),
+                                colors,
+                                cx,
+                            )
+                            .into_any_element()
+                        })
+                        .unwrap_or_else(|_| div().into_any_element())
+                }
+            });
+        div()
+            .id("language-service-tooltip-trigger")
+            .when(self.lsp_panel.is_none(), |trigger| {
+                trigger.managed_tooltip_request(false, move |bounds, window, cx| {
+                    Some(LanguageServiceTooltip::request(
+                        workspace.clone(),
+                        tooltip.clone(),
+                        bounds,
+                        window,
+                        cx,
+                    ))
+                })
             })
+            .child(popover)
     }
 
     fn language_service_panel(
@@ -1438,10 +1526,7 @@ impl Workspace {
                     .then_with(|| left.remote.cmp(&right.remote))
             });
 
-            let total = services
-                .iter()
-                .filter_map(|(_, _, sample)| sample.map(|sample| sample.bytes))
-                .reduce(u64::saturating_add);
+            let total = total_memory(services.iter().filter_map(|(_, _, sample)| *sample));
             let count = services.len();
             let count_label = if count == 1 {
                 t!("lsp.service_count_one", count = count)
@@ -1594,8 +1679,7 @@ impl Workspace {
             .w_full()
             .h(px(40.))
             .px(px(4.))
-            .accessibility_label(accessibility_label.clone())
-            .tooltip(accessibility_label)
+            .accessibility_label(accessibility_label)
             .debug_selector(move || selector.clone())
             .child(
                 h_flex()
@@ -1611,7 +1695,14 @@ impl Workspace {
                                 h_flex()
                                     .min_w_0()
                                     .gap_2()
-                                    .child(div().min_w_0().truncate().font_semibold().child(name))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_semibold()
+                                            .text_color(colors.ink)
+                                            .child(name),
+                                    )
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1882,6 +1973,12 @@ fn memory_label(bytes: Option<u64>) -> String {
     bytes
         .map(super::format_binary_size)
         .unwrap_or_else(|| "—".into())
+}
+
+fn total_memory(samples: impl Iterator<Item = ProcessMemory>) -> Option<u64> {
+    samples
+        .map(|sample| sample.bytes)
+        .reduce(u64::saturating_add)
 }
 
 fn progress_label(progress: &ServerProgress) -> SharedString {

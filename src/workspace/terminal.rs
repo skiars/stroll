@@ -243,7 +243,8 @@ impl Workspace {
         }
         let panel = self.current_terminal_mut().unwrap();
         panel.previous_focus = window.focused(cx);
-        focus_session(&panel.tabs[panel.active].session, window, cx);
+        let focus = panel.tabs[panel.active].session.read(cx).focus.clone();
+        focus.focus(window, cx);
         true
     }
 

@@ -1736,6 +1736,115 @@ mod tests {
         });
     }
 
+    #[test]
+    fn rapid_vim_terminal_switch_preserves_the_destination_focus() -> anyhow::Result<()> {
+        use crate::session::{TerminalSession, TerminalTab, WorktreeSession};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let first = Path::new("first.txt");
+        let second = Path::new("second.txt");
+        fs::write(root.join(first), "one\ntwo\n")?;
+        fs::write(root.join(second), "other\n")?;
+        let repo = Repository::open(&root)?;
+        let store = Arc::new(Store::new(temp.path().join("state"))?);
+        let config_path = temp.path().join("config.toml");
+        fs::write(
+            &config_path,
+            "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+        )?;
+        let config = ConfigFile::load(Some(config_path));
+        let mut saved = WorktreeSession {
+            terminal: Some(TerminalSession {
+                open: true,
+                active: Some(1),
+                tabs: vec![TerminalTab {
+                    number: 1,
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        saved.tabs.open(first.to_owned(), false);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            view.update(cx, |view, cx| {
+                view.apply_repository(repo, saved, None, None, window, cx);
+                view.repository_watch_pending = false;
+                // Mount the terminal input without launching a shell.
+                view.current_terminal().unwrap().tabs[0]
+                    .session
+                    .update(cx, |session, _| {
+                        session.pending = None;
+                    });
+            });
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(760.)));
+        visual.run_until_parked();
+        let (editor, editor_focus, terminal_focus, tree_focus) = visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+            let view = workspace.read(cx);
+            let editor = view.active_file().unwrap().editor.clone();
+            let editor_focus = editor.read(cx).focus_handle(cx);
+            let terminal_focus = view.current_terminal().unwrap().tabs[0]
+                .session
+                .read(cx)
+                .focus
+                .clone();
+            (
+                editor,
+                editor_focus,
+                terminal_focus,
+                view.tree_focus.clone(),
+            )
+        });
+        assert!(visual.debug_bounds("terminal-toolbar").is_some());
+
+        let switch = |visual: &mut VisualTestContext, key, destination: &FocusHandle| {
+            visual.update(|window, cx| {
+                assert!(editor_focus.is_focused(window));
+                assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-j").unwrap(), cx));
+                assert!(terminal_focus.is_focused(window));
+                assert!(window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                assert!(destination.is_focused(window));
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                assert!(
+                    destination.is_focused(window),
+                    "{key} lost focus on the next frame"
+                );
+            });
+        };
+        switch(visual, "ctrl-k", &editor_focus);
+        visual.simulate_keystrokes("j");
+        visual.update(|_, cx| assert_eq!(editor.read(cx).cursor_position().line, 1));
+
+        switch(visual, "ctrl-h", &tree_focus);
+        visual.simulate_keystrokes("j");
+        visual.update(|_, cx| assert_eq!(workspace.read(cx).tree_keyboard_path, second));
+        Ok(())
+    }
+
     #[gpui::test]
     fn docs_shortcut_opens_workspace_terminal_and_restores_worktree_tabs(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
