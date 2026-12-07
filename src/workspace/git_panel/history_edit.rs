@@ -462,11 +462,17 @@ impl GitPanel {
         if multiple.is_some() {
             items.push(command_item(HistoryCommand::Squash));
         } else if !merge {
-            items.extend([HistoryCommand::Reword, HistoryCommand::Rebase].map(command_item));
+            items.extend(
+                [
+                    HistoryCommand::Revert,
+                    HistoryCommand::Reword,
+                    HistoryCommand::Rebase,
+                ]
+                .map(command_item),
+            );
             if is_tip {
                 items.push(command_item(HistoryCommand::Undo));
             }
-            items.push(command_item(HistoryCommand::Revert));
         }
         if is_tip
             && multiple.is_none()
@@ -490,10 +496,15 @@ impl GitPanel {
                     }),
             );
         }
-        if multiple.is_some() || !merge {
+        let show_drop = multiple.is_some() || !merge;
+        let show_reset = multiple.is_none() && !is_tip;
+        if !items.is_empty() && (show_drop || show_reset) {
+            items.push(PopupMenuItem::separator());
+        }
+        if show_drop {
             items.push(command_item(HistoryCommand::Drop));
         }
-        if multiple.is_none() && !is_tip {
+        if show_reset {
             items.push(command_item(HistoryCommand::Reset));
         }
         items

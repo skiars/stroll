@@ -258,15 +258,27 @@ fn history_context_menu_paints_drop_and_reset_in_theme_colors() -> Result<()> {
             crate::workspace::apply_theme(mode, cx);
             window.set_scale_factor(1.);
             window.draw(cx).clear(cx);
-            let panel = panel.read(cx);
-            let index = panel
+            let view = panel.read(cx);
+            let index = view
                 .commits
                 .iter()
                 .skip(1)
                 .position(|commit| !commit.merge)
                 .unwrap()
                 + 1;
-            let row = panel.history_scroll.bounds_for_item(index + 1).unwrap();
+            let commit = &view.commits[index];
+            let items = view.history_commands(
+                &commit.oid,
+                &commit.subject,
+                commit.merge,
+                &panel.downgrade(),
+                cx,
+            );
+            assert!(matches!(
+                items.as_slice(),
+                [_, _, _, PopupMenuItem::Separator, _, _]
+            ));
+            let row = view.history_scroll.bounds_for_item(index + 1).unwrap();
             let position = row.center();
             window.simulate_mouse_move(position, cx);
             window.dispatch_event(
@@ -2834,7 +2846,7 @@ fn commit_markers_share_the_editor_gutter_and_keep_local_priority() -> Result<()
         Background::from(Hsla::from(color))
     };
     right_click(visual, newer);
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("down down down enter");
     draw(visual);
     assert!(visual.debug_bounds("notification-message").is_some());
     visual.update(|window, cx| {
@@ -2921,7 +2933,7 @@ fn commit_markers_share_the_editor_gutter_and_keep_local_priority() -> Result<()
     );
     draw(visual);
     right_click(visual, newer);
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("down down down enter");
     draw(visual);
     assert!(visual.update(|_, cx| workspace.read(cx).commit_markers.active()));
     switch(visual, WorkspaceView::Editor);
@@ -3205,7 +3217,7 @@ fn foreign_commit_menu_cherry_picks_single_or_multiple_commits_and_offers_undo()
     draw(visual);
     assert!(visual.debug_bounds("git-history-selected-count").is_some());
     open_menu(visual, 2);
-    visual.simulate_keystrokes("down down down enter");
+    visual.simulate_keystrokes("down down enter");
     draw(visual);
     visual.simulate_keystrokes("down down enter");
     draw(visual);
@@ -3450,7 +3462,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     visual.simulate_mouse_down(oldest, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(oldest, MouseButton::Right, Modifiers::default());
     draw(visual);
-    visual.simulate_keystrokes("down down down down down enter");
+    visual.simulate_keystrokes("down down down down down down enter");
     draw(visual);
     let selector = |oid: &str| -> &'static str {
         Box::leak(format!("git-history-plan-row:{oid}").into_boxed_str())

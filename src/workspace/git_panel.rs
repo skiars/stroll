@@ -2069,7 +2069,7 @@ impl GitPanel {
                                     panel.history_commands(&base, &subject, merge, &menu_view, cx),
                                 )
                             }) {
-                                menu = menu.item(mark).item(copy_item());
+                                menu = menu.item(copy_item()).item(mark);
                                 if !items.is_empty() {
                                     menu =
                                         items.into_iter().fold(menu.separator(), PopupMenu::item);
