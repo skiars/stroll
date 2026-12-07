@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -106,6 +106,7 @@ impl Session {
         let ascent = window.text_system().ascent(font_id, font_size);
         let descent = window.text_system().descent(font_id, font_size).abs();
         let baseline = (geometry.cell.height + ascent - descent) / 2.;
+        let underline_offset = underline_y_offset(geometry.cell.height, ascent, descent);
         let blink_visible = (self.blink.elapsed().as_millis() / 600).is_multiple_of(2);
         let visible_cursor = frame.cursor.filter(|cursor| cursor.visible);
         let cursor = visible_cursor
@@ -130,6 +131,7 @@ impl Session {
         }
         let mut contrast_cache = HashMap::new();
         let mut shaped_cells = HashMap::new();
+        let mut underlines = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (y, row) in frame.rows.iter().enumerate() {
                 let mut background_run: Option<(usize, usize, Rgb)> = None;
@@ -143,6 +145,7 @@ impl Session {
                         continue;
                     }
                     let cells = usize::from(cell.width);
+                    let underline_style = cell.underline_style();
                     let mut fg = cell.foreground;
                     let mut bg = cell.background;
                     if cell.flags & Cell::INVERSE != 0 {
@@ -176,9 +179,7 @@ impl Session {
                     }
                     if paint_bg {
                         // Paint this cell before its glyph. Blank backgrounds can be combined.
-                        if text.is_empty()
-                            && cell.underline_style() == 0
-                            && cell.flags & Cell::STRIKE == 0
+                        if text.is_empty() && underline_style == 0 && cell.flags & Cell::STRIKE == 0
                         {
                             let start = background_run.map_or(x, |(start, _, _)| start);
                             background_run = Some((start, x + cells, bg));
@@ -198,12 +199,11 @@ impl Session {
                     }
                     if cell.flags & Cell::INVISIBLE != 0
                         || (text.is_empty()
-                            && cell.underline_style() == 0
+                            && underline_style == 0
                             && cell.flags & Cell::STRIKE == 0)
                     {
                         continue;
                     }
-                    let text = if text.is_empty() { " " } else { text.as_str() };
                     let faint =
                         cell.flags & Cell::FAINT != 0 && !cell.selected && block_cursor.is_none();
                     let graphic = text.chars().all(is_grid_graphic);
@@ -212,6 +212,19 @@ impl Session {
                             .entry((fg, bg, faint))
                             .or_insert_with(|| readable(fg, bg, faint));
                     }
+                    let underline = (underline_style != 0).then(|| {
+                        let color = if cell.has_underline {
+                            cell.underline
+                        } else {
+                            fg
+                        };
+                        UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(rgb(color.hex()).into()),
+                            wavy: underline_style == 3,
+                            ..Default::default()
+                        }
+                    });
                     let faint_weight = faint && physical_scale >= 2.;
                     let cell_font = if cells > 1 { &wide_font } else { &base };
                     if (ligatures || cells > 1) && x >= shaped_until && block_column != Some(x) {
@@ -280,11 +293,17 @@ impl Session {
                                         start = x + column;
                                     }
                                 });
+                                extend_underline(&mut underlines, x..shaped_until, underline);
                                 painted_until = shaped_until;
                                 continue;
                             }
                         }
                     }
+                    extend_underline(&mut underlines, x..x + cells, underline);
+                    if text.is_empty() && cell.flags & Cell::STRIKE == 0 {
+                        continue;
+                    }
+                    let text = if text.is_empty() { " " } else { text.as_str() };
                     let line = shaped_cells
                         .entry((text, *cell, fg, faint))
                         .or_insert_with(|| {
@@ -321,16 +340,27 @@ impl Session {
                     );
                     window.paint_quad(fill(bounds, rgb(color.hex())));
                 }
-                if let Some(columns) = hovered_link.and_then(|link| link.columns(y, row.len())) {
-                    let mut origin = geometry.origin(columns.start, y);
-                    origin.y += (baseline + px(2.)).min(geometry.cell.height - px(1.));
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            origin,
-                            size(geometry.cell.width * columns.len() as f32, px(1.)),
-                        ),
-                        link_color,
-                    ));
+                let hovered_columns = hovered_link.and_then(|link| link.columns(y, row.len()));
+                let mut paint_underline = |columns, style| {
+                    paint_grid_underline(geometry, y, columns, underline_offset, style, window);
+                };
+                for (columns, style) in underlines.drain(..) {
+                    if let Some(hovered) = &hovered_columns {
+                        paint_underline(columns.start..columns.end.min(hovered.start), style);
+                        paint_underline(columns.start.max(hovered.end)..columns.end, style);
+                    } else {
+                        paint_underline(columns, style);
+                    }
+                }
+                if let Some(columns) = hovered_columns {
+                    paint_underline(
+                        columns,
+                        UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(link_color),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             if let Some(cursor) = cursor {
@@ -431,6 +461,52 @@ impl Session {
     }
 }
 
+fn extend_underline(
+    underlines: &mut Vec<(Range<usize>, UnderlineStyle)>,
+    columns: Range<usize>,
+    style: Option<UnderlineStyle>,
+) {
+    let Some(style) = style else {
+        return;
+    };
+    if let Some((previous, previous_style)) = underlines.last_mut()
+        && previous.end == columns.start
+        && *previous_style == style
+    {
+        previous.end = columns.end;
+    } else {
+        underlines.push((columns, style));
+    }
+}
+
+fn paint_grid_underline(
+    geometry: Geometry,
+    row: usize,
+    columns: Range<usize>,
+    offset: Pixels,
+    style: UnderlineStyle,
+    window: &mut Window,
+) {
+    if columns.is_empty() {
+        return;
+    }
+    // Snap shared column edges before computing the width so adjacent strokes meet.
+    let start = geometry.origin(columns.start, row);
+    let left = window.pixel_snap(start.x);
+    let right = window.pixel_snap(geometry.origin(columns.end, row).x);
+    let thickness = window
+        .pixel_snap(style.thickness)
+        .max(px(1. / window.scale_factor()));
+    // The curl is three stroke widths tall. Center it on the straight underline.
+    let wave = if style.wavy { thickness } else { px(0.) };
+    let top = window.pixel_snap(start.y);
+    let bottom = window.pixel_snap(geometry.origin(columns.start, row + 1).y);
+    let y = (window.pixel_snap(start.y + offset) - wave)
+        .min(bottom - thickness - wave * 2.)
+        .max(top);
+    window.paint_underline(point(left, y), right - left, &style);
+}
+
 fn text_run(base: &Font, cell: Cell, fg: Rgb, faint_weight: bool, len: usize) -> TextRun {
     let mut font = base.clone();
     font.weight = match (cell.flags & Cell::BOLD != 0, faint_weight) {
@@ -442,22 +518,12 @@ fn text_run(base: &Font, cell: Cell, fg: Rgb, faint_weight: bool, len: usize) ->
         font.style = FontStyle::Italic;
     }
     let fg = rgb(fg.hex()).into();
-    let underline = cell.underline_style();
     TextRun {
         len,
         font,
         color: fg,
         background_color: None,
-        underline: (underline != 0).then_some(UnderlineStyle {
-            thickness: px(1.),
-            color: Some(if cell.has_underline {
-                rgb(cell.underline.hex()).into()
-            } else {
-                fg
-            }),
-            wavy: underline == 3,
-            pattern: Default::default(),
-        }),
+        underline: None,
         strikethrough: (cell.flags & Cell::STRIKE != 0).then_some(StrikethroughStyle {
             thickness: px(1.),
             color: Some(fg),

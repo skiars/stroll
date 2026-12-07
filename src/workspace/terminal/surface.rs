@@ -3060,9 +3060,9 @@ IFS= read -r line || exit 130
             window.draw(cx).clear(cx);
             assert!(
                 window
-                    .painted_quads()
+                    .painted_underlines()
                     .iter()
-                    .any(|quad| quad.background == cx.theme().link.into())
+                    .any(|underline| underline.color == cx.theme().link)
             );
         });
         cx.simulate_click(first, Modifiers::none());
@@ -3173,9 +3173,9 @@ IFS= read -r line || exit 130
         let underlined = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
-                window.painted_quads().iter().any(|quad| {
-                    quad.background == cx.theme().link.into()
-                        && quad.bounds.size.height == px(1.).scale(window.scale_factor())
+                window.painted_underlines().iter().any(|underline| {
+                    underline.color == cx.theme().link
+                        && underline.bounds.size.height == px(1.).scale(window.scale_factor())
                 })
             })
         };
@@ -3468,15 +3468,20 @@ IFS= read -r line || exit 130
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires Google Sans Code Nerd Font and HarmonyOS Sans SC"]
-    fn terminal_shapes_fullwidth_punctuation_with_and_without_code_ligatures() -> anyhow::Result<()>
-    {
+    fn offscreen_terminal(
+        dimensions: gpui::Size<Pixels>,
+        ligatures: bool,
+    ) -> anyhow::Result<(
+        gpui::HeadlessAppContext,
+        gpui::AnyWindowHandle,
+        Entity<Session>,
+    )> {
         use gpui::{FontFallbacks, HeadlessAppContext};
         use gpui_component::{Theme, ThemeMode};
 
         struct TerminalView {
             session: Entity<Session>,
+            font_family: &'static str,
             ligatures: bool,
         }
 
@@ -3485,56 +3490,81 @@ IFS= read -r line || exit 130
                 div()
                     .size_full()
                     .bg(rgb(0xffffff))
-                    .font_family("Google Sans Code Nerd Font")
+                    .font_family(self.font_family)
                     .font_features(crate::workspace::code_font_features(self.ligatures))
                     .text_size(px(13.))
                     .child(self.session.clone())
             }
         }
 
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let fonts = text_system.all_font_names();
+        let font_family = if fonts
+            .iter()
+            .any(|font| font == "Google Sans Code Nerd Font")
+        {
+            "Google Sans Code Nerd Font"
+        } else {
+            "monospace"
+        };
         let mut app = HeadlessAppContext::with_platform(
-            gpui_platform::current_platform(true).text_system(),
+            text_system,
             Arc::new(gpui_kit_assets::AllAssets),
             || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
         );
         app.update(|cx| {
             gpui_component::init(cx);
             crate::workspace::apply_theme(ThemeMode::Light, cx);
-            Theme::global_mut(cx).font_fallbacks =
-                Some(FontFallbacks::from_fonts(vec!["HarmonyOS Sans SC".into()]));
+            if fonts.iter().any(|font| font == "HarmonyOS Sans SC") {
+                Theme::global_mut(cx).font_fallbacks =
+                    Some(FontFallbacks::from_fonts(vec!["HarmonyOS Sans SC".into()]));
+            }
         });
 
+        let mut terminal = None;
+        let window = app
+            .open_window(dimensions, |window, cx| {
+                let session = cx.new(|cx| {
+                    let mut session = Session::new(
+                        crate::session::TerminalTab::default(),
+                        Path::new("."),
+                        "shell".into(),
+                        None,
+                        window,
+                        cx,
+                    );
+                    session.pending = None;
+                    session.emulator = Some(Emulator::new(
+                        PtySize {
+                            cols: 2,
+                            rows: 1,
+                            cell_width: 8,
+                            cell_height: 16,
+                        },
+                        session.commands.clone(),
+                    ));
+                    session
+                });
+                terminal = Some(session.clone());
+                let view = cx.new(|_| TerminalView {
+                    session,
+                    font_family,
+                    ligatures,
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            })?
+            .into();
+        Ok((app, window, terminal.unwrap()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Google Sans Code Nerd Font and HarmonyOS Sans SC"]
+    fn terminal_shapes_fullwidth_punctuation_with_and_without_code_ligatures() -> anyhow::Result<()>
+    {
         for ligatures in [false, true] {
-            let mut terminal = None;
-            let window = app
-                .open_window(size(px(320.), px(120.)), |window, cx| {
-                    let session = cx.new(|cx| {
-                        let mut session = Session::new(
-                            crate::session::TerminalTab::default(),
-                            Path::new("."),
-                            "shell".into(),
-                            None,
-                            window,
-                            cx,
-                        );
-                        session.pending = None;
-                        session.emulator = Some(Emulator::new(
-                            PtySize {
-                                cols: 2,
-                                rows: 1,
-                                cell_width: 8,
-                                cell_height: 16,
-                            },
-                            session.commands.clone(),
-                        ));
-                        session
-                    });
-                    terminal = Some(session.clone());
-                    let view = cx.new(|_| TerminalView { session, ligatures });
-                    cx.new(|cx| Root::new(view, window, cx))
-                })?
-                .into();
-            let terminal = terminal.unwrap();
+            let (mut app, window, terminal) =
+                offscreen_terminal(size(px(320.), px(120.)), ligatures)?;
             app.simulate_scale_factor_change(window, 2.)?;
             let geometry = app.update_window(window, |_, window, cx| {
                 window.draw(cx).clear(cx);
@@ -3571,6 +3601,114 @@ IFS= read -r line || exit 130
             assert_eq!(ink(6, 7, 0), ink(6, 7, 1));
             assert_eq!(ink(6, 7, 0), ink(6, 7, 2));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_underlines_fill_and_align_with_grid_columns() -> anyhow::Result<()> {
+        let mut failures = Vec::new();
+        for ligatures in [false, true] {
+            let (mut app, window, terminal) =
+                offscreen_terminal(size(px(335.), px(120.)), ligatures)?;
+            app.update(|cx| {
+                gpui_component::Theme::global_mut(cx).colors.link = rgb(0x0000ff).into()
+            });
+
+            for scale in [1., 1.25, 2.] {
+                app.simulate_scale_factor_change(window, scale)?;
+                let geometry = app.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let geometry = terminal.read(cx).geometry;
+                    let start = geometry.cols - 6;
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.set_link_hover(None, cx);
+                        let output = format!(
+                            "\x1b[?25l\x1b[2J\x1b[H\x1b[58;2;255;0;0;4mGCC_内联选项 X \x1b[0m\
+                             \x1b[3;{}H\x1b]8;;https://example.test\x1b\\\
+                             \x1b[58;2;255;0;0;4mhttps://example.test\x1b[0m\x1b]8;;\x1b\\",
+                            start + 1,
+                        );
+                        terminal.output(vec![Event::Output(output.into_bytes())], cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    geometry
+                })?;
+                let start = usize::from(geometry.cols) - 6;
+                let screenshot = app.capture_screenshot(window)?;
+                let device = |value: Pixels| (value.as_f32() * scale - 0.5).ceil() as u32;
+                let stroke =
+                    |image: &image::RgbaImage, row, columns: std::ops::Range<usize>, color| {
+                        let left = geometry.origin(columns.start, row);
+                        let right = geometry.origin(columns.end, row + 1);
+                        let top = device(left.y);
+                        (device(left.x)..device(right.x))
+                            .map(|x| {
+                                (top..device(right.y))
+                                    .filter(|&y| {
+                                        let pixel = image.get_pixel(x, y);
+                                        pixel[color] > 200
+                                            && pixel[(color + 1) % 3] < 60
+                                            && pixel[(color + 2) % 3] < 60
+                                    })
+                                    .map(|y| y - top)
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                let mixed = stroke(&screenshot, 0, 0..15, 0);
+                let thickness = scale.round() as usize;
+                let expected = mixed
+                    .iter()
+                    .find(|column| column.len() == thickness)
+                    .cloned();
+                let gaps = mixed.iter().filter(|column| column.is_empty()).count();
+                if gaps != 0 {
+                    failures.push(format!(
+                        "{scale}x, ligatures={ligatures}: {gaps} gaps in the mixed text"
+                    ));
+                }
+                if expected.is_none()
+                    || mixed
+                        .iter()
+                        .any(|column| !column.is_empty() && Some(column) != expected.as_ref())
+                {
+                    let mut rows = mixed.into_iter().flatten().collect::<Vec<_>>();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    failures.push(format!(
+                        "{scale}x, ligatures={ligatures}: mixed text stroke occupies rows {rows:?}"
+                    ));
+                }
+                assert!(stroke(&screenshot, 0, 15..16, 0).iter().all(Vec::is_empty));
+
+                app.update_window(window, |_, window, cx| {
+                    terminal.update(cx, |terminal, cx| {
+                        let hover = geometry.origin(start, 2) + point(px(1.), px(1.));
+                        assert!(terminal.link_at(hover).is_some());
+                        terminal.set_link_hover(Some(hover), cx);
+                    });
+                    window.draw(cx).clear(cx);
+                })?;
+                let hovered = app.capture_screenshot(window)?;
+                for (row, columns) in [(2, start..usize::from(geometry.cols)), (3, 0..14)] {
+                    let blue = stroke(&hovered, row, columns.clone(), 2);
+                    let red = stroke(&hovered, row, columns, 0);
+                    if blue.iter().any(|column| Some(column) != expected.as_ref())
+                        || red.iter().any(|column| !column.is_empty())
+                    {
+                        failures.push(format!("{scale}x, ligatures={ligatures}: wrapped link row {row} does not share one stroke with the text"));
+                    }
+                }
+                assert!(
+                    stroke(&hovered, 2, start - 1..start, 2)
+                        .iter()
+                        .all(Vec::is_empty)
+                );
+                assert!(stroke(&hovered, 3, 14..15, 2).iter().all(Vec::is_empty));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
     }
 
