@@ -157,7 +157,7 @@ impl GitPanel {
         column: Column,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Subscription; 3] {
+    ) -> [Subscription; 4] {
         let focus = editor.read(cx).focus_handle(cx);
         [
             cx.on_focus(&focus, window, move |panel, _, cx| {
@@ -182,6 +182,13 @@ impl GitPanel {
                     App::notify(cx, panel.workspace.entity_id());
                 }
             }),
+            cx.subscribe(
+                editor,
+                move |panel, editor, event: &gpui_component::input::InputEditsEvent, cx| {
+                    panel.diff_vim.columns[column as usize]
+                        .track_input_edits(event, editor.read(cx));
+                },
+            ),
         ]
     }
 
@@ -231,7 +238,7 @@ impl GitPanel {
         editor: &Entity<EditorState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Subscription; 3] {
+    ) -> [Subscription; 4] {
         self.diff_vim.columns[Column::Snapshot as usize] = Source::default();
         self.diff_vim.find = None;
         editor.update(cx, |editor, cx| {

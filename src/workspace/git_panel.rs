@@ -315,7 +315,7 @@ struct Snapshot {
     editor: Option<Entity<EditorState>>,
     notice: Option<gpui::SharedString>,
     loading: bool,
-    vim_subscriptions: Option<[Subscription; 3]>,
+    vim_subscriptions: Option<[Subscription; 4]>,
 }
 
 #[derive(Clone, Copy)]

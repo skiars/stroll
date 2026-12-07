@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use gpui_component::input::{Rope, TabSize};
 
-use super::{block::indent_text, line, line_end};
+use super::{block::indent_text, clip_to_char, line, line_end, previous};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Pair {
@@ -41,6 +41,56 @@ pub(super) struct ExistingMatch {
     pub(super) inner: Range<usize>,
     pub(super) trim_padding: bool,
     pub(super) attrs: String,
+}
+
+impl ExistingMatch {
+    pub(super) fn body_range(&self, text: &Rope, trim_line_breaks: bool) -> Range<usize> {
+        if !self.trim_padding {
+            return self.inner.clone();
+        }
+        let body = text.slice(self.inner.clone()).to_string();
+        let padding =
+            |ch| matches!(ch, ' ' | '\t') || (trim_line_breaks && matches!(ch, '\r' | '\n'));
+        let leading = body.len() - body.trim_start_matches(padding).len();
+        let start = self.inner.start + leading;
+        start..start + body[leading..].trim_end_matches(padding).len()
+    }
+
+    pub(super) fn deletion_ranges(&self, text: &Rope) -> [Range<usize>; 2] {
+        let open_row = line(text, self.outer.start).start;
+        let close_row = line(text, self.outer.end.saturating_sub(1)).start;
+        let multiline = open_row != close_row;
+        let body = self.body_range(text, multiline);
+        let mut open = self.outer.start..body.start;
+        let mut close = body.end..self.outer.end;
+
+        if multiline {
+            let open_line_end = line_end(text, open.start);
+            let close_line_end = line_end(text, close_row);
+            if horizontal_space(text, open_row..open.start)
+                && horizontal_space(text, self.inner.start..open_line_end)
+            {
+                open.start = open_row;
+                open.end = open.end.max(line(text, open_row).end);
+            }
+            if horizontal_space(text, close_row..self.inner.end)
+                && horizontal_space(text, close.end..close_line_end)
+            {
+                close.start = close.start.min(previous(text, close_row));
+                close.end = close_line_end;
+            }
+        }
+
+        if open.end >= close.start {
+            [open.start..close.end, close.end..close.end]
+        } else {
+            [open, close]
+        }
+    }
+}
+
+fn horizontal_space(text: &Rope, range: Range<usize>) -> bool {
+    range.start <= range.end && text.slice(range).chars().all(|ch| matches!(ch, ' ' | '\t'))
 }
 
 impl Pair {
@@ -203,7 +253,7 @@ impl SurroundSpec {
 }
 
 pub(super) fn buffer_line_ending(text: &Rope) -> &'static str {
-    let sample_end = text.len().min(4096);
+    let sample_end = clip_to_char(text, 4096);
     if text.slice(0..sample_end).to_string().contains("\r\n") {
         "\r\n"
     } else {

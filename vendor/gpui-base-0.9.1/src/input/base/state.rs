@@ -1347,8 +1347,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.begin_transaction();
     }
 
-    /// Finish the matching edit transaction.
+    /// Finish the matching edit transaction, recording its final modal caret.
     pub fn end_edit_transaction(&mut self) {
+        if self.modal_editing
+            && let Some(head) = self.modal_head
+        {
+            let mut caret = *self.active_selection();
+            caret.place_at(head, None);
+            self.undo_manager.record_pending_caret(caret);
+        }
         self.undo_manager.commit_transaction();
     }
 
@@ -3740,6 +3747,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
+    fn modal_caret_offset(&self, at: usize) -> usize {
+        let at = self.grapheme_boundary(at, Bias::Left);
+        let row = self.text.offset_to_point(at).row;
+        let end = self.line_content_end(row);
+        if at >= end && end > self.text.line_start_offset(row) {
+            self.previous_boundary(end)
+        } else {
+            at
+        }
+    }
+
     fn line_clipboard_item(&self, rows: &[usize]) -> ClipboardItem {
         let mut text = String::new();
         for &row in rows {
@@ -4099,6 +4117,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         if replay.changes.is_empty() {
             return;
         }
+        let revision = self.document_revision;
+        let restored_caret = if self.modal_editing && replay.selections.is_none() {
+            // Older and text-only history entries have no caret snapshot.
+            replay
+                .changes
+                .iter()
+                .map(|change| {
+                    if undo {
+                        change.new_range.start
+                    } else {
+                        change.old_range.start
+                    }
+                })
+                .min()
+        } else {
+            None
+        };
         let token_aware = self.inline_tokens.is_some()
             || replay
                 .changes
@@ -4138,16 +4173,20 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.restore_selections(replay.selections);
         if self.modal_editing {
-            let at = self
-                .selections
-                .iter()
-                .map(|selection| selection.start)
-                .min()
-                .unwrap_or(0);
+            let at = restored_caret.unwrap_or_else(|| {
+                self.selections
+                    .iter()
+                    .map(|selection| selection.start)
+                    .min()
+                    .unwrap_or(0)
+            });
             self.selections.remove_all_but_active();
-            self.set_cursor_to(at);
+            self.set_cursor_to(self.modal_caret_offset(at));
             self.cursor_line_end_affinity = false;
-            self.scroll_for_keyboard_navigation(None, cx);
+            // Replay can change the scroll extent. Reveal after layout knows the new rows.
+            self.deferred_scroll_offset = None;
+            self.pending_projected_scroll = None;
+            self.reveal_after_interactive_edit(revision);
         }
         self.mode
             .restore_auto_closed_pairs(replay.auto_closed_pairs.unwrap_or_default());
@@ -5909,7 +5948,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.update_search(cx);
 
         let new_selections = if let EditSelection::Mapped(map) = selection_after_edit {
-            map(&self.text)
+            let mut selections = map(&self.text);
+            if self.modal_editing {
+                for selection in &mut selections {
+                    if selection.is_empty() {
+                        selection.place_at(self.modal_caret_offset(selection.start), None);
+                    }
+                }
+                self.cursor_line_end_affinity = false;
+            }
+            selections
         } else {
             // Compute the resulting cursors.
             // One collapsed cursor per edit, at the end of its inserted text.

@@ -247,6 +247,13 @@ dialogs in a Wayland window after changes to paint order or focus handling.
 - Vim indentation uses the editor's tab width and hard-tab setting for logical
   lines and display columns in Visual Block. The workspace Vim tests exercise
   counts, motions, undo, and repeat.
+- Finishing a Vim edit transaction records the final modal caret for redo.
+  Mapped edits and modal history replay clamp collapsed carets to grapheme
+  boundaries and keep the block caret on a character when the line has text.
+  Modal history replay reveals the caret using the new layout. Replayed
+  text-only history puts the caret at the first edit. The workspace Vim and
+  LSP tests exercise surround edits, replacements, joins, paste, deletion,
+  and quick fixes through undo and redo.
 - The editor exposes logical-line indentation for Vim open-line actions and
   shares the Markdown newline continuation with both Enter and Vim `o`.
   Vim macro and dot replay use the editor's Enter action to recompute the

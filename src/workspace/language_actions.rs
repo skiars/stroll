@@ -764,11 +764,15 @@ fn apply_language_text_edits(
         .map(|(range, text)| (range.clone(), text.len()))
         .collect();
     let caret = editor.cursor();
-    let scroll = (editor.visible_row_range().is_some()
-        && !editor
-            .range_to_bounds(&(caret..caret))
-            .is_some_and(|bounds| editor.input_bounds().contains(&bounds.center())))
-    .then(|| editor.scroll_offset());
+    let caret_visible = editor
+        .range_to_bounds(&(caret..caret))
+        .is_some_and(|bounds| editor.input_bounds().contains(&bounds.center()));
+    let scroll =
+        (editor.visible_row_range().is_some() && !caret_visible).then(|| editor.scroll_offset());
+    let inset = caret_visible
+        .then(|| editor.cursor_viewport_inset())
+        .flatten();
+    let row = before.offset_to_point(caret).row;
     editor.edit_ranges_mapping_selection_ranges(
         &refined,
         group,
@@ -786,6 +790,10 @@ fn apply_language_text_edits(
     );
     if let Some(scroll) = scroll {
         editor.set_scroll_offset(scroll, cx);
+    } else if let Some(inset) = inset
+        && row != editor.text().offset_to_point(editor.cursor()).row
+    {
+        editor.scroll_to_caret_with_inset(inset, None, cx);
     }
 }
 
@@ -2179,6 +2187,81 @@ mod tests {
     #[::core::prelude::v1::test]
     fn formats_only_the_active_draft_with_atomic_undo() -> Result<()> {
         formatting_workflow(None)
+    }
+
+    #[::core::prelude::v1::test]
+    fn vim_code_action_tracks_the_edited_line_through_undo_and_redo() -> Result<()> {
+        const ORIGINAL: &str = "int old = 0;\nint payload = 1; // stale\n";
+        let updated = format!(
+            "{}int fixed = 0;\nint payload = 1;\n",
+            "// Header\n".repeat(48)
+        );
+        let mut app = test_app();
+        let (_fixture, workspace, visual) = open_fixture(&mut app, None, |root| {
+            fs::write(root.join("main.cpp"), ORIGINAL)?;
+            fs::write(root.join("caret-fix-mode"), "")?;
+            Ok(())
+        })?;
+        pump(visual, "code action provider", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .is_some_and(|file| file.editor.read(cx).can_open_code_actions())
+            })
+        })?;
+        let editor = visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.toggle_vim_mode(window, cx));
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            editor
+        });
+        visual.simulate_keystrokes("g g j 0 f p m a f s");
+        let observe = |visual: &mut VisualTestContext, step, text: &str, row, glyph: char| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let editor = editor.read(cx);
+                assert_eq!(editor.text(), text);
+                assert_eq!(editor.cursor_position().line, row);
+                assert_eq!(
+                    editor.text().char_at(editor.cursor()),
+                    Some(glyph),
+                    "{step}"
+                );
+                let visible = editor.visible_row_range().unwrap();
+                assert!(
+                    visible.contains(&(row as usize)),
+                    "{step}: row {row} outside {visible:?}"
+                );
+            });
+        };
+        observe(visual, "before applying the fix", ORIGINAL, 1, 's');
+        visual.simulate_keystrokes(shortcut());
+        pump(visual, "code action results", |visual| {
+            visual.update(|_, cx| !editor.read(cx).code_action_menu_state().items.is_empty())
+        })?;
+        visual.simulate_keystrokes("enter");
+        pump(visual, "whole-buffer code action", |visual| {
+            visual.update(|_, cx| editor.read(cx).text() == updated.as_str())
+        })?;
+        observe(visual, "after applying the fix", &updated, 49, ';');
+        visual.simulate_keystrokes("` a");
+        observe(visual, "mark after the fix", &updated, 49, 'p');
+        visual.simulate_keystrokes("u");
+        observe(visual, "undo", ORIGINAL, 1, 's');
+        visual.simulate_keystrokes("` a");
+        observe(visual, "mark after undo", ORIGINAL, 1, 'p');
+        visual.simulate_keystrokes("ctrl-r");
+        observe(visual, "redo", &updated, 49, ';');
+        visual.simulate_keystrokes("x");
+        observe(
+            visual,
+            "delete after redo",
+            &updated.replace("1;", "1"),
+            49,
+            '1',
+        );
+        Ok(())
     }
 
     #[::core::prelude::v1::test]

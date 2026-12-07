@@ -2143,6 +2143,281 @@ fn vim_surround_join_replace_and_match_integrate_with_undo_and_repeat() -> anyho
 }
 
 #[::core::prelude::v1::test]
+fn vim_multiline_surround_delete_lands_on_the_surviving_body() -> anyhow::Result<()> {
+    with_vim_workspace("", |visual, workspace| {
+        for newline in ["\n", "\r\n"] {
+            let original = ["  {", "    alpha beta", "  }", "  after"].join(newline);
+            for (key, body) in [("{", "alpha beta"), ("}", "    alpha beta")] {
+                let edited = [body, "  after"].join(newline);
+                reset_editor(visual, workspace, &original);
+                assert_source(visual, workspace, "j f b", &[], (1, 10), &original);
+                assert_source(
+                    visual,
+                    workspace,
+                    &format!("d s {key}"),
+                    &[],
+                    (0, 0),
+                    &edited,
+                );
+                assert_source(visual, workspace, "u", &[], (1, 10), &original);
+                assert_source(visual, workspace, "ctrl-r", &[], (0, 0), &edited);
+            }
+        }
+
+        reset_editor(visual, workspace, "{\n alpha\n}\n\n{\n beta\n}");
+        assert_source(
+            visual,
+            workspace,
+            "j d s {",
+            &[],
+            (0, 0),
+            "alpha\n\n{\n beta\n}",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "shift-g k ^ .",
+            &[],
+            (2, 0),
+            "alpha\n\nbeta",
+        );
+        reset_editor(visual, workspace, "{\n   \n}\nnext");
+        assert_source(visual, workspace, "j d s {", &[], (0, 0), "\nnext");
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_redo_restores_the_completed_command_caret() -> anyhow::Result<()> {
+    with_vim_workspace("", |visual, workspace| {
+        for (original, start, before, keys, after, edited) in [
+            ("abcde", "0", (0, 0), "2 r shift-x", (0, 1), "XXcde"),
+            (
+                "abc def\nnext",
+                "w",
+                (0, 4),
+                "shift-d",
+                (0, 3),
+                "abc \nnext",
+            ),
+            (
+                "first\n  a\n  b\n",
+                "j ^",
+                (1, 2),
+                "d d",
+                (1, 2),
+                "first\n  b\n",
+            ),
+            (
+                "pre alpha beta",
+                "w l",
+                (0, 5),
+                "c i w x y escape",
+                (0, 5),
+                "pre xy beta",
+            ),
+            ("abcde", "0", (0, 0), "y l p", (0, 1), "aabcde"),
+            (
+                "abc\n  def\nxyz",
+                "0",
+                (0, 0),
+                "shift-j",
+                (0, 3),
+                "abc def\nxyz",
+            ),
+            (
+                "pre { alpha beta } end",
+                "f b",
+                (0, 12),
+                "d s {",
+                (0, 4),
+                "pre alpha beta end",
+            ),
+            (
+                "pre (alpha beta) end",
+                "f b",
+                (0, 11),
+                "c s ) ]",
+                (0, 4),
+                "pre [alpha beta] end",
+            ),
+            (
+                "pre alpha beta",
+                "w l",
+                (0, 5),
+                "y s i w ]",
+                (0, 4),
+                "pre [alpha] beta",
+            ),
+        ] {
+            reset_editor(visual, workspace, original);
+            assert_source(visual, workspace, start, &[], before, original);
+            assert_source(visual, workspace, keys, &[], after, edited);
+            assert_source(visual, workspace, "u", &[], before, original);
+            assert_source(visual, workspace, "ctrl-r", &[], after, edited);
+        }
+
+        reset_editor(visual, workspace, "abcde");
+        assert_source(
+            visual,
+            workspace,
+            "2 r shift-x u ctrl-r x",
+            &[],
+            (0, 1),
+            "Xcde",
+        );
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_text_only_history_restores_the_caret_to_the_first_edit() -> anyhow::Result<()> {
+    let original = "prefix abc suffix";
+    let edited = "prefix XXc suffix";
+    with_vim_workspace(original, |visual, workspace| {
+        assert_source(visual, workspace, "w 2 r shift-x", &[], (0, 8), edited);
+        let (editor, snapshot) = visual.update(|_, cx| {
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            let snapshot = editor.read(cx).edit_history_snapshot().unwrap().unwrap();
+            (editor, snapshot)
+        });
+        reset_editor(visual, workspace, edited);
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, _| {
+                editor.restore_edit_history(&snapshot).unwrap()
+            });
+        });
+        assert_source(visual, workspace, "u", &[], (0, 7), original);
+        assert_source(visual, workspace, "ctrl-r", &[], (0, 7), edited);
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_marks_follow_surviving_text_through_edits_and_history() -> anyhow::Result<()> {
+    with_vim_workspace("abc def ghi", |visual, workspace| {
+        assert_source(visual, workspace, "f g m a 0 d w", &[], (0, 0), "def ghi");
+        assert_source(visual, workspace, "` a", &[], (0, 4), "def ghi");
+        assert_source(visual, workspace, "u ` a", &[], (0, 8), "abc def ghi");
+        assert_source(visual, workspace, "ctrl-r ` a", &[], (0, 4), "def ghi");
+
+        reset_editor(visual, workspace, "aaaaa");
+        assert_source(visual, workspace, "$ m a 0 x ` a", &[], (0, 3), "aaaa");
+        assert_source(visual, workspace, "u ` a", &[], (0, 4), "aaaaa");
+
+        reset_editor(visual, workspace, "pre {  alpha beta  } post");
+        assert_source(
+            visual,
+            workspace,
+            "f b m a d s { ` a",
+            &[],
+            (0, 10),
+            "pre alpha beta post",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "u ` a",
+            &[],
+            (0, 13),
+            "pre {  alpha beta  } post",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "ctrl-r ` a",
+            &[],
+            (0, 10),
+            "pre alpha beta post",
+        );
+
+        reset_editor(visual, workspace, "alpha beta");
+        assert_source(
+            visual,
+            workspace,
+            "2 l m a y s i w ( ` a",
+            &[],
+            (0, 4),
+            "( alpha ) beta",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "c s ( ] ` a",
+            &[],
+            (0, 3),
+            "[alpha] beta",
+        );
+        assert_source(visual, workspace, "u ` a", &[], (0, 4), "( alpha ) beta");
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_gv_reselects_the_edited_range_with_its_original_direction() -> anyhow::Result<()> {
+    with_vim_workspace("one two three", |visual, workspace| {
+        assert_source(
+            visual,
+            workspace,
+            "w v e shift-s ) g v",
+            &["(two)"],
+            (0, 8),
+            "one (two) three",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "escape u g v",
+            &["two"],
+            (0, 6),
+            "one two three",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "escape ctrl-r g v",
+            &["(two)"],
+            (0, 8),
+            "one (two) three",
+        );
+
+        reset_editor(visual, workspace, "one two three");
+        assert_source(
+            visual,
+            workspace,
+            "w e v b shift-s ) g v",
+            &["(two)"],
+            (0, 4),
+            "one (two) three",
+        );
+        assert_source(
+            visual,
+            workspace,
+            "o",
+            &["(two)"],
+            (0, 8),
+            "one (two) three",
+        );
+
+        reset_editor(visual, workspace, "aßz tail");
+        assert_source(
+            visual,
+            workspace,
+            "v e shift-u g v",
+            &["ASSZ"],
+            (0, 3),
+            "ASSZ tail",
+        );
+
+        reset_editor(visual, workspace, "one\ntwo\nend");
+        assert_source(
+            visual,
+            workspace,
+            "shift-v j shift-s ) g v",
+            &["(\n  one\n  two\n)\n"],
+            (3, 0),
+            "(\n  one\n  two\n)\nend",
+        );
+    })
+}
+
+#[::core::prelude::v1::test]
 fn vim_navigation_reaches_the_final_empty_line() -> anyhow::Result<()> {
     with_vim_workspace("abc\n", |visual, workspace| {
         for wrap in [true, false] {

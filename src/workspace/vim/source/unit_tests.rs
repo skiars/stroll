@@ -14,7 +14,8 @@ use super::{
     motion::{first_non_blank, last_non_blank, last_row, motion, text_object},
     parse_ex_command,
     surround::{
-        Pair, SurroundSpec, SurroundTarget, find_tag, matching, parse_tag_input, unmatched_bracket,
+        Pair, SurroundSpec, SurroundTarget, buffer_line_ending, find_tag, matching,
+        parse_tag_input, unmatched_bracket,
     },
 };
 use crate::workspace::vim::source::Target;
@@ -208,6 +209,9 @@ fn selected_text(visual: &mut VisualTestContext, editor: &Entity<EditorState>) -
 
 #[test]
 fn surround_pure_rules_forward_search_strings_padding_tags_and_crlf() {
+    let sample = format!("\r\n{}中\r\n", "a".repeat(4093));
+    assert_eq!(buffer_line_ending(&Rope::from(sample)), "\r\n");
+
     // Aliases and arbitrary punctuation
     assert_eq!(
         Pair::for_target_key('r').map(|p| (p.open, p.close, p.pad)),

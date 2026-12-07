@@ -240,6 +240,8 @@ while message := receive():
                 "range": {"start": position(0), "end": {"line": 2, "character": 0}},
                 "newText": "// Header\n" + text.replace("old", "fixed", 1),
             }]
+            if Path("caret-fix-mode").exists():
+                edits[0]["newText"] = "// Header\n" * 48 + text.replace("old", "fixed", 1).replace(" // stale", "")
         send(id=identifier, result={
             **params, "edit": {"documentChanges": [{
                 "textDocument": data, "edits": edits,

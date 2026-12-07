@@ -19,8 +19,9 @@ mod surround;
 
 use block::{Block, Row};
 use motion::{
-    count_prefix, first_non_blank, last_row, line, line_end, motion, move_cursor, next,
-    parse_target, previous, row_boundary, selection_motion, selection_range, text_object_expanding,
+    clip_to_char, count_prefix, first_non_blank, last_row, line, line_end, motion, move_cursor,
+    next, parse_target, previous, row_boundary, selection_motion, selection_range,
+    text_object_expanding,
 };
 use surround::{SurroundSpec, SurroundTarget};
 
@@ -444,8 +445,9 @@ struct ReplaceSession {
 #[derive(Clone, Copy)]
 struct LastVisual {
     mode: Mode,
-    anchor: usize,
-    head: usize,
+    start: usize,
+    end: usize,
+    reversed: bool,
     block_columns: Option<(usize, usize)>,
     block_end: bool,
 }
@@ -475,6 +477,7 @@ pub(in crate::workspace) struct Source {
     search_backward: bool,
     registers: Registers,
     marks: [Option<usize>; 26],
+    positions_revision: Option<u64>,
     last_jump: Option<usize>,
     last_insert: Option<usize>,
     last_change_pos: Option<usize>,
@@ -695,21 +698,16 @@ impl Source {
         }
         self.oneshot_normal = false;
         state.update(cx, |editor, cx| {
+            self.positions_revision
+                .get_or_insert(editor.document_revision());
+            let finish_edit = matches!(self.mode, Mode::Insert | Mode::Replace);
             let head = if self.mode == Mode::Insert {
                 let head = self.finish_insert(editor, window, cx);
                 head
             } else if self.mode == Mode::Replace {
                 self.finish_replace(editor, window, cx)
             } else {
-                if let Some((anchor, head)) = self.selection {
-                    self.last_visual = Some(LastVisual {
-                        mode: self.mode,
-                        anchor,
-                        head,
-                        block_columns: self.block_columns,
-                        block_end: self.block_end,
-                    });
-                }
+                self.remember_visual(editor.text());
                 self.selection.map_or(editor.cursor(), |(_, head)| head)
             };
             self.mode = Mode::Normal;
@@ -718,6 +716,9 @@ impl Source {
             self.page_inset = None;
             editor.set_modal_editing(true, cx);
             move_cursor(editor, head, cx);
+            if finish_edit {
+                editor.end_edit_transaction();
+            }
         });
         true
     }
@@ -732,6 +733,8 @@ impl Source {
         cx: &mut App,
     ) -> Option<Action> {
         let editor = state.read(cx);
+        self.positions_revision
+            .get_or_insert(editor.document_revision());
         if editor.is_composing() {
             return None;
         }
@@ -852,7 +855,9 @@ impl Source {
                 self.clear_pending();
                 if editable {
                     state.update(cx, |editor, cx| {
+                        editor.begin_edit_transaction();
                         self.increment_number(editor, delta, count.max(1), progressive, window, cx);
+                        editor.end_edit_transaction();
                     });
                 }
                 return Some(Action::Handled);
@@ -960,7 +965,10 @@ impl Source {
         }
 
         state.update(cx, |editor, cx| {
-            self.edit_key(editor, key, editable, soft_wrap, window, cx)
+            editor.begin_edit_transaction();
+            let action = self.edit_key(editor, key, editable, soft_wrap, window, cx);
+            editor.end_edit_transaction();
+            action
         })
     }
 
@@ -999,7 +1007,9 @@ impl Source {
                 ExAction::Substitute(sub) => {
                     if editable {
                         state.update(cx, |editor, cx| {
+                            editor.begin_edit_transaction();
                             self.run_substitute(editor, sub, ex_visual, window, cx);
+                            editor.end_edit_transaction();
                         });
                     }
                     return Action::Handled;
@@ -1058,7 +1068,11 @@ impl Source {
                     },
                     TagTargetKind::Block(shape) => SurroundEdit::Block { shape, spec },
                 };
-                state.update(cx, |editor, cx| self.surround(editor, edit, window, cx));
+                state.update(cx, |editor, cx| {
+                    editor.begin_edit_transaction();
+                    self.surround(editor, edit, window, cx);
+                    editor.end_edit_transaction();
+                });
             }
             return Action::Handled;
         }
@@ -1149,6 +1163,7 @@ impl Source {
                         self.oneshot_normal = true;
                         editor.set_modal_editing(true, cx);
                         move_cursor(editor, head, cx);
+                        editor.end_edit_transaction();
                     });
                     return Some(Action::Handled);
                 }
@@ -1234,13 +1249,6 @@ impl Source {
         self.goal_column = None;
         let (anchor, head) = self.selection.unwrap_or((editor.cursor(), editor.cursor()));
         if self.mode == mode {
-            self.last_visual = Some(LastVisual {
-                mode,
-                anchor,
-                head,
-                block_columns: self.block_columns,
-                block_end: self.block_end,
-            });
             self.leave_visual(editor, head, cx);
         } else {
             self.mode = mode;
@@ -1257,17 +1265,44 @@ impl Source {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        if self.mode == Mode::Insert {
-            self.finish_insert(editor, window, cx);
+        let edit_head = if self.mode == Mode::Insert {
+            Some(self.finish_insert(editor, window, cx))
         } else if self.mode == Mode::Replace {
-            self.finish_replace(editor, window, cx);
-        }
+            Some(self.finish_replace(editor, window, cx))
+        } else {
+            None
+        };
         self.oneshot_normal = false;
         self.clear_pending();
         self.page_inset = None;
         self.page_count = None;
         editor.set_modal_editing(true, cx);
+        if let Some(edit_head) = edit_head {
+            move_cursor(editor, edit_head, cx);
+            editor.end_edit_transaction();
+        }
         self.leave_visual(editor, head, cx);
+    }
+
+    fn remember_visual(&mut self, text: &Rope) {
+        if self.mode.visual()
+            && let Some((anchor, head)) = self.selection
+        {
+            let start = clip_to_char(text, anchor.min(head));
+            let end = clip_to_char(text, anchor.max(head));
+            self.last_visual = Some(LastVisual {
+                mode: self.mode,
+                start,
+                end: if self.mode == Mode::Visual {
+                    next(text, end)
+                } else {
+                    end
+                },
+                reversed: head < anchor,
+                block_columns: self.block_columns,
+                block_end: self.block_end,
+            });
+        }
     }
 
     fn leave_visual(
@@ -1276,17 +1311,7 @@ impl Source {
         head: usize,
         cx: &mut Context<EditorState>,
     ) {
-        if self.mode.visual()
-            && let Some((anchor, prev_head)) = self.selection
-        {
-            self.last_visual = Some(LastVisual {
-                mode: self.mode,
-                anchor,
-                head: prev_head,
-                block_columns: self.block_columns,
-                block_end: self.block_end,
-            });
-        }
+        self.remember_visual(editor.text());
         self.mode = Mode::Normal;
         self.clear_selection();
         self.goal_column = None;
@@ -2283,7 +2308,7 @@ impl Source {
             'a'..='z' => self.marks[(name as u8 - b'a') as usize]?,
             _ => return None,
         };
-        let offset = raw.min(text.len());
+        let offset = clip_to_char(text, raw);
         Some(if linewise {
             first_non_blank(text, offset)
         } else {
@@ -2525,9 +2550,19 @@ impl Source {
         let Some(last) = self.last_visual else {
             return;
         };
-        let len = editor.text().len();
-        let anchor = last.anchor.min(len);
-        let head = last.head.min(len);
+        let text = editor.text();
+        let start = clip_to_char(text, last.start);
+        let end = clip_to_char(text, last.end).max(start);
+        let last_char = if last.mode == Mode::Visual && end > start {
+            previous(text, end)
+        } else {
+            end
+        };
+        let (anchor, head) = if last.reversed {
+            (last_char, start)
+        } else {
+            (start, last_char)
+        };
         self.mode = last.mode;
         self.block_columns = last.block_columns;
         self.block_end = last.block_end;

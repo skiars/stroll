@@ -1,13 +1,13 @@
-use gpui_component::input::{Enter, RopeExt as _};
+use gpui_component::input::{Enter, InputEditsEvent, RopeExt as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
     App, BLOCKWISE, Block, CaseOp, CaseTarget, Change, ClipboardItem, Context, EditorState, Indent,
     IndentTarget, InsertRecording, InsertReplay, InsertSession, InsertStep, LINEWISE, MacroStep,
     Mode, Motion, Range, Register, ReplaceSession, Rope, Row, SelectionShape, Source,
-    SubstituteCommand, SurroundEdit, Target, Window, block, first_non_blank, last_row, line,
-    line_end, move_cursor, next, previous, row_boundary, selection_motion, selection_range,
-    surround,
+    SubstituteCommand, SurroundEdit, Target, Window, block, clip_to_char, first_non_blank,
+    last_row, line, line_end, move_cursor, next, previous, row_boundary, selection_motion,
+    selection_range, surround,
 };
 
 impl Source {
@@ -21,14 +21,60 @@ impl Source {
         if edits.is_empty() {
             return;
         }
+        let visual = self
+            .selection
+            .filter(|_| self.mode != Mode::VisualBlock)
+            .map(|(anchor, head)| {
+                let text = editor.text();
+                let start = anchor.min(head);
+                let end = anchor.max(head);
+                let range = if self.mode == Mode::VisualLine {
+                    line(text, start).start..line(text, end).end
+                } else {
+                    start..next(text, end)
+                };
+                (range, anchor > head)
+            });
         let first_start = edits[0].0.start;
         let last_end_after = edits.iter().fold(0isize, |delta, (r, s)| {
             delta + s.len() as isize - r.len() as isize
         });
         let raw_last_end = edits.last().unwrap().0.end;
+        let revision = editor.document_revision();
         editor.edit_ranges(edits, window, cx);
-        let new_len = editor.text().len();
-        self.adjust_positions(edits, new_len);
+        if editor.document_revision() == revision {
+            return;
+        }
+        let text = editor.text();
+        let new_len = text.len();
+        let map = |offset, after_insert| {
+            let offset = adjust_offset(
+                offset,
+                edits
+                    .iter()
+                    .map(|(range, replacement)| (range.clone(), replacement.len())),
+                after_insert,
+            );
+            clip_to_char(text, offset)
+        };
+        self.adjust_positions(map);
+        self.positions_revision = Some(editor.document_revision());
+        if let Some((range, reversed)) = visual {
+            let mut start = map(range.start, false);
+            let end = map(range.end, true);
+            if start < end {
+                let mut last = previous(text, end).max(start);
+                if self.mode == Mode::VisualLine {
+                    start = first_non_blank(text, start);
+                    last = first_non_blank(text, last);
+                }
+                self.selection = Some(if reversed {
+                    (last, start)
+                } else {
+                    (start, last)
+                });
+            }
+        }
         let end_after = raw_last_end
             .saturating_add_signed(last_end_after)
             .min(new_len);
@@ -39,9 +85,9 @@ impl Source {
         ));
     }
 
-    fn adjust_positions(&mut self, edits: &[(Range<usize>, String)], new_len: usize) {
+    fn adjust_positions(&mut self, map: impl Fn(usize, bool) -> usize) {
         let adjust = |offset: &mut usize| {
-            *offset = adjust_offset(*offset, edits, new_len);
+            *offset = map(*offset, true);
         };
         for mark in &mut self.marks {
             if let Some(pos) = mark {
@@ -62,8 +108,42 @@ impl Source {
             adjust(end);
         }
         if let Some(last) = &mut self.last_visual {
-            adjust(&mut last.anchor);
-            adjust(&mut last.head);
+            last.start = map(last.start, last.mode != Mode::Visual);
+            last.end = map(last.end, true);
+        }
+    }
+
+    pub(in crate::workspace) fn track_input_edits(
+        &mut self,
+        event: &InputEditsEvent,
+        editor: &EditorState,
+    ) {
+        let revision = editor.document_revision();
+        if self
+            .positions_revision
+            .is_none_or(|known| known == revision)
+            || event.edits().is_empty()
+        {
+            return;
+        }
+        for (edit, after) in event.edits() {
+            let change = (
+                edit.start_byte..edit.old_end_byte,
+                edit.new_end_byte - edit.start_byte,
+            );
+            self.adjust_positions(|offset, after_insert| {
+                clip_to_char(
+                    after,
+                    adjust_offset(offset, std::iter::once(change.clone()), after_insert),
+                )
+            });
+        }
+        if event
+            .edits()
+            .last()
+            .is_some_and(|(_, after)| after == editor.text())
+        {
+            self.positions_revision = Some(revision);
         }
     }
 
@@ -177,7 +257,6 @@ impl Source {
             }
         }
         self.last_insert = Some(at.min(editor.text().len()));
-        editor.end_edit_transaction();
         if let Some(block) = block {
             Row::new(editor.text(), block.first, editor.tab_width()).offset(block.left)
         } else {
@@ -194,6 +273,7 @@ impl Source {
         count: usize,
         cx: &mut Context<EditorState>,
     ) {
+        self.remember_visual(editor.text());
         editor.set_selected_range(start..start, cx);
         editor.set_modal_editing(false, cx);
         self.mode = Mode::Insert;
@@ -514,7 +594,6 @@ impl Source {
             }
         }
         self.last_insert = Some(at.min(editor.text().len()));
-        editor.end_edit_transaction();
         previous(editor.text(), at).max(line(editor.text(), at).start)
     }
 
@@ -1415,7 +1494,6 @@ impl Source {
         let origin = editor.cursor();
         let tab = editor.tab_width();
         let tab_settings = editor.tab_settings();
-        let line_ending = surround::buffer_line_ending(editor.text());
         let (edits, at) = match &edit {
             SurroundEdit::Add {
                 motion,
@@ -1442,21 +1520,22 @@ impl Source {
                 if range.is_empty() {
                     return;
                 }
-                let value = text.slice(range.clone()).to_string();
-                let result = if *multiline || *visual_lines {
-                    spec.wrap_lines(
+                let at = range.start;
+                if *multiline || *visual_lines {
+                    let value = text.slice(range.clone()).to_string();
+                    let result = spec.wrap_lines(
                         &value,
                         "",
                         &line_indent,
                         tab_settings,
-                        line_ending,
+                        surround::buffer_line_ending(text),
                         linewise,
-                    )
+                    );
+                    (vec![(range, result)], at)
                 } else {
-                    spec.wrap(&value, "")
-                };
-                let at = range.start;
-                (vec![(range, result)], at)
+                    let (open, close) = spec.delimiters("");
+                    (vec![(at..at, open), (range.end..range.end, close)], at)
+                }
             }
             SurroundEdit::Existing {
                 from,
@@ -1468,32 +1547,43 @@ impl Source {
                 let Some(matched) = from.find(text, origin, *count) else {
                     return;
                 };
-                let raw_inner = text.slice(matched.inner.clone()).to_string();
-                let body = if matched.trim_padding {
-                    raw_inner.trim_matches([' ', '\t']).to_owned()
-                } else {
-                    raw_inner
-                };
-                let value = match to {
-                    None => body,
-                    Some(spec) if *multiline => {
-                        let row_start = line(text, matched.outer.start).start;
+                let at = matched.outer.start;
+                match to {
+                    None => {
+                        let ranges = matched.deletion_ranges(text);
+                        let at = ranges[0].start;
+                        let edits = ranges
+                            .into_iter()
+                            .filter(|range| !range.is_empty())
+                            .map(|range| (range, String::new()))
+                            .collect();
+                        (edits, at)
+                    }
+                    Some(to) if *multiline => {
+                        let body = text.slice(matched.body_range(text, false)).to_string();
+                        let row_start = line(text, at).start;
                         let line_indent = text
                             .slice(row_start..first_non_blank(text, row_start))
                             .to_string();
-                        spec.wrap_lines(
+                        let value = to.wrap_lines(
                             &body,
                             &matched.attrs,
                             &line_indent,
                             tab_settings,
-                            line_ending,
+                            surround::buffer_line_ending(text),
                             false,
+                        );
+                        (vec![(matched.outer, value)], at)
+                    }
+                    Some(to) => {
+                        let body = matched.body_range(text, false);
+                        let (open, close) = to.delimiters(&matched.attrs);
+                        (
+                            vec![(at..body.start, open), (body.end..matched.outer.end, close)],
+                            at,
                         )
                     }
-                    Some(spec) => spec.wrap(&body, &matched.attrs),
-                };
-                let at = matched.outer.start;
-                (vec![(matched.outer, value)], at)
+                }
             }
             SurroundEdit::Block { shape, spec } => {
                 let text = editor.text();
@@ -2222,20 +2312,23 @@ impl Source {
     }
 }
 
-fn adjust_offset(mut offset: usize, edits: &[(Range<usize>, String)], new_len: usize) -> usize {
+fn adjust_offset(
+    offset: usize,
+    edits: impl Iterator<Item = (Range<usize>, usize)>,
+    after_insert: bool,
+) -> usize {
     let mut delta = 0isize;
-    for (range, replacement) in edits {
-        let start = range.start.saturating_add_signed(delta);
-        let end = range.end.saturating_add_signed(delta);
-        let diff = replacement.len() as isize - range.len() as isize;
-        if offset >= end {
-            offset = offset.saturating_add_signed(diff);
-        } else if offset > start {
-            offset = start + replacement.len().min(offset - start);
+    for (range, replacement_len) in edits {
+        if offset < range.start || (offset == range.start && range.is_empty() && !after_insert) {
+            break;
         }
-        delta += diff;
+        if offset < range.end {
+            return range.start.saturating_add_signed(delta)
+                + replacement_len.min(offset - range.start);
+        }
+        delta += replacement_len as isize - range.len() as isize;
     }
-    offset.min(new_len)
+    offset.saturating_add_signed(delta)
 }
 
 fn append_register(existing: Register, added: Register) -> Register {

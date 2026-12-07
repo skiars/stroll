@@ -21,6 +21,18 @@ pub(super) fn line(text: &Rope, at: usize) -> Range<usize> {
     text.line_start_offset(row)..text.line_start_offset(row + 1)
 }
 
+pub(super) fn clip_to_char(text: &Rope, offset: usize) -> usize {
+    if offset >= text.len() {
+        return text.len();
+    }
+    let (chunk, start) = text.chunk(offset);
+    let mut index = offset - start;
+    while !chunk.is_char_boundary(index) {
+        index -= 1;
+    }
+    start + index
+}
+
 pub(super) fn previous(text: &Rope, at: usize) -> usize {
     boundary(text, at.min(text.len()), false)
 }

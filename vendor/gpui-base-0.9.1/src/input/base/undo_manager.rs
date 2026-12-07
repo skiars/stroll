@@ -391,6 +391,15 @@ impl UndoManager {
         self.record_selections_after(after);
     }
 
+    pub(super) fn record_pending_caret(&mut self, caret: CursorSelection) {
+        if !self.ignoring
+            && let Some(pending) = self.pending.as_mut()
+            && !pending.changes.is_empty()
+        {
+            pending.selections_after = Some(vec![caret]);
+        }
+    }
+
     pub(super) fn record_auto_closed_pairs(
         &mut self,
         before: AutoClosedPairs,

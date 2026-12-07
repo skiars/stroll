@@ -391,6 +391,7 @@ impl Workspace {
                     return;
                 };
                 let editor = editor.read(cx);
+                file.vim.track_input_edits(event, editor);
                 file.newline_task = Task::ready(());
                 file.newline = file
                     .server_project
