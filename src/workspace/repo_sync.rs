@@ -1574,7 +1574,10 @@ impl Workspace {
                 };
                 let workspace = cx.weak_entity();
                 let reader = cx.new(|cx| {
-                    DocReader::new(root, path.clone(), document, None, workspace, window, cx)
+                    let mut reader =
+                        DocReader::new(root, path.clone(), document, None, workspace, window, cx);
+                    reader.set_find_history(this.file_find_history(), cx);
+                    reader
                 });
                 let typography = this.config.current().docs;
                 reader.update(cx, |reader, cx| {

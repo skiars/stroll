@@ -5,11 +5,38 @@ use gpui::{AnyElement, App, Entity, EntityId, Global, IntoElement, WeakEntity, W
 use ropey::Rope;
 
 use super::{
-    InputBaseState, InputModeKind,
+    FindHistoryEntry, InputBaseState, InputModeKind,
     popovers::{CodeActionMenu, CompletionMenu, HoverPopover},
     search::SearchPanel,
+    search_history::SearchHistory,
 };
 use gpui_base::input::CompletionHighlighter;
+
+#[derive(Default)]
+struct EditorSearchHistories(HashMap<EntityId, Rc<dyn SearchHistory<FindHistoryEntry>>>);
+
+impl Global for EditorSearchHistories {}
+
+pub(super) fn set_editor_search_history(
+    state: &Entity<crate::input::EditorState>,
+    history: Rc<dyn SearchHistory<FindHistoryEntry>>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<EditorSearchHistories>() {
+        cx.set_global(EditorSearchHistories::default());
+    }
+    let id = state.entity_id();
+    let previous = cx
+        .global_mut::<EditorSearchHistories>()
+        .0
+        .insert(id, history);
+    if previous.is_none() {
+        cx.observe_release(state, move |_, cx| {
+            cx.global_mut::<EditorSearchHistories>().0.remove(&id);
+        })
+        .detach();
+    }
+}
 
 struct InputOverlayRegistry<M: OverlayMode> {
     hosts: HashMap<EntityId, (WeakEntity<InputBaseState<M>>, InputOverlayHost<M>)>,
@@ -324,8 +351,16 @@ impl InputOverlays {
 
 impl<M: OverlayMode> InputOverlayHost<M> {
     fn new(state: Entity<InputBaseState<M>>, window: &mut Window, cx: &mut App) -> Self {
+        let search = SearchPanel::new(state.clone(), window, cx);
+        if let Some(history) = cx
+            .try_global::<EditorSearchHistories>()
+            .and_then(|registry| registry.0.get(&state.entity_id()))
+            .cloned()
+        {
+            search.update(cx, |search, _| search.set_history(history));
+        }
         Self {
-            search: SearchPanel::new(state.clone(), window, cx),
+            search,
             search_signature: SearchSignature::default(),
             lsp: M::build_lsp(&state, window, cx),
         }

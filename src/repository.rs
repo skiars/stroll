@@ -6,6 +6,8 @@ pub(crate) mod markdown_title;
 pub(crate) mod resources;
 mod selection;
 pub(crate) use selection::{Worktree, local_worktrees};
+#[cfg(feature = "desktop")]
+mod search_history;
 mod session_state;
 mod state;
 pub(crate) mod worktree_identity;
@@ -2276,6 +2278,8 @@ pub struct Store {
     #[cfg(feature = "desktop")]
     ai: std::sync::OnceLock<crate::ai::Service>,
     state: std::sync::Mutex<Option<rusqlite::Connection>>,
+    #[cfg(feature = "desktop")]
+    search_histories: std::sync::Mutex<search_history::SearchHistories>,
 }
 
 pub(crate) struct Draft {
@@ -2331,6 +2335,8 @@ impl Store {
             #[cfg(feature = "desktop")]
             ai: Default::default(),
             state: Default::default(),
+            #[cfg(feature = "desktop")]
+            search_histories: Default::default(),
         })
     }
 

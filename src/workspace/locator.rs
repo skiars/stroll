@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -19,7 +20,7 @@ use gpui_component::{
     input::{
         Editor, EditorState, FindMatchOption, FindMatchOptionsLayout, Input, InputEvent,
         InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope,
-        RopeExt, find_match_options,
+        RopeExt, SearchHistory, SearchHistoryCursor, find_match_options,
     },
     scroll::ScrollbarViewport as _,
     tooltip::label_with_overflow_tooltip,
@@ -568,6 +569,8 @@ pub(super) struct Locator {
     return_focus: Option<FocusHandle>,
     history_origin: Option<crate::session::SourceLocation>,
     mode: Mode,
+    query_history: SearchHistoryCursor<TextQuery>,
+    query_changed: bool,
     sessions: HashMap<Vec<u8>, Session>,
     source: Option<PathBuf>,
     symbol_selected: bool,
@@ -665,6 +668,8 @@ impl Locator {
             return_focus: None,
             history_origin: None,
             mode: Mode::Files,
+            query_history: SearchHistoryCursor::default(),
+            query_changed: false,
             sessions: HashMap::new(),
             source: None,
             symbol_selected: false,
@@ -1226,6 +1231,8 @@ impl Workspace {
         if !self.locator.open {
             return;
         }
+        self.record_locator_history(false, window, cx);
+        self.reset_locator_history();
         self.locator.open = false;
         self.locator.history_origin = None;
         self.locator.drag_anchor = None;
@@ -1292,6 +1299,10 @@ impl Workspace {
     }
 
     fn locator_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator.mode != mode {
+            self.record_locator_history(false, window, cx);
+            self.reset_locator_history();
+        }
         self.locator.items.clear();
         self.locator.rows.clear();
         self.locator.entry_rows.clear();
@@ -1344,7 +1355,114 @@ impl Workspace {
         tab.query.query = query;
         tab.query.scope.include = include;
         tab.query.scope.exclude = exclude;
+        if mode == Mode::Text {
+            self.locator.query_changed = true;
+            self.locator.query_history.reset();
+        }
         self.locator_search_with_selection(false, window, cx);
+    }
+
+    fn locator_text_history(&self) -> Rc<dyn SearchHistory<TextQuery>> {
+        self.store.search_history(
+            self.repository.as_ref().map(|repo| repo.storage_key()),
+            if self.view == WorkspaceView::Docs {
+                "document_text"
+            } else {
+                "workspace_text"
+            },
+        )
+    }
+
+    fn reset_locator_history(&mut self) {
+        self.locator.query_history.reset();
+        self.locator.query_changed = false;
+    }
+
+    fn record_locator_history(&mut self, explicit: bool, window: &Window, cx: &App) {
+        if self.locator.mode != Mode::Text
+            || !self.locator.results_current
+            || self.locator.error.is_some()
+            || self.locator_composing(window, cx)
+            || (!explicit
+                && (!self.locator.query_changed || self.locator.busy || self.locator.streaming))
+        {
+            return;
+        }
+        let entry = self.locator_tab().query.clone();
+        if !entry.query.is_empty() {
+            self.locator_text_history().record(entry);
+            self.locator.query_changed = false;
+        }
+    }
+
+    fn recall_locator_history(
+        &mut self,
+        entry: TextQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inputs = self.locator.inputs();
+        inputs
+            .query
+            .update(cx, |input, cx| input.set_value(&entry.query, window, cx));
+        inputs.include.update(cx, |input, cx| {
+            input.set_value(&entry.scope.include, window, cx)
+        });
+        inputs.exclude.update(cx, |input, cx| {
+            input.set_value(&entry.scope.exclude, window, cx)
+        });
+        self.locator_tab_mut().query = entry;
+        self.locator.query_changed = false;
+        self.locator_search_with_selection(false, window, cx);
+    }
+
+    fn locator_text_query_focused(&self, window: &Window, cx: &App) -> bool {
+        self.locator.mode == Mode::Text
+            && self
+                .locator
+                .inputs()
+                .query
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn navigate_locator_history(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.locator_tab().query.clone();
+        let history = self.locator_text_history();
+        let changed = self.locator.query_changed;
+        if let Some((entry, changed)) =
+            self.locator
+                .query_history
+                .recall(previous, current, changed, || history.entries())
+        {
+            self.recall_locator_history(entry, window, cx);
+            self.locator.query_changed = changed;
+        }
+    }
+
+    fn navigate_locator_results(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.locator_composing(window, cx) || self.locator_preview_focused(window, cx) {
+            return false;
+        }
+        let index = self.locator_navigation_index();
+        let next = if previous {
+            index.saturating_sub(1)
+        } else {
+            index.saturating_add(1)
+        };
+        self.locator_choose(next, true, window, cx);
+        true
     }
 
     fn locator_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2466,6 +2584,7 @@ impl Workspace {
         if !self.locator.results_current {
             return;
         }
+        self.record_locator_history(true, window, cx);
         if self.locator.mode == Mode::Symbols && !self.locator.items.is_empty() {
             self.locator.symbol_selected = true;
         }
@@ -3128,30 +3247,33 @@ impl Workspace {
             )
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::MoveDown, window, cx| {
-                    if this.locator_preview_focused(window, cx)
-                        || this.locator_composing(window, cx)
-                    {
-                        return;
+                    if this.navigate_locator_results(false, window, cx) {
+                        cx.stop_propagation();
                     }
-                    let index = this.locator_navigation_index().saturating_add(1);
-                    this.locator_choose(index, true, window, cx);
-                    cx.stop_propagation();
                 }),
             )
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::MoveUp, window, cx| {
-                    if this.locator_preview_focused(window, cx)
-                        || this.locator_composing(window, cx)
-                    {
-                        return;
+                    if this.navigate_locator_results(true, window, cx) {
+                        cx.stop_propagation();
                     }
-                    let index = this.locator_navigation_index().saturating_sub(1);
-                    this.locator_choose(index, true, window, cx);
-                    cx.stop_propagation();
                 }),
             )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.locator_composing(window, cx) || !this.locator.results_current {
+                if this.locator_composing(window, cx) {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers == Modifiers::alt()
+                    && matches!(key, "up" | "down")
+                    && this.locator_text_query_focused(window, cx)
+                {
+                    this.navigate_locator_history(key == "up", window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if !this.locator.results_current {
                     return;
                 }
                 if !this.standalone
@@ -3171,20 +3293,18 @@ impl Workspace {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.locator_composing(window, cx) {
+                if this.locator_composing(window, cx)
+                    || (this.locator.mode == Mode::Text && event.keystroke.modifiers.modified())
+                {
                     return;
                 }
-                let index = this.locator_navigation_index();
                 match event.keystroke.key.as_str() {
                     "escape" => this.close_locator(true, window, cx),
-                    "enter"
-                        if this.locator.mode == Mode::References
-                            && this.locator.inputs().references_focus.is_focused(window) =>
-                    {
+                    "enter" if this.locator.inputs().references_focus.is_focused(window) => {
                         this.locator_accept(window, cx)
                     }
-                    "up" => this.locator_choose(index.saturating_sub(1), true, window, cx),
-                    "down" => this.locator_choose(index.saturating_add(1), true, window, cx),
+                    "up" if this.navigate_locator_results(true, window, cx) => {}
+                    "down" if this.navigate_locator_results(false, window, cx) => {}
                     _ => return,
                 }
                 window.prevent_default();
@@ -3379,6 +3499,8 @@ impl Workspace {
                                 FindMatchOption::Regex => &mut query.regex,
                             };
                             *enabled = !*enabled;
+                            this.locator.query_changed = true;
+                            this.locator.query_history.reset();
                             this.locator_search(window, cx);
                         });
                     },
@@ -3479,7 +3601,11 @@ impl Workspace {
                         .tab_stop(true)
                         .when(!show_help, |button| {
                             button
-                                .tooltip(locator_shortcut_help(!self.standalone, cx))
+                                .tooltip(locator_shortcut_help(
+                                    self.locator.mode,
+                                    !self.standalone,
+                                    cx,
+                                ))
                                 .tooltip_placement(gpui_component::Placement::Top)
                         }),
                     )
@@ -3497,7 +3623,11 @@ impl Workspace {
                                 .popover_style(cx)
                                 .px_2()
                                 .py_1()
-                                .child(locator_shortcut_help(!self.standalone, cx)),
+                                .child(locator_shortcut_help(
+                                    self.locator.mode,
+                                    !self.standalone,
+                                    cx,
+                                )),
                         )
                     })
             })
@@ -4193,8 +4323,12 @@ fn path_with_line(entry: &Entry) -> String {
 #[cfg(all(test, unix))]
 mod tests;
 
-fn locator_shortcut_help(can_reveal: bool, cx: &App) -> String {
-    let mut parts = vec![t!("locator.navigation_hint").into_owned()];
+fn locator_shortcut_help(mode: Mode, can_reveal: bool, cx: &App) -> String {
+    let mut parts = vec![if mode == Mode::Text {
+        t!("locator.text_navigation_hint").into_owned()
+    } else {
+        t!("locator.navigation_hint").into_owned()
+    }];
     if can_reveal && let Some(key) = super::shortcuts::display("locator.reveal", cx) {
         parts.push(t!("locator.reveal_hint", key = key).into_owned());
     }

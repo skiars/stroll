@@ -1258,6 +1258,7 @@
   "large_file.copy_capped": "复制选区上限为 16 MiB",
   "locator.action": "快速定位",
   "locator.close_hint": "Esc 关闭",
+  "locator.text_navigation_hint": "↑↓ 选择 · Alt+↑/↓ 翻阅搜索历史 · Enter 打开",
   "locator.navigation_hint": "↑↓ 选择 · Enter 打开",
   "locator.reveal_hint": "%{key} 在文件树中定位",
   "shortcut.command_heading": "命令",

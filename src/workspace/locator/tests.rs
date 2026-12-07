@@ -233,12 +233,12 @@ fn locator_previews_and_opens_a_match_beyond_the_editable_file_limit() -> Result
             locator.results_current && !locator.streaming && locator.items.len() == 2
         })
     })?;
-    visual.update(|window, cx| {
+    visual.update(|_, cx| {
         let locator = &workspace.read(cx).locator;
         assert_eq!(locator.items[0].path, regular);
         assert_eq!(locator.items[1].path, large);
-        window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
     });
+    visual.simulate_keystrokes("down");
     wait_for(visual, "large match snippet preview", |visual| {
         visual.update(|_, cx| {
             let locator = &workspace.read(cx).locator;
@@ -246,9 +246,7 @@ fn locator_previews_and_opens_a_match_beyond_the_editable_file_limit() -> Result
                 if preview.entry.path == large && preview.snippet_only && preview.range == Some(5..11))
         })
     })?;
-    visual.update(|window, cx| {
-        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
-    });
+    visual.simulate_keystrokes("enter");
     wait_for(visual, "paged file caret at the match", |visual| {
         visual.update(|_, cx| {
             workspace

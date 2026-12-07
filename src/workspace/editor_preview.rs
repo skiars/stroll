@@ -676,6 +676,7 @@ impl Workspace {
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
+                let find_history = this.file_find_history();
                 let Some(preview) = this.editor_previews.markdown.get_mut(&key) else {
                     return;
                 };
@@ -711,6 +712,7 @@ impl Workspace {
                         window,
                         cx,
                     );
+                    reader.set_find_history(find_history, cx);
                     reader.set_editor_preview(standalone);
                     reader
                 });
@@ -1154,6 +1156,74 @@ mod tests {
                 .is_some_and(|reader| reader.read(cx).session_position(cx).is_some())
         });
         Ok((workspace, visual))
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_and_source_find_share_search_history() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        let (find, copy) = if cfg!(target_os = "macos") {
+            ("cmd-f", "cmd-c")
+        } else {
+            ("ctrl-f", "ctrl-c")
+        };
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new(
+                find,
+                FindInDocument,
+                Some("Reader && !Locator"),
+            )]);
+        });
+        let (workspace, visual) = open_markdown_preview_fixture(
+            &mut cx,
+            fixture.path(),
+            "# Shared search\n\nAlpha appears here.\n\n**Beta** appears below.",
+        )?;
+        visual.update(|window, _| window.activate_window());
+        let source = visual.debug_bounds("workspace-editor").unwrap().center();
+        let preview = visual.debug_bounds("editor-preview-pane").unwrap().center();
+
+        visual.simulate_click(source, Modifiers::none());
+        visual.simulate_keystrokes(find);
+        settle(visual, &workspace, |_, _| true);
+        visual.simulate_input("Alpha");
+        settle(visual, &workspace, |_, _| true);
+        visual.simulate_keystrokes("enter escape");
+
+        visual.simulate_click(preview, Modifiers::none());
+        visual.simulate_keystrokes(find);
+        settle(visual, &workspace, |_, _| true);
+        assert!(visual.debug_bounds("find-history").is_none());
+        visual.simulate_input("Beta");
+        let copied = |visual: &mut VisualTestContext| {
+            visual.simulate_keystrokes(find);
+            visual.simulate_keystrokes(copy);
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+        visual.simulate_keystrokes("alt-up");
+        assert_eq!(copied(visual).as_deref(), Some("Beta"));
+        visual.simulate_keystrokes("up");
+        assert_eq!(copied(visual).as_deref(), Some("Alpha"));
+        visual.simulate_keystrokes("alt-down");
+        assert_eq!(copied(visual).as_deref(), Some("Alpha"));
+        visual.simulate_keystrokes("down");
+        assert_eq!(copied(visual).as_deref(), Some("Beta"));
+        visual.simulate_keystrokes("enter escape");
+
+        visual.simulate_click(source, Modifiers::none());
+        visual.simulate_keystrokes(find);
+        settle(visual, &workspace, |_, _| true);
+        assert!(visual.debug_bounds("find-history").is_none());
+        visual.simulate_keystrokes("up");
+        visual.update(|_, cx| {
+            let editor = workspace.read(cx).active_file().unwrap().editor.read(cx);
+            assert_eq!(editor.search_session().query, "Beta");
+        });
+        Ok(())
     }
 
     #[::core::prelude::v1::test]

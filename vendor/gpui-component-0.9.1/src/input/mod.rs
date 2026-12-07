@@ -19,6 +19,11 @@ mod search;
 pub use search::DocumentFind;
 #[doc(hidden)]
 pub use search::{FindMatchOption, FindMatchOptionsLayout, find_match_options};
+mod search_history;
+#[doc(hidden)]
+pub use search::FindHistoryEntry;
+#[doc(hidden)]
+pub use search_history::{SearchHistory, SearchHistoryCursor};
 mod syntax_context;
 
 pub(crate) use clear_button::*;

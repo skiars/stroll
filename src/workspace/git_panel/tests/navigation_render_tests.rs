@@ -3267,6 +3267,53 @@ fn git_management_removes_a_worktree_and_keeps_its_branch_in_the_branch_tab() {
     }
 
     click(visual, "git-management");
+    let filters = [
+        (
+            "git-management-trees",
+            "git-management-tree-filter",
+            "linked",
+        ),
+        (
+            "git-management-branches",
+            "git-management-branch-filter",
+            "topic",
+        ),
+        (
+            "git-management-remote-branches",
+            "git-management-remote-filter",
+            "origin/",
+        ),
+    ];
+    for (tab, field, query) in filters {
+        click(visual, tab);
+        click(visual, field);
+        visual.simulate_input(query);
+    }
+    click(visual, "git-management-close");
+    click(visual, "git-management");
+    let (select_all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    for (tab, field, query) in filters {
+        click(visual, tab);
+        click(visual, field);
+        visual.simulate_keystrokes(select_all);
+        visual.simulate_keystrokes(copy);
+        visual.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(query)
+            );
+        });
+        visual.simulate_keystrokes("backspace");
+        settle(visual);
+    }
+    click(visual, "git-management-trees");
+
     let dialog_bounds = |visual: &mut VisualTestContext| visual.debug_bounds("dialog-0").unwrap();
     let origin = dialog_bounds(visual).origin;
     let assert_position = |bounds: Bounds<Pixels>| {

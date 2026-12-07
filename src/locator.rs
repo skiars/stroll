@@ -30,7 +30,7 @@ pub(crate) use probe::ProbeCache;
 
 pub(crate) const WORD_CHARACTERS: &str = r"[\p{L}\p{N}\p{M}_$]";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TextQuery {
     pub query: String,
     pub scope: Scope,
@@ -63,7 +63,7 @@ impl TextQuery {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Scope {
     pub include: String,
     pub exclude: String,

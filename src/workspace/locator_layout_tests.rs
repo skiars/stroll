@@ -251,6 +251,98 @@ fn locator_text_search_places_options_in_the_field_and_help_in_the_footer() -> R
 }
 
 #[test]
+fn locator_search_history_recalls_scope_and_restores_the_draft() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
+    for path in ["first.txt", "second.txt"] {
+        std::fs::write(repository.root.join(path), "draft")?;
+    }
+    let (workspace, visual) = workspace_window(
+        cx,
+        Arc::new(Store::new(temp.path().join("state"))?),
+        ConfigFile::load(Some(temp.path().join("config.toml"))),
+        repository,
+    );
+    visual.simulate_resize(size(px(1050.), px(650.)));
+    let recent = super::TextQuery {
+        query: "older".into(),
+        scope: crate::locator::Scope {
+            include: "src/**".into(),
+            exclude: "src/tests/**".into(),
+        },
+        case_sensitive: true,
+        whole_word: true,
+        regex: true,
+    };
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.locator_text_history().record(recent.clone());
+            this.open_text_locator(window, cx);
+        })
+    });
+    redraw(visual);
+    assert!(visual.debug_bounds("locator-search-history").is_none());
+    visual.simulate_input("draft");
+    visual.simulate_keystrokes("up");
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).locator_tab().query.query, "draft"));
+    visual.simulate_keystrokes("alt-up");
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert_eq!(this.locator_tab().query, recent);
+        let inputs = this.locator.inputs();
+        assert_eq!(inputs.include.read(cx).value().as_str(), "src/**");
+        assert_eq!(inputs.exclude.read(cx).value().as_str(), "src/tests/**");
+    });
+    visual.simulate_keystrokes("down");
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).locator_tab().query, recent));
+    visual.simulate_keystrokes("alt-down");
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert_eq!(this.locator_tab().query.query, "draft");
+        assert!(!this.locator_tab().query.regex);
+        assert!(this.locator_tab().query.scope.include.is_empty());
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator.search_task = gpui::Task::ready(());
+            let items = ["first.txt", "second.txt"]
+                .map(|path| Entry::file(path.into()))
+                .to_vec();
+            this.locator_apply_search_page(
+                Ok(Results {
+                    items,
+                    ..Results::default()
+                }),
+                true,
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    redraw(visual);
+    visual.update(|window, cx| {
+        assert!(workspace.read(cx).locator_text_query_focused(window, cx));
+    });
+    visual.simulate_keystrokes("down");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let this = workspace.read(cx);
+        assert!(this.locator_text_query_focused(window, cx));
+        assert_eq!(this.locator_tab().query.query, "draft");
+        assert_eq!(this.locator_navigation_index(), 1);
+        assert_eq!(this.locator_text_history().entries(), [recent]);
+    });
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| assert!(!workspace.read(cx).locator.open));
+    Ok(())
+}
+
+#[test]
 fn locator_keeps_the_rendered_frame_until_the_latest_preview_is_ready() -> Result<()> {
     let cx = &mut test_app();
     let temp = tempfile::tempdir()?;

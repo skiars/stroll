@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 10;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -112,6 +112,19 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch("ALTER TABLE documents ADD COLUMN draft_invalid_utf8 BLOB")?;
+        }
+        if version < 9 {
+            tx.execute_batch(
+                "CREATE TABLE search_histories (
+                    worktree BLOB NOT NULL,
+                    kind TEXT NOT NULL,
+                    entries BLOB NOT NULL,
+                    PRIMARY KEY (worktree, kind)
+                );",
+            )?;
+        }
+        if version < 10 {
+            tx.execute_batch("DROP TABLE IF EXISTS search_history_settings")?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

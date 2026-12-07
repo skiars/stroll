@@ -1,7 +1,8 @@
 use gpui_base::input::{InputModeKind, SearchSession};
 use ropey::Rope;
 use rust_i18n::t;
-use std::ops::Range;
+use serde::{Deserialize, Serialize};
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half, Hsla,
@@ -15,8 +16,8 @@ use crate::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{
-        Enter, Escape, IndentInline, Input, InputBaseState, InputEvent, InputState, OutdentInline,
-        Replace, TextareaState,
+        Enter, Escape, IndentInline, Input, InputBaseState, InputEvent, InputState, MoveDown,
+        MoveUp, OutdentInline, Replace, TextareaState,
     },
     label::Label,
     popover::Popover,
@@ -26,6 +27,8 @@ use crate::{
 };
 
 use gpui_kit_assets::IconName;
+
+use super::search_history::{SearchHistory, SearchHistoryCursor};
 
 const CONTEXT: &'static str = "SearchPanel";
 const DOCUMENT_HIGHLIGHT_LIMIT: usize = 5000;
@@ -37,6 +40,14 @@ pub(super) fn init(cx: &mut App) {
 }
 
 pub type DocumentFind = SearchPanel<TextViewState>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindHistoryEntry {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
 
 /// A surface that supplies text and presents the shared panel's matches.
 #[doc(hidden)]
@@ -269,6 +280,13 @@ impl SearchField {
         }
     }
 
+    fn set_value(&self, query: &str, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Single(field) => field.update(cx, |field, cx| field.set_value(query, window, cx)),
+            Self::Multi(field) => field.update(cx, |field, cx| field.set_value(query, window, cx)),
+        }
+    }
+
     fn subscribe<T: SearchTarget>(
         &self,
         query: bool,
@@ -282,6 +300,7 @@ impl SearchField {
         ) {
             if matches!(event, InputEvent::Change) {
                 if query {
+                    panel.history_edited();
                     panel.update_search_query(None, cx);
                 } else {
                     cx.notify();
@@ -307,6 +326,9 @@ pub struct SearchPanel<T: SearchTarget> {
     advanced: bool,
     session: gpui_base::input::SearchSession,
     panel_width: Option<Pixels>,
+    history: Option<Rc<dyn SearchHistory<FindHistoryEntry>>>,
+    history_cursor: SearchHistoryCursor<FindHistoryEntry>,
+    history_changed: bool,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -357,9 +379,95 @@ impl<T: SearchTarget> SearchPanel<T> {
                 advanced,
                 session: gpui_base::input::SearchSession::default(),
                 panel_width: None,
+                history: None,
+                history_cursor: SearchHistoryCursor::default(),
+                history_changed: false,
                 _subscriptions,
             }
         })
+    }
+
+    #[doc(hidden)]
+    pub fn set_history(&mut self, history: Rc<dyn SearchHistory<FindHistoryEntry>>) {
+        self.history = Some(history);
+    }
+
+    fn history_entry(&self, cx: &App) -> FindHistoryEntry {
+        FindHistoryEntry {
+            query: self.query(cx).to_string(),
+            case_sensitive: !self.session.case_insensitive,
+            whole_word: self.session.options.whole_word,
+            regex: self.session.options.regex,
+        }
+    }
+
+    fn compatible_history(
+        history: &dyn SearchHistory<FindHistoryEntry>,
+        advanced: bool,
+    ) -> Vec<FindHistoryEntry> {
+        let mut entries = history.entries();
+        if !advanced {
+            entries.retain(|entry| {
+                !entry.regex && !entry.whole_word && !entry.query.contains(['\r', '\n'])
+            });
+        }
+        entries
+    }
+
+    fn history_edited(&mut self) {
+        self.history_cursor.reset();
+        self.history_changed = true;
+    }
+
+    fn record_history(&mut self, explicit: bool, cx: &App) {
+        let Some(history) = &self.history else { return };
+        if (!explicit && !self.history_changed)
+            || self.is_composing(cx)
+            || self.session.is_searching()
+            || self.session.matcher.error().is_some()
+        {
+            return;
+        }
+        let entry = self.history_entry(cx);
+        if !entry.query.is_empty() {
+            history.record(entry);
+            self.history_changed = false;
+        }
+    }
+
+    fn recall_history(
+        &mut self,
+        entry: FindHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_changed = false;
+        self.session.case_insensitive = !entry.case_sensitive;
+        self.session.options.whole_word = entry.whole_word;
+        self.session.options.regex = entry.regex;
+        self.search_input.set_value(&entry.query, window, cx);
+        self.update_search_query(None, cx);
+    }
+
+    fn navigate_history(&mut self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        if !self.search_input.focus_handle(cx).is_focused(window) || self.is_composing(cx) {
+            return;
+        }
+        let current = self.history_entry(cx);
+        let advanced = self.advanced;
+        if let Some((entry, changed)) =
+            self.history_cursor
+                .recall(previous, current, self.history_changed, || {
+                    Self::compatible_history(history.as_ref(), advanced)
+                })
+        {
+            self.recall_history(entry, window, cx);
+            self.history_changed = changed;
+        }
+        cx.stop_propagation();
     }
 
     pub(super) fn show_with_focus(
@@ -377,8 +485,12 @@ impl<T: SearchTarget> SearchPanel<T> {
             self.search_input.focus_handle(cx).focus(window, cx);
         }
 
-        self.search_input
-            .select_query(&selected_text.to_string(), window, cx);
+        let selected_text = selected_text.to_string();
+        if !selected_text.is_empty() && selected_text != self.query(cx).as_ref() {
+            self.history_cursor.reset();
+            self.history_changed = false;
+        }
+        self.search_input.select_query(&selected_text, window, cx);
 
         // The `set_value` does not emit `InputEvent::Change`, so update the query
         // here to match the value of the search input.
@@ -422,6 +534,11 @@ impl<T: SearchTarget> SearchPanel<T> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.open {
+            self.record_history(false, cx);
+        }
+        self.history_cursor.reset();
+        self.history_changed = false;
         self.session.open = false;
         _ = self.target.update(cx, |target, cx| {
             target.close_search(cx);
@@ -509,6 +626,9 @@ impl<T: SearchTarget> SearchPanel<T> {
 
     /// Navigate the retained query in the current target.
     pub fn step(&mut self, previous: bool, cx: &mut Context<Self>) {
+        if self.session.open {
+            self.record_history(true, cx);
+        }
         _ = self.target.update(cx, |target, cx| {
             target.step_match(previous, &mut self.session, cx);
         });
@@ -522,6 +642,7 @@ impl<T: SearchTarget> SearchPanel<T> {
             return;
         }
 
+        self.record_history(true, cx);
         let replacement = self.replace_input.value(cx);
         _ = self.target.update(cx, |target, cx| {
             target.replace_match(&replacement, false, window, cx)
@@ -535,6 +656,7 @@ impl<T: SearchTarget> SearchPanel<T> {
             return;
         }
 
+        self.record_history(true, cx);
         let replacement = self.replace_input.value(cx);
         _ = self.target.update(cx, |target, cx| {
             target.replace_match(&replacement, true, window, cx)
@@ -596,12 +718,14 @@ impl DocumentFind {
             return false;
         }
         if let Some(query) = restore_query {
+            self.history_changed = false;
             if let SearchField::Single(field) = &self.search_input {
                 field.update(cx, |field, cx| field.set_value(query, window, cx));
             }
             self.update_search_query(None, cx);
             self.hide(window, cx);
         } else {
+            self.record_history(true, cx);
             _ = self
                 .target
                 .update(cx, |target, cx| target.focus_search_target(window, cx));
@@ -887,6 +1011,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                                 panel.session.options.regex = !panel.session.options.regex
                             }
                         }
+                        panel.history_edited();
                         panel.update_search_query(None, cx);
                     });
                 }
@@ -901,6 +1026,12 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             .occlude()
             .track_focus(&self.focus_handle(cx))
             .key_context(CONTEXT)
+            .capture_action(cx.listener(|panel, _: &MoveUp, window, cx| {
+                panel.navigate_history(true, window, cx);
+            }))
+            .capture_action(cx.listener(|panel, _: &MoveDown, window, cx| {
+                panel.navigate_history(false, window, cx);
+            }))
             .on_action(cx.listener(Self::on_action_enter))
             .on_action(cx.listener(Self::on_action_escape))
             .on_action(cx.listener(Self::on_action_tab))

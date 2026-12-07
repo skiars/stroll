@@ -1,5 +1,12 @@
 # GPUI patches
 
+- The shared source and document Find panel accepts an application-provided
+  history. Up and Down browse history when the query input has focus and
+  restore the draft when returning to the newest position. Rendered document
+  Find recalls entries compatible with its literal, single-line search. Run
+  the `markdown_and_source_find_share_search_history` headless test to
+  verify recall across both targets.
+
 - After Stroll's shared notification timeout, the stack keeps its sampled card
   positions and fades while moving down 6 px over 180 ms. A new card reverses
   the fade from its current opacity. The

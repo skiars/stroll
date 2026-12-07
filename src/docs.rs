@@ -1676,6 +1676,17 @@ impl DocReader {
         true
     }
 
+    pub(crate) fn set_find_history(
+        &mut self,
+        history: std::rc::Rc<
+            dyn gpui_component::input::SearchHistory<gpui_component::input::FindHistoryEntry>,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        self.search
+            .update(cx, |search, _| search.set_history(history));
+    }
+
     pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.toggle(window, cx));

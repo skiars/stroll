@@ -2839,6 +2839,7 @@ impl Workspace {
                             let mut reader = DocReader::new(
                                 root, path, document, fragment, workspace, window, cx,
                             );
+                            reader.set_find_history(this.file_find_history(), cx);
                             reader.set_typography(typography, cx);
                             reader.set_outline_layout(
                                 this.outline_width,
@@ -3834,6 +3835,9 @@ impl Workspace {
                 .line_number(line_numbers)
                 .default_file_text_with_longest(text, longest_row, max_line_bytes)
         });
+        if !large_file {
+            Editor::set_search_history(&editor, self.file_find_history(), cx);
+        }
         let restore_position = self.session.files.get(path).copied();
         let history = (!large_file).then(|| self.history_handler(path, cx));
         editor.update(cx, |editor, cx| {
@@ -5897,6 +5901,15 @@ impl Workspace {
             .into_owned(),
         )
         .on_click(cx.listener(Self::cycle_theme))
+    }
+
+    fn file_find_history(
+        &self,
+    ) -> Rc<dyn gpui_component::input::SearchHistory<gpui_component::input::FindHistoryEntry>> {
+        self.store.search_history(
+            self.repository.as_ref().map(|repo| repo.storage_key()),
+            "file_find",
+        )
     }
 
     fn find(&self, window: &mut Window, cx: &mut Context<Self>) {

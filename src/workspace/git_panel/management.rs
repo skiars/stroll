@@ -237,6 +237,7 @@ impl ManagementDialog {
             panel.backend.clone(),
             panel.repository.ssh.is_some(),
             content,
+            panel.management_filters.clone(),
             window,
             cx,
         );
@@ -247,6 +248,7 @@ impl ManagementDialog {
         backend: git::Backend,
         ssh: bool,
         content: ManagementContent,
+        saved_filters: [SharedString; 3],
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -278,13 +280,22 @@ impl ManagementDialog {
                     }
                 })
             });
-            let mut filter = |label, selector| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!(label)));
+            let mut filter = |index: usize, label, selector| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(t!(label))
+                        .default_value(saved_filters[index].as_str())
+                });
                 let scroll = ScrollHandle::new();
                 let changes = cx.subscribe(&input, {
                     let scroll = scroll.clone();
-                    move |_, _, event: &InputEvent, cx| {
+                    let panel = panel.downgrade();
+                    move |_, input, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
+                            let value = input.read(cx).value();
+                            _ = panel.update(cx, |panel, _| {
+                                panel.management_filters[index] = value;
+                            });
                             scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }
@@ -304,9 +315,17 @@ impl ManagementDialog {
                 page,
                 form,
                 fields,
-                tree_filter: filter("git.search_worktrees", "git-management-tree-filter"),
-                branch_filter: filter("git.search_local_branches", "git-management-branch-filter"),
-                remote_filter: filter("git.search_remote_branches", "git-management-remote-filter"),
+                tree_filter: filter(0, "git.search_worktrees", "git-management-tree-filter"),
+                branch_filter: filter(
+                    1,
+                    "git.search_local_branches",
+                    "git-management-branch-filter",
+                ),
+                remote_filter: filter(
+                    2,
+                    "git.search_remote_branches",
+                    "git-management-remote-filter",
+                ),
                 created_branch,
                 ssh,
                 data: None,
@@ -455,6 +474,7 @@ impl ManagementDialog {
             backend,
             self.ssh,
             ManagementContent::Form(form, values, Some(cx.weak_entity())),
+            Default::default(),
             window,
             cx,
         );
@@ -1752,6 +1772,10 @@ impl GitPanel {
                                 dialog.pending = false;
                                 match &result {
                                     Ok(()) if dialog.form.is_some() => {
+                                        if created_branch.is_some() {
+                                            // The worktree list clears this filter to reveal the new row.
+                                            this.management_filters[0] = SharedString::default();
+                                        }
                                         dialog.cancelled = true;
                                         window.close_dialog(cx);
                                         if let Some(parent) = &dialog.parent {
@@ -1772,6 +1796,7 @@ impl GitPanel {
                                                     Page::Trees,
                                                     created_branch.clone(),
                                                 ),
+                                                this.management_filters.clone(),
                                                 window,
                                                 cx,
                                             );
@@ -1795,6 +1820,7 @@ impl GitPanel {
                                                 Default::default(),
                                                 Some(cx.weak_entity()),
                                             ),
+                                            Default::default(),
                                             window,
                                             cx,
                                         );

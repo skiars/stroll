@@ -64,6 +64,15 @@ impl Editor {
         self
     }
 
+    #[doc(hidden)]
+    pub fn set_search_history(
+        state: &Entity<EditorState>,
+        history: Rc<dyn super::SearchHistory<super::FindHistoryEntry>>,
+        cx: &mut App,
+    ) {
+        super::overlay::set_editor_search_history(state, history, cx);
+    }
+
     pub fn search_has_focus(state: &Entity<EditorState>, window: &Window, cx: &App) -> bool {
         super::overlay::search_has_focus(state, window, cx)
     }
