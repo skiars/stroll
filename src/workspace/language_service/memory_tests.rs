@@ -4,8 +4,20 @@ use anyhow::Result;
 use futures_lite::future::block_on;
 use gpui::{VisualTestContext, px, size};
 use gpui_component::input::Rope;
+use rust_i18n::t;
 
 use super::completion_tests::{frame, wait, with_workspace_editor};
+use super::{SessionState, paths};
+
+fn click(visual: &mut VisualTestContext, selector: &'static str) -> Result<()> {
+    wait(visual, selector, |visual| {
+        visual.debug_bounds(selector).is_some()
+    })?;
+    let bounds = visual.debug_bounds(selector).unwrap();
+    visual.simulate_click(bounds.center(), Default::default());
+    frame(visual);
+    Ok(())
+}
 
 #[test]
 fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
@@ -26,16 +38,9 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
         source,
         0,
         |visual, workspace, _| {
-            let click_trigger = |visual: &mut VisualTestContext| {
-                let trigger = visual.debug_bounds("status-language-service").unwrap();
-                visual.simulate_click(trigger.center(), Default::default());
-                frame(visual);
-            };
-            let memory = |visual: &mut VisualTestContext| {
-                visual.update(|_, cx| workspace.read(cx).language_service_memory())
-            };
-            let (process, document) = visual.update(|_, cx| {
+            let (key, process, document) = visual.update(|_, cx| {
                 let view = workspace.read(cx);
+                let key = view.active_language_service_key().unwrap().clone();
                 let editor = view
                     .active_file()
                     .unwrap()
@@ -43,12 +48,26 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
                     .as_ref()
                     .unwrap();
                 (
-                    view.language_memory_process().unwrap(),
+                    key.clone(),
+                    view.language_memory_process(&key).unwrap(),
                     editor.document.clone(),
                 )
             });
+            let memory = |visual: &mut VisualTestContext| {
+                visual.update(|_, cx| workspace.read(cx).language_service_memory(&key))
+            };
+            let row_selector: &'static str = format!(
+                "language-service-row:{}:{}",
+                key.server_id(),
+                paths::display(&key.root)
+            )
+            .leak();
+            let open_detail = |visual: &mut VisualTestContext| -> Result<()> {
+                click(visual, "status-language-service")?;
+                click(visual, row_selector)
+            };
             assert!(memory(visual).is_none());
-            click_trigger(visual);
+            open_detail(visual)?;
             assert!(
                 visual
                     .debug_bounds("language-service-server: python3 · 2.3.4")
@@ -67,7 +86,7 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
             })?;
             let with_child = memory(visual).unwrap();
 
-            click_trigger(visual);
+            click(visual, "status-language-service")?;
             assert!(visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none()));
             assert!(memory(visual).is_none());
             wait(visual, "LSP panel dismissal", |visual| {
@@ -75,24 +94,24 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
             })?;
             block_on(document.hover(Rope::from(source), 0))?;
 
-            click_trigger(visual);
+            open_detail(visual)?;
             wait(visual, "LSP memory after reopening the panel", |visual| {
                 memory(visual)
                     .is_some_and(|sample| sample.bytes + CHILD_RSS_INCREASE <= with_child.bytes)
             })?;
             visual.update(|_, cx| {
                 workspace.update(cx, |view, cx| {
-                    view.control_language_service(true, cx);
-                    assert!(view.language_service_memory().is_none());
+                    view.control_language_service(&key, true, cx);
+                    assert!(view.language_service_memory(&key).is_none());
                 });
             });
             wait(visual, "replacement LSP process sample", |visual| {
                 visual.update(|_, cx| {
                     let view = workspace.read(cx);
-                    view.language_memory_process()
+                    view.language_memory_process(&key)
                         .is_some_and(|current| current != process)
                         && view
-                            .language_service_memory()
+                            .language_service_memory(&key)
                             .is_some_and(|sample| sample.bytes > 0)
                 })
             })?;
@@ -101,6 +120,150 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
             frame(visual);
             let row = visual.debug_bounds("language-service-memory").unwrap();
             assert!(row.left() >= px(0.) && row.right() <= px(520.));
+            let title = visual
+                .debug_bounds("language-service-server: python3 · 2.3.4")
+                .unwrap();
+            assert!(title.right() <= row.left());
+            assert_eq!(title.center().y, row.center().y);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn language_service_list_samples_each_project_and_controls_the_selected_server() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let script = fixture.path().join("server.py");
+    fs::write(
+        &script,
+        include_str!("../../../tests/fixtures/lsp_memory.py"),
+    )?;
+    let config = format!(
+        "[lsp.clangd]\ncommand = 'python3 -u {}'\n",
+        script.display()
+    );
+    let root = fixture.path().join("repository");
+    for project in ["alpha", "beta"] {
+        fs::create_dir_all(root.join(project))?;
+        fs::write(root.join(project).join(".clangd"), "")?;
+        fs::write(root.join(project).join("main.cpp"), "int main() {}\n")?;
+    }
+    fs::write(root.join("notes.txt"), "Workspace notes\n")?;
+    with_workspace_editor(
+        fixture.path(),
+        "alpha/main.cpp",
+        &config,
+        "int main() {}\n",
+        0,
+        |visual, workspace, _| {
+            let alpha = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_language_service_key()
+                    .unwrap()
+                    .clone()
+            });
+            let open = |visual: &mut VisualTestContext, path: &str| {
+                visual.update(|window, cx| {
+                    workspace.update(cx, |view, cx| {
+                        view.open_file(path.into(), false, window, cx);
+                    })
+                });
+            };
+            open(visual, "beta/main.cpp");
+            wait(visual, "second clangd session", |visual| {
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    view.active_language_service_key().is_some_and(|key| {
+                        key != &alpha
+                            && view
+                                .language_servers
+                                .get(key)
+                                .and_then(|service| service.client())
+                                .is_some_and(|client| client.state() == SessionState::Ready)
+                    })
+                })
+            })?;
+            let beta = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_language_service_key()
+                    .unwrap()
+                    .clone()
+            });
+            assert_eq!(alpha.server_id(), beta.server_id());
+            assert_ne!(alpha.root, beta.root);
+            click(visual, "status-language-service")?;
+            assert!(visual.debug_bounds("language-service-current").is_some());
+            visual.simulate_keystrokes("escape");
+            wait(visual, "closed LSP panel", |visual| {
+                visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none())
+            })?;
+
+            open(visual, "notes.txt");
+            wait(visual, "plain-text editor", |visual| {
+                visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .is_some_and(|file| file.path == std::path::Path::new("notes.txt"))
+                })
+            })?;
+            click(visual, "status-language-service")?;
+            assert!(visual.debug_bounds("language-service-current").is_none());
+
+            let count = t!("lsp.service_count_other", count = 2);
+            let bounds = |visual: &mut VisualTestContext, total| {
+                visual.debug_bounds(
+                    format!(
+                        "language-service-summary: {count} · {}",
+                        super::memory_label(Some(total))
+                    )
+                    .leak(),
+                )
+            };
+            wait(visual, "both row samples and combined RSS", |visual| {
+                let samples = visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    Some((
+                        view.language_service_memory(&alpha)?.bytes,
+                        view.language_service_memory(&beta)?.bytes,
+                    ))
+                });
+                samples.is_some_and(|(left, right)| bounds(visual, left + right).is_some())
+            })?;
+            let row = |key: &super::ServerKey| {
+                format!(
+                    "language-service-row:{}:{}",
+                    key.server_id(),
+                    paths::display(&key.root)
+                )
+            };
+            let alpha_row = row(&alpha).leak();
+            let beta_row = row(&beta).leak();
+            assert!(
+                visual.debug_bounds(alpha_row).unwrap().top()
+                    < visual.debug_bounds(beta_row).unwrap().top()
+            );
+            click(visual, alpha_row)?;
+            click(visual, "stop-language-service")?;
+            assert!(visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                view.active_language_service_key().is_none()
+                    && view.language_service_memory(&alpha).is_none()
+                    && view.language_service_memory(&beta).is_some()
+            }));
+            click(visual, "language-service-back")?;
+            wait(visual, "total RSS without stopped service", |visual| {
+                visual
+                    .update(|_, cx| {
+                        let view = workspace.read(cx);
+                        view.language_service_memory(&beta)
+                            .map(|sample| sample.bytes)
+                    })
+                    .is_some_and(|bytes| bounds(visual, bytes).is_some())
+            })?;
+            assert!(visual.debug_bounds(alpha_row).is_some());
             Ok(())
         },
     )

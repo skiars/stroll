@@ -439,14 +439,12 @@ impl Workspace {
         });
     }
 
-    pub(super) fn install_active_language_tools(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self
-            .active_file()
-            .and_then(|file| file.server_project.as_ref())
-            .map(|project| project.key.clone())
-        {
-            self.install_language_tools(&key, None, cx);
-        }
+    pub(super) fn install_language_service_tools(
+        &mut self,
+        key: &ServerKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.install_language_tools(key, None, cx);
     }
 
     fn install_language_tools(
@@ -509,13 +507,8 @@ impl Workspace {
             });
             cx.notify();
         });
-        if prompt.is_some()
-            && self
-                .active_file()
-                .and_then(|file| file.server_project.as_ref())
-                .is_some_and(|project| &project.key == key)
-        {
-            self.open_language_service_panel(cx);
+        if prompt.is_some() && self.active_language_service_key() == Some(key) {
+            self.open_language_service_panel(Some(key.clone()), cx);
             cx.notify();
         }
     }

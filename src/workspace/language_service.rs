@@ -6,7 +6,7 @@ use rust_i18n::t;
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
@@ -21,6 +21,7 @@ use gpui_component::{
     h_flex,
     popover::Popover,
     progress::ProgressCircle,
+    scroll::ScrollableElement as _,
     spinner::Spinner,
     tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
@@ -35,7 +36,7 @@ use crate::{
     },
     lsp::{
         Client, CompletionActivation, EditorLsp, LanguageProcess, LanguageServer, NewlineServer,
-        ProcessMemory, RemoteProcess, SessionState,
+        ProcessMemory, RemoteProcess, ServerProgress, SessionState,
     },
     paths,
     symbols::LocalSymbols,
@@ -43,7 +44,7 @@ use crate::{
 
 use super::{
     OpenFile, Palette, Workspace, action_button, baseline_aligned, compact_icon_button, icon,
-    language_for, status_button,
+    language_for, quiet_button, status_button,
 };
 
 const DIAGNOSTIC_SETTLE_DELAY: Duration = Duration::from_millis(300);
@@ -444,8 +445,18 @@ pub(super) enum LanguageService {
     Failed(String),
 }
 
+impl LanguageService {
+    fn client(&self) -> Option<&Client> {
+        match self {
+            Self::Session { client, .. } => Some(client),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct LanguageServicePanel {
-    memory: Option<(LanguageProcess, ProcessMemory)>,
+    selected: Option<ServerKey>,
+    memory: HashMap<ServerKey, (LanguageProcess, ProcessMemory)>,
     _poll_memory: Option<Task<()>>,
 }
 
@@ -494,6 +505,56 @@ impl ServiceStatus {
 
     fn pending(&self) -> bool {
         matches!(self, Self::Starting | Self::Stopping | Self::Installing)
+    }
+
+    fn signal(&self, working: bool) -> ServiceSignal {
+        match self {
+            Self::Failed(_) | Self::InstallFailed => ServiceSignal::Failed,
+            Self::Ready if working => ServiceSignal::Busy,
+            Self::Ready => ServiceSignal::Ready,
+            Self::NotInstalled => ServiceSignal::Missing,
+            _ if self.pending() => ServiceSignal::Busy,
+            _ => ServiceSignal::Inactive,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ServiceSignal {
+    Failed,
+    Busy,
+    Missing,
+    Ready,
+    Inactive,
+}
+
+impl ServiceSignal {
+    const PRIORITY: [Self; 5] = [
+        Self::Failed,
+        Self::Busy,
+        Self::Missing,
+        Self::Ready,
+        Self::Inactive,
+    ];
+
+    fn count_label(self, count: usize) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Failed => t!("lsp.failed_count", count = count),
+            Self::Busy => t!("lsp.busy_count", count = count),
+            Self::Missing => t!("lsp.missing_count", count = count),
+            Self::Ready => t!("lsp.ready_count", count = count),
+            Self::Inactive => t!("lsp.inactive_count", count = count),
+        }
+    }
+
+    fn style(self, colors: Palette, cx: &App) -> (IconName, Hsla) {
+        match self {
+            Self::Failed => (IconName::CircleAlert, colors.danger),
+            Self::Busy => (IconName::Loader, colors.accent),
+            Self::Missing => (IconName::Download, colors.warning),
+            Self::Ready => (IconName::Check, cx.theme().success),
+            Self::Inactive => (IconName::Minus, colors.muted),
+        }
     }
 }
 
@@ -1040,33 +1101,26 @@ impl Workspace {
         }
     }
 
-    fn control_language_service(&mut self, start: bool, cx: &mut Context<Self>) {
-        if !self.startup_lsp.enabled {
+    fn control_language_service(&mut self, key: &ServerKey, start: bool, cx: &mut Context<Self>) {
+        if !self.can_start_language_service(key) {
             return;
         }
-        let Some(key) = self
-            .active_file()
-            .and_then(|file| file.server_project.as_ref())
-            .map(|project| project.key.clone())
-        else {
-            return;
-        };
         if matches!(
-            self.language_servers.get(&key),
+            self.language_servers.get(key),
             Some(LanguageService::Checking { .. } | LanguageService::Setup(_))
         ) {
             return;
         }
         if let Some(LanguageService::Session {
             client, restart, ..
-        }) = self.language_servers.get_mut(&key)
+        }) = self.language_servers.get_mut(key)
         {
             match client.state() {
                 SessionState::Starting if start => return,
                 SessionState::Starting | SessionState::Ready => {
                     *restart = start;
                     client.stop();
-                    for path in self.language_service_files(&key) {
+                    for path in self.language_service_files(key) {
                         self.connect_file_to_language_service(&path, cx);
                     }
                     cx.notify();
@@ -1077,18 +1131,33 @@ impl Workspace {
             }
         }
         if start {
-            self.start_language_service(&key, cx);
+            self.start_language_service(key, cx);
         }
     }
 
-    fn language_service_state(&self, project: Option<&ServerProject>, cx: &App) -> ServiceStatus {
-        let Some(project) = project else {
+    fn active_language_service_key(&self) -> Option<&ServerKey> {
+        Some(&self.active_file()?.server_project.as_ref()?.key)
+    }
+
+    fn language_service_keys(&self) -> HashSet<&ServerKey> {
+        self.language_servers
+            .keys()
+            .chain(
+                self.files
+                    .values()
+                    .filter_map(|file| file.server_project.as_ref().map(|project| &project.key)),
+            )
+            .collect()
+    }
+
+    fn language_service_state(&self, key: Option<&ServerKey>, cx: &App) -> ServiceStatus {
+        let Some(key) = key else {
             return ServiceStatus::Unsupported;
         };
         if !self.startup_lsp.enabled {
             return ServiceStatus::Disabled;
         }
-        match self.language_servers.get(&project.key) {
+        match self.language_servers.get(key) {
             None => ServiceStatus::Idle,
             Some(LanguageService::Checking { .. }) => ServiceStatus::Starting,
             Some(LanguageService::Setup(setup)) => setup.status(cx),
@@ -1103,23 +1172,20 @@ impl Workspace {
         }
     }
 
-    fn language_memory_process(&self) -> Option<LanguageProcess> {
-        if self.terminal_maximized() {
-            return None;
-        }
-        let project = self.active_file()?.server_project.as_ref()?;
-        match self.language_servers.get(&project.key)? {
-            LanguageService::Session { client, .. } => client.memory_process(),
-            _ => None,
-        }
+    fn language_memory_process(&self, key: &ServerKey) -> Option<LanguageProcess> {
+        self.language_servers.get(key)?.client()?.memory_process()
     }
 
-    fn language_service_memory(&self) -> Option<ProcessMemory> {
-        let (process, memory) = self.lsp_panel.as_ref()?.memory.as_ref()?;
-        (self.language_memory_process().as_ref() == Some(process)).then_some(*memory)
+    fn language_service_memory(&self, key: &ServerKey) -> Option<ProcessMemory> {
+        let (process, memory) = self.lsp_panel.as_ref()?.memory.get(key)?;
+        (self.language_memory_process(key).as_ref() == Some(process)).then_some(*memory)
     }
 
-    fn open_language_service_panel(&mut self, cx: &mut Context<Self>) {
+    fn open_language_service_panel(&mut self, selected: Option<ServerKey>, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.lsp_panel {
+            panel.selected = selected;
+            return;
+        }
         let remotely = self
             .repository
             .as_ref()
@@ -1128,37 +1194,47 @@ impl Workspace {
             (self.startup_lsp.enabled && (ProcessMemory::SUPPORTED || remotely)).then(|| {
                 cx.spawn(async move |this, cx| {
                     loop {
-                        let Ok(process) =
-                            this.read_with(cx, |this, _| this.language_memory_process())
-                        else {
+                        let Ok(processes) = this.read_with(cx, |this, _| {
+                            this.language_servers
+                                .keys()
+                                .filter_map(|key| {
+                                    Some((key.clone(), this.language_memory_process(key)?))
+                                })
+                                .collect::<Vec<_>>()
+                        }) else {
                             return;
                         };
-                        if let Some(process) = process {
-                            let sampler = process.clone();
-                            let sample = cx.background_spawn(async move { sampler.sample() }).await;
-                            if this
-                                .update(cx, |this, cx| {
-                                    if this.language_memory_process().as_ref() == Some(&process)
-                                        && let Some(panel) = &mut this.lsp_panel
-                                    {
-                                        let memory = sample.map(|sample| (process, sample));
-                                        if panel.memory != memory {
-                                            panel.memory = memory;
-                                            cx.notify();
-                                        }
-                                    }
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
+                        let samples = cx
+                            .background_spawn(async move {
+                                processes
+                                    .into_iter()
+                                    .filter_map(|(key, process)| {
+                                        let sample = process.sample()?;
+                                        Some((key, (process, sample)))
+                                    })
+                                    .collect()
+                            })
+                            .await;
+                        if this
+                            .update(cx, |this, cx| {
+                                if let Some(panel) = &mut this.lsp_panel
+                                    && panel.memory != samples
+                                {
+                                    panel.memory = samples;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
                         }
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                     }
                 })
             });
         self.lsp_panel = Some(LanguageServicePanel {
-            memory: None,
+            selected,
+            memory: HashMap::new(),
             _poll_memory: poll,
         });
     }
@@ -1171,16 +1247,12 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let project = file.server_project.as_ref()?;
-        let LanguageService::Session { client, .. } = self.language_servers.get(&project.key)?
-        else {
-            return None;
-        };
-        let progress = client.progress()?;
-        let label: SharedString = match progress.message.filter(|message| !message.is_empty()) {
-            Some(message) => format!("{} · {message}", progress.title),
-            None => progress.title,
-        }
-        .into();
+        let progress = self
+            .language_servers
+            .get(&project.key)?
+            .client()?
+            .progress()?;
+        let label = progress_label(&progress);
         Some(
             baseline_aligned(
                 cx,
@@ -1195,15 +1267,12 @@ impl Workspace {
                         let label = label.clone();
                         move |window, cx| Tooltip::new(label.clone()).build(window, cx)
                     })
-                    .child(
-                        ProgressCircle::new("language-service-progress-circle")
-                            .small()
-                            .flex_shrink_0()
-                            .color(colors.accent)
-                            .accessibility_label(label.clone())
-                            .loading(progress.percentage.is_none())
-                            .value(progress.percentage.unwrap_or_default() as f32),
-                    )
+                    .child(progress_circle(
+                        "language-service-progress-circle",
+                        &progress,
+                        &label,
+                        colors,
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -1220,23 +1289,51 @@ impl Workspace {
 
     pub(super) fn language_service_status(
         &self,
-        file: &OpenFile,
         label_size: Pixels,
         colors: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let status = self.language_service_state(file.server_project.as_ref(), cx);
-        let tooltip = t!("lsp.tooltip", status = status.label()).into_owned();
+        let mut counts = [0; ServiceSignal::PRIORITY.len()];
+        for key in self.language_service_keys() {
+            let status = self.language_service_state(Some(key), cx);
+            let working = self
+                .language_servers
+                .get(key)
+                .and_then(LanguageService::client)
+                .is_some_and(|client| client.progress().is_some());
+            counts[status.signal(working) as usize] += 1;
+        }
+        let signal = ServiceSignal::PRIORITY
+            .into_iter()
+            .find(|signal| counts[*signal as usize] > 0)
+            .unwrap_or(ServiceSignal::Inactive);
+        let summary = if !self.startup_lsp.enabled {
+            t!("lsp.disabled").into_owned()
+        } else if counts.iter().all(|count| *count == 0) {
+            t!("lsp.no_services").into_owned()
+        } else {
+            ServiceSignal::PRIORITY
+                .into_iter()
+                .filter_map(|signal| {
+                    let count = counts[signal as usize];
+                    (count > 0).then(|| signal.count_label(count))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let tooltip = t!("lsp.tooltip", status = summary).into_owned();
+        let (glyph, color) = signal.style(colors, cx);
         let workspace = cx.weak_entity();
         Popover::new("language-service")
             .dropdown_motion()
             .anchor(Anchor::BottomRight)
+            .scrollable(false)
             .offset(px(6.))
             .p_3()
             .open(self.lsp_panel.is_some())
             .on_open_change(cx.listener(|this, &open, _, cx| {
                 if open {
-                    this.open_language_service_panel(cx);
+                    this.open_language_service_panel(None, cx);
                     if let Some(file) = this.active_file() {
                         file.editor
                             .update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
@@ -1252,26 +1349,21 @@ impl Workspace {
                     .label_size(label_size)
                     .accessibility_label(tooltip.clone())
                     .tooltip(tooltip)
-                    .when(status.pending(), |button| {
-                        button.icon(Spinner::new().color(colors.accent))
+                    .when(matches!(signal, ServiceSignal::Busy), |button| {
+                        button.icon(Spinner::new().color(color))
                     })
-                    .when(!status.pending(), |button| {
-                        let (glyph, color) = match status {
-                            ServiceStatus::Ready => (IconName::Check, cx.theme().success),
-                            ServiceStatus::Failed(_) | ServiceStatus::InstallFailed => {
-                                (IconName::TriangleAlert, colors.warning)
-                            }
-                            _ => (IconName::Minus, colors.muted),
-                        };
+                    .when(!matches!(signal, ServiceSignal::Busy), |button| {
                         button.icon(icon(glyph, color, 12.))
                     })
                     .label("LSP"),
             )
-            .content(move |_, window, cx| {
+            .content(move |state, window, cx| {
+                let focus = state.focus_handle(cx);
                 workspace
                     .read_with(cx, |this, cx| {
                         this.language_service_panel(
                             workspace.clone(),
+                            focus,
                             window.viewport_size(),
                             colors,
                             cx,
@@ -1285,15 +1377,309 @@ impl Workspace {
     fn language_service_panel(
         &self,
         workspace: WeakEntity<Self>,
+        focus: FocusHandle,
         viewport: Size<Pixels>,
         colors: Palette,
         cx: &App,
     ) -> impl IntoElement {
-        let project = self
-            .active_file()
-            .and_then(|file| file.server_project.as_ref());
-        let status = self.language_service_state(project, cx);
-        let service = project.and_then(|project| self.language_servers.get(&project.key));
+        let keys = self.language_service_keys();
+        let panel = v_flex()
+            .debug_selector(|| "language-service-panel".into())
+            .w(px(352.).min((viewport.width - px(42.)).max(px(0.))))
+            .gap_1()
+            .text_size(px(12.));
+        let body_height = (viewport.height - px(102.)).max(px(0.)).min(px(420.));
+        if let Some(key) = self
+            .lsp_panel
+            .as_ref()
+            .and_then(|panel| panel.selected.as_ref())
+            && keys.contains(key)
+        {
+            let back_workspace = workspace.clone();
+            panel
+                .child(
+                    quiet_button("language-service-back")
+                        .small()
+                        .px(px(2.))
+                        .self_start()
+                        .icon(IconName::ChevronLeft)
+                        .label(t!("lsp.all_services"))
+                        .debug_selector(|| "language-service-back".into())
+                        .on_click(move |_, window, cx| {
+                            _ = back_workspace.update(cx, |this, cx| {
+                                if let Some(panel) = &mut this.lsp_panel {
+                                    panel.selected = None;
+                                    focus.focus(window, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    self.language_service_detail(key, workspace, colors, cx)
+                        .id("language-service-detail")
+                        .max_h(body_height)
+                        .overflow_y_popup_scrollbar(),
+                )
+        } else {
+            let mut services: Vec<_> = keys
+                .into_iter()
+                .map(|key| {
+                    let program = self.language_service_program(key);
+                    let name = service_name(&program).to_owned();
+                    (key, name, self.language_service_memory(key))
+                })
+                .collect();
+            services.sort_by(|(left, left_name, _), (right, right_name, _)| {
+                left_name
+                    .cmp(right_name)
+                    .then_with(|| left.root.cmp(&right.root))
+                    .then_with(|| left.server_id().cmp(right.server_id()))
+                    .then_with(|| left.remote.cmp(&right.remote))
+            });
+
+            let total = services
+                .iter()
+                .filter_map(|(_, _, sample)| sample.map(|sample| sample.bytes))
+                .reduce(u64::saturating_add);
+            let count = services.len();
+            let count_label = if count == 1 {
+                t!("lsp.service_count_one", count = count)
+            } else {
+                t!("lsp.service_count_other", count = count)
+            };
+            let summary = format!("{} · {}", count_label, memory_label(total));
+            let empty = if self.startup_lsp.enabled {
+                t!("lsp.no_services")
+            } else {
+                t!("lsp.disabled")
+            };
+            let rows = v_flex()
+                .id("language-service-list")
+                .when(services.is_empty(), |rows| {
+                    rows.child(div().py_2().text_color(colors.muted).child(empty))
+                })
+                .children(services.into_iter().map(|(key, name, memory)| {
+                    self.language_service_row(key, name, memory, &workspace, &focus, colors, cx)
+                }))
+                .children(self.worktree_language_controls(workspace.clone(), colors))
+                .max_h(body_height)
+                .overflow_y_popup_scrollbar();
+            panel
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .justify_between()
+                        .gap_2()
+                        .px(px(4.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_semibold()
+                                .text_size(px(13.))
+                                .child(t!("common.language_server")),
+                        )
+                        .child(
+                            div()
+                                .id("language-service-summary")
+                                .flex_shrink_0()
+                                .text_color(colors.muted)
+                                .debug_selector({
+                                    let summary = summary.clone();
+                                    move || format!("language-service-summary: {summary}")
+                                })
+                                .managed_tooltip(|window, cx| {
+                                    Tooltip::new(t!("lsp.total_memory_hint").into_owned())
+                                        .build(window, cx)
+                                })
+                                .child(summary),
+                        ),
+                )
+                .child(rows)
+        }
+    }
+
+    fn language_service_program(&self, key: &ServerKey) -> String {
+        match &key.server {
+            ServiceServer::Builtin(server) => {
+                if key.remote
+                    || matches!(
+                        self.language_servers.get(key),
+                        Some(
+                            LanguageService::Setup(_)
+                                | LanguageService::Session {
+                                    managed: Some(_),
+                                    ..
+                                }
+                        )
+                    )
+                {
+                    server.name().to_owned()
+                } else {
+                    server.local_display_name(&self.startup_lsp.server(*server).command)
+                }
+            }
+            ServiceServer::External(server) => server.server.command.clone(),
+            ServiceServer::Worktree(server) => server.0.entry.server.command.clone(),
+        }
+    }
+
+    fn language_service_row(
+        &self,
+        key: &ServerKey,
+        name: String,
+        memory: Option<ProcessMemory>,
+        workspace: &WeakEntity<Self>,
+        focus: &FocusHandle,
+        colors: Palette,
+        cx: &App,
+    ) -> impl IntoElement {
+        let status = self.language_service_state(Some(key), cx);
+        let progress = self
+            .language_servers
+            .get(key)
+            .and_then(LanguageService::client)
+            .and_then(Client::progress);
+        let signal = status.signal(progress.is_some());
+        let (glyph, color) = signal.style(colors, cx);
+        let state = progress
+            .as_ref()
+            .filter(|_| status == ServiceStatus::Ready)
+            .map(|progress| {
+                if progress.title.is_empty() {
+                    t!("lsp.working").into_owned()
+                } else {
+                    progress.title.clone()
+                }
+            })
+            .unwrap_or_else(|| status.label().into_owned());
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let row_id = hasher.finish();
+        let ssh = self
+            .repository
+            .as_ref()
+            .and_then(|repo| repo.ssh.as_ref())
+            .filter(|_| key.remote);
+        let root = paths::display(&key.root);
+        let selector = format!("language-service-row:{}:{root}", key.server_id());
+        let short_root = self
+            .repository
+            .as_ref()
+            .and_then(|repo| key.root.strip_prefix(&repo.root).ok())
+            .map(|relative| {
+                if relative.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    paths::display(relative)
+                }
+            })
+            .unwrap_or_else(|| root.clone());
+        let location = ssh
+            .map(|ssh| format!("{short_root} · {}", ssh.target().host))
+            .unwrap_or(short_root);
+        let current = self.active_language_service_key() == Some(key);
+        let memory = memory_label(memory.map(|sample| sample.bytes));
+        let mut accessibility_label = format!("{name} · {location} · {state} · {memory}");
+        if current {
+            accessibility_label.push_str(" · ");
+            accessibility_label.push_str(&t!("lsp.current_file"));
+        }
+        let key = key.clone();
+        let workspace = workspace.clone();
+        let focus = focus.clone();
+        quiet_button(row_id)
+            .w_full()
+            .h(px(40.))
+            .px(px(4.))
+            .accessibility_label(accessibility_label.clone())
+            .tooltip(accessibility_label)
+            .debug_selector(move || selector.clone())
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(icon(glyph, color, 13.))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().font_semibold().child(name))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(colors.muted)
+                                            .debug_selector({
+                                                let memory = memory.clone();
+                                                move || {
+                                                    format!("language-service-row-memory: {memory}")
+                                                }
+                                            })
+                                            .child(memory),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(colors.muted)
+                                            .child(location),
+                                    )
+                                    .when(current, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(colors.accent)
+                                                .debug_selector(|| {
+                                                    "language-service-current".into()
+                                                })
+                                                .child(t!("lsp.current_file")),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(0.32))
+                            .truncate()
+                            .text_color(color)
+                            .child(state),
+                    )
+                    .child(icon(IconName::ChevronRight, colors.muted, 12.)),
+            )
+            .on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |this, cx| {
+                    if let Some(panel) = &mut this.lsp_panel {
+                        panel.selected = Some(key.clone());
+                        focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+    }
+
+    fn language_service_detail(
+        &self,
+        key: &ServerKey,
+        workspace: WeakEntity<Self>,
+        colors: Palette,
+        cx: &App,
+    ) -> Div {
+        let status = self.language_service_state(Some(key), cx);
+        let service = self.language_servers.get(key);
         let setup = match service {
             Some(LanguageService::Setup(setup)) => Some(setup),
             _ => None,
@@ -1312,74 +1698,98 @@ impl Workspace {
         let stop_disabled = !matches!(service, Some(LanguageService::Session { .. }))
             || !matches!(status, ServiceStatus::Starting | ServiceStatus::Ready);
         let start_disabled = status.pending();
-        let memory = self.language_service_memory();
+        let memory = memory_label(self.language_service_memory(key).map(|sample| sample.bytes));
+        let program = self.language_service_program(key);
+        let name = service_name(&program).to_owned();
+        let service_label = version.as_deref().map_or_else(
+            || program.clone(),
+            |version| format!("{program} · {version}"),
+        );
+        let ssh = self
+            .repository
+            .as_ref()
+            .and_then(|repo| repo.ssh.as_ref())
+            .filter(|_| key.remote);
+        let progress = service
+            .and_then(LanguageService::client)
+            .and_then(Client::progress);
         let mut panel = v_flex()
-            .debug_selector(|| "language-service-panel".into())
-            .w(px(312.).min((viewport.width - px(42.)).max(px(0.))))
             .gap_2()
-            .text_size(px(12.))
             .child(
-                div()
-                    .font_semibold()
-                    .text_size(px(13.))
-                    .child(t!("common.language_server")),
-            )
-            .when_some(project, |panel, project| {
-                let ssh = self
-                    .repository
-                    .as_ref()
-                    .filter(|_| project.key.remote)
-                    .and_then(|repo| repo.ssh.as_ref());
-                let program = match &project.key.server {
-                    ServiceServer::Builtin(server)
-                        if ssh.is_some() || setup.is_some() || managed.is_some() =>
-                    {
-                        server.name().to_owned()
-                    }
-                    ServiceServer::Builtin(server) => {
-                        server.local_display_name(&self.startup_lsp.server(*server).command)
-                    }
-                    ServiceServer::External(server) => server.server.command.clone(),
-                    ServiceServer::Worktree(server) => server.0.entry.server.command.clone(),
-                };
-                let service = version.as_deref().map_or_else(
-                    || program.clone(),
-                    |version| format!("{program} · {version}"),
-                );
-                panel
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
                     .child(
-                        service_detail(t!("lsp.server"), service.clone(), colors)
-                            .debug_selector(move || format!("language-service-server: {service}")),
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_semibold()
+                            .text_size(px(14.))
+                            .debug_selector(move || {
+                                format!("language-service-server: {service_label}")
+                            })
+                            .child(name.clone()),
                     )
-                    .when_some(ssh, |panel, ssh| {
-                        panel.child(service_detail(
-                            t!("common.ssh_host"),
-                            ssh.target().host.clone(),
-                            colors,
-                        ))
-                    })
-                    .child(service_detail(
-                        t!("lsp.project_root"),
-                        paths::display(&project.key.root),
-                        colors,
-                    ))
+                    .child(
+                        div()
+                            .id("language-service-memory")
+                            .flex_shrink_0()
+                            .text_color(colors.muted)
+                            .debug_selector(|| "language-service-memory".into())
+                            .managed_tooltip(|window, cx| {
+                                Tooltip::new(t!("lsp.memory_rss_hint").into_owned())
+                                    .build(window, cx)
+                            })
+                            .child(memory),
+                    ),
+            )
+            .when(program != name, |panel| {
+                panel.child(service_detail(t!("lsp.server"), program, colors))
             })
             .child(service_detail(t!("lsp.status"), status.label(), colors))
-            .when(project.is_some() && setup.is_none(), |panel| {
-                let rss = memory
-                    .map(|sample| super::format_binary_size(sample.bytes))
-                    .unwrap_or_else(|| t!("lsp.memory_unavailable").into_owned());
+            .child(service_detail(
+                t!("lsp.project_root"),
+                paths::display(&key.root),
+                colors,
+            ))
+            .when_some(ssh, |panel, ssh| {
+                panel.child(service_detail(
+                    t!("common.ssh_host"),
+                    ssh.target().host.clone(),
+                    colors,
+                ))
+            })
+            .when_some(version, |panel, version| {
+                panel.child(service_detail(t!("lsp.version"), version, colors))
+            })
+            .when_some(progress, |panel, progress| {
+                let label = progress_label(&progress);
                 panel.child(
-                    service_detail(t!("lsp.memory_rss"), rss, colors)
-                        .id("language-service-memory")
-                        .debug_selector(|| "language-service-memory".into())
-                        .managed_tooltip(|window, cx| {
-                            Tooltip::new(t!("lsp.memory_rss_hint").into_owned()).build(window, cx)
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(colors.soft)
+                        .debug_selector(|| "language-service-detail-progress".into())
+                        .child(progress_circle(
+                            "language-service-detail-progress-circle",
+                            &progress,
+                            &label,
+                            colors,
+                        ))
+                        .child(div().min_w_0().whitespace_normal().child(label))
+                        .when_some(progress.percentage, |row, percentage| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(colors.muted)
+                                    .child(format!("{percentage}%")),
+                            )
                         }),
                 )
             });
 
-        let worktree_workspace = workspace.clone();
+        let key = key.clone();
         if let Some(setup) = setup {
             panel = panel
                 .children(setup.progress_panel(cx, colors))
@@ -1404,7 +1814,7 @@ impl Workspace {
                                 })
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |this, cx| {
-                                        this.install_active_language_tools(cx)
+                                        this.install_language_service_tools(&key, cx);
                                     });
                                 }),
                         )
@@ -1412,6 +1822,7 @@ impl Workspace {
                 );
         } else if status.controls() {
             let stop_workspace = workspace.clone();
+            let stop_key = key.clone();
             panel = panel
                 .when_some(
                     match status {
@@ -1436,12 +1847,13 @@ impl Workspace {
                                 .tooltip(t!("lsp.shared_server"))
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |this, cx| {
-                                        this.control_language_service(true, cx);
+                                        this.control_language_service(&key, true, cx);
                                     });
                                 }),
                         )
                         .child(
                             action_button("stop-language-service")
+                                .debug_selector(|| "stop-language-service".into())
                                 .small()
                                 .ghost()
                                 .disabled(stop_disabled)
@@ -1449,14 +1861,53 @@ impl Workspace {
                                 .tooltip(t!("lsp.shared_server"))
                                 .on_click(move |_, _, cx| {
                                     _ = stop_workspace.update(cx, |this, cx| {
-                                        this.control_language_service(false, cx);
+                                        this.control_language_service(&stop_key, false, cx);
                                     });
                                 }),
                         ),
                 );
         }
-        panel.children(self.worktree_language_controls(worktree_workspace, colors))
+        panel
     }
+}
+
+fn service_name(program: &str) -> &str {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+}
+
+fn memory_label(bytes: Option<u64>) -> String {
+    bytes
+        .map(super::format_binary_size)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn progress_label(progress: &ServerProgress) -> SharedString {
+    match progress
+        .message
+        .as_deref()
+        .filter(|message| !message.is_empty())
+    {
+        Some(message) => format!("{} · {message}", progress.title).into(),
+        None => progress.title.clone().into(),
+    }
+}
+
+fn progress_circle(
+    id: &'static str,
+    progress: &ServerProgress,
+    label: &SharedString,
+    colors: Palette,
+) -> ProgressCircle {
+    ProgressCircle::new(id)
+        .small()
+        .flex_shrink_0()
+        .color(colors.accent)
+        .accessibility_label(label.clone())
+        .loading(progress.percentage.is_none())
+        .value(progress.percentage.unwrap_or_default() as f32)
 }
 
 fn last_error(error: String, colors: Palette) -> impl IntoElement {

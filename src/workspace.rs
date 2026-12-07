@@ -7110,21 +7110,29 @@ impl Workspace {
                                         }),
                                 )
                                 .child(self.status_wrap_button(file, colors, cx)),
-                        )
-                        .when(!self.standalone || file.server_project.is_some(), |bar| {
-                            bar.child(
-                                baseline_aligned(
-                                    cx,
-                                    status_size,
-                                    status_size,
-                                    self.language_service_status(file, px(status_size), colors, cx),
-                                )
-                                .debug_selector(|| "status-language-service".into())
-                                .flex_shrink_0(),
-                            )
-                        }),
+                        ),
                 )
-            });
+            })
+            .when(
+                self.repository.is_some()
+                    || !self.language_servers.is_empty()
+                    || self
+                        .files
+                        .values()
+                        .any(|file| file.server_project.is_some()),
+                |bar| {
+                    bar.child(
+                        baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            self.language_service_status(px(status_size), colors, cx),
+                        )
+                        .debug_selector(|| "status-language-service".into())
+                        .flex_shrink_0(),
+                    )
+                },
+            );
         h_flex()
             .h(px(vim::STATUS_HEIGHT))
             .debug_selector(|| "workspace-status".into())

@@ -7,6 +7,22 @@ use super::super::completion_tests::{frame, wait, with_open_workspace};
 use super::*;
 use crate::{config::ConfigFile, repository::Location};
 
+fn select_type_script_row(visual: &mut VisualTestContext, root: &Path) -> Result<()> {
+    let selector = format!(
+        "language-service-row:{}:{}",
+        LanguageServer::TypeScript.id(),
+        paths::display(root)
+    )
+    .leak();
+    wait(visual, "TypeScript server row", |visual| {
+        visual.debug_bounds(selector).is_some()
+    })?;
+    let row = visual.debug_bounds(selector).unwrap();
+    visual.simulate_click(row.center(), Modifiers::default());
+    frame(visual);
+    Ok(())
+}
+
 #[::core::prelude::v1::test]
 fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
     let fixture = tempfile::tempdir()?;
@@ -34,7 +50,7 @@ fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
         let bundle = Bundle::TypeScript;
         let key = ServerKey {
             server: ServiceServer::Builtin(server),
-            root,
+            root: root.clone(),
             remote: false,
         };
         let shared = visual.update(|_, cx| -> Result<_> {
@@ -69,6 +85,7 @@ fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
             .unwrap()
             .center();
         visual.simulate_click(trigger, Modifiers::default());
+        select_type_script_row(visual, &key.root)?;
 
         let long_archive =
             "vue typescript language server with a particularly long archive filename.tgz";
@@ -164,7 +181,8 @@ fn workspace_managed_marksman_installs_from_the_markdown_prompt() -> Result<()> 
                 ServiceServer::Builtin(LanguageServer::Marksman)
             ));
             assert!(
-                workspace.language_service_state(Some(project), cx) == ServiceStatus::NotInstalled
+                workspace.language_service_state(Some(&project.key), cx)
+                    == ServiceStatus::NotInstalled
             );
         });
         assert!(tools.lookup(Bundle::Marksman, None)?.is_none());
@@ -181,7 +199,8 @@ fn workspace_managed_marksman_installs_from_the_markdown_prompt() -> Result<()> 
                 let workspace = workspace.read(cx);
                 workspace.active_file().is_some_and(|file| {
                     file.language_server.is_some()
-                        && workspace.language_service_state(file.server_project.as_ref(), cx)
+                        && workspace
+                            .language_service_state(workspace.active_language_service_key(), cx)
                             == ServiceStatus::Ready
                 })
             })
@@ -222,11 +241,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
     let status = |visual: &mut VisualTestContext, workspace: &Entity<Workspace>| {
         visual.update(|_, cx| {
             let view = workspace.read(cx);
-            view.language_service_state(
-                view.active_file()
-                    .and_then(|file| file.server_project.as_ref()),
-                cx,
-            )
+            view.language_service_state(view.active_language_service_key(), cx)
         })
     };
 
@@ -303,6 +318,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
             .unwrap()
             .center();
         visual.simulate_click(trigger, Modifiers::default());
+        select_type_script_row(visual, &root)?;
         let shared = visual.update(|_, cx| {
             let workspace = workspace.read(cx);
             let project = workspace
@@ -497,7 +513,7 @@ fn workspace_managed_typescript_shares_ssh_setup_between_windows() -> Result<()>
                         let view = workspace.read(cx);
                         let file = view.active_file().unwrap();
                         let project = file.server_project.as_ref().unwrap();
-                        let status = view.language_service_state(Some(project), cx);
+                        let status = view.language_service_state(Some(&project.key), cx);
                         match status {
                             ServiceStatus::Ready => {
                                 assert!(project.key.is_remote());
