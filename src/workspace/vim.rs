@@ -1034,10 +1034,11 @@ impl Workspace {
         self.vim.tree_g_prefix = false;
         match key {
             Some('G') => self.navigate_tree(NavigateTree::Last, window, cx),
-            Some('h') => self.navigate_tree(NavigateTree::Left, window, cx),
+            Some('h') => self.navigate_tree(NavigateTree::Collapse, window, cx),
             Some('j') => self.navigate_tree(NavigateTree::Down, window, cx),
             Some('k') => self.navigate_tree(NavigateTree::Up, window, cx),
             Some('l') => self.navigate_tree(NavigateTree::Right, window, cx),
+            Some('-') => self.navigate_tree(NavigateTree::Parent, window, cx),
             Some('i') => self.show_vim_tree_info(window, cx),
             Some('o') => {
                 if self.vim.dismiss_tree_info() {

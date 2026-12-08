@@ -470,6 +470,7 @@ pub(super) struct GitPanel {
     review_pane: Entity<GitPane>,
     tree_pane: Entity<GitPane>,
     vim_tree_focus: FocusHandle,
+    vim_tree_blur: Option<Subscription>,
     vim_tree_path: Option<String>,
     vim_tree_return: Option<FocusHandle>,
     vim_g_prefix: bool,
@@ -752,6 +753,7 @@ impl GitPanel {
             review_pane,
             tree_pane,
             vim_tree_focus: cx.focus_handle(),
+            vim_tree_blur: None,
             vim_tree_path: None,
             vim_tree_return: None,
             vim_g_prefix: false,
@@ -2939,6 +2941,58 @@ mod tests {
         draw(visual);
         assert_eq!(keyboard_path(visual).as_deref(), Some("folder/12.txt"));
         assert_context(visual, 13);
+
+        visual.simulate_keystrokes("-");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder"));
+        assert_eq!(active(visual).as_deref(), Some("folder/12.txt"));
+        let folder = visual.debug_bounds("git-tree-row:folder:folder").unwrap();
+        visual.update(|window, cx| {
+            let sample = folder
+                .center()
+                .map(|value| value.scale(window.scale_factor()));
+            let accent = Palette::for_mode(cx.theme().mode).accent.opacity(0.13);
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds.contains(&sample)
+                    && quad.content_mask.bounds.contains(&sample)
+                    && quad.background.as_solid() == Some(accent)
+            }));
+        });
+        visual.simulate_keystrokes("l");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder/00.txt"));
+        visual.simulate_keystrokes("h");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder"));
+        assert_eq!(active(visual).as_deref(), Some("folder/00.txt"));
+        visual.read(|cx| {
+            assert!(
+                panel
+                    .read(cx)
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .directories
+                    .contains("folder")
+            )
+        });
+        assert!(
+            visual
+                .debug_bounds("git-tree-row:file:folder/00.txt")
+                .is_none()
+        );
+        visual.simulate_keystrokes("h -");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder"));
+        visual.simulate_keystrokes("l");
+        draw(visual);
+        assert_eq!(keyboard_path(visual).as_deref(), Some("folder"));
+        assert!(
+            visual
+                .debug_bounds("git-tree-row:file:folder/00.txt")
+                .is_some()
+        );
+        visual.update(|window, cx| assert!(panel.read(cx).vim_tree_focus.is_focused(window)));
 
         visual.simulate_keystrokes("shift-g");
         draw(visual);

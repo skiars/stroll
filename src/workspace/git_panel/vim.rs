@@ -192,8 +192,18 @@ impl GitPanel {
         ]
     }
 
+    pub(super) fn vim_tree_keyboard_focused(&self, window: &Window) -> bool {
+        self.diff_vim.enabled && self.vim_tree_focus.is_focused(window)
+    }
+
     pub(in crate::workspace) fn set_diff_vim(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.diff_vim.enabled = enabled;
+        if !enabled {
+            self.vim_tree_blur = None;
+            if self.vim_tree_path.take().is_some() {
+                App::notify(cx, self.tree_pane.entity_id());
+            }
+        }
         self.reset_diff_vim(cx);
     }
 

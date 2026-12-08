@@ -350,6 +350,8 @@ pub(super) enum NavigateTree {
     Down,
     Left,
     Right,
+    Collapse,
+    Parent,
     First,
     Last,
     HalfPageUp,
@@ -836,11 +838,19 @@ impl Workspace {
                         NavigateTree::HalfPageDown => {
                             Some((index + half_page).min(self.rows.len() - 1))
                         }
-                        NavigateTree::Left if row.expanded => {
+                        NavigateTree::Left | NavigateTree::Collapse if row.expanded => {
                             self.toggle_tree_directory(row.entry.path.clone(), window, cx);
                             Some(index)
                         }
-                        NavigateTree::Left => row.parent,
+                        NavigateTree::Left | NavigateTree::Parent => row.parent,
+                        NavigateTree::Collapse => row.parent.map(|parent| {
+                            self.toggle_tree_directory(
+                                self.rows[parent].entry.path.clone(),
+                                window,
+                                cx,
+                            );
+                            parent
+                        }),
                         NavigateTree::Right if row.entry.directory && !row.expanded => {
                             self.toggle_tree_directory(row.entry.path.clone(), window, cx);
                             Some(index)

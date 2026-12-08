@@ -419,7 +419,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(key, 'h' | 'j' | 'k' | 'l') {
+        if !matches!(key, 'h' | 'j' | 'k' | 'l' | '-') {
             return false;
         }
         let Some(review) = &self.review else {
@@ -447,22 +447,36 @@ impl GitPanel {
             Row::Folder { depth, .. } | Row::File { depth, .. } => *depth,
         };
         let row = &rows[index];
+        let parent = || (0..index).rev().find(|&i| depth(&rows[i]) < depth(row));
+        let directory = match key {
+            // Filtering keeps matching paths expanded.
+            'h' if self.filter.is_empty() => {
+                if matches!(row, Row::Folder { closed: false, .. }) {
+                    Some(index)
+                } else {
+                    parent()
+                }
+            }
+            'l' if matches!(row, Row::Folder { closed: true, .. }) => Some(index),
+            _ => None,
+        };
+        if let Some(index) = directory {
+            let path = path(&rows[index]);
+            let directories = Arc::make_mut(&mut self.review.as_mut().unwrap().directories);
+            if key == 'h' {
+                directories.insert(path.clone());
+            } else {
+                directories.remove(&path);
+            }
+            self.directories_changed(cx);
+            self.select_vim_tree_index(path, false, index, window, cx);
+            return true;
+        }
+
         let target = match (key, row) {
             ('j', _) => Some((index + 1).min(rows.len() - 1)),
             ('k', _) => Some(index.saturating_sub(1)),
-            ('h', Row::Folder { closed: false, .. }) | ('l', Row::Folder { closed: true, .. }) => {
-                let path = path(row);
-                let directories = Arc::make_mut(&mut self.review.as_mut().unwrap().directories);
-                if key == 'h' {
-                    directories.insert(path.clone());
-                } else {
-                    directories.remove(&path);
-                }
-                self.vim_tree_path = Some(path);
-                self.directories_changed(cx);
-                return true;
-            }
-            ('h', _) => (0..index).rev().find(|&i| depth(&rows[i]) < depth(row)),
+            ('-', _) => parent(),
             ('l', Row::Folder { .. }) => (index + 1 < rows.len()
                 && depth(&rows[index + 1]) > depth(row))
             .then_some(index + 1),
@@ -547,6 +561,11 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vim_tree_blur.is_none() {
+            self.vim_tree_blur = Some(cx.on_blur(&self.vim_tree_focus, window, |this, _, cx| {
+                App::notify(cx, this.tree_pane.entity_id());
+            }));
+        }
         self.vim_tree_path = Some(path.clone());
         if let Some(review) = &self.review {
             review
@@ -637,6 +656,17 @@ impl GitPanel {
             };
             Some((row, top))
         });
+        let highlighted = self
+            .vim_tree_path
+            .as_ref()
+            .filter(|_| self.vim_tree_keyboard_focused(window))
+            .and_then(|path| {
+                rows.iter().find_map(|row| {
+                    let (directory, row_path) = TreeRows::identity(row, &review.detail.files);
+                    (row_path == path).then(|| (directory, path.clone()))
+                })
+            })
+            .or(selected_identity);
         let total = review.detail.files.len();
         let count = rows.len();
         let content_height = frame
@@ -747,7 +777,7 @@ impl GitPanel {
                 };
                 let entry = &rows[index];
                 let selected = !visual.exiting
-                    && selected_identity.as_ref().is_some_and(|(directory, path)| {
+                    && highlighted.as_ref().is_some_and(|(directory, path)| {
                         (*directory, path.as_str()) == TreeRows::identity(entry, &detail.files)
                     });
                 Some(match entry {
@@ -797,8 +827,11 @@ impl GitPanel {
                             .when(stage_allowed, |row| {
                                 row.child(stage_checkbox(&path, &files, true))
                             })
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 _ = view.update(cx, |this, cx| {
+                                    if this.vim_tree_keyboard_focused(window) {
+                                        this.vim_tree_path = Some(path.clone());
+                                    }
                                     if let Some(review) = &mut this.review {
                                         let directories = Arc::make_mut(&mut review.directories);
                                         if !directories.remove(&path) {
@@ -916,6 +949,9 @@ impl GitPanel {
                             })
                             .on_click(move |_, window, cx| {
                                 _ = select_view.update(cx, |this, cx| {
+                                    if this.vim_tree_keyboard_focused(window) {
+                                        this.vim_tree_path = Some(select_path.clone());
+                                    }
                                     if let Some(review) = &this.review {
                                         review.tree_motion.borrow_mut().clear_row_reveal();
                                     }

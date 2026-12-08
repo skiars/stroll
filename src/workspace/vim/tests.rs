@@ -1,4 +1,9 @@
-use std::{fs, path::PathBuf, process::Command, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 
 use gpui_component::Root;
 
@@ -3044,6 +3049,24 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
 
             visual.simulate_keystrokes("ctrl-h");
             assert_tree(visual, target);
+            visual.simulate_keystrokes("-");
+            assert_tree(visual, "guide/nested");
+            visual.simulate_keystrokes("l");
+            assert_tree(visual, target);
+            visual.simulate_keystrokes("h");
+            assert_tree(visual, "guide/nested");
+            visual.read(|cx| {
+                let this = workspace.read(cx);
+                assert!(!this.expanded.contains(Path::new("guide/nested")));
+                assert_eq!(this.tabs.active(), Some(Path::new(target)));
+            });
+            visual.simulate_keystrokes("h");
+            assert_tree(visual, "guide");
+            assert!(!visual.read(|cx| workspace.read(cx).expanded.contains(Path::new("guide"))));
+            visual.simulate_keystrokes("h -");
+            assert_tree(visual, "guide");
+            visual.simulate_keystrokes("l l l l");
+            assert_tree(visual, target);
             let editor_tree_width = visual.read(|cx| workspace.read(cx).editor_tree_width);
             visual.simulate_keystrokes("ctrl-right");
             assert_tree(visual, target);
@@ -3060,7 +3083,7 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                     this.focus_tree(target.into(), window, cx);
                 })
             });
-            visual.simulate_keystrokes("ctrl-right j k l h");
+            visual.simulate_keystrokes("ctrl-right j k l h -");
             assert_tree(visual, target);
             assert_eq!(
                 visual.read(|cx| workspace.read(cx).editor_tree_width),
@@ -3158,6 +3181,17 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             hide_tree(visual);
             visual.simulate_keystrokes("ctrl-h");
             assert_tree(visual, doc_path.to_str().unwrap());
+            visual.simulate_keystrokes("-");
+            assert_tree(visual, "guide/nested");
+            visual.simulate_keystrokes("l");
+            assert_tree(visual, doc_path.to_str().unwrap());
+            visual.simulate_keystrokes("h");
+            assert_tree(visual, "guide/nested");
+            visual.read(|cx| {
+                let this = workspace.read(cx);
+                assert!(!this.docs_expanded.contains(Path::new("guide/nested")));
+                assert_eq!(this.doc.as_ref().unwrap().read(cx).path, doc_path);
+            });
             visual.simulate_keystrokes("ctrl-l");
             assert_doc(visual);
             let doc_widths = |visual: &VisualTestContext| {
