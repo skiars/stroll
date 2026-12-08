@@ -531,6 +531,12 @@ impl Source {
         self.mode
     }
 
+    pub(in crate::workspace) fn caret_offset(&self, editor: &EditorState) -> usize {
+        self.selection
+            .filter(|_| self.mode.visual())
+            .map_or_else(|| editor.cursor(), |(_, head)| head)
+    }
+
     pub(in crate::workspace) fn pending(&self) -> &str {
         &self.pending
     }

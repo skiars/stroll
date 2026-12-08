@@ -38,6 +38,19 @@ impl TabSession {
         self.paths.iter().position(|tab| tab == path)
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn move_to_slot(&mut self, path: &Path, slot: usize) -> bool {
+        let Some(index) = self.index(path) else {
+            return false;
+        };
+        if slot > self.paths.len() || slot == index || slot == index + 1 {
+            return false;
+        }
+        let tab = self.paths.remove(index);
+        self.paths.insert(slot - usize::from(index < slot), tab);
+        true
+    }
+
     /// Opens or selects a file and returns the previous preview if it was replaced.
     pub fn open(&mut self, path: PathBuf, preview: bool) -> Option<PathBuf> {
         let mut replaced = None;

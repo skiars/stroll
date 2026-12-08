@@ -7,14 +7,14 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex,
-    input::{self, EditorMode, InputModeKind as _},
+    input::{self, EditorMode, InputModeKind as _, RopeExt as _},
     v_flex,
 };
 use rust_i18n::t;
 
 use super::{
-    OpenFile, Palette, Workspace, WorkspaceView, baseline_aligned, file_tree::NavigateTree,
-    hover_info::Card,
+    CopyPathAndLine, OpenFile, Palette, Workspace, WorkspaceView, baseline_aligned,
+    file_tree::NavigateTree, hover_info::Card,
 };
 
 pub(super) use source::Source;
@@ -116,6 +116,7 @@ enum Command {
     Diagnostics,
     Rename,
     Format,
+    CopyPathAndLine,
     Go(GoCommand),
 }
 
@@ -237,6 +238,11 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "cf",
         command: Command::Format,
         label: "vim.format",
+    },
+    Binding {
+        keys: "cy",
+        command: Command::CopyPathAndLine,
+        label: "editor.copy_path_and_line",
     },
 ];
 
@@ -1259,6 +1265,7 @@ impl Workspace {
             Command::Format => source.is_some_and(|file| {
                 !self.file_editor_locked(file) && file.language_server.is_some()
             }),
+            Command::CopyPathAndLine => self.vim_path_and_line(window, cx).is_some(),
             Command::Diff => {
                 self.repository.is_some()
                     && self
@@ -1323,8 +1330,27 @@ impl Workspace {
             }
             Command::Rename => window.dispatch_action(Box::new(gpui_base::input::RenameSymbol), cx),
             Command::Format => self.format_document(&super::FormatDocument, window, cx),
+            Command::CopyPathAndLine => {
+                if let Some(location) = self.vim_path_and_line(window, cx) {
+                    location.copy_with_feedback(window, cx);
+                }
+            }
             Command::Go(_) => unreachable!("g commands are dispatched by scope"),
         }
+    }
+
+    fn vim_path_and_line(&self, window: &Window, cx: &App) -> Option<CopyPathAndLine> {
+        if self.view == WorkspaceView::Git {
+            return self.git.as_ref()?.read(cx).vim_copy_diff_line(window, cx);
+        }
+        let file = self.vim_source(window, cx)?;
+        if super::untitled::is_untitled(&file.path) {
+            return None;
+        }
+        let editor = file.editor.read(cx);
+        let offset = file.vim.caret_offset(editor);
+        let row = editor.text().offset_to_point(offset).row;
+        Some(CopyPathAndLine::new(&file.path, row + 1))
     }
 
     pub(super) fn vim_overlay(

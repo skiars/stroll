@@ -207,6 +207,7 @@ struct Entry {
 }
 
 struct DocumentLoading;
+struct PathAndLineCopied;
 
 #[derive(Default)]
 pub(super) struct Messages {
@@ -339,6 +340,18 @@ impl Messages {
 
 pub(super) fn info(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     post(Message::new(NotificationType::Info, text), window, cx);
+}
+
+pub(super) fn path_and_line_copied(path: &str, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        Notification::success(path.to_owned())
+            .title(t!("editor.path_and_line_copied"))
+            .id::<PathAndLineCopied>()
+            .delivery(NotificationDelivery::InApp)
+            .placement(PLACEMENT)
+            .occlude_background(false),
+        cx,
+    );
 }
 
 pub(super) fn warning(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {

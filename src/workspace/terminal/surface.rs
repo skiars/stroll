@@ -18,10 +18,11 @@ use gpui_component::{
 };
 
 use super::{
-    super::{toast, tree_transfer::TreeDrag},
+    super::{file_tabs::TabDrag, toast, tree_transfer::TreeDrag},
     CopyTerminal, FindInTerminal, PasteTerminal,
 };
 use crate::remote::{RepoPath, SshSession};
+use crate::repository::Repository;
 use crate::session::TerminalTab;
 use crate::terminal::{
     Command, Emulator, Event, ExitStatus, Frame, Link, LinkTarget, MouseAction, Process, PtySize,
@@ -721,28 +722,41 @@ impl Session {
         }
     }
 
-    fn accepts_tree_path(&self, drag: &TreeDrag) -> bool {
+    fn accepts_worktree_path(&self, repo: &Repository, path: &Path) -> bool {
         self.can_paste()
-            && self.root == Self::directory_root(&drag.repo.root)
+            && self.root == Self::directory_root(&repo.root)
             && self.ssh.as_ref().map(SshSession::target)
-                == drag.repo.ssh.as_ref().map(SshSession::target)
+                == repo.ssh.as_ref().map(SshSession::target)
+            && (self.ssh.is_none() || !path.is_absolute())
     }
 
     fn drop_tree_path(&mut self, drag: &TreeDrag, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepts_tree_path(drag) {
+        self.drop_worktree_path(&drag.repo, &drag.path, window, cx);
+    }
+
+    fn drop_tab_path(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((repo, path)) = drag.terminal_source(cx) {
+            self.drop_worktree_path(repo, path, window, cx);
+        }
+    }
+
+    fn drop_worktree_path(
+        &mut self,
+        repo: &Repository,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_worktree_path(repo, path) {
             return;
         }
         let directory = self.reported_directory();
         let formatted = if self.ssh.is_some() {
-            RepoPath::from_local(&drag.path).ok().and_then(|path| {
+            RepoPath::from_local(path).ok().and_then(|path| {
                 path_drop::remote_path(&self.root, path.as_str(), directory.as_deref())
             })
         } else {
-            path_drop::local_path(
-                &self.root.join(&drag.path),
-                directory.as_deref(),
-                &self.shell,
-            )
+            path_drop::local_path(&self.root.join(path), directory.as_deref(), &self.shell)
         };
         if let Some(path) = formatted {
             self.focus.focus(window, cx);
@@ -1114,9 +1128,16 @@ impl Render for Session {
                     .can_drop({
                         let session = weak.clone();
                         move |value, _, cx| {
-                            value.downcast_ref::<TreeDrag>().is_some_and(|drag| {
+                            let source = if let Some(drag) = value.downcast_ref::<TreeDrag>() {
+                                Some((drag.repo.as_ref(), drag.path.as_path()))
+                            } else {
+                                value
+                                    .downcast_ref::<TabDrag>()
+                                    .and_then(|drag| drag.terminal_source(cx))
+                            };
+                            source.is_some_and(|(repo, path)| {
                                 session
-                                    .read_with(cx, |this, _| this.accepts_tree_path(drag))
+                                    .read_with(cx, |this, _| this.accepts_worktree_path(repo, path))
                                     .unwrap_or(false)
                             })
                         }
@@ -1124,7 +1145,11 @@ impl Render for Session {
                     .drag_over::<TreeDrag>(|style, _, _, cx| {
                         style.bg(cx.theme().accent.opacity(0.15))
                     })
+                    .drag_over::<TabDrag>(|style, _, _, cx| {
+                        style.bg(cx.theme().accent.opacity(0.15))
+                    })
                     .on_drop(cx.listener(Self::drop_tree_path))
+                    .on_drop(cx.listener(Self::drop_tab_path))
                     .on_action(cx.listener(|this, _: &CopyTerminal, _, cx| {
                         this.copy_selection(cx);
                     }))
@@ -1480,7 +1505,7 @@ fn modifier_bits(mods: Modifiers) -> u16 {
 mod tests {
     use std::{
         fs,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{Arc, mpsc},
         time::{Duration, Instant},
     };
@@ -1494,7 +1519,7 @@ mod tests {
     };
     use gpui_component::{ActiveTheme as _, Root};
 
-    use super::{Command, Emulator, Event, Fade, PtySize, Session};
+    use super::{Command, Emulator, Event, Fade, PtySize, Session, path_drop};
     use crate::{
         config::ConfigFile,
         repository::{Repository, Store},
@@ -2966,6 +2991,110 @@ IFS= read -r line || exit 130
             .collect::<Vec<_>>();
         assert_eq!(writes, [format!("\x1b[200~{expected}\x1b[201~")]);
         assert_eq!(fs::read_to_string(path).unwrap(), "file contents");
+    }
+
+    #[test]
+    fn workspace_tab_drag_pastes_one_path_into_the_terminal() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let name = "a b-项目.txt";
+        fs::write(root.join(name), "file contents")?;
+        fs::write(root.join("other.txt"), "another file")?;
+        let repo = Repository::open(&root)?;
+        let expected = path_drop::local_path(&repo.root.join(name), None, "bash".as_ref()).unwrap();
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut session = crate::session::WorktreeSession::default();
+        session.tabs.open(name.into(), false);
+        session.tabs.open("other.txt".into(), false);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            view.update(cx, |view, cx| {
+                view.apply_repository(repo, session, None, None, window, cx)
+            });
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(760.)));
+        let (commands, input) = mpsc::channel();
+        let terminal = visual.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                view.show_terminal(window, cx);
+                let terminal = view.current_terminal().unwrap().tabs[0].session.clone();
+                terminal.update(cx, |terminal, cx| {
+                    terminal.pending = None;
+                    terminal.shell = "bash".into();
+                    terminal.commands = commands;
+                    terminal.emulator = Some(Emulator::new(
+                        PtySize {
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 8,
+                            cell_height: 16,
+                        },
+                        terminal.commands.clone(),
+                    ));
+                    terminal.output(vec![Event::Output(b"\x1b[?2004h".to_vec())], cx);
+                });
+                terminal
+            })
+        });
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(visual);
+        let source = visual
+            .debug_bounds("select-tab:a b-项目.txt")
+            .unwrap()
+            .center();
+        let destination = visual.read(|cx| terminal.read(cx).geometry.bounds.center());
+        let modifiers = Modifiers::none();
+        visual.simulate_mouse_move(source, None, modifiers);
+        visual.simulate_mouse_down(source, MouseButton::Left, modifiers);
+        draw(visual);
+        visual.simulate_mouse_move(
+            source + point(px(20.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw(visual);
+        assert!(visual.read(|cx| cx.has_active_drag()));
+        visual.simulate_mouse_move(destination, MouseButton::Left, modifiers);
+        draw(visual);
+        visual.simulate_mouse_up(destination, MouseButton::Left, modifiers);
+        visual.update(|window, cx| {
+            assert!(terminal.read(cx).focus.is_focused(window));
+            assert_eq!(
+                workspace.read(cx).tabs.paths(),
+                [PathBuf::from(name), PathBuf::from("other.txt")]
+            );
+        });
+        let writes = input
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::Input(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                Command::Resize(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writes, [format!("\x1b[200~{expected}\x1b[201~")]);
+        Ok(())
     }
 
     #[gpui::test]

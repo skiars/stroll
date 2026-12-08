@@ -1,6 +1,11 @@
 use rust_i18n::t;
 
-use std::path::Path;
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
@@ -14,7 +19,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::{docs, paths};
+use crate::{docs, paths, repository::Repository};
 
 use super::{
     FILE_TOOLBAR_HEIGHT, Palette, TAB_BAR_BUTTON_SIZE, TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_ICON_SIZE,
@@ -22,6 +27,84 @@ use super::{
 };
 
 const TAB_BAR_GAP: Pixels = px(6.);
+const TAB_DRAG_EDGE: Pixels = px(24.);
+const TAB_DRAG_SCROLL_STEP: Pixels = px(12.);
+
+#[derive(Clone)]
+pub(super) struct TabDrag {
+    workspace: WeakEntity<Workspace>,
+    repo: Option<Arc<Repository>>,
+    path: PathBuf,
+    label: SharedString,
+}
+
+impl TabDrag {
+    fn is_current(&self, workspace: &Workspace) -> bool {
+        let same_worktree = match (&self.repo, &workspace.repository) {
+            (Some(source), Some(current)) => source.same_worktree(current),
+            (None, None) => true,
+            _ => false,
+        };
+        workspace.view == super::WorkspaceView::Editor
+            && same_worktree
+            && workspace.tabs.index(&self.path).is_some()
+    }
+
+    pub(super) fn terminal_source(&self, cx: &App) -> Option<(&Repository, &Path)> {
+        if super::untitled::is_untitled(&self.path)
+            || !self
+                .workspace
+                .read_with(cx, |workspace, _| self.is_current(workspace))
+                .ok()?
+        {
+            return None;
+        }
+        Some((self.repo.as_deref()?, &self.path))
+    }
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::tree_transfer::path_drag_label(self.label.clone(), cx)
+    }
+}
+
+fn tab_insertion_slot(scroll: &ScrollHandle, count: usize, x: Pixels) -> Option<(usize, Pixels)> {
+    let offset = scroll.offset().x;
+    let mut previous_right = None;
+    for index in 0..count {
+        let bounds = scroll.bounds_for_item(index)?;
+        if x < bounds.center().x + offset {
+            let boundary =
+                previous_right.map_or(bounds.left(), |right| (right + bounds.left()) / 2.);
+            return Some((index, boundary + offset));
+        }
+        previous_right = Some(bounds.right());
+    }
+    previous_right.map(|right| (count, right + offset))
+}
+
+fn scroll_tab_drag_at_edge(scroll: &ScrollHandle, window: &mut Window, cx: &App) {
+    let bounds = scroll.bounds();
+    let cursor = window.mouse_position();
+    if !cx.has_active_drag() || !bounds.contains(&cursor) {
+        return;
+    }
+    let edge = TAB_DRAG_EDGE.min(bounds.size.width / 3.);
+    let mut offset = scroll.offset();
+    let next = if cursor.x < bounds.left() + edge {
+        (offset.x + TAB_DRAG_SCROLL_STEP).min(px(0.))
+    } else if cursor.x > bounds.right() - edge {
+        (offset.x - TAB_DRAG_SCROLL_STEP).max(-scroll.max_offset().x)
+    } else {
+        return;
+    };
+    if next != offset.x {
+        offset.x = next;
+        scroll.set_offset(offset);
+        window.refresh();
+    }
+}
 
 impl Workspace {
     pub(super) fn tab_bar(
@@ -80,6 +163,7 @@ impl Workspace {
         let measure = cx.weak_entity();
         let width = self.tab_viewport_width;
         let was_overflow = self.tabs_overflow;
+        let insertion_line = Rc::new(Cell::new(None));
         let strip = h_flex()
             .id("editor-tab-strip")
             .role(Role::TabList)
@@ -97,7 +181,40 @@ impl Workspace {
                     .iter()
                     .zip(labels)
                     .map(|(path, label)| self.tab_element(path, label, cx, colors)),
-            );
+            )
+            .when(!self.standalone, |strip| {
+                let owner = cx.weak_entity();
+                let hover_scroll = self.tab_scroll.clone();
+                let count = self.tabs.paths().len();
+                let insertion_line = insertion_line.clone();
+                strip
+                    .can_drop(move |value, _, cx| {
+                        value.downcast_ref::<TabDrag>().is_some_and(|drag| {
+                            drag.workspace == owner
+                                && owner
+                                    .read_with(cx, |this, _| drag.is_current(this))
+                                    .unwrap_or(false)
+                        })
+                    })
+                    .drag_over::<TabDrag>(move |style, _, window, _| {
+                        let x = window.mouse_position().x;
+                        insertion_line.set(
+                            tab_insertion_slot(&hover_scroll, count, x)
+                                .map(|(_, boundary)| boundary),
+                        );
+                        style
+                    })
+                    .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
+                        let x = window.mouse_position().x;
+                        if let Some((slot, _)) =
+                            tab_insertion_slot(&this.tab_scroll, this.tabs.paths().len(), x)
+                            && this.tabs.move_to_slot(&drag.path, slot)
+                        {
+                            this.reveal_active_tab();
+                            cx.notify();
+                        }
+                    }))
+            });
 
         // Observe the wrapper so the measurement canvas is outside the
         // scroll handle's indexed tab children.
@@ -137,6 +254,33 @@ impl Workspace {
             .child(ScrollableMask::vertical_wheel(&self.tab_scroll))
             .when(self.tabs_overflow, |this| {
                 this.child(tab_overflow_indicator(&self.tab_scroll, colors))
+            })
+            .when(!self.standalone, |this| {
+                let scroll = self.tab_scroll.clone();
+                this.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            if let Some(x) = insertion_line.take()
+                                && bounds.size.width > px(2.)
+                            {
+                                let x = x.clamp(bounds.left() + px(1.), bounds.right() - px(1.));
+                                let line = Bounds::new(
+                                    point(x - px(1.), bounds.top() + px(5.)),
+                                    size(px(2.), bounds.size.height - px(10.)),
+                                );
+                                window.paint_quad(fill(line, colors.accent));
+                                if scroll.max_offset().x > px(0.) {
+                                    window.on_next_frame(move |window, cx| {
+                                        scroll_tab_drag_at_edge(&scroll, window, cx)
+                                    });
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
             })
     }
 
@@ -215,6 +359,17 @@ impl Workspace {
                                 this.keep_tab(&select, cx);
                             }
                         }))
+                        .when(!self.standalone, |label_element| {
+                            label_element.on_drag(
+                                TabDrag {
+                                    workspace: cx.weak_entity(),
+                                    repo: self.repository.clone(),
+                                    path: path.to_owned(),
+                                    label: label.to_owned().into(),
+                                },
+                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                            )
+                        })
                         .child(div().flex_shrink_0().mr_1().child(file_type_icon(
                             self.repository.as_deref(),
                             &self.config.file_associations,
@@ -722,7 +877,7 @@ mod tests {
         Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext, TestDispatcher,
         VisualTestContext, point, px, size,
     };
-    use gpui_component::{Root, ThemeMode};
+    use gpui_component::{ActiveTheme as _, Root, ThemeMode};
 
     use super::*;
     use crate::{
@@ -779,6 +934,122 @@ mod tests {
     fn advance(visual: &mut VisualTestContext) {
         visual.executor().advance_clock(Duration::from_millis(16));
         draw(visual);
+    }
+
+    #[::core::prelude::v1::test]
+    fn workspace_tab_drag_reorders_on_drop_and_scrolls_at_the_edge() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        anyhow::ensure!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let paths = (0..10)
+            .map(|index| PathBuf::from(format!("tab-{index}.txt")))
+            .collect::<Vec<_>>();
+        let mut session = WorktreeSession {
+            view: Some(WorkspaceView::Editor),
+            ..Default::default()
+        };
+        for (index, path) in paths.iter().enumerate() {
+            fs::write(root.join(path), "file\n")?;
+            session.tabs.open(path.clone(), index == 1);
+        }
+        session.tabs.open(paths[0].clone(), false);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(520.)));
+        let repo = Repository::open(&root)?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repo, session, None, None, window, cx)
+            });
+        });
+        for _ in 0..100 {
+            advance(visual);
+            if visual.read(|cx| workspace.read(cx).active_file().is_some()) {
+                break;
+            }
+        }
+        let begin_drag = |visual: &mut VisualTestContext| {
+            let start = visual
+                .debug_bounds("select-tab:tab-1.txt")
+                .unwrap()
+                .center();
+            visual.simulate_mouse_move(start, None, Modifiers::none());
+            visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            draw(visual);
+            visual.simulate_mouse_move(
+                start + point(px(20.), px(0.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            draw(visual);
+            assert!(visual.read(App::has_active_drag));
+        };
+        let first = visual.debug_bounds("select-tab:tab-0.txt").unwrap();
+        let destination = point(first.left() + px(10.), first.center().y);
+        begin_drag(visual);
+        visual.simulate_mouse_move(destination, MouseButton::Left, Modifiers::none());
+        draw(visual);
+        visual.update(|window, cx| {
+            let accent = Palette::for_mode(cx.theme().mode).accent;
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds.size.width == px(2.).scale(window.scale_factor())
+                    && quad.background.as_solid() == Some(accent)
+                    && quad.bounds.origin.y < destination.y.scale(window.scale_factor())
+            }));
+            assert_eq!(workspace.read(cx).tabs.paths(), paths);
+        });
+        visual.simulate_mouse_up(destination, MouseButton::Left, Modifiers::none());
+        draw(visual);
+        visual.read(|cx| assert_eq!(workspace.read(cx).tabs.paths()[0], paths[1]));
+
+        begin_drag(visual);
+        let scroll = visual.read(|cx| workspace.read(cx).tab_scroll.clone());
+        let strip = scroll.bounds();
+        let destination = point(strip.right() - px(4.), strip.center().y);
+        visual.simulate_mouse_move(destination, MouseButton::Left, Modifiers::none());
+        for _ in 0..100 {
+            advance(visual);
+            if scroll.offset().x == -scroll.max_offset().x {
+                break;
+            }
+        }
+        assert!(scroll.offset().x < px(0.));
+        assert_eq!(scroll.offset().x, -scroll.max_offset().x);
+        visual.simulate_mouse_up(destination, MouseButton::Left, Modifiers::none());
+        draw(visual);
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                let mut expected = paths.clone();
+                let moved = expected.remove(1);
+                expected.push(moved);
+                assert_eq!(this.tabs.paths(), expected);
+                assert_eq!(this.tabs.active(), Some(paths[1].as_path()));
+                assert!(this.tabs.is_preview(&paths[1]));
+                this.capture_session(cx);
+                assert_eq!(this.session.tabs.paths(), expected);
+            });
+        });
+        Ok(())
     }
 
     #[::core::prelude::v1::test]

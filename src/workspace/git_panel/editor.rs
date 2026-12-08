@@ -3522,19 +3522,31 @@ impl GitPanel {
         };
         let row = editor_row_at_point(column.editor.read(cx), point)?;
         let open = editor.source_at_row(row, left)?;
-        let copy = column.source_at_row(row).and_then(|position| {
-            let review = self.review.as_ref()?;
-            let document = &review.documents[*review.by_path.get(position.path().as_str())?];
-            let path = match position.side() {
-                DiffSide::Original => document.original_path(),
-                DiffSide::Modified => document.modified_path(),
-            }?;
-            Some(CopyPathAndLine::new(
-                Path::new(path.as_str()),
-                position.line(),
-            ))
-        });
+        let copy = self.copy_diff_line_at_row(row, left);
         Some(DiffContextClick { open, copy })
+    }
+
+    pub(super) fn copy_diff_line_at_row(
+        &self,
+        row: usize,
+        original: bool,
+    ) -> Option<CopyPathAndLine> {
+        let column = if original {
+            &self.editor.original
+        } else {
+            &self.editor.modified
+        };
+        let position = column.source_at_row(row)?;
+        let review = self.review.as_ref()?;
+        let document = &review.documents[*review.by_path.get(position.path().as_str())?];
+        let path = match position.side() {
+            DiffSide::Original => document.original_path(),
+            DiffSide::Modified => document.modified_path(),
+        }?;
+        Some(CopyPathAndLine::new(
+            Path::new(path.as_str()),
+            position.line(),
+        ))
     }
 
     pub(super) fn diff_source(&self, position: &DiffLinePosition, cx: &App) -> Option<DiffSource> {

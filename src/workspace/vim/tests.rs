@@ -1564,6 +1564,65 @@ fn vim_document_find_returns_focus_without_dismissing() -> anyhow::Result<()> {
 }
 
 #[::core::prelude::v1::test]
+fn vim_copies_the_visual_head_line_and_shows_only_window_feedback() -> anyhow::Result<()> {
+    with_vim_repository(
+        "src/example.txt",
+        "one\ntwo\nthree\nfour\n",
+        &[],
+        |visual, workspace| {
+            visual.simulate_keystrokes("shift-v j");
+            draw(visual);
+            let selection = visual.read(|cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .selected_range()
+            });
+            visual.simulate_keystrokes("space c");
+            visual.executor().advance_clock(Duration::from_millis(300));
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-y").is_some());
+            visual.simulate_keystrokes("y");
+            draw(visual);
+            assert_eq!(
+                visual
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("src/example.txt:2"),
+            );
+            visual.update(|window, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                let editor = file.editor.read(cx);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                assert_eq!(editor.selected_range(), selection);
+                assert!(file.vim.mode().visual());
+                assert_eq!(window.notifications(cx).len(), 1);
+            });
+            visual.simulate_keystrokes("o space c y");
+            draw(visual);
+            assert_eq!(
+                visual
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("src/example.txt:1"),
+            );
+            visual.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
+            assert!(visual.debug_bounds("messages-unread-dot").is_none());
+            let messages = visual.debug_bounds("open-messages").unwrap().center();
+            visual.simulate_click(messages, Modifiers::none());
+            draw(visual);
+            assert!(visual.debug_bounds("messages-panel").is_some());
+            assert!(visual.debug_bounds("message-row").is_none());
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
 fn vim_yank_highlights_the_copied_range_until_its_own_timer_expires() -> anyhow::Result<()> {
     with_vim_workspace(
         "one

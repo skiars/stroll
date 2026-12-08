@@ -1058,6 +1058,25 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
             });
             (column, caret)
         });
+        if !opposite_padding {
+            visual.simulate_keystrokes("space c y");
+            settle(visual);
+            let source_path = if history && side == DiffSide::Original {
+                "old.txt"
+            } else {
+                path
+            };
+            assert_eq!(
+                visual.read_from_clipboard().and_then(|item| item.text()),
+                Some(format!("{source_path}:{line}")),
+            );
+            visual.update(|window, cx| {
+                assert!(column.read(cx).focus_handle(cx).is_focused(window));
+                assert_eq!(column.read(cx).cursor(), caret);
+                assert_eq!(window.notifications(cx).len(), 1);
+                window.clear_notifications(cx);
+            });
+        }
         visual.simulate_keystrokes("g");
         assert!(visual.debug_bounds("vim-go").is_none());
         visual.executor().advance_clock(Duration::from_millis(300));

@@ -9,7 +9,7 @@ use gpui_component::{
 use super::{GitPanel, review::has_live_target};
 use crate::session::{FilePosition, GitHistoryPane, SourceLocation};
 use crate::workspace::{
-    DiffSource, DocumentNavigation, SaveFile, SourcePosition,
+    CopyPathAndLine, DiffSource, DocumentNavigation, SaveFile, SourcePosition,
     session::{restore_file_selection, source_file_position},
     vim::{
         plain_key,
@@ -276,6 +276,21 @@ impl GitPanel {
                         && !editor.code_action_menu_state().open
                 })
         })
+    }
+
+    pub(in crate::workspace) fn vim_copy_diff_line(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<CopyPathAndLine> {
+        let column = self.focused_diff_column(window, cx)?;
+        if column == Column::Snapshot {
+            return None;
+        }
+        let editor = self.diff_editor(column)?.read(cx);
+        let offset = self.diff_vim.columns[column as usize].caret_offset(editor);
+        let row = editor.text().offset_to_point(offset).row;
+        self.copy_diff_line_at_row(row, column == Column::Original)
     }
 
     pub(in crate::workspace) fn vim_diff_go_available(

@@ -943,6 +943,7 @@
   "settings.selection_highlight": "高亮所选文本的其他出现位置",
   "settings.selection_highlight_description": "在当前编辑器中高亮与所选文本相同的其他位置。",
   "editor.copy_path_and_line": "复制路径和行",
+  "editor.path_and_line_copied": "已复制路径和行号",
   "editor.find_limit": "已超出文件大小或匹配数量限制。",
   "editor.find_empty_matches": "该正则表达式只匹配零长度位置。",
   "editor.find_capture": "未知的替换捕获组：%{capture}",

@@ -176,6 +176,11 @@ impl CopyPathAndLine {
     fn copy(&self, _: &mut Window, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.0.clone()));
     }
+
+    fn copy_with_feedback(&self, window: &mut Window, cx: &mut App) {
+        self.copy(window, cx);
+        toast::path_and_line_copied(&self.0, window, cx);
+    }
 }
 
 #[derive(Clone)]

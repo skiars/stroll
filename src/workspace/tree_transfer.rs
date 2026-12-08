@@ -27,15 +27,19 @@ pub(super) struct TreeDrag {
 
 impl Render for TreeDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::for_mode(cx.theme().mode);
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(palette.elevated)
-            .text_color(palette.ink)
-            .child(file_name(&self.path).to_owned())
+        path_drag_label(file_name(&self.path).to_owned().into(), cx)
     }
+}
+
+pub(super) fn path_drag_label(label: SharedString, cx: &App) -> Div {
+    let palette = Palette::for_mode(cx.theme().mode);
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(palette.elevated)
+        .text_color(palette.ink)
+        .child(label)
 }
 
 #[derive(Clone, PartialEq, Eq)]
