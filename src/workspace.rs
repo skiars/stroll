@@ -202,6 +202,7 @@ const TAB_BAR_BUTTON_SIZE: Pixels = px(22.);
 const TAB_CLOSE_BUTTON_SIZE: Pixels = px(20.);
 const TAB_CLOSE_ICON_SIZE: Pixels = px(14.);
 const STATUS_BUTTON_HEIGHT: Pixels = px(22.);
+const FILE_TREE_MIN_WIDTH: Pixels = px(160.);
 const PANE_RESIZE_GUTTER: Pixels = px(5.);
 const PANE_RESIZE_HIT_WIDTH: Pixels = px(4.);
 const PANE_SHADOW_OPACITY: f32 = 0.09;
@@ -7277,6 +7278,29 @@ impl Workspace {
         }
     }
 
+    fn file_tree_width_limit(width: Pixels) -> Pixels {
+        (width * 0.42).max(FILE_TREE_MIN_WIDTH)
+    }
+
+    fn visible_file_tree_width(&self, width: Pixels) -> Option<Pixels> {
+        let (visible, tree_width) = match self.view {
+            WorkspaceView::Docs => (self.session.panels.docs_tree, self.docs_tree_width),
+            WorkspaceView::Editor => (self.session.panels.editor_tree, self.editor_tree_width),
+            WorkspaceView::Git => return None,
+        };
+        (!self.standalone && visible).then(|| tree_width.min(Self::file_tree_width_limit(width)))
+    }
+
+    fn set_file_tree_width(&mut self, width: Pixels, available: Pixels, cx: &mut Context<Self>) {
+        let current = match self.view {
+            WorkspaceView::Docs => &mut self.docs_tree_width,
+            WorkspaceView::Editor => &mut self.editor_tree_width,
+            WorkspaceView::Git => return,
+        };
+        *current = width.clamp(FILE_TREE_MIN_WIDTH, Self::file_tree_width_limit(available));
+        cx.notify();
+    }
+
     fn workspace_body(
         &self,
         window: &Window,
@@ -7285,17 +7309,10 @@ impl Workspace {
         gradient: Option<ProjectGradient>,
     ) -> impl IntoElement {
         let docs = self.view == WorkspaceView::Docs;
-        let width = window.viewport_size().width;
-        let tree_limit = (width * 0.42).max(px(160.));
-        let (visible, tree_width) = if docs {
-            (self.session.panels.docs_tree, self.docs_tree_width)
-        } else {
-            (self.session.panels.editor_tree, self.editor_tree_width)
-        };
-        let visible = !self.standalone && visible;
-        let tree_width = tree_width.min(tree_limit);
-        let tree_gradient = gradient
-            .filter(|_| visible)
+        let viewport_width = window.viewport_size().width;
+        let tree_width = self.visible_file_tree_width(viewport_width);
+        let tree_gradient = tree_width
+            .and(gradient)
             .map(|gradient| PaneGradient::new(gradient, colors.bg));
         let corner = if tree_gradient.is_some() {
             project_gradient::EDITOR_CORNER
@@ -7322,18 +7339,16 @@ impl Workspace {
                         }
                         let pointer =
                             event.event.position.x - event.bounds.left() - event.drag(cx).offset();
-                        if docs {
-                            this.docs_tree_width = pointer.clamp(px(160.), tree_limit);
-                        } else {
-                            this.editor_tree_width = pointer.clamp(px(160.), tree_limit);
-                        }
-                        cx.notify();
+                        this.set_file_tree_width(pointer, viewport_width, cx);
                     }),
                 )
-                .when_some(tree_gradient.clone(), |row, gradient| {
-                    row.child(gradient.background(tree_width, corner))
-                })
-                .when(visible, |row| {
+                .when_some(
+                    tree_width.zip(tree_gradient.clone()),
+                    |row, (tree_width, gradient)| {
+                        row.child(gradient.background(tree_width, corner))
+                    },
+                )
+                .when_some(tree_width, |row, tree_width| {
                     row.child(self.sidebar(
                         tree_width,
                         window,

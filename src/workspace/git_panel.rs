@@ -1534,6 +1534,35 @@ impl GitPanel {
         true
     }
 
+    pub(super) fn vim_resize_pane(
+        &mut self,
+        delta: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.vim_focused(window, cx) {
+            return false;
+        }
+        let width = window.viewport_size().width;
+        let layout = self.layout(width);
+        let edge = if self.history_focus.is_focused(window) {
+            HandleEdge::Trailing
+        } else if self.vim_tree_focus.is_focused(window) {
+            HandleEdge::Leading
+        } else if !layout.show_tree || (layout.show_history && delta < px(0.)) {
+            HandleEdge::Trailing
+        } else {
+            HandleEdge::Leading
+        };
+        let pane_width = match edge {
+            HandleEdge::Trailing if layout.show_history => layout.history + delta,
+            HandleEdge::Leading if layout.show_tree => layout.tree - delta,
+            _ => return false,
+        };
+        self.set_side_pane_width(edge, pane_width, width, cx);
+        true
+    }
+
     pub(super) fn vim_has_tree(&self) -> bool {
         self.review.is_some()
     }
@@ -2359,13 +2388,33 @@ impl GitPanel {
 }
 
 impl GitPanel {
+    fn clamp_history_width(width: Pixels, available: Pixels) -> Pixels {
+        width.clamp(px(230.), (available * 0.36).max(px(230.)))
+    }
+
+    fn clamp_tree_width(width: Pixels, available: Pixels) -> Pixels {
+        width.clamp(px(215.), (available * 0.32).max(px(215.)))
+    }
+
+    fn set_side_pane_width(
+        &mut self,
+        edge: HandleEdge,
+        pane_width: Pixels,
+        available: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        match edge {
+            HandleEdge::Trailing => {
+                self.history_width = Self::clamp_history_width(pane_width, available)
+            }
+            HandleEdge::Leading => self.tree_width = Self::clamp_tree_width(pane_width, available),
+        }
+        cx.notify();
+    }
+
     fn layout(&self, width: Pixels) -> PaneLayout {
-        let history = self
-            .history_width
-            .clamp(px(230.), (width * 0.36).max(px(230.)));
-        let tree = self
-            .tree_width
-            .clamp(px(215.), (width * 0.32).max(px(215.)));
+        let history = Self::clamp_history_width(self.history_width, width);
+        let tree = Self::clamp_tree_width(self.tree_width, width);
         let has_tree = self.show_tree && self.review.is_some();
         let show_history = self.show_history
             && !(width < px(1000.) && self.compact_pane == CompactPane::Tree && has_tree)
@@ -2426,19 +2475,14 @@ impl Render for GitPanel {
             .overflow_hidden()
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                    let edge = event.drag(cx).edge;
                     let pointer =
                         event.event.position.x - event.bounds.left() - event.drag(cx).offset();
-                    match event.drag(cx).edge {
-                        HandleEdge::Trailing => {
-                            this.history_width =
-                                pointer.clamp(px(230.), (width * 0.36).max(px(230.)))
-                        }
-                        HandleEdge::Leading => {
-                            this.tree_width = (event.bounds.size.width - pointer)
-                                .clamp(px(215.), (width * 0.32).max(px(215.)))
-                        }
-                    }
-                    cx.notify();
+                    let pane_width = match edge {
+                        HandleEdge::Trailing => pointer,
+                        HandleEdge::Leading => event.bounds.size.width - pointer,
+                    };
+                    this.set_side_pane_width(edge, pane_width, width, cx);
                 }),
             )
             .when(layout.history_corner > px(0.), |panel| {
@@ -3632,6 +3676,18 @@ mod tests {
         ] {
             move_focus(visual, key, target);
         }
+        let widths = |visual: &VisualTestContext| {
+            visual.read(|cx| {
+                let panel = panel.read(cx);
+                (panel.history_width, panel.tree_width)
+            })
+        };
+        let (history, tree) = widths(visual);
+        move_focus(visual, "ctrl-left ctrl-right", &modified_focus);
+        assert_eq!(widths(visual), (history - px(10.), tree - px(10.)));
+        move_focus(visual, "ctrl-l ctrl-left", &tree_focus);
+        assert_eq!(widths(visual), (history - px(10.), tree));
+        move_focus(visual, "ctrl-h", &modified_focus);
         visual.simulate_resize(size(px(820.), px(560.)));
         draw(visual);
         visual.update(|_, cx| {

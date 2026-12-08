@@ -1875,6 +1875,22 @@ mod tests {
         visual.simulate_keystrokes("j");
         visual.update(|_, cx| assert_eq!(editor.read(cx).cursor_position().line, 1));
 
+        let height = visual.read(|cx| workspace.read(cx).terminals.height);
+        visual.simulate_keystrokes("ctrl-up");
+        visual.update(|window, cx| {
+            assert!(editor_focus.is_focused(window));
+            assert_eq!(workspace.read(cx).terminals.height, height + px(10.));
+        });
+        visual.simulate_keystrokes("ctrl-j ctrl-down");
+        visual.update(|window, cx| {
+            assert!(terminal_focus.is_focused(window));
+            let view = workspace.read(cx);
+            assert_eq!(view.terminals.height, height);
+            assert_eq!(view.store.terminal_height().unwrap(), Some(height.as_f32()));
+        });
+        visual.simulate_keystrokes("ctrl-k");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
         switch(visual, "ctrl-h", &tree_focus);
         visual.simulate_keystrokes("j");
         visual.update(|_, cx| assert_eq!(workspace.read(cx).tree_keyboard_path, second));

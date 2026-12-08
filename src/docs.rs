@@ -951,6 +951,32 @@ impl DocReader {
             && !self.document.headings.is_empty()
     }
 
+    fn set_outline_width(
+        &mut self,
+        width: Pixels,
+        available: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Pixels {
+        let maximum = available * 0.45;
+        self.outline_width = width.clamp(px(120.).min(maximum), maximum);
+        cx.notify();
+        self.outline_width
+    }
+
+    pub(crate) fn move_outline_divider(
+        &mut self,
+        delta: Pixels,
+        available: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pixels> {
+        if !self.outline_visible(window) {
+            return None;
+        }
+        let current = self.outline_width.min(available * 0.45);
+        Some(self.set_outline_width(current - delta, available, cx))
+    }
+
     pub(crate) fn set_outline_layout(
         &mut self,
         width: Pixels,
@@ -2389,14 +2415,12 @@ impl Render for DocReader {
                         if event.drag(cx).edge != gpui_component::resizable::HandleEdge::Leading {
                             return;
                         }
-                        let maximum = event.bounds.size.width * 0.45;
                         let width =
                             event.bounds.right() - event.event.position.x + event.drag(cx).offset();
-                        this.outline_width = width.clamp(px(120.).min(maximum), maximum);
+                        let width = this.set_outline_width(width, event.bounds.size.width, cx);
                         _ = this.workspace.update(cx, |workspace, _| {
-                            workspace.outline_width = this.outline_width;
+                            workspace.outline_width = width;
                         });
-                        cx.notify();
                     }))
                     .items_start()
                     .child(body)

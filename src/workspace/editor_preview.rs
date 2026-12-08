@@ -140,6 +140,7 @@ impl Workspace {
     }
 
     fn set_editor_preview_split_fraction(&mut self, kind: PreviewKind, fraction: f32) {
+        let fraction = fraction.clamp(MIN_SPLIT_FRACTION, MAX_SPLIT_FRACTION);
         let split = match kind {
             PreviewKind::Markdown => &mut self.session.editor_markdown_split,
             PreviewKind::Svg => &mut self.session.editor_svg_split,
@@ -149,6 +150,29 @@ impl Workspace {
             *split = value;
             self.session_revision += 1;
         }
+    }
+
+    pub(super) fn move_editor_preview_divider(
+        &mut self,
+        delta: Pixels,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(kind) = self
+            .tabs
+            .active()
+            .and_then(|path| self.preview_kind_for(path))
+        else {
+            return false;
+        };
+        if width <= px(0.) {
+            return false;
+        }
+        let fraction =
+            self.editor_preview_split_fraction(kind) + f32::from(delta) / f32::from(width);
+        self.set_editor_preview_split_fraction(kind, fraction);
+        cx.notify();
+        true
     }
 
     pub(super) fn finish_editor_preview_resize(

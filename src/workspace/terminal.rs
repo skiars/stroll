@@ -749,6 +749,24 @@ impl Workspace {
         }
     }
 
+    pub(super) fn move_terminal_divider(
+        &mut self,
+        delta: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.visible_terminal().is_none_or(|panel| panel.maximized) {
+            return false;
+        }
+        let maximum = maximum_height(window);
+        let height = self.terminals.height.clamp(px(MIN_HEIGHT), maximum);
+        let target = (height - delta).clamp(px(MIN_HEIGHT), maximum);
+        if target != height {
+            self.set_terminal_height(target, maximum, true, cx);
+        }
+        true
+    }
+
     fn terminal_font_family(&self, cx: &App) -> SharedString {
         self.terminal_font
             .clone()

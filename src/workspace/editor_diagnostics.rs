@@ -109,6 +109,33 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_diagnostic_list(&mut self, source: EntityId, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file().filter(|file| {
+            file.editor.entity_id() == source && self.visible_editor == Some(source)
+        }) else {
+            return;
+        };
+        let editor = file.editor.clone();
+        let state = editor.read(cx);
+        let caret = state.cursor();
+        let position = state.cursor_position();
+        let index = ordered_diagnostics(state)
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| {
+                let start = entry.diagnostic.range.start;
+                (
+                    !entry.range.contains(&caret),
+                    start.line.abs_diff(position.line),
+                    start.character.abs_diff(position.character),
+                )
+            })
+            .map_or(0, |(index, _)| index);
+        self.editor_diagnostics.open_for = Some(source);
+        self.select_diagnostic_row(index, cx);
+        editor.update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
+    }
+
     fn step_diagnostic(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = self
             .active_file()
@@ -232,32 +259,12 @@ impl Workspace {
             .track_focus(&focus)
             .open(self.editor_diagnostics.open_for == Some(source))
             .on_open_change(cx.listener(move |this, &open, _, cx| {
-                if open && this.visible_editor == Some(source) {
-                    this.editor_diagnostics.open_for = Some(source);
-                    if let Some(file) = this.active_file() {
-                        let editor = file.editor.clone();
-                        let state = editor.read(cx);
-                        let caret = state.cursor();
-                        let position = state.cursor_position();
-                        let index = ordered_diagnostics(state)
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, entry)| {
-                                let start = entry.diagnostic.range.start;
-                                (
-                                    !entry.range.contains(&caret),
-                                    start.line.abs_diff(position.line),
-                                    start.character.abs_diff(position.character),
-                                )
-                            })
-                            .map_or(0, |(index, _)| index);
-                        this.select_diagnostic_row(index, cx);
-                        editor.update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
-                    }
+                if open {
+                    this.open_diagnostic_list(source, cx);
                 } else if this.editor_diagnostics.open_for == Some(source) {
                     this.editor_diagnostics.open_for = None;
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .trigger(trigger)
             .content(move |_, window, cx| {
@@ -681,6 +688,27 @@ mod tests {
         key(visual, "escape");
         assert_caret(visual, 3, 2);
 
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.toggle_vim_mode(window, cx));
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(17, 1), window, cx);
+            });
+        });
+        draw(visual);
+        key(visual, "space c");
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(350));
+        draw(visual);
+        assert!(visual.debug_bounds("vim-leader-key-d").is_some());
+        key(visual, "d");
+        assert!(visual.debug_bounds("vim-leader-key-d").is_none());
+        assert_preview(visual, 1, 17, 1);
+        key(visual, "k");
+        assert_preview(visual, 0, 3, 2);
+        key(visual, "escape");
+        assert_caret(visual, 3, 2);
+
         click(visual, "status-diagnostics-trigger:1:2:1");
         visual.update(|window, cx| {
             workspace.update(cx, |this, cx| {
@@ -693,8 +721,11 @@ mod tests {
             assert_eq!(workspace.tabs.active(), Some(other.as_path()));
             assert!(workspace.editor_diagnostics.open_for.is_none());
         });
-        click(visual, "status-diagnostics-trigger:0:0:0");
+        key(visual, "space c d");
+        assert!(visual.debug_bounds("diagnostics-list-content").is_some());
         assert!(visual.debug_bounds("diagnostics-row:0").is_none());
+        key(visual, "enter");
+        assert_caret(visual, 0, 0);
         visual.update(|window, cx| {
             workspace.update(cx, |this, cx| this.open_file(source, false, window, cx));
         });

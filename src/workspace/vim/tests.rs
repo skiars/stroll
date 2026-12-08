@@ -968,6 +968,25 @@ fn editor_preview_tab_commands_follow_focus_and_preserve_find_input() -> anyhow:
                 let this = workspace.read(cx);
                 assert!(this.vim_source(window, cx).is_some());
             });
+            let divider = |visual: &mut VisualTestContext| {
+                visual
+                    .debug_bounds("editor-preview-divider-anchor")
+                    .unwrap()
+                    .left()
+            };
+            let initial = divider(visual);
+            visual.simulate_keystrokes("i ctrl-right escape");
+            draw(visual);
+            assert_eq!(divider(visual), initial);
+            visual.simulate_keystrokes("ctrl-right");
+            draw(visual);
+            assert!((divider(visual) - initial - PANE_RESIZE_STEP).abs() < px(1.));
+            visual.simulate_keystrokes("ctrl-l ctrl-left");
+            draw(visual);
+            assert!((divider(visual) - initial).abs() < px(1.));
+            visual.update(|window, cx| {
+                assert!(workspace.read(cx).vim_reader(window, cx).is_some());
+            });
             click_preview_control(visual, "editor-preview-pane");
             visual.simulate_keystrokes("shift-l");
             on_tab(visual, "other.txt");
@@ -2948,6 +2967,13 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
 
             visual.simulate_keystrokes("ctrl-h");
             assert_tree(visual, target);
+            let editor_tree_width = visual.read(|cx| workspace.read(cx).editor_tree_width);
+            visual.simulate_keystrokes("ctrl-right");
+            assert_tree(visual, target);
+            assert_eq!(
+                visual.read(|cx| workspace.read(cx).editor_tree_width),
+                editor_tree_width + PANE_RESIZE_STEP,
+            );
             visual.simulate_keystrokes("ctrl-l");
             assert_editor(visual, "Ctrl+l return");
 
@@ -2957,8 +2983,12 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                     this.focus_tree(target.into(), window, cx);
                 })
             });
-            visual.simulate_keystrokes("j k l h");
+            visual.simulate_keystrokes("ctrl-right j k l h");
             assert_tree(visual, target);
+            assert_eq!(
+                visual.read(|cx| workspace.read(cx).editor_tree_width),
+                editor_tree_width + PANE_RESIZE_STEP,
+            );
             visual.simulate_keystrokes("down");
             assert_tree(visual, "guide/nested/other.md");
 
@@ -3053,6 +3083,19 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             assert_tree(visual, doc_path.to_str().unwrap());
             visual.simulate_keystrokes("ctrl-l");
             assert_doc(visual);
+            let doc_widths = |visual: &VisualTestContext| {
+                visual.read(|cx| {
+                    let this = workspace.read(cx);
+                    (this.docs_tree_width, this.outline_width)
+                })
+            };
+            let (tree, outline) = doc_widths(visual);
+            visual.simulate_keystrokes("ctrl-left ctrl-right");
+            assert_doc(visual);
+            assert_eq!(
+                doc_widths(visual),
+                (tree - PANE_RESIZE_STEP, outline - PANE_RESIZE_STEP),
+            );
             visual.simulate_keystrokes("space e");
             assert_tree(visual, doc_path.to_str().unwrap());
             let other = "guide/nested/other.md";

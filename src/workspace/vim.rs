@@ -25,6 +25,7 @@ const SPACE: &str = "␣";
 const STATUS_BUTTON_SIZE: Pixels = px(22.);
 const STATUS_ICON_SIZE: Pixels = px(17.5);
 const STATUS_ITEM_GAP: Pixels = px(4.);
+const PANE_RESIZE_STEP: Pixels = px(10.);
 const MODE_HEIGHT: Pixels = px(18.);
 const PENDING_SAMPLE: &str = "…0000000␣";
 
@@ -112,6 +113,7 @@ enum Command {
     Close,
     Comment,
     CodeActions,
+    Diagnostics,
     Rename,
     Format,
     Go(GoCommand),
@@ -220,6 +222,11 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "ca",
         command: Command::CodeActions,
         label: "vim.code_actions",
+    },
+    Binding {
+        keys: "cd",
+        command: Command::Diagnostics,
+        label: "diagnostics.title",
     },
     Binding {
         keys: "cr",
@@ -456,7 +463,7 @@ impl Workspace {
                 return;
             }
         }
-        if self.vim_focus_pane(key, window, cx) {
+        if self.vim_focus_pane(key, window, cx) || self.vim_resize_pane(key, window, cx) {
             self.cancel_vim_keys(cx);
             consume(window, cx);
             return;
@@ -1239,6 +1246,9 @@ impl Workspace {
             Command::CodeActions => {
                 source.is_some_and(|file| file.editor.read(cx).can_open_code_actions())
             }
+            Command::Diagnostics => {
+                source.is_some_and(|file| self.visible_editor == Some(file.editor.entity_id()))
+            }
             Command::Rename => source.is_some_and(|file| {
                 file.editor
                     .read(cx)
@@ -1305,6 +1315,11 @@ impl Workspace {
             Command::Close => self.close_active_tab(&super::CloseTab, window, cx),
             Command::Comment => self.vim_source_action(source::Action::Comment, window, cx),
             Command::CodeActions => window.dispatch_action(Box::new(input::ToggleCodeActions), cx),
+            Command::Diagnostics => {
+                if let Some(file) = self.vim_source(window, cx) {
+                    self.open_diagnostic_list(file.editor.entity_id(), cx);
+                }
+            }
             Command::Rename => window.dispatch_action(Box::new(gpui_base::input::RenameSymbol), cx),
             Command::Format => self.format_document(&super::FormatDocument, window, cx),
             Command::Go(_) => unreachable!("g commands are dispatched by scope"),
@@ -1504,6 +1519,99 @@ impl Workspace {
             && self
                 .active_large_file()
                 .is_some_and(|(_, large)| large.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn vim_resize_pane(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers
+            != (Modifiers {
+                control: true,
+                ..Modifiers::none()
+            })
+            || cx.has_active_drag()
+        {
+            return false;
+        }
+        let (axis, delta) = match key.key.as_str() {
+            "left" => (Axis::Horizontal, -PANE_RESIZE_STEP),
+            "right" => (Axis::Horizontal, PANE_RESIZE_STEP),
+            "up" => (Axis::Vertical, -PANE_RESIZE_STEP),
+            "down" => (Axis::Vertical, PANE_RESIZE_STEP),
+            _ => return false,
+        };
+        if self.view == WorkspaceView::Git {
+            return axis == Axis::Horizontal
+                && self.git.as_ref().is_some_and(|panel| {
+                    panel.update(cx, |panel, cx| panel.vim_resize_pane(delta, window, cx))
+                });
+        }
+        if self.terminal_focused(window, cx) {
+            return axis == Axis::Vertical
+                && !self.terminal_composing(cx)
+                && self.move_terminal_divider(delta, window, cx);
+        }
+
+        let source = self.vim_source(window, cx);
+        if source.is_some_and(|file| {
+            let editor = file.editor.read(cx);
+            !file.vim.accepts_leader()
+                || editor.is_composing()
+                || editor.completion_menu_state().open
+                || editor.code_action_menu_state().open
+        }) {
+            return false;
+        }
+        let in_source = source.is_some();
+        let reader = self.vim_reader(window, cx);
+        let in_content = in_source
+            || reader.is_some()
+            || self.vim_non_text_preview_focused(window)
+            || self.vim_large_file_focused(window, cx)
+            || self.focus.is_focused(window);
+        if axis == Axis::Vertical {
+            return in_content && self.move_terminal_divider(delta, window, cx);
+        }
+
+        let width = window.viewport_size().width;
+        let tree_width = self.visible_file_tree_width(width);
+        let in_tree = self.tree_focus.is_focused(window) && self.tree_edit.is_none();
+        let in_document = self.view == WorkspaceView::Docs && reader.is_some();
+        if let Some(current) = tree_width
+            && (in_tree || (delta < px(0.) && (in_source || in_document)))
+        {
+            self.set_file_tree_width(current + delta, width, cx);
+            return true;
+        }
+        if !in_content {
+            return false;
+        }
+
+        let content_width = (width - tree_width.unwrap_or_default()).max(px(0.));
+        if self.view == WorkspaceView::Editor
+            && self.active_editor_preview_mode() == crate::session::EditorPreviewMode::Split
+            && (in_source || reader.is_some() || self.vim_image_focused(window))
+        {
+            return self.move_editor_preview_divider(delta, content_width, cx);
+        }
+        if in_document
+            && let Some(reader) = reader
+            && let Some(width) = reader.update(cx, |reader, cx| {
+                reader.move_outline_divider(delta, content_width, window, cx)
+            })
+        {
+            self.outline_width = width;
+            cx.notify();
+            return true;
+        }
+        if let Some(current) = tree_width {
+            self.set_file_tree_width(current + delta, width, cx);
+            return true;
+        }
+        false
     }
 
     fn vim_focus_pane(
