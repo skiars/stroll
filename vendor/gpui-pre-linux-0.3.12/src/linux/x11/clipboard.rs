@@ -47,7 +47,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -1008,18 +1008,33 @@ impl Clipboard {
         }
     }
 
-    #[allow(unused)]
-    pub(crate) fn set_image(
+    pub(crate) fn set_item(
         &self,
-        image: Image,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
-        }];
+        let mut data = Vec::new();
+        if let Some(text) = item.text() {
+            data.push(ClipboardData {
+                bytes: text.into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                let format = self.image_format_atom(image.format);
+                if !data.iter().any(|entry| entry.format == format) {
+                    data.push(ClipboardData {
+                        bytes: image.bytes().to_vec(),
+                        format,
+                    });
+                }
+            }
+        }
+        if data.is_empty() {
+            return self.set_text(Cow::Borrowed(""), selection, wait);
+        }
         self.inner.write(data, selection, wait)
     }
 

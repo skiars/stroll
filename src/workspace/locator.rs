@@ -3119,19 +3119,20 @@ impl Workspace {
         let delta = pointer - resize.pointer;
         let change = match resize.target {
             ResizeTarget::Panel(start) => {
-                let limit =
-                    |extent: Pixels, origin: Pixels| (extent - origin - LOCATOR_MARGIN).max(px(0.));
-                let max_width = limit(viewport.width, start.origin.x);
-                let max_height = limit(viewport.height, start.origin.y);
-                let min_width = px(440.).min(start.size.width).min(max_width);
-                let min_height = px(320.).min(start.size.height).min(max_height);
-                let width = (start.size.width + delta.x).clamp(min_width, max_width);
-                let height = (start.size.height + delta.y).clamp(min_height, max_height);
-                if size(width, height) == geometry.bounds.size {
+                let size = super::resize_from_corner(
+                    start,
+                    delta,
+                    point(
+                        viewport.width - LOCATOR_MARGIN,
+                        viewport.height - LOCATOR_MARGIN,
+                    ),
+                    size(px(440.), px(320.)),
+                );
+                if size == geometry.bounds.size {
                     return;
                 }
                 self.locator.position = Some(start.origin);
-                LocatorLayoutChange::Size(Some((width.as_f32(), height.as_f32())))
+                LocatorLayoutChange::Size(Some((size.width.as_f32(), size.height.as_f32())))
             }
             ResizeTarget::Divider(start) => {
                 let Some(left) = geometry.split else {
@@ -3558,31 +3559,16 @@ impl Workspace {
             .child(self.locator_footer(width, line_only, colors, window, cx))
             .when(!line_only, |popup| {
                 popup.child(
-                    div()
-                        .id("locator-resize-corner")
-                        .debug_selector(|| "locator-resize-corner".into())
-                        .aria_label(t!("locator.resize_panel"))
-                        .group("locator-resize-corner")
-                        .absolute()
-                        .right_0()
-                        .bottom_0()
-                        .size(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor(CursorStyle::ResizeUpLeftDownRight)
-                        .child(
-                            div()
-                                .flex()
-                                .opacity(0.)
-                                .group_hover("locator-resize-corner", |icon| icon.opacity(1.))
-                                .child(icon(IconName::MoveDiagonal2, colors.muted, 11.)),
-                        )
-                        .on_mouse_down(MouseButton::Left, press_resize(ResizeTarget::Panel(bounds)))
-                        .on_drag(LocatorResizeDrag, move |_, _, window, cx| {
-                            start_resize(window, cx)
-                        })
-                        .on_double_click(reset_layout(LocatorLayoutChange::Size(None))),
+                    super::corner_resize_handle(
+                        "locator-resize-corner",
+                        t!("locator.resize_panel"),
+                        colors.muted,
+                    )
+                    .on_mouse_down(MouseButton::Left, press_resize(ResizeTarget::Panel(bounds)))
+                    .on_drag(LocatorResizeDrag, move |_, _, window, cx| {
+                        start_resize(window, cx)
+                    })
+                    .on_double_click(reset_layout(LocatorLayoutChange::Size(None))),
                 )
             });
         div()

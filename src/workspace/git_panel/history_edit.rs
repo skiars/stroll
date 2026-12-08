@@ -1,5 +1,5 @@
 use gpui_component::{
-    Icon, ThemeMode, WindowExt as _,
+    Icon, InteractiveElementExt as _, ThemeMode, WindowExt as _,
     menu::{DropdownMenu as _, PopupMenu},
     radio::{Radio, RadioGroup},
 };
@@ -1190,6 +1190,7 @@ enum DialogContent {
         input: Entity<TextareaState>,
         original: String,
         dimensions: Size<Pixels>,
+        position: Option<Point<Pixels>>,
         store: Option<Arc<Store>>,
         resize_changed: bool,
     },
@@ -1205,34 +1206,35 @@ const DEFAULT_MESSAGE_DIALOG_SIZE: Size<Pixels> = Size {
     width: px(500.),
     height: px(280.),
 };
+const MESSAGE_DIALOG_PADDING: Pixels = px(16.);
 
 struct MessageDialogDrag {
     dialog: WeakEntity<HistoryDialog>,
     origin: Rc<Cell<Point<Pixels>>>,
-    dimensions: Size<Pixels>,
+    bounds: Bounds<Pixels>,
 }
 
 impl MessageDialogDrag {
     fn resize(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-        // The dialog is centered, so each edge moves half the size change.
-        let delta = (position - self.origin.get()) * 2.;
-        let resized = HistoryDialog::fit_message_size(
-            size(
-                self.dimensions.width + delta.x,
-                self.dimensions.height + delta.y,
-            ),
-            window,
-            cx,
+        let frame = HistoryDialog::message_dialog_frame(window, cx);
+        let resized = super::super::resize_from_corner(
+            self.bounds,
+            position - self.origin.get(),
+            frame.bottom_right(),
+            size(px(340.), px(200.)),
         );
         _ = self.dialog.update(cx, |this, cx| {
             if let DialogContent::Message {
                 dimensions,
+                position,
                 resize_changed,
                 ..
             } = &mut this.content
-                && HistoryDialog::fit_message_size(*dimensions, window, cx) != resized
+                && HistoryDialog::message_dialog_bounds(*dimensions, *position, frame).size
+                    != resized
             {
                 *dimensions = resized;
+                *position = Some(self.bounds.origin);
                 *resize_changed = true;
                 cx.notify();
                 window.refresh();
@@ -1300,6 +1302,7 @@ impl HistoryDialog {
                         input,
                         original: message,
                         dimensions,
+                        position: None,
                         store,
                         resize_changed: false,
                     }
@@ -1323,20 +1326,40 @@ impl HistoryDialog {
                 resize_origin: Rc::default(),
             }
         });
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let dialog = dialog.centered().title(title.clone());
-            if let DialogContent::Message { dimensions, .. } = &state.read(cx).content {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let dialog = dialog.title(title.clone());
+            if let DialogContent::Message {
+                dimensions,
+                position,
+                ..
+            } = &state.read(cx).content
+            {
+                let frame = Self::message_dialog_frame(window, cx);
+                let bounds = Self::message_dialog_bounds(*dimensions, *position, frame);
+                let padding = gpui_component::window_paddings(window);
+                let grip = state.read(cx).message_resize_handle(
+                    bounds,
+                    Palette::for_mode(cx.theme().mode),
+                    state.downgrade(),
+                );
                 let state = state.clone();
                 return dialog
-                    .width(dimensions.width)
-                    .h(dimensions.height)
+                    .width(bounds.size.width)
+                    .h(bounds.size.height)
+                    .margin_top(bounds.top() - padding.top)
+                    // The shared dialog positions the surface horizontally at the center.
+                    .left(bounds.center().x - frame.center().x)
+                    .px(MESSAGE_DIALOG_PADDING)
+                    .pb_0()
                     .keyboard(false)
                     .overlay_closable(false)
                     .on_ok(|_, _, _| false)
+                    .footer(div().relative().h_0().child(grip))
                     .content(move |body, _, _| body.child(state.clone()));
             }
             let confirm = state.clone();
             dialog
+                .centered()
                 .width(px(if wide { 680. } else { 500. }))
                 .child(state.clone())
                 .on_ok(move |_, window, cx| {
@@ -1381,67 +1404,86 @@ impl HistoryDialog {
         input
     }
 
-    fn fit_message_size(dimensions: Size<Pixels>, window: &Window, cx: &App) -> Size<Pixels> {
+    fn message_dialog_frame(window: &Window, cx: &App) -> Bounds<Pixels> {
         let padding = gpui_component::window_paddings(window);
-        let margin = cx.theme().spacing_tokens().lg * 2.;
+        let margin = cx.theme().spacing_tokens().lg;
         let viewport = window.viewport_size();
-        size(
-            dimensions
-                .width
-                .max(px(340.))
-                .min((viewport.width - padding.left - padding.right - margin).max(px(0.))),
-            dimensions
-                .height
-                .max(px(200.))
-                .min((viewport.height - padding.top - padding.bottom - margin).max(px(0.))),
+        let origin = point(padding.left + margin, padding.top + margin);
+        let limit = point(
+            viewport.width - padding.right - margin,
+            viewport.height - padding.bottom - margin,
+        );
+        Bounds::from_corners(origin, limit.max(&origin))
+    }
+
+    fn message_dialog_bounds(
+        preferred_size: Size<Pixels>,
+        position: Option<Point<Pixels>>,
+        frame: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let dimensions = preferred_size.min(&frame.size);
+        let limit = point(
+            frame.right() - dimensions.width,
+            frame.bottom() - dimensions.height,
+        );
+        let centered = frame.origin + (limit - frame.origin) / 2.;
+        Bounds::new(
+            position.unwrap_or(centered).min(&limit).max(&frame.origin),
+            dimensions,
         )
     }
 
     fn message_resize_handle(
         &self,
-        dimensions: Size<Pixels>,
+        bounds: Bounds<Pixels>,
         colors: Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+        dialog: WeakEntity<Self>,
+    ) -> Stateful<Div> {
         let origin = self.resize_origin.clone();
         let drag = MessageDialogDrag {
-            dialog: cx.weak_entity(),
+            dialog: dialog.clone(),
             origin: origin.clone(),
-            dimensions: Self::fit_message_size(dimensions, window, cx),
+            bounds,
         };
-        div()
-            .id("git-history-message-resize")
-            .debug_selector(|| "git-history-message-resize".into())
-            .aria_label(t!("git.history_edit_resize"))
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .size(px(18.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorStyle::ResizeUpLeftDownRight)
-            .child(icon(IconName::MoveDiagonal2, colors.muted, 11.))
-            .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                origin.set(event.position)
-            })
-            .on_drag(drag, |drag, _, window, cx| {
-                drag.resize(window.mouse_position(), window, cx);
-                cx.new(|_| Empty)
-            })
-            .on_drag_move({
-                let dialog = cx.weak_entity();
-                move |event: &DragMoveEvent<MessageDialogDrag>, window, cx| {
-                    let drag = event
-                        .dragged_item()
-                        .downcast_ref::<MessageDialogDrag>()
-                        .unwrap();
-                    if drag.dialog == dialog && event.event.dragging() {
-                        drag.resize(event.event.position, window, cx);
-                    }
+        let reset = dialog.clone();
+        super::super::corner_resize_handle(
+            "git-history-message-resize",
+            t!("git.history_edit_resize"),
+            colors.muted,
+        )
+        // The footer is inset by the dialog padding. Place the grip at the border.
+        .right(-MESSAGE_DIALOG_PADDING)
+        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+            origin.set(event.position)
+        })
+        .on_drag(drag, |drag, _, window, cx| {
+            drag.resize(window.mouse_position(), window, cx);
+            cx.new(|_| Empty)
+        })
+        .on_drag_move(
+            move |event: &DragMoveEvent<MessageDialogDrag>, window, cx| {
+                let drag = event
+                    .dragged_item()
+                    .downcast_ref::<MessageDialogDrag>()
+                    .unwrap();
+                if drag.dialog == dialog && event.event.dragging() {
+                    drag.resize(event.event.position, window, cx);
                 }
-            })
+            },
+        )
+        .on_double_click(move |_, window, cx| {
+            _ = reset.update(cx, |this, cx| {
+                if let DialogContent::Message {
+                    dimensions, store, ..
+                } = &mut this.content
+                {
+                    *dimensions = DEFAULT_MESSAGE_DIALOG_SIZE;
+                    Self::save_message_dialog_size(store.as_deref(), None);
+                    cx.notify();
+                    window.refresh();
+                }
+            });
+        })
     }
 
     fn finish_message_resize(&mut self) {
@@ -1452,10 +1494,15 @@ impl HistoryDialog {
             ..
         } = &mut self.content
             && std::mem::take(resize_changed)
-            && let Some(store) = store
+        {
+            Self::save_message_dialog_size(store.as_deref(), Some(*dimensions));
+        }
+    }
+
+    fn save_message_dialog_size(store: Option<&Store>, dimensions: Option<Size<Pixels>>) {
+        if let Some(store) = store
             && let Err(error) = store.save_commit_message_dialog_size(
-                dimensions.width.as_f32(),
-                dimensions.height.as_f32(),
+                dimensions.map(|size| (size.width.as_f32(), size.height.as_f32())),
             )
         {
             eprintln!("Could not save commit message dialog size: {error:#}");
@@ -1727,10 +1774,7 @@ impl Render for HistoryDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::for_mode(cx.theme().mode);
         let valid = self.valid(cx);
-        let message_size = match &self.content {
-            DialogContent::Message { dimensions, .. } => Some(*dimensions),
-            _ => None,
-        };
+        let message = matches!(self.content, DialogContent::Message { .. });
         let reset = matches!(self.content, DialogContent::Reset(..));
         let rebase_pull = matches!(
             &self.content,
@@ -1939,7 +1983,7 @@ impl Render for HistoryDialog {
             }
         };
         v_flex()
-            .when(message_size.is_some(), |body| {
+            .when(message, |body| {
                 body.h_full().min_h_0().child(
                     canvas(|_, _, _| (), {
                         let dialog = cx.weak_entity();
@@ -1975,13 +2019,7 @@ impl Render for HistoryDialog {
                 h_flex()
                     .justify_end()
                     .gap_2()
-                    .when_some(message_size, |footer, dimensions| {
-                        footer
-                            .relative()
-                            .flex_none()
-                            .pr(px(22.))
-                            .child(self.message_resize_handle(dimensions, colors, window, cx))
-                    })
+                    .when(message, |footer| footer.flex_none())
                     .child(crate::workspace::dialog_action_button(
                         action_button("git-history-edit-cancel")
                             .debug_selector(|| "git-history-edit-cancel".into())

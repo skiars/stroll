@@ -271,6 +271,49 @@ fn pane_resize_handle<T: 'static, E: 'static + Render>(
         }))
 }
 
+fn corner_resize_handle(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    color: Hsla,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .aria_label(label)
+        .group(id)
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .size(px(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .child(
+            div()
+                .flex()
+                .opacity(0.)
+                .group_hover(id, |icon| icon.opacity(1.))
+                .child(icon(IconName::MoveDiagonal2, color, 11.)),
+        )
+}
+
+fn resize_from_corner(
+    start: Bounds<Pixels>,
+    delta: Point<Pixels>,
+    limit: Point<Pixels>,
+    minimum: Size<Pixels>,
+) -> Size<Pixels> {
+    let max_width = (limit.x - start.left()).max(px(0.));
+    let max_height = (limit.y - start.top()).max(px(0.));
+    let min_width = minimum.width.min(start.size.width).min(max_width);
+    let min_height = minimum.height.min(start.size.height).min(max_height);
+    size(
+        (start.size.width + delta.x).clamp(min_width, max_width),
+        (start.size.height + delta.y).clamp(min_height, max_height),
+    )
+}
+
 #[track_caller]
 pub(crate) fn pane_scrollbar<H: ScrollbarHandle + Clone>(handle: &H) -> Scrollbar {
     thin_scrollbar(handle).styles(|styles| styles.thumb(|thumb| thumb.inset(px(4.))))

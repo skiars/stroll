@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -72,6 +73,40 @@ fn encode_file_list(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
     Some(list.into_bytes())
 }
 
+pub(crate) fn offered_mime_types(item: &ClipboardItem) -> Vec<&'static str> {
+    let mut mime_types = Vec::new();
+    if item.text().is_some() {
+        mime_types.extend(TEXT_MIME_TYPES);
+    }
+    if item.file_list().is_some() {
+        mime_types.extend(FILE_CLIPBOARD_MIME_TYPES);
+    }
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(image) = entry {
+            let mime_type = image.format.mime_type();
+            if !mime_types.contains(&mime_type) {
+                mime_types.push(mime_type);
+            }
+        }
+    }
+    mime_types
+}
+
+fn encode_clipboard(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
+    if FILE_CLIPBOARD_MIME_TYPES.contains(&mime_type) {
+        return encode_file_list(item, mime_type);
+    }
+    if TEXT_MIME_TYPES.contains(&mime_type) {
+        return item.text().map(String::into_bytes);
+    }
+    item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => {
+            Some(image.bytes().to_vec())
+        }
+        _ => None,
+    })
+}
+
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
@@ -81,7 +116,7 @@ pub(crate) struct Clipboard {
     self_mime: String,
 
     // Internal clipboard
-    contents: Option<ClipboardItem>,
+    contents: Option<Arc<ClipboardItem>>,
     primary_contents: Option<ClipboardItem>,
 
     // External clipboard
@@ -226,7 +261,7 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&mut self, item: ClipboardItem) {
+    pub fn set(&mut self, item: Arc<ClipboardItem>) {
         self.contents = Some(item);
     }
 
@@ -248,16 +283,9 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, mime_type: String, fd: OwnedFd) {
-        if let Some(item) = &self.contents {
-            let bytes = if FILE_CLIPBOARD_MIME_TYPES.contains(&mime_type.as_str()) {
-                encode_file_list(item, &mime_type)
-            } else {
-                item.text().map(String::into_bytes)
-            };
-            if let Some(bytes) = bytes {
-                self.send_bytes(fd, bytes);
-            }
+    pub fn send(&self, item: &ClipboardItem, mime_type: &str, fd: OwnedFd) {
+        if let Some(bytes) = encode_clipboard(item, mime_type) {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -278,7 +306,7 @@ impl Clipboard {
         }
 
         if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
+            return self.contents.as_deref().cloned();
         }
 
         let item = offer
@@ -339,9 +367,39 @@ impl Clipboard {
 }
 
 #[cfg(test)]
-mod file_list_tests {
+mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn image_clipboard_offers_and_sends_the_matching_binary_data() {
+        let png = Image::from_bytes(ImageFormat::Png, b"\x89PNG\r\n\x1a\n\0".to_vec());
+        let jpeg = Image::from_bytes(ImageFormat::Jpeg, b"\xff\xd8\xff\0".to_vec());
+        let mut item = ClipboardItem::new_image(&png);
+        assert_eq!(offered_mime_types(&item), ["image/png"]);
+        assert_eq!(encode_clipboard(&item, "text/plain"), None);
+        item.entries.extend([
+            ClipboardEntry::Image(jpeg.clone()),
+            ClipboardEntry::Image(png.clone()),
+            String::from("image description").into(),
+        ]);
+        let types = offered_mime_types(&item);
+        assert!(types.starts_with(&TEXT_MIME_TYPES));
+        assert_eq!(&types[TEXT_MIME_TYPES.len()..], ["image/png", "image/jpeg"]);
+        assert_eq!(
+            encode_clipboard(&item, "image/png").as_deref(),
+            Some(png.bytes())
+        );
+        assert_eq!(
+            encode_clipboard(&item, "image/jpeg").as_deref(),
+            Some(jpeg.bytes())
+        );
+        assert_eq!(encode_clipboard(&item, "image/gif"), None);
+        assert_eq!(
+            encode_clipboard(&item, "text/plain"),
+            Some(b"image description".to_vec())
+        );
+    }
 
     #[test]
     fn file_clipboard_payload_preserves_paths_and_the_cut_action() {

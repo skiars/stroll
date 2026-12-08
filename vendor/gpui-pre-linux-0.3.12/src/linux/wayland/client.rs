@@ -10,6 +10,7 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -99,7 +100,7 @@ use crate::linux::{
     open_uri_internal, read_fd_with_limit, reveal_path_internal,
     wayland::{
         clipboard::{
-            Clipboard, DataOffer, FILE_CLIPBOARD_MIME_TYPES, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES,
+            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, offered_mime_types,
         },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
@@ -507,9 +508,8 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
-    Clipboard,
+    Clipboard(Arc<gpui::ClipboardItem>),
     Drag,
 }
 
@@ -1471,24 +1471,19 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            let files = item.file_list().is_some();
-            state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
                 );
                 return;
             };
+            let item = Arc::new(item);
             let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for mime_type in TEXT_MIME_TYPES {
+                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard(item.clone()));
+            for mime_type in offered_mime_types(&item) {
                 data_source.offer(mime_type.to_string());
             }
-            if files {
-                for mime_type in FILE_CLIPBOARD_MIME_TYPES {
-                    data_source.offer(mime_type.to_string());
-                }
-            }
+            state.clipboard.set(item);
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
         }
@@ -3263,10 +3258,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
         let mut state = client.borrow_mut();
 
         match (kind, event) {
-            (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
-                state.clipboard.send(mime_type, fd);
+            (DataSourceKind::Clipboard(item), wl_data_source::Event::Send { mime_type, fd }) => {
+                state.clipboard.send(item, &mime_type, fd);
             }
-            (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+            (DataSourceKind::Clipboard(_), wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
             }
             (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {

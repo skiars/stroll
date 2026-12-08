@@ -1,5 +1,10 @@
 # GPUI patches
 
+- Linux clipboard sources advertise the MIME types of their images and send
+  the original encoded bytes on Wayland and X11. Wayland offers retain the
+  payload they advertised if a new item is copied before a receiver requests it.
+  Verify code screenshots with an external clipboard reader in a desktop session.
+
 - Source selection screenshots use the editor's syntax styles, tab stops, and
   measured wrap rows, including rows outside the viewport. GPUI rasterizes the
   shaped text independently of the window framebuffer at the current display

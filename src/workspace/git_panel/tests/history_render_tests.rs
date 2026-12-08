@@ -3478,15 +3478,33 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     open_reword(visual);
     let initial = visual.debug_bounds("dialog-0").unwrap();
     let input = visual.debug_bounds("git-history-message").unwrap();
-    drag_message_corner(visual, point(px(80.), px(60.)));
+    let grip = visual.debug_bounds("git-history-message-resize").unwrap();
+    assert_eq!(grip.size, size(px(18.), px(18.)));
+    assert_eq!(
+        grip.bottom_right(),
+        initial.bottom_right() - point(px(1.), px(1.))
+    );
+    visual.simulate_mouse_move(grip.center(), None, Modifiers::none());
+    draw(visual);
+    let delta = point(px(80.), px(60.));
+    drag_message_corner(visual, delta);
     let grown = visual.debug_bounds("dialog-0").unwrap();
     let grown_input = visual.debug_bounds("git-history-message").unwrap();
-    assert!(grown.size.width > initial.size.width && grown.size.height > initial.size.height);
+    assert_eq!(grown.origin, initial.origin);
+    assert_eq!(grown.bottom_right(), initial.bottom_right() + delta);
+    assert_eq!(
+        visual
+            .debug_bounds("git-history-message-resize")
+            .unwrap()
+            .center(),
+        grip.center() + delta
+    );
     assert!(
         grown_input.size.width > input.size.width && grown_input.size.height > input.size.height
     );
     drag_message_corner(visual, point(px(-40.), px(-30.)));
     let shrunk = visual.debug_bounds("dialog-0").unwrap();
+    assert_eq!(shrunk.origin, initial.origin);
     assert!(shrunk.size.width < grown.size.width && shrunk.size.height < grown.size.height);
     let saved = Some((shrunk.size.width.as_f32(), shrunk.size.height.as_f32()));
     assert_eq!(
@@ -3542,6 +3560,26 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
         open_reword(visual);
         visual.simulate_keystrokes("ctrl-a");
         visual.simulate_input("Squashed changes");
+        draw(visual);
+        let position = visual
+            .debug_bounds("git-history-message-resize")
+            .unwrap()
+            .center();
+        visual.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 2,
+            ..Default::default()
+        });
+        visual.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 2,
+            ..Default::default()
+        });
+        draw(visual);
+        assert_eq!(visual.debug_bounds("dialog-0").unwrap().size, initial.size);
+        assert_eq!(store.commit_message_dialog_size()?, None);
         visual.simulate_keystrokes("escape");
         visual.simulate_keystrokes("ctrl-enter");
         draw(visual);
