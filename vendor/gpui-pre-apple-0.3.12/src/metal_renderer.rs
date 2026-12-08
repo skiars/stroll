@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -32,6 +32,8 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+
+mod backdrop;
 
 // Exported to metal
 pub(crate) type PointF = gpui::Point<f32>;
@@ -143,6 +145,7 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop: backdrop::Renderer,
     unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
@@ -393,6 +396,7 @@ impl MetalRenderer {
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
         )?;
+        let backdrop = backdrop::Renderer::new(&device, &library)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -431,6 +435,7 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            backdrop,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -856,9 +861,16 @@ impl MetalRenderer {
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
 
+        // Normal frames still render directly into the framebuffer-only drawable.
+        let intermediate = if !scene.backdrop_blurs.is_empty() && texture.isFramebufferOnly() {
+            Some(self.backdrop.scene_texture(&self.device, viewport_size)?)
+        } else {
+            None
+        };
+        let scene_texture = intermediate.as_deref().unwrap_or(texture);
         let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
-            texture,
+            scene_texture,
             viewport_size,
             Some(MTLClearColor {
                 red: 0.,
@@ -868,7 +880,28 @@ impl MetalRenderer {
             }),
         )?;
 
-        for batch in scene.batches() {
+        for batch in scene.batches_with_backdrop() {
+            let batch = match batch {
+                SceneBatch::Draw(batch) => batch,
+                SceneBatch::Backdrop(blur) => {
+                    command_encoder.endEncoding();
+                    self.backdrop.draw(
+                        &self.device,
+                        &command_buffer,
+                        scene_texture,
+                        viewport_size,
+                        blur,
+                    )?;
+                    command_encoder = new_command_encoder_for_texture(
+                        &command_buffer,
+                        scene_texture,
+                        viewport_size,
+                        None,
+                    )?;
+                    continue;
+                }
+                SceneBatch::Capture | SceneBatch::Overlay => unreachable!(),
+            };
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     self.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
@@ -889,7 +922,7 @@ impl MetalRenderer {
 
                     command_encoder = new_command_encoder_for_texture(
                         &command_buffer,
-                        texture,
+                        scene_texture,
                         viewport_size,
                         None,
                     )?;
@@ -943,6 +976,10 @@ impl MetalRenderer {
         }
 
         command_encoder.endEncoding();
+        if let Some(intermediate) = intermediate {
+            self.backdrop
+                .present(&command_buffer, &intermediate, texture, viewport_size)?;
+        }
 
         Ok(command_buffer)
     }
@@ -1558,6 +1595,35 @@ fn build_pipeline_state(
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let descriptor = pipeline_descriptor(
+        library,
+        label,
+        vertex_fn_name,
+        fragment_fn_name,
+        pixel_format,
+    )?;
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
+fn pipeline_descriptor(
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+) -> Result<Retained<MTLRenderPipelineDescriptor>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
@@ -1572,17 +1638,7 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(true);
-    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-
-    device
-        .newRenderPipelineStateWithDescriptor_error(&descriptor)
-        .with_context(|| format!("creating {label} render pipeline"))
+    Ok(descriptor)
 }
 
 fn build_path_sprite_pipeline_state(

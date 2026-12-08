@@ -3649,7 +3649,7 @@ IFS= read -r line || exit 130
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn offscreen_terminal(
         dimensions: gpui::Size<Pixels>,
         ligatures: bool,
@@ -3659,7 +3659,11 @@ IFS= read -r line || exit 130
         Entity<Session>,
     )> {
         use gpui::{FontFallbacks, HeadlessAppContext};
+        #[cfg(target_os = "macos")]
+        use gpui_apple::metal_renderer::MetalHeadlessRenderer as HeadlessRenderer;
         use gpui_component::{Theme, ThemeMode};
+        #[cfg(target_os = "linux")]
+        use gpui_wgpu::WgpuHeadlessRenderer as HeadlessRenderer;
 
         struct TerminalView {
             session: Entity<Session>,
@@ -3692,7 +3696,7 @@ IFS= read -r line || exit 130
         let mut app = HeadlessAppContext::with_platform(
             text_system,
             Arc::new(gpui_kit_assets::AllAssets),
-            || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
+            || Ok(Some(Box::new(HeadlessRenderer::new()?))),
         );
         app.update(|cx| {
             gpui_component::init(cx);
@@ -3786,7 +3790,7 @@ IFS= read -r line || exit 130
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn terminal_find_paints_active_and_passive_highlights() -> anyhow::Result<()> {
         let (mut app, window, terminal) = offscreen_terminal(size(px(720.), px(140.)), false)?;

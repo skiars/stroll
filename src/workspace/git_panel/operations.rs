@@ -10,6 +10,8 @@ use gpui_component::{
 use super::*;
 use crate::git::{FileAction, HistoryEdit, HistoryTip};
 
+const COMMIT_ICON_SIZE: Pixels = px(14.);
+
 pub(super) struct CommitAmend {
     tip: HistoryTip,
     pub(super) draft: SharedString,
@@ -395,7 +397,7 @@ impl GitPanel {
         };
         let disabled = reason.is_some();
         let label = t!("ai.generate_commit");
-        let icon_size = px(14.);
+        let icon_size = COMMIT_ICON_SIZE;
         action_button("git-generate-commit-message")
             .debug_selector(|| "git-generate-commit-message".into())
             .custom(ButtonCustomVariant::new(cx))
@@ -457,6 +459,12 @@ impl GitPanel {
             .secondary()
             .small()
             .flex_shrink_0()
+            .icon(if amend {
+                IconName::PencilLine
+            } else {
+                IconName::Check
+            })
+            .icon_size(if amend { px(12.) } else { COMMIT_ICON_SIZE })
             .label(if amend {
                 t!("git.amend_commit")
             } else {
@@ -477,15 +485,19 @@ impl GitPanel {
                 .button(commit)
                 .dropdown_menu(move |menu, _, _| {
                     let owner = owner.clone();
-                    menu.min_w(px(132.)).item_with_check(
-                        PopupMenuItem::new(t!("git.amend_commit"))
-                            .disabled(amend_unavailable)
-                            .on_click(move |_, window, cx| {
-                                _ = owner
-                                    .update(cx, |panel, cx| panel.toggle_commit_amend(window, cx));
-                            }),
-                        amend,
-                    )
+                    menu.min_w(px(132.))
+                        .check_side(gpui_component::Side::Right)
+                        .item_with_check(
+                            PopupMenuItem::new(t!("git.amend_commit"))
+                                .icon(IconName::PencilLine)
+                                .disabled(amend_unavailable)
+                                .on_click(move |_, window, cx| {
+                                    _ = owner.update(cx, |panel, cx| {
+                                        panel.toggle_commit_amend(window, cx)
+                                    });
+                                }),
+                            amend,
+                        )
                 });
             div()
                 .debug_selector(|| "git-commit-split".into())

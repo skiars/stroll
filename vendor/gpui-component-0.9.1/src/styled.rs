@@ -69,17 +69,17 @@ pub(crate) fn raised_shadow() -> Vec<BoxShadow> {
     ]
 }
 
-const POPUP_BACKDROP_SUPPORTED: bool =
-    cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "windows"));
+const POPUP_BACKDROP_SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "windows",
+    target_os = "macos"
+));
 
 pub(crate) fn popup_color(cx: &App) -> Hsla {
     cx.theme()
         .popover
-        .alpha(if POPUP_BACKDROP_SUPPORTED {
-            0.5
-        } else {
-            1.
-        })
+        .alpha(if POPUP_BACKDROP_SUPPORTED { 0.5 } else { 1. })
 }
 
 /// Apply the same material to every in-window popup.

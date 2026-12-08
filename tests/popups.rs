@@ -314,13 +314,20 @@ fn directx_blurs_the_scene_under_the_popup() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn gpu_blurs_underlying_pixels_inside_clip_and_leaves_foreground_sharp() -> anyhow::Result<()> {
-    use gpui::{DevicePixels, PlatformHeadlessRenderer};
+    use gpui::DevicePixels;
+    use gpui::PlatformHeadlessRenderer;
+    #[cfg(target_os = "macos")]
+    use gpui_apple::metal_renderer::MetalHeadlessRenderer;
+    #[cfg(target_os = "linux")]
     use gpui_wgpu::WgpuHeadlessRenderer;
 
+    #[cfg(target_os = "linux")]
     let mut renderer = WgpuHeadlessRenderer::new()?;
+    #[cfg(target_os = "macos")]
+    let mut renderer = MetalHeadlessRenderer::new()?;
     let mut scene = Scene::default();
     let area = bounds(0., 0., 80., 64.);
     scene.insert_primitive(solid(area, 0x000000));
@@ -648,7 +655,7 @@ fn context_menu_reserves_two_extra_pixels_for_leading_icons(cx: &mut gpui::TestA
     assert_eq!(left("default-icon") - left("explicit-icon"), px(2.));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[gpui::test]
 fn popup_material_uses_the_web_theme_colors_and_filter(cx: &mut gpui::TestAppContext) {
     use gpui::{StyleRefinement, px};

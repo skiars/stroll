@@ -3,6 +3,92 @@
 
 using namespace metal;
 
+struct BackdropParams {
+  float4 bounds;
+  float4 clip;
+  float4 corners;
+  float4 filter_params; // Downsample factor, paired tap count, center weight, saturation.
+  float4 sample_area; // Sample origin in the scene and blend opacity.
+  float4 taps[16];
+};
+
+constexpr sampler backdrop_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+vertex float4 backdrop_vertex(uint vertex_id [[vertex_id]]) {
+  return float4(vertex_id == 1 ? 3. : -1., vertex_id == 2 ? 3. : -1., 0., 1.);
+}
+
+float4 backdrop_sample(texture2d<float> source, float2 pixel, float2 size, float scale) {
+  if (scale == 1.) {
+    return source.sample(backdrop_sampler, pixel / size, level(0.));
+  }
+  // Average the downsample footprint before filtering. Every sample covers a
+  // 2x2 block through bilinear filtering.
+  uint blocks = uint(scale) / 2;
+  float2 start = pixel - scale * 0.5;
+  float4 color = 0.;
+  for (uint y = 0; y < blocks; ++y) {
+    for (uint x = 0; x < blocks; ++x) {
+      float2 center = start + float2(2u * x + 1u, 2u * y + 1u);
+      color += source.sample(backdrop_sampler, center / size, level(0.));
+    }
+  }
+  return color / float(blocks * blocks);
+}
+
+fragment float4 backdrop_horizontal(float4 position [[position]],
+                                    texture2d<float> source [[texture(0)]],
+                                    constant BackdropParams &params [[buffer(0)]]) {
+  float2 size = float2(source.get_width(), source.get_height());
+  float scale = params.filter_params.x;
+  float2 pixel = position.xy * scale;
+  float4 color = params.filter_params.z * backdrop_sample(source, pixel, size, scale);
+  for (uint i = 0; i < uint(params.filter_params.y); ++i) {
+    float2 offset = float2(params.taps[i].x * scale, 0.);
+    color += params.taps[i].y * (backdrop_sample(source, pixel - offset, size, scale) +
+                                 backdrop_sample(source, pixel + offset, size, scale));
+  }
+  return color;
+}
+
+fragment float4 backdrop_composite(float4 position [[position]],
+                                   texture2d<float> filtered [[texture(0)]],
+                                   texture2d<float, access::read> original [[texture(1)]],
+                                   constant BackdropParams &params [[buffer(0)]]) {
+  if (any(position.xy < params.clip.xy) || any(position.xy >= params.clip.zw)) {
+    discard_fragment();
+  }
+  float2 local = position.xy - params.sample_area.xy;
+  float4 unfiltered = original.read(uint2(local));
+  float2 size = float2(filtered.get_width(), filtered.get_height());
+  float2 uv = local / (params.filter_params.x * size);
+  float4 color = params.filter_params.z * filtered.sample(backdrop_sampler, uv, level(0.));
+  for (uint i = 0; i < uint(params.filter_params.y); ++i) {
+    float2 offset = float2(0., params.taps[i].x / size.y);
+    color += params.taps[i].y * (filtered.sample(backdrop_sampler, uv - offset, level(0.)) +
+                                 filtered.sample(backdrop_sampler, uv + offset, level(0.)));
+  }
+  // Preserve the opacity of opaque content near a transparent window edge.
+  if (color.a < unfiltered.a) {
+    color = color.a > 0. ? float4(color.rgb * (unfiltered.a / color.a), unfiltered.a) : unfiltered;
+  }
+  float luma = dot(color.rgb, float3(0.213, 0.715, 0.072));
+  color.rgb = clamp(mix(float3(luma), color.rgb, params.filter_params.w), 0., 1.);
+  float2 half_size = (params.bounds.zw - params.bounds.xy) * 0.5;
+  float2 point = position.xy - params.bounds.xy - half_size;
+  float top = point.x < 0. ? params.corners.x : params.corners.y;
+  float bottom = point.x < 0. ? params.corners.w : params.corners.z;
+  float radius = point.y < 0. ? top : bottom;
+  float2 edge = abs(point) - half_size + radius;
+  float distance = length(max(edge, 0.)) + min(max(edge.x, edge.y), 0.) - radius;
+  return mix(unfiltered, color, clamp(0.5 - distance, 0., 1.) * params.sample_area.z);
+}
+
+fragment float4 backdrop_copy(float4 position [[position]],
+                              texture2d<float, access::read> source [[texture(0)]]) {
+  return source.read(uint2(position.xy));
+}
+
 float4 hsla_to_rgba(Hsla hsla);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);
@@ -715,7 +801,7 @@ fragment float4 polychrome_sprite_fragment(
   PolychromeSprite sprite = sprites[input.sprite_id];
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 sample;
+  float4 sample_area;
   if (sprite.nearest_neighbor != 0u) {
     float2 atlas_size(atlas_texture.get_width(), atlas_texture.get_height());
     int2 first_texel(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);

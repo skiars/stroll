@@ -244,7 +244,7 @@ fn open_history_at_size(
 }
 
 #[::core::prelude::v1::test]
-fn history_context_menu_paints_drop_and_reset_in_theme_colors() -> Result<()> {
+fn history_context_menu_paints_rebase_drop_and_reset_in_theme_colors() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("repo");
     fs::create_dir(&root)?;
@@ -315,9 +315,14 @@ fn history_context_menu_paints_drop_and_reset_in_theme_colors() -> Result<()> {
                 })
             })
         };
+        let rebase = icon_y(rgb(if mode.is_dark() { 0xceb5ff } else { 0x5829b6 }).into())
+            .expect("Rebase paints the theme's purple");
         let drop = icon_y(palette.danger).expect("Drop paints the theme's danger color");
         let reset = icon_y(palette.warning).expect("Reset paints the theme's warning color");
-        assert!(drop < reset, "Reset follows Drop at the bottom of the menu");
+        assert!(
+            rebase < drop && drop < reset,
+            "Rebase comes before Drop and Reset"
+        );
     }
     Ok(())
 }

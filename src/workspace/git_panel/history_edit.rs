@@ -1,5 +1,5 @@
 use gpui_component::{
-    Icon, WindowExt as _,
+    Icon, ThemeMode, WindowExt as _,
     menu::{DropdownMenu as _, PopupMenu},
     radio::{Radio, RadioGroup},
 };
@@ -70,11 +70,15 @@ impl HistoryCommand {
         }
     }
 
-    fn icon(self, colors: Palette, enabled: bool) -> Icon {
+    fn icon(self, mode: ThemeMode, enabled: bool) -> Icon {
+        let colors = Palette::for_mode(mode);
         let (name, color) = match self {
             Self::Reword => (IconName::Pencil, None),
             Self::Squash => (IconName::ListChevronsDownUp, None),
-            Self::Rebase => (IconName::ListOrdered, None),
+            Self::Rebase => (
+                IconName::ListOrdered,
+                Some(rgb(if mode.is_dark() { 0xceb5ff } else { 0x5829b6 }).into()),
+            ),
             Self::Drop => (IconName::Trash, Some(colors.danger)),
             Self::Undo => (IconName::Undo2, None),
             Self::Revert => (IconName::RotateCcw, None),
@@ -438,13 +442,13 @@ impl GitPanel {
             |rows| rows.iter().map(ToString::to_string).collect(),
         );
         let busy = self.writes_busy(cx) || self.history_preparing;
-        let colors = Palette::for_mode(cx.theme().mode);
+        let mode = cx.theme().mode;
         let command_item = |action: HistoryCommand| {
             let owner = owner.clone();
             let targets = targets.clone();
             let subject = subject.clone();
             PopupMenuItem::new(format!("{}…", action.label().trim_end_matches('…')))
-                .icon(action.icon(colors, !busy))
+                .icon(action.icon(mode, !busy))
                 .disabled(busy)
                 .on_click(move |_, window, cx| {
                     _ = owner.update(cx, |panel, cx| {
