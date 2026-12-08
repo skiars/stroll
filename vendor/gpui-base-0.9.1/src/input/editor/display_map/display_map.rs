@@ -564,6 +564,10 @@ impl DisplayMap {
         self.wrap_map.line(row)
     }
 
+    pub(crate) fn measured_line(&self, row: usize, cx: &App) -> Option<Cow<'_, LineItem>> {
+        self.wrap_map.wrapper().measured_line(row, cx)
+    }
+
     /// Get the rope text
     #[inline]
     pub fn text(&self) -> &Rope {

@@ -1,5 +1,11 @@
 # GPUI patches
 
+- Source selection screenshots use the editor's syntax styles, tab stops, and
+  measured wrap rows, including rows outside the viewport. GPUI rasterizes the
+  shaped text independently of the window framebuffer at the current display
+  and UI scale. Run the `code_screenshot` tests and the `editor_editing` and
+  `ui_scale` integration tests.
+
 - Metal renders in-window backdrop filters in scene draw order. AppKit uses
   the shared translucent material for popups, including terminal Find.
   On macOS, run `cargo test --release --locked --test popups` to check the

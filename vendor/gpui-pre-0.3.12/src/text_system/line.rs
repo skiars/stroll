@@ -7,6 +7,8 @@ use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
 
+mod raster;
+
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
 ///
 /// This is produced by `ShapedLine::compute_glyph_raster_data` during prepaint

@@ -5377,39 +5377,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
-
-        let preference = if cfg!(any(target_os = "linux", target_os = "windows")) {
-            self.text_rendering_preference.get()
-        } else {
-            TextRenderingPreference::PixelAligned
-        };
-        let hinting = preference.uses_hinting(scale_factor);
-        let vertical_steps = match preference {
-            TextRenderingPreference::HighPrecision => 4,
-            _ => SUBPIXEL_VARIANTS_Y,
-        };
-        let subpixel_steps = point(SUBPIXEL_VARIANTS_X, vertical_steps);
-        let (integer_x, phase_x) = quantize_glyph_position(glyph_origin.x, subpixel_steps.x);
-        let (integer_y, phase_y) = quantize_glyph_position(glyph_origin.y, subpixel_steps.y);
-        let integer_origin = point(integer_x, integer_y);
-        let subpixel_variant = point(phase_x, phase_y);
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
-        let params = RenderGlyphParams {
-            font_id,
-            glyph_id,
-            font_size,
-            subpixel_variant,
-            subpixel_steps,
-            scale_factor,
-            is_emoji: false,
-            subpixel_rendering,
-            hinting,
-            dilation,
-        };
-
+        let (integer_origin, params) =
+            self.glyph_raster_params(origin, font_id, glyph_id, font_size, Some(color), true);
+        let subpixel_rendering = params.subpixel_rendering;
         if let Some((tile, origin)) = self.glyph_tile(params)? {
             let bounds = Bounds {
                 origin: integer_origin + origin,
@@ -5440,6 +5410,68 @@ impl Window {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn glyph_raster_params(
+        &self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Option<Hsla>,
+        allow_lcd: bool,
+    ) -> (Point<ScaledPixels>, RenderGlyphParams) {
+        let scale_factor = self.scale_factor();
+        let glyph_origin = origin.scale(scale_factor);
+        let Some(color) = color else {
+            return (
+                glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0))),
+                RenderGlyphParams {
+                    font_id,
+                    glyph_id,
+                    font_size,
+                    subpixel_variant: Default::default(),
+                    subpixel_steps: point(SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y),
+                    scale_factor,
+                    is_emoji: true,
+                    subpixel_rendering: false,
+                    hinting: true,
+                    dilation: 0,
+                },
+            );
+        };
+
+        let preference = if cfg!(any(target_os = "linux", target_os = "windows")) {
+            self.text_rendering_preference.get()
+        } else {
+            TextRenderingPreference::PixelAligned
+        };
+        let hinting = preference.uses_hinting(scale_factor);
+        let vertical_steps = match preference {
+            TextRenderingPreference::HighPrecision => 4,
+            _ => SUBPIXEL_VARIANTS_Y,
+        };
+        let subpixel_steps = point(SUBPIXEL_VARIANTS_X, vertical_steps);
+        let (integer_x, phase_x) = quantize_glyph_position(glyph_origin.x, subpixel_steps.x);
+        let (integer_y, phase_y) = quantize_glyph_position(glyph_origin.y, subpixel_steps.y);
+        let integer_origin = point(integer_x, integer_y);
+        let subpixel_variant = point(phase_x, phase_y);
+        let subpixel_rendering = allow_lcd && self.should_use_subpixel_rendering(font_id, font_size);
+        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            subpixel_steps,
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering,
+            hinting,
+            dilation,
+        };
+
+        (integer_origin, params)
     }
 
     fn glyph_tile(
@@ -5503,21 +5535,8 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
-        let params = RenderGlyphParams {
-            font_id,
-            glyph_id,
-            font_size,
-            subpixel_variant: Default::default(),
-            subpixel_steps: point(SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y),
-            scale_factor,
-            is_emoji: true,
-            subpixel_rendering: false,
-            hinting: true,
-            dilation: 0,
-        };
+        let (integer_origin, params) =
+            self.glyph_raster_params(origin, font_id, glyph_id, font_size, None, false);
 
         if let Some((tile, origin)) = self.glyph_tile(params)? {
             let bounds = Bounds {

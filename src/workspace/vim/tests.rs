@@ -1623,6 +1623,117 @@ fn vim_copies_the_visual_head_line_and_shows_only_window_feedback() -> anyhow::R
 }
 
 #[::core::prelude::v1::test]
+fn code_screenshot_menu_and_vim_copy_png_with_transient_feedback() -> anyhow::Result<()> {
+    use gpui::{ClipboardEntry, ImageFormat, MouseButton};
+
+    with_vim_repository(
+        "src/example.rs",
+        "fn example() {\n\tlet label = \"中文\";\n}\n",
+        &[],
+        |visual, workspace| {
+            let image = |visual: &VisualTestContext| {
+                let item = visual.read_from_clipboard().expect("clipboard data");
+                let [ClipboardEntry::Image(image)] = item.entries() else {
+                    panic!("Expected a clipboard image");
+                };
+                assert_eq!(image.format, ImageFormat::Png);
+                image::load_from_memory_with_format(image.bytes(), image::ImageFormat::Png)
+                    .unwrap()
+                    .to_rgba8()
+            };
+            visual.simulate_scale_factor_change(1.);
+            visual.update(|_, cx| cx.set_reduce_motion(true));
+            visual.simulate_keystrokes("shift-v j");
+            draw(visual);
+            let (point, selection) = visual.read(|cx| {
+                let editor = workspace.read(cx).active_file().unwrap().editor.read(cx);
+                (
+                    editor.range_to_bounds(&(3..7)).unwrap().center(),
+                    editor.selected_range(),
+                )
+            });
+            let open_menu = |visual: &mut VisualTestContext| {
+                visual.simulate_mouse_down(point, MouseButton::Right, Modifiers::none());
+                visual.simulate_mouse_up(point, MouseButton::Right, Modifiers::none());
+                draw(visual);
+                assert!(visual.debug_bounds("popup-menu-surface").is_some());
+            };
+            open_menu(visual);
+            visual.simulate_keystrokes("up up enter");
+            draw(visual);
+            assert_eq!(
+                visual
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("src/example.rs:1"),
+            );
+            open_menu(visual);
+            visual.simulate_keystrokes("up enter");
+            draw(visual);
+            let menu_image = image(visual);
+            assert!(
+                menu_image
+                    .pixels()
+                    .any(|pixel| pixel != menu_image.get_pixel(0, 0))
+            );
+
+            visual.simulate_keystrokes("space c");
+            visual.executor().advance_clock(Duration::from_millis(300));
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-s").is_some());
+            visual.simulate_keystrokes("s");
+            assert_eq!(menu_image, image(visual));
+            visual.update(|window, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                let editor = file.editor.read(cx);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                assert_eq!(editor.selected_range(), selection);
+                assert_eq!(file.vim.mode(), source::Mode::VisualLine);
+                assert_eq!(window.notifications(cx).len(), 1);
+            });
+
+            visual.simulate_scale_factor_change(1.5);
+            visual.update(|window, cx| window.set_ui_scale(1.25, cx));
+            draw(visual);
+            visual.simulate_keystrokes("space c s");
+            let scaled = image(visual);
+            for (small, large) in [
+                (menu_image.width(), scaled.width()),
+                (menu_image.height(), scaled.height()),
+            ] {
+                assert!((large as f32 - small as f32 * 1.875).abs() < 2.);
+            }
+            if let Some(path) = std::env::var_os("STROLL_CODE_SCREENSHOT_TEST_OUTPUT") {
+                scaled.save(path).unwrap();
+            }
+
+            visual.simulate_keystrokes("escape space c s");
+            assert_eq!(scaled, image(visual));
+            visual.simulate_scale_factor_change(1.);
+            visual.update(|window, cx| window.set_ui_scale(1., cx));
+            draw(visual);
+            open_menu(visual);
+            visual.simulate_keystrokes("up enter");
+            draw(visual);
+            assert_eq!(
+                visual
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("src/example.rs:1"),
+            );
+            assert!(visual.debug_bounds("messages-unread-dot").is_none());
+            let messages = visual.debug_bounds("open-messages").unwrap().center();
+            visual.simulate_click(messages, Modifiers::none());
+            draw(visual);
+            assert!(visual.debug_bounds("messages-panel").is_some());
+            assert!(visual.debug_bounds("message-row").is_none());
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
 fn vim_yank_highlights_the_copied_range_until_its_own_timer_expires() -> anyhow::Result<()> {
     with_vim_workspace(
         "one

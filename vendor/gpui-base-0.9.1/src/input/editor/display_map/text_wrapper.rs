@@ -998,6 +998,25 @@ impl TextWrapper {
         cursor.item().map(Cow::Borrowed)
     }
 
+    /// Resolve deferred wrapping for a row without updating the live display map.
+    pub(crate) fn measured_line(&self, row: usize, cx: &App) -> Option<Cow<'_, LineItem>> {
+        let existing = self.line(row)?;
+        let Some(width) = self.wrap_width.filter(|width| !existing.fits_width(*width)) else {
+            return Some(existing);
+        };
+        let line = self.text.slice_line(row);
+        let mut measure = self
+            .measurement_context(cx)
+            .line_measurer(self.width_measurements.clone(), true);
+        Some(Cow::Owned(Self::wrap_line(
+            &line,
+            self.text.line_start_offset(row),
+            Some(width),
+            self.wrapping_indent,
+            &mut measure,
+        )))
+    }
+
     /// Iterate buffer lines in order.
     #[inline]
     pub(crate) fn iter_lines(&self) -> Box<dyn Iterator<Item = Cow<'_, LineItem>> + '_> {
@@ -2722,6 +2741,7 @@ mod tests {
             cursor_bounds: None,
             text_align: TextAlign::Left,
             content_width: px(0.),
+            text_style: gpui::TextStyle::default(),
         }
     }
 
@@ -3036,6 +3056,7 @@ mod tests {
             cursor_bounds: None,
             text_align: TextAlign::Left,
             content_width: px(0.),
+            text_style: gpui::TextStyle::default(),
         };
 
         assert_eq!(
@@ -3086,6 +3107,7 @@ mod tests {
             cursor_bounds: None,
             text_align: TextAlign::Left,
             content_width: px(400.),
+            text_style: gpui::TextStyle::default(),
         };
 
         let sliced = LineLayout::new()

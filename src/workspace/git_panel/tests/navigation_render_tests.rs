@@ -973,7 +973,7 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
             .unwrap()
             .center()
     });
-    menu_click(visual, target, "up enter");
+    menu_click(visual, target, "up up enter");
     assert_eq!(
         visual.read_from_clipboard().and_then(|item| item.text()),
         Some(format!("{path}:34")),
@@ -4269,7 +4269,11 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
         visual.simulate_mouse_down(hit, MouseButton::Right, Modifiers::default());
         visual.simulate_mouse_up(hit, MouseButton::Right, Modifiers::default());
         settle(visual);
-        visual.simulate_keystrokes("up up enter");
+        visual.simulate_keystrokes(if selected {
+            "up up up enter"
+        } else {
+            "up up enter"
+        });
         settle(visual);
         visual.simulate_keystrokes(if selected { "down enter" } else { "enter" });
         settle(visual);

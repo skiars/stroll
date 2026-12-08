@@ -4,6 +4,7 @@ pub mod app_coordinator;
 pub mod app_menu;
 mod audio_preview;
 mod caret_hints;
+mod code_screenshot;
 mod code_theme;
 mod config_watch;
 mod document_translation;
@@ -6760,6 +6761,7 @@ impl Workspace {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::end_source_click))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_source_click))
                     .on_action(CopyPathAndLine::copy)
+                    .on_action(cx.listener(Self::copy_code_screenshot))
                     .on_action(cx.listener(Self::close_editor_git_hunk))
                     .on_action(cx.listener(|this, _: &ClearCommitMarkers, _, cx| {
                         this.clear_editor_commit_markers(cx);
@@ -6845,12 +6847,17 @@ impl Workspace {
                                         }
                                         menu = menu.separator().submenu("Git", actions);
                                     }
-                                    match editor_row_at_point(editor, window.mouse_position()) {
+                                    menu = match editor_row_at_point(
+                                        editor,
+                                        window.mouse_position(),
+                                    ) {
                                         Some(row) if !untitled::is_untitled(&path) => {
                                             CopyPathAndLine::new(&path, row + 1).menu(menu)
                                         }
                                         _ => menu,
-                                    }
+                                    };
+                                    code_screenshot::CopyCodeScreenshot(editor_state.entity_id())
+                                        .menu(menu, editor)
                                 })
                             }),
                     )

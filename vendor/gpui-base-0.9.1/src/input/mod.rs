@@ -73,6 +73,10 @@ mod rope_ext;
 mod scrollbar_presentation;
 #[path = "editor/search.rs"]
 mod search;
+#[path = "editor/code_selection.rs"]
+mod code_selection;
+#[doc(hidden)]
+pub use code_selection::CodeSelectionLayout;
 #[path = "base/selection.rs"]
 mod selection;
 #[path = "base/state.rs"]

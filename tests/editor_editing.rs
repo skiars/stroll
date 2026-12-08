@@ -89,6 +89,79 @@ fn select(
 }
 
 #[test]
+fn code_screenshot_layout_contains_only_selected_text_including_offscreen_wraps() {
+    let long_line = "long wrapped code ".repeat(10);
+    let source = format!(
+        "prefix 中文\r\n{long_line}\n{}last suffix",
+        "\tshort\n".repeat(55)
+    );
+    with_editor(&source, true, false, false, |visual, editor| {
+        visual.simulate_resize(size(px(250.), px(200.)));
+        visual.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.set_line_number(false, window, cx));
+        });
+        let start = "prefix ".len();
+        let end = source.len() - " suffix".len();
+        select(visual, editor, start..end);
+        visual.update(|window, cx| {
+            let editor = editor.read(cx);
+            let screenshot = editor.code_selection_layout(window, cx, px(4096.)).unwrap();
+            let fragments = screenshot
+                .lines
+                .iter()
+                .map(|(_, line)| line.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(fragments.first(), Some(&"中文"));
+            assert_eq!(fragments.last(), Some(&"last"));
+            assert!(fragments.len() > 58);
+            assert_eq!(
+                fragments.concat(),
+                format!("中文{long_line}{}last", "\tshort".repeat(55))
+            );
+            assert_eq!(editor.selected_range(), start..end);
+            assert!(editor.code_selection_layout(window, cx, px(100.)).is_none());
+        });
+    });
+}
+
+#[test]
+fn code_screenshot_layout_keeps_rectangular_tab_columns_and_blank_rows() {
+    with_editor("\tfoo\n\txx\n\n", false, false, false, |visual, editor| {
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_modal_selection(&[(0, 2), (5, 7), (9, 9)], 0, cx);
+                editor.set_modal_block(
+                    0,
+                    vec![(0..2, (2., 0.)), (5..7, (2., 0.)), (9..9, (2., 5.))],
+                    0,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|window, cx| {
+            let editor = editor.read(cx);
+            let screenshot = editor.code_selection_layout(window, cx, px(4096.)).unwrap();
+            assert_eq!(screenshot.lines.len(), 6);
+            for (row, (lines, expected)) in screenshot
+                .lines
+                .chunks_exact(2)
+                .zip(["\tf", "\tx", ""])
+                .enumerate()
+            {
+                assert_eq!(lines[0].1.text.as_str(), (row + 1).to_string());
+                assert_eq!(lines[1].1.text.as_str(), expected);
+                assert_eq!(lines[1].0.x, screenshot.lines[1].0.x);
+            }
+            assert_eq!(
+                screenshot.lines[5].0.y - screenshot.lines[3].0.y,
+                screenshot.line_height
+            );
+        });
+    });
+}
+
+#[test]
 fn backward_word_delete_removes_one_whitespace_line() {
     for (source, caret, expected, destination) in [
         ("prev  \n \t\nnext", 8, "prev  \nnext", 6),

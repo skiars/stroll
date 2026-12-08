@@ -117,6 +117,7 @@ enum Command {
     Rename,
     Format,
     CopyPathAndLine,
+    CopyCodeScreenshot,
     Go(GoCommand),
 }
 
@@ -243,6 +244,11 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "cy",
         command: Command::CopyPathAndLine,
         label: "editor.copy_path_and_line",
+    },
+    Binding {
+        keys: "cs",
+        command: Command::CopyCodeScreenshot,
+        label: "editor.copy_code_screenshot",
     },
 ];
 
@@ -1266,6 +1272,9 @@ impl Workspace {
                 !self.file_editor_locked(file) && file.language_server.is_some()
             }),
             Command::CopyPathAndLine => self.vim_path_and_line(window, cx).is_some(),
+            Command::CopyCodeScreenshot => {
+                source.is_some_and(|file| file.editor.read(cx).can_capture_code_selection())
+            }
             Command::Diff => {
                 self.repository.is_some()
                     && self
@@ -1333,6 +1342,13 @@ impl Workspace {
             Command::CopyPathAndLine => {
                 if let Some(location) = self.vim_path_and_line(window, cx) {
                     location.copy_with_feedback(window, cx);
+                }
+            }
+            Command::CopyCodeScreenshot => {
+                if let Some(file) = self.vim_source(window, cx) {
+                    let action =
+                        super::code_screenshot::CopyCodeScreenshot(file.editor.entity_id());
+                    self.copy_code_screenshot(&action, window, cx);
                 }
             }
             Command::Go(_) => unreachable!("g commands are dispatched by scope"),

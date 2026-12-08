@@ -5513,6 +5513,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             cursor_bounds: None,
             text_align: state.text_align,
             content_width: bounds.size.width,
+            text_style: text_style.clone(),
         };
 
         let run = TextRun {
