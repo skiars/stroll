@@ -17,7 +17,10 @@ use gpui_component::{
     ActiveTheme, Theme, ThemeMode, animation::ease_in_cubic, menu::ContextMenuExt as _,
 };
 
-use super::super::{toast, tree_transfer::TreeDrag};
+use super::{
+    super::{toast, tree_transfer::TreeDrag},
+    CopyTerminal, FindInTerminal, PasteTerminal,
+};
 use crate::remote::{RepoPath, SshSession};
 use crate::session::TerminalTab;
 use crate::terminal::{
@@ -27,6 +30,7 @@ use crate::terminal::{
 
 #[cfg(windows)]
 mod directory;
+mod find;
 mod links;
 mod paint;
 mod path_drop;
@@ -68,6 +72,7 @@ pub(super) struct Session {
     commands: Sender<Command>,
     pending: Option<(mpsc::Receiver<Command>, async_channel::Sender<Event>)>,
     emulator: Option<Emulator>,
+    find: find::Find,
     frame: Frame,
     dirty: bool,
     appearance: Option<Appearance>,
@@ -287,6 +292,7 @@ impl Session {
             pending: Some((requests, output)),
             process: None,
             emulator: None,
+            find: find::Find::default(),
             status: Status::Starting,
             frame: Frame::default(),
             dirty: true,
@@ -455,6 +461,7 @@ impl Session {
 
     fn output(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
         let mut title_changed = false;
+        let mut grid_changed = false;
         for event in events {
             match event {
                 Event::Output(bytes) => {
@@ -465,6 +472,7 @@ impl Session {
                     if let Some(emulator) = &mut self.emulator {
                         emulator.write(&bytes);
                         self.dirty = true;
+                        grid_changed = true;
                     }
                     if matches!(self.status, Status::Starting) {
                         self.set_status(Status::Running, cx);
@@ -481,6 +489,7 @@ impl Session {
                     if let Some(emulator) = &mut self.emulator {
                         emulator.finish_sync();
                         self.dirty = true;
+                        grid_changed = true;
                     }
                     self.set_status(Status::Exited(code), cx);
                 }
@@ -489,6 +498,9 @@ impl Session {
         }
         if title_changed {
             self.refresh_title(cx);
+        }
+        if grid_changed {
+            self.schedule_find_refresh(cx);
         }
         self.schedule_sync(cx);
         cx.notify();
@@ -514,6 +526,7 @@ impl Session {
                 {
                     emulator.finish_sync();
                     this.dirty = true;
+                    this.schedule_find_refresh(cx);
                     cx.notify();
                 }
                 this.schedule_sync(cx);
@@ -579,6 +592,7 @@ impl Session {
                 cfg!(windows) && self.ssh.is_none(),
             );
             self.emulator = Some(emulator);
+            self.schedule_find_refresh(cx);
             let process = match &self.ssh {
                 Some(ssh) => Process::start_remote(
                     ssh.clone(),
@@ -606,6 +620,7 @@ impl Session {
             emulator.resize(size, cfg!(windows) && self.ssh.is_none());
             _ = self.commands.send(Command::Resize(size));
             self.dirty = true;
+            self.schedule_find_refresh(cx);
         }
         self.geometry = geometry;
         if self.appearance.is_none() {
@@ -631,16 +646,6 @@ impl Session {
         let mods = stroke.modifiers;
         let key = stroke.key.as_str();
         if self.emulator.is_none() {
-            cx.stop_propagation();
-            return;
-        }
-        if super::super::shortcuts::matches("terminal.copy", stroke, cx) {
-            self.copy_selection(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if super::super::shortcuts::matches("terminal.paste", stroke, cx) {
-            self.paste_clipboard(cx);
             cx.stop_propagation();
             return;
         }
@@ -1087,13 +1092,11 @@ impl Render for Session {
         let scrollbar = weak.clone();
         let menu_session = weak.clone();
         let active_scrollbar = self.frame.scroll_maximum() != 0;
-        div()
-            .id("terminal-screen")
-            .size_full()
+        let viewport = div()
+            .flex_1()
+            .w_full()
             .min_h_0()
             .flex()
-            .overflow_hidden()
-            .key_context("Terminal")
             .child(
                 div()
                     .id("terminal-input")
@@ -1122,6 +1125,12 @@ impl Render for Session {
                         style.bg(cx.theme().accent.opacity(0.15))
                     })
                     .on_drop(cx.listener(Self::drop_tree_path))
+                    .on_action(cx.listener(|this, _: &CopyTerminal, _, cx| {
+                        this.copy_selection(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &PasteTerminal, _, cx| {
+                        this.paste_clipboard(cx);
+                    }))
                     .on_key_down(cx.listener(Self::focused_key))
                     .on_any_mouse_down(cx.listener(Self::mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -1328,7 +1337,34 @@ impl Render for Session {
                         )
                         .size_full(),
                     ),
-            )
+            );
+        div()
+            .id("terminal-screen")
+            .relative()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .key_context("Terminal")
+            .on_action(move |_: &FindInTerminal, window, cx| {
+                if let Some(session) = weak.upgrade() {
+                    Self::open_find(&session, window, cx);
+                }
+            })
+            .child(viewport)
+            .children(self.find.panel.clone().map(|panel| {
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left_0()
+                    .right_0()
+                    .pl(px(8.))
+                    .pr(px(14.))
+                    .flex()
+                    .justify_end()
+                    .child(div().w_full().max_w(rems(36.)).child(panel))
+            }))
     }
 }
 
@@ -3032,6 +3068,152 @@ IFS= read -r line || exit 130
     }
 
     #[gpui::test]
+    fn terminal_find_searches_scrollback_and_keeps_input_local(cx: &mut TestAppContext) {
+        let output = format!("MATCH 中\r\n{}match 中", "filler\r\n".repeat(100));
+        let (terminal, input, cx) = terminal_fixture(cx, &output);
+        let (find, paste) = if cfg!(target_os = "macos") {
+            ("cmd-f", "cmd-v")
+        } else {
+            ("ctrl-shift-f", "ctrl-v")
+        };
+        let active_row = |this: &Session| {
+            this.frame.rows.iter().enumerate().find_map(|(row, cells)| {
+                let mut highlights = vec![0; cells.len()];
+                this.find
+                    .matches
+                    .highlight_row(&this.frame, row, &mut highlights);
+                (highlights.get(..8) == Some(&[2; 8])).then_some(row)
+            })
+        };
+        cx.simulate_keystrokes("ctrl-f");
+        assert!(
+            input
+                .try_iter()
+                .any(|command| matches!(command, Command::Input(bytes) if bytes == b"\x06"))
+        );
+        cx.simulate_keystrokes(find);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let panel = terminal.read(cx).find.panel.as_ref().unwrap().read(cx);
+            assert!(panel.is_open() && panel.focus_handle(cx).is_focused(window));
+            cx.write_to_clipboard(ClipboardItem::new_string("match 中".to_owned()));
+        });
+        assert!(cx.debug_bounds("find-bar").is_some());
+        cx.simulate_keystrokes(paste);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let this = terminal.read(cx);
+            assert!(active_row(this).is_some());
+            assert_eq!(this.frame.scroll_offset, this.frame.scroll_maximum());
+        });
+        cx.simulate_keystrokes("shift-enter");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let this = terminal.read(cx);
+            assert_eq!(this.frame.scroll_offset, 0);
+            assert_eq!(active_row(this), Some(0));
+            assert!(this.selection_text().is_none());
+        });
+        cx.update(|_, cx| {
+            terminal.update(cx, |this, cx| {
+                this.output(vec![Event::Output("\r\nmatch 中".as_bytes().to_vec())], cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter enter");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let this = terminal.read(cx);
+            assert_eq!(active_row(this), Some(this.frame.rows.len() - 1));
+            assert_eq!(this.frame.scroll_offset, this.frame.scroll_maximum());
+        });
+        cx.simulate_keystrokes(find);
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let this = terminal.read(cx);
+            assert!(this.focus.is_focused(window));
+            assert!(!this.find.panel.as_ref().unwrap().read(cx).is_open());
+            assert!(active_row(this).is_none());
+        });
+        assert!(cx.debug_bounds("find-bar").is_none());
+        assert!(
+            !input
+                .try_iter()
+                .any(|command| matches!(command, Command::Input(_)))
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_find_floats_and_supports_match_options(cx: &mut TestAppContext) {
+        let (terminal, commands, cx) = terminal_fixture(cx, "foo FoO foobar 123");
+        cx.simulate_resize(size(px(720.), px(360.)));
+        let geometry = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            terminal.read(cx).geometry
+        });
+        while commands.try_recv().is_ok() {}
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-shift-f"
+        });
+        let set_query = |cx: &mut VisualTestContext, query: &str| {
+            cx.update(|window, cx| {
+                let panel = terminal.read(cx).find.panel.clone().unwrap();
+                panel.update(cx, |panel, cx| panel.open_with_query(query, window, cx));
+            });
+        };
+        let highlights = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let this = terminal.read(cx);
+                assert_eq!(this.geometry, geometry);
+                let mut highlights = [0; 18];
+                this.find
+                    .matches
+                    .highlight_row(&this.frame, 0, &mut highlights);
+                highlights
+            })
+        };
+        let toggle = |cx: &mut VisualTestContext, id| {
+            let button = cx.debug_bounds(id).expect("visible search option");
+            cx.simulate_click(button.center(), Modifiers::none());
+        };
+        set_query(cx, "foo");
+        assert_eq!(
+            highlights(cx),
+            [2, 2, 2, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let bar = cx.debug_bounds("find-bar").unwrap();
+        let right = geometry.bounds.origin.x + geometry.bounds.size.width;
+        let bar_right = bar.origin.x + bar.size.width;
+        assert!(bar_right <= right && right - bar_right < px(12.));
+        assert!((px(0.)..px(8.)).contains(&(bar.origin.y - geometry.bounds.origin.y)));
+        assert!(bar.size.height < px(36.) && bar.size.width < geometry.bounds.size.width);
+        assert!(cx.debug_bounds("find-query-field").unwrap().size.width > px(400.));
+
+        toggle(cx, "find-case");
+        assert_eq!(&highlights(cx)[4..7], &[0; 3]);
+        toggle(cx, "find-whole-word");
+        assert_eq!(&highlights(cx)[8..11], &[0; 3]);
+        toggle(cx, "find-regex");
+        set_query(cx, "[0-9]+");
+        assert_eq!(&highlights(cx)[15..18], &[2; 3]);
+        set_query(cx, "[");
+        assert_eq!(highlights(cx), [0; 18]);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(highlights(cx), [0; 18]);
+        assert!(cx.debug_bounds("find-bar").is_none());
+        assert!(
+            commands.try_recv().is_err(),
+            "opening and closing Find must leave the PTY size and input unchanged"
+        );
+    }
+
+    #[gpui::test]
     fn terminal_link_click_drag_and_context_menu_respect_mouse_reporting(cx: &mut TestAppContext) {
         let app = cx.clone();
         let url = "https://target.test/real";
@@ -3601,6 +3783,60 @@ IFS= read -r line || exit 130
             assert_eq!(ink(6, 7, 0), ink(6, 7, 1));
             assert_eq!(ink(6, 7, 0), ink(6, 7, 2));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_find_paints_active_and_passive_highlights() -> anyhow::Result<()> {
+        let (mut app, window, terminal) = offscreen_terminal(size(px(720.), px(140.)), false)?;
+        app.update(|cx| {
+            gpui_component::Theme::global_mut(cx).colors.accent = rgb(0x0000ff).into();
+        });
+        app.simulate_scale_factor_change(window, 1.)?;
+        app.update_window(window, |_, window, cx| {
+            Session::open_find(&terminal, window, cx)
+        })?;
+        app.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            terminal.update(cx, |this, cx| {
+                let mut output = String::from("\x1b[?25lA A | A A\x1b[48;2;0;0;0m");
+                for row in 1..=5 {
+                    use std::fmt::Write as _;
+                    write!(output, "\x1b[{row};56H{:18}", "").unwrap();
+                }
+                this.output(vec![Event::Output(output.into_bytes())], cx);
+            });
+            let panel = terminal.read(cx).find.panel.clone().unwrap();
+            panel.update(cx, |panel, cx| panel.open_with_query("A A", window, cx));
+        })?;
+        let geometry = app.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let this = terminal.read(cx);
+            let mut highlights = [0; 10];
+            this.find
+                .matches
+                .highlight_row(&this.frame, 0, &mut highlights);
+            assert_eq!(highlights, [2, 2, 2, 0, 0, 0, 1, 1, 1, 0]);
+            this.geometry
+        })?;
+        let screenshot = app.capture_screenshot(window)?;
+        let red = |column| {
+            let point = geometry.origin(column, 0) + point(geometry.cell.width / 2., px(2.));
+            screenshot.get_pixel(point.x.as_f32() as u32, point.y.as_f32() as u32)[0]
+        };
+        let (active, passive, unmarked) = (red(1), red(7), red(9));
+        assert!(
+            active < passive && passive < unmarked,
+            "red channels were {active}, {passive}, {unmarked}"
+        );
+        let edge = geometry.origin(55, 0).x.as_f32() as u32;
+        let light = screenshot.get_pixel(edge - 4, 6)[0];
+        let dark = screenshot.get_pixel(edge + 4, 6)[0];
+        assert!(
+            dark < light && light < 250,
+            "blurred edge was {light}, {dark}"
+        );
         Ok(())
     }
 

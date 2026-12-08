@@ -18,7 +18,9 @@ pub use popovers::{
 mod search;
 pub use search::DocumentFind;
 #[doc(hidden)]
-pub use search::{FindMatchOption, FindMatchOptionsLayout, find_match_options};
+pub use search::{
+    FindMatchOption, FindMatchOptionsLayout, SearchPanel, SearchTarget, find_match_options,
+};
 mod search_history;
 #[doc(hidden)]
 pub use search::FindHistoryEntry;

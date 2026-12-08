@@ -1071,6 +1071,22 @@ impl SearchMatcher {
         self.update_query(query, case_insensitive);
     }
 
+    /// Set a compiled query for an external target that scans on the UI thread.
+    #[doc(hidden)]
+    pub fn update_compiled_document(
+        &mut self,
+        text: Rope,
+        mut pattern: Result<CompiledSearch, String>,
+    ) {
+        if let Ok(pattern) = &mut pattern {
+            pattern.scan_rope = None;
+        }
+        self.set_compiled_pending(&text, pattern.map(Some));
+        self.dirty_query = false;
+        self.scanned_revision = None;
+        self.update_matches();
+    }
+
     pub fn matched_ranges(&self) -> Rc<Vec<Range<usize>>> {
         self.matched_ranges.clone()
     }

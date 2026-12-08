@@ -34,7 +34,16 @@ use super::{
     WorkspaceView, compact_icon_button, icon_button,
 };
 
-gpui::actions!(workspace, [NewTerminal, ToggleTerminalMaximized]);
+gpui::actions!(
+    workspace,
+    [
+        NewTerminal,
+        ToggleTerminalMaximized,
+        CopyTerminal,
+        PasteTerminal,
+        FindInTerminal
+    ]
+);
 use surface::{Session, SessionEvent, Status};
 
 const DEFAULT_HEIGHT: f32 = 300.;

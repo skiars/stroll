@@ -125,6 +125,7 @@ impl Session {
         let frame = &self.frame;
         let hovered_link = self.hovered_link(window.modifiers(), cx);
         let link_color = cx.theme().link;
+        let search_color = cx.theme().accent;
         let (selection_fg, selection_bg) = appearance.selection(focused);
         if frame.background != appearance.background {
             window.paint_quad(fill(bounds, rgb(frame.background.hex())));
@@ -132,8 +133,11 @@ impl Session {
         let mut contrast_cache = HashMap::new();
         let mut shaped_cells = HashMap::new();
         let mut underlines = Vec::new();
+        let mut highlights = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (y, row) in frame.rows.iter().enumerate() {
+                highlights.resize(row.len(), 0);
+                self.find.matches.highlight_row(frame, y, &mut highlights);
                 let mut background_run: Option<(usize, usize, Rgb)> = None;
                 let block_column = visible_cursor
                     .filter(|cursor| focused && cursor.y == y && cursor.style == 1)
@@ -151,8 +155,14 @@ impl Session {
                     if cell.flags & Cell::INVERSE != 0 {
                         (fg, bg) = (bg, fg);
                     }
+                    let highlight = highlights[x];
                     if cell.selected {
                         (fg, bg) = (selection_fg, selection_bg);
+                    } else if highlight != 0 {
+                        let opacity = if highlight == 2 { 0.48 } else { 0.22 };
+                        let color =
+                            Rgba::from(rgb(bg.hex())).blend(search_color.opacity(opacity).into());
+                        bg = Rgb::from(u32::from(color) >> 8);
                     }
                     let block_cursor = cursor.filter(|cursor| {
                         focused && cursor.x == x && cursor.y == y && cursor.style == 1
@@ -234,6 +244,7 @@ impl Session {
                             .take_while(|(offset, columns)| {
                                 let (next, text) = &columns[0];
                                 next == cell
+                                    && highlights[x + offset * cells] == highlight
                                     && block_column != Some(x + offset * cells)
                                     && run_character(text)
                             })

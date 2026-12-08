@@ -156,24 +156,24 @@ impl Session {
     pub(super) fn context_menu(menu: PopupMenu, session: &Entity<Self>, cx: &mut App) -> PopupMenu {
         let target = session.update(cx, |this, _| this.context_link.take());
         let terminal = session.read(cx);
-        let copy = session.downgrade();
-        let paste = copy.clone();
         let mut menu = menu
+            .action_context(terminal.focus.clone())
             .item(
                 PopupMenuItem::new(t!("terminal.copy"))
                     .icon(IconName::Copy)
                     .disabled(terminal.selection_text().is_none())
-                    .on_click(move |_, _, cx| {
-                        _ = copy.update(cx, |this, cx| this.copy_selection(cx));
-                    }),
+                    .action(Box::new(super::CopyTerminal)),
             )
             .item(
                 PopupMenuItem::new(t!("terminal.paste"))
                     .icon(IconName::ClipboardPaste)
                     .disabled(!terminal.can_paste())
-                    .on_click(move |_, _, cx| {
-                        _ = paste.update(cx, |this, cx| this.paste_clipboard(cx));
-                    }),
+                    .action(Box::new(super::PasteTerminal)),
+            )
+            .item(
+                PopupMenuItem::new(t!("terminal.find"))
+                    .icon(IconName::Search)
+                    .action(Box::new(super::FindInTerminal)),
             );
         if let Some(target) = target {
             let open = session.downgrade();

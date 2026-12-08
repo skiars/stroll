@@ -324,6 +324,7 @@ pub struct SearchPanel<T: SearchTarget> {
     search_input: SearchField,
     replace_input: SearchField,
     advanced: bool,
+    compact: bool,
     session: gpui_base::input::SearchSession,
     panel_width: Option<Pixels>,
     history: Option<Rc<dyn SearchHistory<FindHistoryEntry>>>,
@@ -361,10 +362,19 @@ impl<T: SearchTarget> SearchPanel<T> {
         }
     }
 
-    pub(crate) fn new(target: Entity<T>, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let advanced = target.read(cx).has_advanced_find();
-        let search_input = SearchField::new(advanced, "Find…", window, cx);
-        let replace_input = SearchField::new(advanced, "Replace…", window, cx);
+    pub fn new(target: Entity<T>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        Self::build(target, false, window, cx)
+    }
+
+    /// A single-line Find panel with all matching options for floating surfaces.
+    pub fn new_compact(target: Entity<T>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        Self::build(target, true, window, cx)
+    }
+
+    fn build(target: Entity<T>, compact: bool, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        let advanced = compact || target.read(cx).has_advanced_find();
+        let search_input = SearchField::new(advanced && !compact, "Find…", window, cx);
+        let replace_input = SearchField::new(advanced && !compact, "Replace…", window, cx);
 
         cx.new(|cx| {
             let _subscriptions = vec![
@@ -377,6 +387,7 @@ impl<T: SearchTarget> SearchPanel<T> {
                 search_input,
                 replace_input,
                 advanced,
+                compact,
                 session: gpui_base::input::SearchSession::default(),
                 panel_width: None,
                 history: None,
@@ -385,6 +396,22 @@ impl<T: SearchTarget> SearchPanel<T> {
                 _subscriptions,
             }
         })
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.session.open
+    }
+
+    /// Show Find, seeding the field when a nonempty query is supplied.
+    pub fn open_with_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_with_focus(&Rope::from(query), false, None, true, window, cx);
+    }
+
+    /// Refresh an open search after the target's contents change.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_open() {
+            self.update_search_query(None, cx);
+        }
     }
 
     #[doc(hidden)]
@@ -673,10 +700,6 @@ impl DocumentFind {
         Self::new(target, window, cx)
     }
 
-    pub fn is_open(&self) -> bool {
-        self.session.open
-    }
-
     pub fn set_placeholder(
         &mut self,
         label: impl Into<gpui::SharedString>,
@@ -731,11 +754,6 @@ impl DocumentFind {
                 .update(cx, |target, cx| target.focus_search_target(window, cx));
         }
         true
-    }
-
-    /// Show Find, seeding the field when a nonempty query is supplied.
-    pub fn open_with_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_with_focus(&Rope::from(query), false, None, true, window, cx);
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -799,6 +817,7 @@ fn find_field(
     label: impl Into<SharedString>,
     error: Option<String>,
     danger: Hsla,
+    compact_height: Option<Pixels>,
 ) -> impl IntoElement {
     let label = label.into();
     let accessible_name = match &error {
@@ -812,12 +831,14 @@ fn find_field(
         .flex_1()
         .min_w_0()
         .h(rems(2.))
+        .when_some(compact_height, |field, height| field.h(height))
         .when_some(error, |field, error| {
             field.tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
         })
         .child(
             input
                 .compact_field()
+                .when_some(compact_height, |input, height| input.h(height))
                 .aria_label(accessible_name)
                 .focus_bordered(!invalid)
                 .w_full()
@@ -850,6 +871,23 @@ pub fn find_match_options(
 ) -> gpui::AnyElement {
     let icon_size = cx.theme().control_font_size;
     let size = (window.rem_size() * 2. - px(4.)).max(icon_size + px(2.));
+    find_match_options_with_size(
+        layout,
+        [case_sensitive, whole_word, regex],
+        on_toggle,
+        size,
+        cx,
+    )
+}
+
+fn find_match_options_with_size(
+    layout: FindMatchOptionsLayout,
+    [case_sensitive, whole_word, regex]: [bool; 3],
+    on_toggle: impl Fn(FindMatchOption, &mut Window, &mut App) + Clone + 'static,
+    size: Pixels,
+    cx: &App,
+) -> gpui::AnyElement {
+    let icon_size = cx.theme().control_font_size;
     let buttons = move |cx: &App| {
         let letter_size = icon_size + px(2.);
         [
@@ -965,12 +1003,18 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
         });
 
         let icon_size = cx.theme().control_font_size;
-        let button_size = (window.rem_size() * 2. - px(4.)).max(icon_size + px(2.));
+        let button_size = if self.compact {
+            (window.rem_size() * 1.5).max(icon_size + px(4.))
+        } else {
+            (window.rem_size() * 2. - px(4.)).max(icon_size + px(2.))
+        };
+        let compact_height = self.compact.then_some(button_size + px(2.));
         let gap = px(3.);
-        let side_padding = px(8.);
+        let side_padding = px(if self.compact { 6. } else { 8. });
         let count_chars = matcher.len().to_string().len() * 2 + 1;
         let count_width = icon_size * (count_chars as f32 * 0.62).max(3.3);
-        let leading_buttons = u8::from(allow_replace) + u8::from(self.advanced);
+        let selection_scope = self.advanced && !self.compact;
+        let leading_buttons = u8::from(allow_replace) + u8::from(selection_scope);
         let before_navigation = count_width + (button_size + gap) * f32::from(leading_buttons);
         let expanded_width =
             before_navigation + (button_size + gap) * 6. + side_padding * 2. + icon_size * 5.;
@@ -989,7 +1033,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
         } else {
             FindMatchOptionsLayout::CaseOnly
         };
-        let options = find_match_options(
+        let options = find_match_options_with_size(
             options_layout,
             [
                 !self.session.case_insensitive,
@@ -1016,7 +1060,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                     });
                 }
             },
-            window,
+            button_size,
             cx,
         );
 
@@ -1049,12 +1093,16 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                 }
             })
             .font_family(cx.theme().font_family.clone())
-            .py(px(8.))
+            .py(px(if self.compact { 2. } else { 8. }))
             .px(side_padding)
             .w_full()
             .gap(px(4.))
-            .bg(cx.theme().tokens.popover)
-            .border_b_1()
+            .when(self.compact, |panel| {
+                crate::popup_material(panel.border_1().shadow_md(), cx)
+            })
+            .when(!self.compact, |panel| {
+                panel.bg(cx.theme().tokens.popover).border_b_1()
+            })
             .rounded(cx.theme().radius.half())
             .border_color(cx.theme().border)
             .child(
@@ -1068,6 +1116,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                         t!("Input.Find"),
                         search_error,
                         danger,
+                        compact_height,
                     ))
                     .when(allow_replace, |row| {
                         row.child(
@@ -1085,7 +1134,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                             )),
                         )
                     })
-                    .when(self.advanced, |row| {
+                    .when(selection_scope, |row| {
                         let scope_label = if scope_missing {
                             t!("Input.Find selection missing")
                         } else {
@@ -1166,6 +1215,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                             t!("Input.Replace"),
                             replacement_error,
                             danger,
+                            compact_height,
                         ))
                         .child(div().w(before_navigation).flex_shrink_0())
                         .child(

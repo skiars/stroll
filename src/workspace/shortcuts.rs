@@ -18,7 +18,7 @@ use super::{
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
     file_tree,
     source_history::{SourceBack, SourceForward},
-    terminal::{NewTerminal, ToggleTerminalMaximized},
+    terminal::{CopyTerminal, FindInTerminal, NewTerminal, PasteTerminal, ToggleTerminalMaximized},
     tree_transfer::{CopyTreeEntry, CutTreeEntry, MoveTreeClipboard, PasteTreeEntry},
     ui_scale::AdjustUiScale,
 };
@@ -71,9 +71,6 @@ fn rules() -> Vec<Rule> {
         ($id:literal, $key:expr, $context:literal) => {
             add($id, $key, Box::new(NoAction), Some($context), false, true)
         };
-        ($id:literal, $key:expr, $context:literal, alias) => {
-            add($id, $key, Box::new(NoAction), Some($context), true, true)
-        };
     }
 
     bind!(
@@ -122,21 +119,46 @@ fn rules() -> Vec<Rule> {
         PreviousTab,
         Some(TERMINAL_INPUT)
     );
-    raw!(
+    bind!(
         "terminal.copy",
         if mac { "cmd-c" } else { "ctrl-shift-c" },
-        "TerminalInput"
+        CopyTerminal,
+        Some(TERMINAL_INPUT)
     );
-    raw!(
+    bind!(
         "terminal.paste",
         if mac { "cmd-v" } else { "ctrl-shift-v" },
-        "TerminalInput"
+        PasteTerminal,
+        Some(TERMINAL_INPUT)
     );
     if mac {
-        raw!("terminal.copy", "cmd-shift-c", "TerminalInput", alias);
-        raw!("terminal.paste", "cmd-shift-v", "TerminalInput", alias);
+        bind!(
+            "terminal.copy",
+            "cmd-shift-c",
+            CopyTerminal,
+            Some(TERMINAL_INPUT),
+            alias
+        );
+        bind!(
+            "terminal.paste",
+            "cmd-shift-v",
+            PasteTerminal,
+            Some(TERMINAL_INPUT),
+            alias
+        );
     }
-    raw!("terminal.paste", "shift-insert", "TerminalInput");
+    bind!(
+        "terminal.paste",
+        "shift-insert",
+        PasteTerminal,
+        Some(TERMINAL_INPUT)
+    );
+    bind!(
+        "terminal.find",
+        if mac { "cmd-f" } else { "ctrl-shift-f" },
+        FindInTerminal,
+        Some("Terminal || (Terminal > SearchPanel > Input)")
+    );
     bind!("view.zoom_in", "secondary-=", AdjustUiScale::Increase, None);
     bind!(
         "view.zoom_out",
@@ -500,9 +522,16 @@ fn fixed_bindings() -> Vec<KeyBinding> {
     } else {
         ["ctrl-shift-c", "ctrl-shift-v"]
     };
-    for key in ["tab", "shift-tab", "ctrl-c", "ctrl-v", "shift-insert"]
-        .into_iter()
-        .chain(clipboard)
+    for key in [
+        "tab",
+        "shift-tab",
+        "ctrl-c",
+        "ctrl-f",
+        "ctrl-v",
+        "shift-insert",
+    ]
+    .into_iter()
+    .chain(clipboard)
     {
         bindings.push(KeyBinding::new(key, NoAction, Some(TERMINAL_INPUT)));
     }
@@ -1052,7 +1081,7 @@ fn check_conflicts(candidates: &[Candidate]) -> Result<()> {
                 && matches!(id, "terminal.copy" | "terminal.paste")
                 && !(key.modifiers.control
                     && !key.modifiers.shift
-                    && matches!(key.key.as_str(), "c" | "v" | "d" | "z" | "\\"))
+                    && matches!(key.key.as_str(), "c" | "v" | "d" | "f" | "z" | "\\"))
                 && !matches!(key.key.as_str(), "tab")
             {
                 continue;
@@ -1114,6 +1143,15 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         (
             "terminal",
             &["WorkspaceEditor TerminalOpen", "Terminal", "TerminalInput"],
+        ),
+        (
+            "terminal",
+            &[
+                "WorkspaceEditor TerminalOpen",
+                "Terminal",
+                "SearchPanel",
+                "Input",
+            ],
         ),
         (
             "terminal",
@@ -1307,6 +1345,7 @@ mod tests {
                 vec![("file.save", &["f9", "F9"])],
                 vec![("terminal.paste", &["ctrl-c"])],
                 vec![("terminal.copy", &["ctrl-d"])],
+                vec![("terminal.find", &["ctrl-f"])],
             ] {
                 assert!(validate(&config(&entries), cx).is_err(), "{entries:?}");
             }

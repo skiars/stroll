@@ -1,5 +1,11 @@
 # GPUI patches
 
+- The shared Find panel has a compact, single-line presentation for the
+  floating terminal search. It uses the shared query compiler for whole-word
+  and regex matching and refreshes when terminal output changes. The floating
+  panel uses the shared translucent popup material on platforms with backdrop
+  blur. Run the `terminal_find` headless tests.
+
 - The shared source and document Find panel accepts an application-provided
   history. Up and Down browse history when the query input has focus and
   restore the draft when returning to the newest position. Rendered document

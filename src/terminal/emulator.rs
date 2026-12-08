@@ -26,9 +26,11 @@ const PERSISTED_BYTES: usize = 64 * 1024;
 mod appearance;
 mod input;
 mod links;
+mod search;
 
 use appearance::{AppearanceRequests, UNSUPPORTED_MODE_REPORT};
 pub(crate) use links::{Link, LinkTarget};
+pub(crate) use search::SearchMatches;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Rgb(pub u8, pub u8, pub u8);
