@@ -301,6 +301,7 @@ impl Workspace {
         let rows: Rc<[_]> = ordered_diagnostics(file.editor.read(cx)).into();
         let len = rows.len();
         let selected = self.editor_diagnostics.selected.min(len.saturating_sub(1));
+        let secondary_text = colors.ink.blend(colors.muted.opacity(0.5));
         let key_rows = rows.clone();
         let scroll = self.editor_diagnostics.scroll.clone();
         let key_listener =
@@ -348,7 +349,7 @@ impl Workspace {
             div()
                 .px_2()
                 .py_2()
-                .text_color(colors.muted)
+                .text_color(secondary_text)
                 .child(t!("diagnostics.empty"))
                 .into_any_element()
         } else {
@@ -392,12 +393,13 @@ impl Workspace {
                                     .w_full()
                                     .min_w_0()
                                     .gap_2()
+                                    .text_color(colors.ink)
                                     .child(severity_icon(severity, colors))
                                     .child(div().flex_1().min_w_0().truncate().child(message))
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_color(colors.muted)
+                                            .text_color(secondary_text)
                                             .child(location),
                                     ),
                             )
@@ -450,7 +452,7 @@ impl Workspace {
                         h_flex()
                             .flex_shrink_0()
                             .gap_1()
-                            .text_color(colors.muted)
+                            .text_color(secondary_text)
                             .child(title.into())
                             .when(!shortcut_hint.is_empty(), |heading| {
                                 heading.child(
@@ -463,7 +465,7 @@ impl Workspace {
                                         .aria_label(shortcut_hint.clone())
                                         .child(icon(
                                             IconName::CircleQuestionMark,
-                                            colors.muted,
+                                            secondary_text,
                                             13.,
                                         ))
                                         .managed_tooltip_at(Placement::Top, move |window, cx| {

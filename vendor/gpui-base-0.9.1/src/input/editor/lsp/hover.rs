@@ -133,56 +133,77 @@ impl InputBaseState<EditorMode> {
         }
     }
 
-    /// Request documentation at the active editor caret.
+    fn hover_ranges_at(
+        &self,
+        offset: usize,
+        documentation_target: Option<&Range<usize>>,
+        diagnostic: Option<&DiagnosticEntry>,
+    ) -> (Range<usize>, Range<usize>) {
+        let word = documentation_target
+            .cloned()
+            .or_else(|| self.text.word_range(offset))
+            .unwrap_or(offset..offset);
+        let Some(diagnostic) = diagnostic else {
+            return (word.clone(), word);
+        };
+        let target = diagnostic.range.clone();
+        let symbol = self.diagnostic_hover_symbol(&target, offset, word);
+        (target, symbol)
+    }
+
+    /// Show diagnostics and request documentation at the active editor caret.
     #[doc(hidden)]
     pub fn show_hover_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing() || self.is_context_menu_open(cx) {
             return;
         }
         let offset = self.cursor();
-        let Some((provider, target)) = self
-            .extras
-            .lsp
-            .hover_provider
-            .clone()
-            .zip(self.documentation_target_at(offset))
-        else {
+        let provider = self.extras.lsp.hover_provider.clone();
+        let documentation_target = provider
+            .as_ref()
+            .and_then(|_| self.documentation_target_at(offset));
+        let diagnostics = self.hover_diagnostics_at(offset);
+        if diagnostics.is_empty() && documentation_target.is_none() {
             return;
-        };
+        }
+        let (target_range, symbol_range) = self.hover_ranges_at(
+            offset,
+            documentation_target.as_ref(),
+            diagnostics.first().copied(),
+        );
+        let diagnostics: Rc<[_]> = diagnostics.into_iter().cloned().collect();
 
         self.extras.dismissed_hover_target = None;
         if let Some(popover) = self.extras.hover_popover.as_mut()
-            && popover.documentation_target.as_ref() == Some(&target)
-            && (popover.has_content() || popover.keyboard_caret == Some(offset))
+            && popover.documentation_target == documentation_target
+            && popover.diagnostics == diagnostics
+            && (diagnostics.is_empty() || popover.symbol_range == symbol_range)
+            && (popover.visible() || popover.keyboard_caret == Some(offset))
         {
             popover.keyboard_caret = Some(offset);
             popover.pointer = None;
             return;
         }
 
-        let diagnostics = self
-            .hover_diagnostics_at(offset)
-            .into_iter()
-            .cloned()
-            .collect();
+        let provider = provider.filter(|_| documentation_target.is_some());
         self.request_language_hover(
             offset,
             HoverPopoverState {
-                symbol_range: target.clone(),
-                target_range: target.clone(),
-                documentation_target: Some(target),
+                symbol_range,
+                target_range,
+                documentation_target,
                 pointer: None,
                 keyboard_caret: Some(offset),
                 diagnostics,
                 hover: None,
                 preview: None,
                 documentation: None,
-                waiting_for_delay: true,
+                waiting_for_delay: false,
                 waiting_for_documentation: false,
                 presented: Default::default(),
                 pointer_handoff: Default::default(),
             },
-            Some(provider),
+            provider,
             window,
             cx,
         );
@@ -239,18 +260,11 @@ impl InputBaseState<EditorMode> {
             return;
         }
 
-        let word = documentation_target
-            .clone()
-            .or_else(|| self.text.word_range(offset))
-            .unwrap_or(offset..offset);
-        let target_range = diagnostics
-            .first()
-            .map_or_else(|| word.clone(), |entry| entry.range.clone());
-        let symbol_range = if diagnostics.is_empty() {
-            word
-        } else {
-            self.diagnostic_hover_symbol(&target_range, offset, word)
-        };
+        let (target_range, symbol_range) = self.hover_ranges_at(
+            offset,
+            documentation_target.as_ref(),
+            diagnostics.first().copied(),
+        );
         if let Some(popover) = self.extras.hover_popover.as_ref()
             && popover.preview.is_none()
             && popover.documentation_target == documentation_target
@@ -304,11 +318,12 @@ impl InputBaseState<EditorMode> {
     ) {
         let documentation_target = popover.documentation_target.clone();
         let from_pointer = popover.pointer.is_some();
-        if self.hover_popover().is_some() {
-            cx.notify();
-        }
+        let should_notify = self.hover_popover().is_some() || popover.visible();
         popover.waiting_for_documentation = provider.is_some();
         self.extras.hover_popover = Some(popover);
+        if should_notify {
+            cx.notify();
+        }
 
         // Replacing the task cancels the previous delay, request and enrichment.
         let text = self.text.clone();
@@ -369,7 +384,7 @@ impl InputBaseState<EditorMode> {
                         && popover.documentation_target == documentation_target
                     {
                         popover.waiting_for_documentation = false;
-                        if popover.is_keyboard_triggered() {
+                        if popover.is_keyboard_triggered() && popover.diagnostics.is_empty() {
                             editor.extras.hover_popover = None;
                         }
                     }

@@ -212,6 +212,83 @@ fn vim_k_requests_hover_at_the_caret_and_escape_preserves_visual_mode() -> anyho
 }
 
 #[::core::prelude::v1::test]
+fn vim_k_shows_diagnostics_without_hover_documentation() -> anyhow::Result<()> {
+    use gpui_base::input::{Diagnostic, HoverProvider, Position, Rope};
+
+    struct EmptyHover;
+
+    impl HoverProvider for EmptyHover {
+        fn hover(
+            &self,
+            _: &Rope,
+            _: usize,
+            _: &mut Window,
+            cx: &mut App,
+        ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+            let delay = cx.background_executor().timer(Duration::from_millis(500));
+            cx.background_spawn(async move {
+                delay.await;
+                Ok(None)
+            })
+        }
+    }
+
+    with_vim_workspace("error token\n", |visual, workspace| {
+        let editor = visual.update(|_, cx| {
+            cx.set_reduce_motion(true);
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| {
+                let diagnostics = editor.diagnostics_mut().unwrap();
+                diagnostics.push(Diagnostic::new(
+                    Position::new(0, 0)..Position::new(0, 6),
+                    "First error",
+                ));
+                diagnostics.push(Diagnostic::new(
+                    Position::new(0, 6)..Position::new(0, 11),
+                    "Second error",
+                ));
+                cx.notify();
+            });
+            editor
+        });
+        draw(visual);
+        let assert_diagnostic = |visual: &mut VisualTestContext, offset, message| {
+            assert!(visual.debug_bounds("hover-popover-content").is_some());
+            visual.update(|window, cx| {
+                let editor = editor.read(cx);
+                assert_eq!(editor.cursor(), offset);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                assert!(editor.hover_popover().unwrap().is_keyboard_triggered());
+                assert_eq!(editor.diagnostic_popover().unwrap().message, message);
+            });
+        };
+
+        visual.simulate_keystrokes("shift-k");
+        draw(visual);
+        assert_diagnostic(visual, 0, "First error");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.update(|_, cx| editor.read(cx).hover_popover().is_none()));
+
+        visual.update(|_, cx| {
+            editor.update(cx, |editor, _| {
+                editor.lsp_mut().hover_provider = Some(Rc::new(EmptyHover));
+            });
+        });
+        visual.simulate_keystrokes("w shift-k");
+        draw(visual);
+        assert_diagnostic(visual, 6, "Second error");
+        visual.executor().advance_clock(Duration::from_secs(1));
+        draw(visual);
+        assert_diagnostic(visual, 6, "Second error");
+
+        visual.simulate_keystrokes("escape h shift-k");
+        draw(visual);
+        assert_diagnostic(visual, 5, "First error");
+    })
+}
+
+#[::core::prelude::v1::test]
 fn vim_insert_escape_closes_hover_and_returns_to_normal() -> anyhow::Result<()> {
     use lsp_types::{CompletionItem, Hover, HoverContents, MarkedString};
 
