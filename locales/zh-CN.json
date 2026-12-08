@@ -1154,6 +1154,8 @@
   "workspace.show_file_tree": "显示文件树",
   "workspace.hide_file_tree": "隐藏文件树",
   "workspace.open_local_file": "打开文件…",
+  "workspace.recent_files": "最近文件",
+  "workspace.no_recent_files": "暂无最近文件",
   "workspace.opening_file": "正在打开文件…",
   "workspace.read_only": "只读",
   "workspace.reconnect": "重新连接",

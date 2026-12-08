@@ -1139,6 +1139,7 @@ pub struct Workspace {
 enum RepositoryOpen {
     Direct,
     Remembered,
+    Start { remembered: bool },
     Recovery,
     Locator { remembered: bool },
 }
@@ -1482,7 +1483,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repository_inner(location, ssh, RepositoryOpen::Direct, window, cx);
+        let open = if self.start_page_available() {
+            RepositoryOpen::Start { remembered: false }
+        } else {
+            RepositoryOpen::Direct
+        };
+        self.open_repository_inner(location, ssh, open, window, cx);
     }
 
     fn open_repository_inner(
@@ -1509,6 +1515,10 @@ impl Workspace {
         {
             return;
         }
+        let from_start = matches!(open, RepositoryOpen::Start { .. });
+        if from_start && self.focus_open_start_repository(&location.root, window, cx) {
+            return;
+        }
         if self.repository.as_ref().is_some_and(|repo| {
             repo.root != location.root || (repo.ssh.is_none() && location.file.is_some())
         }) {
@@ -1529,8 +1539,12 @@ impl Workspace {
         self.repository_ui.menu_error = None;
         let from_menu = self.repository_ui.menu_open;
         let from_locator = matches!(open, RepositoryOpen::Locator { .. });
-        let remembered = open == RepositoryOpen::Remembered
-            || matches!(open, RepositoryOpen::Locator { remembered: true });
+        let remembered = matches!(
+            open,
+            RepositoryOpen::Remembered
+                | RepositoryOpen::Start { remembered: true }
+                | RepositoryOpen::Locator { remembered: true }
+        );
         self.audio_preview.stop();
         self.repository_ui.opening = Some(location.root.clone());
         let store = self.store.clone();
@@ -1718,6 +1732,9 @@ impl Workspace {
                     if let Some((repo, baseline, mut session, file, docs, reused, restore_view)) =
                         target
                     {
+                        if from_start && this.focus_open_start_repository(&repo.root, window, cx) {
+                            return Ok(());
+                        }
                         this.flush_drafts(cx)?;
                         this.flush_session(cx)?;
                         this.set_worktree_session_baseline(&repo, baseline);
@@ -7612,7 +7629,9 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenLocalFile, window, cx| {
-                if cx.has_global::<app_coordinator::AppCoordinator>() {
+                if this.start_page_available() {
+                    this.choose_local_file(window, cx);
+                } else if cx.has_global::<app_coordinator::AppCoordinator>() {
                     Self::prompt_and_open_local_files(Some(window.window_handle()), false, cx);
                 } else {
                     this.choose_local_file(window, cx);
@@ -7620,13 +7639,38 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|this, _: &OpenLocalFileStandalone, window, cx| {
-                    if cx.has_global::<app_coordinator::AppCoordinator>() {
+                    if this.start_page_available() {
+                        this.choose_local_file_standalone(window, cx);
+                    } else if cx.has_global::<app_coordinator::AppCoordinator>() {
                         Self::prompt_and_open_local_files(Some(window.window_handle()), true, cx);
                     } else {
                         this.choose_local_file_standalone(window, cx);
                     }
                 }),
             )
+            .on_action(
+                cx.listener(|this, action: &app_menu::OpenRecentFile, window, cx| {
+                    if this.start_page_available() {
+                        this.open_start_files(
+                            vec![action.0.clone()],
+                            standalone::StartFileOpen::Standalone,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(cx.listener(
+                |this, action: &app_menu::OpenRecentRepository, window, cx| {
+                    if this.start_page_available() {
+                        this.select_recent_repository(action.0.clone(), false, false, window, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                },
+            ))
             .on_action(cx.listener(Self::toggle_wrap))
             .on_action(cx.listener(Self::toggle_terminal_shortcut))
             .on_action(cx.listener(Self::toggle_terminal_maximized_shortcut))

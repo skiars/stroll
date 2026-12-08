@@ -22,6 +22,7 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::{ScrollableElement as _, ScrollbarViewport as _},
     tooltip::{ManagedTooltipExt as _, Tooltip, label_with_overflow_tooltip},
@@ -875,7 +876,12 @@ impl Workspace {
 
     fn open_directory_path(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.repository_ui.close_path_completions();
-        self.open_repository(Location { root, file: None }, window, cx);
+        let open = if self.start_page_available() {
+            RepositoryOpen::Start { remembered: false }
+        } else {
+            RepositoryOpen::Direct
+        };
+        self.open_repository_inner(Location { root, file: None }, None, open, window, cx);
     }
 
     fn submit_repository_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1875,6 +1881,7 @@ impl Workspace {
                                 this.choose_local_file(window, cx)
                             })),
                     )
+                    .child(self.recent_files_start(cx, colors))
                     .child(
                         quiet_button("new-file-start")
                             .icon(IconName::FilePlus)
@@ -1885,6 +1892,66 @@ impl Workspace {
                             })),
                     ),
             )
+    }
+
+    fn recent_files_start(&self, cx: &Context<Self>, colors: Palette) -> impl IntoElement {
+        let store = self.store.clone();
+        let workspace = cx.weak_entity();
+        let home = self.repository_ui.home.clone();
+        quiet_button("recent-files-start")
+            .debug_selector(|| "recent-files-start".into())
+            .label(t!("workspace.recent_files"))
+            .child(icon(IconName::ChevronDown, colors.muted, 12.))
+            .disabled(self.repository_ui.opening.is_some())
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                let paths = store
+                    .recent_standalone_files(super::app_menu::RECENT_FILE_LIMIT)
+                    .unwrap_or_default();
+                menu = menu.min_w(px(240.)).max_w(px(360.)).scrollable(true);
+                if paths.is_empty() {
+                    return menu.item(PopupMenuItem::label(t!("workspace.no_recent_files")));
+                }
+                for path in paths {
+                    let name = path.file_name().map_or_else(
+                        || paths::display(&path),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    let parent = path
+                        .parent()
+                        .map(|path| paths::display_from_home(path, home.as_deref()));
+                    let selector = format!("recent-file-start:{}", paths::display(&path));
+                    let workspace = workspace.clone();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            v_flex()
+                                .debug_selector(|| selector.clone().into())
+                                .flex_1()
+                                .min_w_0()
+                                .py_1()
+                                .child(div().truncate().child(name.clone()))
+                                .when_some(parent.clone(), |row, parent| {
+                                    row.child(
+                                        label_with_overflow_tooltip(parent)
+                                            .text_xs()
+                                            .text_color(colors.muted),
+                                    )
+                                })
+                        })
+                        .icon(IconName::FileText)
+                        .on_click(move |_, window, cx| {
+                            let _ = workspace.update(cx, |this, cx| {
+                                this.open_start_files(
+                                    vec![path.clone()],
+                                    super::standalone::StartFileOpen::Standalone,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                    );
+                }
+                menu
+            })
     }
 
     pub(super) fn repository_popup(
@@ -2454,6 +2521,17 @@ impl Workspace {
     ) {
         use super::app_coordinator::AppCoordinator;
 
+        if !new_window && !from_locator && self.start_page_available() {
+            self.repository_ui.close_path_completions();
+            self.open_repository_inner(
+                Location { root, file: None },
+                None,
+                RepositoryOpen::Start { remembered: true },
+                window,
+                cx,
+            );
+            return;
+        }
         if cx.has_global::<AppCoordinator>()
             && (new_window
                 || AppCoordinator::is_repository_open_elsewhere(&root, cx.entity_id(), cx))
@@ -2495,6 +2573,30 @@ impl Workspace {
         } else {
             self.open_recent_repository(root, window, cx);
         }
+    }
+
+    pub(super) fn focus_open_start_repository(
+        &self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use super::app_coordinator::AppCoordinator;
+
+        let Some((target, workspace)) = AppCoordinator::find_repository_window(root, cx) else {
+            return false;
+        };
+        if target == window.window_handle() || workspace.read(cx).confirming_close {
+            return false;
+        }
+        if target
+            .update(cx, |_, window, _| window.activate_window())
+            .is_err()
+        {
+            return false;
+        }
+        AppCoordinator::dismiss_start_window(window, target, cx);
+        true
     }
 
     fn online_repository_ssh(&self, root: &Path) -> Option<&SshSession> {

@@ -63,16 +63,14 @@ impl Workspace {
             }
             return;
         }
-        let (store, config) = (self.store.clone(), self.config.clone());
-        let workspace = cx.weak_entity();
-        let handle = window.window_handle();
-        cx.defer(move |cx| {
-            if let Err(error) = Self::open_new_untitled(store, config, false, cx) {
-                let _ = handle.update(cx, |_, window, cx| {
-                    let _ = workspace.update(cx, |this, cx| this.show_error(error, window, cx));
-                });
-            }
-        });
+        self.replace_start_with_standalone(
+            WorkspaceView::Editor,
+            window,
+            cx,
+            |this, window, cx| {
+                this.create_untitled_tab(window, cx);
+            },
+        );
     }
 
     pub(super) fn dirty_untitled_tabs(&self) -> Vec<PathBuf> {

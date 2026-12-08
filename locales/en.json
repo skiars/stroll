@@ -1154,6 +1154,8 @@
   "workspace.show_file_tree": "Show File Tree",
   "workspace.hide_file_tree": "Hide File Tree",
   "workspace.open_local_file": "Open File…",
+  "workspace.recent_files": "Recent Files",
+  "workspace.no_recent_files": "No recent files",
   "workspace.opening_file": "Opening file…",
   "workspace.read_only": "Read-only",
   "workspace.reconnect": "Reconnect",

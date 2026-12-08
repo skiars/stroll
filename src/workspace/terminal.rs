@@ -569,7 +569,7 @@ impl Workspace {
                         Some(repo) => terminal_path_key(repo, path, session, reveal_directory),
                         None => Self::resolve_standalone_path(
                             &this.store,
-                            session.local_file_path(path),
+                            &session.local_file_path(path),
                         )
                         .map(|path| (path, false)),
                     };

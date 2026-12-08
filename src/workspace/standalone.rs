@@ -1,7 +1,324 @@
 use super::*;
 use crate::session::StandaloneSession;
+use anyhow::Context as _;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartFileOpen {
+    Local,
+    Standalone,
+    Drop,
+}
+
+struct StandaloneFiles {
+    paths: Vec<PathBuf>,
+    view: WorkspaceView,
+    session: StandaloneSession,
+}
+
+impl StandaloneFiles {
+    fn resolve(
+        store: &Store,
+        paths: Vec<PathBuf>,
+        allow_partial: bool,
+    ) -> Result<(Vec<PathBuf>, Vec<String>)> {
+        anyhow::ensure!(!paths.is_empty(), t!("storage.local_regular_file"));
+        let mut resolved = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            match Workspace::resolve_standalone_path(store, &path)
+                .with_context(|| paths::display(&path))
+            {
+                Ok(path) if !resolved.contains(&path) => resolved.push(path),
+                Ok(_) => {}
+                Err(error) if allow_partial => errors.push(format!("{error:#}")),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((resolved, errors))
+    }
+
+    fn new(
+        store: &Store,
+        paths: Vec<PathBuf>,
+        fragment: Option<&str>,
+        view: Option<WorkspaceView>,
+    ) -> Self {
+        let first = &paths[0];
+        let session = store.standalone_session(first).unwrap_or_else(|error| {
+            eprintln!("Could not load standalone session: {error:#}");
+            StandaloneSession::default()
+        });
+        let view =
+            if !first.is_file() || paths.len() > 1 && paths.iter().any(|p| !docs::is_markdown(p)) {
+                WorkspaceView::Editor
+            } else {
+                view.unwrap_or_else(|| {
+                    if docs::is_markdown(first)
+                        && (fragment.is_some() || session.view != Some(WorkspaceView::Editor))
+                    {
+                        WorkspaceView::Docs
+                    } else {
+                        WorkspaceView::Editor
+                    }
+                })
+            };
+        Self {
+            paths,
+            view,
+            session,
+        }
+    }
+
+    fn open(
+        self,
+        workspace: &mut Workspace,
+        fragment: Option<String>,
+        prepared: Option<Task<Result<docs::PreparedDocument>>>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let first = &self.paths[0];
+        let session = self.session;
+        workspace.set_standalone_session_baseline(first, &session);
+        workspace.session.view = session.view;
+        workspace.session.panels = session.panels;
+        workspace.session.editor_markdown_split = session.editor_markdown_split;
+        workspace.session.editor_svg_split = session.editor_svg_split;
+        if let Some(position) = session.file_position {
+            workspace.session.files.insert(first.clone(), position);
+        }
+        if let Some(position) = session.document_position {
+            workspace.session.documents.insert(first.clone(), position);
+        }
+        if let Some(mode) = session.editor_preview {
+            workspace
+                .session
+                .editor_previews
+                .insert(first.clone(), mode);
+        }
+        workspace.restore_panel_preferences();
+        if self.view == WorkspaceView::Docs && self.paths.len() == 1 {
+            let _ = workspace.store.record_standalone_opened(first);
+            workspace.open_doc_at(first.clone(), fragment, None, prepared, window, cx);
+            workspace.sync_standalone_watcher(window, cx);
+            app_coordinator::AppCoordinator::broadcast_recents_changed(cx);
+        } else {
+            workspace.open_files_in_standalone(self.paths, fragment, Some(self.view), window, cx);
+        }
+    }
+}
 
 impl Workspace {
+    pub(super) fn start_page_available(&self) -> bool {
+        !self.standalone
+            && self.repository.is_none()
+            && self.repository_ui.opening.is_none()
+            && !self.confirming_close
+    }
+
+    fn is_current_start_page(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.start_page_available()
+            && !window.has_active_dialog(cx)
+            && window
+                .root::<gpui_component::Root>()
+                .flatten()
+                .is_some_and(|root| root.read(cx).view().entity_id() == cx.entity_id())
+    }
+
+    pub(super) fn replace_start_with_standalone(
+        &self,
+        view: WorkspaceView,
+        window: &Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = window.window_handle();
+        let origin = cx.entity_id();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
+                let Ok(root) = root.downcast::<gpui_component::Root>() else {
+                    return;
+                };
+                let Ok(current) = root.read(cx).view().clone().downcast::<Self>() else {
+                    return;
+                };
+                if current.entity_id() != origin
+                    || !current.read(cx).start_page_available()
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                let (store, config) = {
+                    let current = current.read(cx);
+                    (current.store.clone(), current.config.clone())
+                };
+                let workspace =
+                    cx.new(|cx| Self::with_window(store, config, Some(view), true, window, cx));
+                let weak = workspace.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |workspace, cx| {
+                        workspace.request_window_close(window, cx)
+                    })
+                    .unwrap_or(true)
+                });
+                window.replace_root(cx, |window, cx| {
+                    gpui_component::Root::new(workspace.clone(), window, cx)
+                });
+                app_coordinator::AppCoordinator::replace_workspace(window, &workspace, cx);
+                workspace.update(cx, |this, cx| {
+                    open(this, window, cx);
+                    this.sync_standalone_title(window, cx);
+                });
+            });
+        });
+    }
+
+    pub(super) fn open_start_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mode: StartFileOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use app_coordinator::AppCoordinator;
+
+        if paths.is_empty() || !self.is_current_start_page(window, cx) {
+            return;
+        }
+        if mode == StartFileOpen::Standalone
+            && paths.len() == 1
+            && self.reuse_start_standalone(&paths, true, &[], window, cx)
+        {
+            return;
+        }
+        let store = self.store.clone();
+        let resolve = cx.background_spawn(async move {
+            StandaloneFiles::resolve(&store, paths, mode == StartFileOpen::Drop)
+        });
+        self.file_task = cx.spawn_in(window, async move |this, cx| {
+            let result = resolve.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if !this.is_current_start_page(window, cx) {
+                    return;
+                }
+                let (paths, errors) = match result {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        this.show_error(error, window, cx);
+                        return;
+                    }
+                };
+                let (repositories, standalone) = if mode == StartFileOpen::Local {
+                    AppCoordinator::open_files_in_repositories(
+                        paths,
+                        None,
+                        Some(window.window_handle()),
+                        None,
+                        cx,
+                    )
+                } else {
+                    (Vec::new(), paths)
+                };
+                if standalone.is_empty() {
+                    if let Some(&target) = repositories.last() {
+                        AppCoordinator::dismiss_start_window(window, target, cx);
+                    } else {
+                        file_drop::report_errors(&errors, window, cx);
+                    }
+                    return;
+                }
+                if this.reuse_start_standalone(&standalone, false, &errors, window, cx) {
+                    return;
+                }
+                let view = (standalone.len() > 1).then_some(WorkspaceView::Editor);
+                let files = StandaloneFiles::new(&this.store, standalone, None, view);
+                this.replace_start_with_standalone(
+                    files.view,
+                    window,
+                    cx,
+                    move |this, window, cx| {
+                        files.open(this, None, None, window, cx);
+                        file_drop::report_errors(&errors, window, cx);
+                    },
+                );
+            });
+        });
+    }
+
+    fn reuse_start_standalone(
+        &self,
+        paths: &[PathBuf],
+        only_if_open: bool,
+        drop_errors: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use app_coordinator::AppCoordinator;
+
+        let source = window.window_handle();
+        let candidates = AppCoordinator::windows_by_recency(cx)
+            .into_iter()
+            .filter(|(handle, workspace)| {
+                *handle != source && {
+                    let workspace = workspace.read(cx);
+                    workspace.standalone && !workspace.confirming_close
+                }
+            })
+            .collect::<Vec<_>>();
+        let open_file = match paths {
+            [path] => candidates
+                .iter()
+                .find(|(_, workspace)| workspace.read(cx).has_open_standalone_path(path))
+                .map(|target| (target, path)),
+            _ => None,
+        };
+        let target = open_file.map(|(target, _)| target).or_else(|| {
+            if only_if_open {
+                None
+            } else {
+                candidates.first()
+            }
+        });
+        let Some((target, workspace)) = target else {
+            return false;
+        };
+        if target
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace.update(cx, |this, cx| {
+                    if let Some((_, path)) = open_file {
+                        if this.standalone_active_path() != Some(path) {
+                            this.focus_standalone_path(path.clone(), window, cx);
+                        }
+                        let _ = this.store.record_standalone_opened(path);
+                        AppCoordinator::broadcast_recents_changed(cx);
+                    } else {
+                        this.open_files_in_standalone(paths.to_vec(), None, None, window, cx);
+                    }
+                    file_drop::report_errors(drop_errors, window, cx);
+                });
+            })
+            .is_err()
+        {
+            return false;
+        }
+        AppCoordinator::dismiss_start_window(window, *target, cx);
+        true
+    }
+
+    fn has_open_standalone_path(&self, path: &Path) -> bool {
+        self.tabs.index(path).is_some()
+            || self
+                .doc_loading
+                .as_ref()
+                .is_some_and(|doc| doc.path == path)
+            || self
+                .session
+                .open_documents
+                .as_deref()
+                .is_some_and(|docs| docs.iter().any(|doc| doc.path == path))
+    }
+
     pub fn open_standalone(
         store: Arc<Store>,
         config: ConfigFile,
@@ -24,7 +341,7 @@ impl Workspace {
             .map(|_| ())
     }
 
-    pub(super) fn resolve_standalone_path(store: &Store, path: PathBuf) -> Result<PathBuf> {
+    pub(super) fn resolve_standalone_path(store: &Store, path: &Path) -> Result<PathBuf> {
         match path.canonicalize() {
             Ok(path) => {
                 anyhow::ensure!(path.is_file(), t!("storage.local_regular_file"));
@@ -53,14 +370,7 @@ impl Workspace {
         new_window: bool,
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
-        anyhow::ensure!(!paths.is_empty(), t!("storage.local_regular_file"));
-        let mut resolved = Vec::with_capacity(paths.len());
-        for path in paths {
-            let path = Self::resolve_standalone_path(&store, path)?;
-            if !resolved.contains(&path) {
-                resolved.push(path);
-            }
-        }
+        let (resolved, _) = StandaloneFiles::resolve(&store, paths, false)?;
 
         if !new_window && let Some(handle) = Self::find_standalone_window(cx) {
             let mut single_fragment = fragment.clone();
@@ -85,38 +395,16 @@ impl Workspace {
             return Ok(handle);
         }
 
-        let first = resolved[0].clone();
-        let missing = !first.is_file();
-        let session = match store.standalone_session(&first) {
-            Ok(session) => session,
-            Err(error) => {
-                eprintln!("Could not load standalone session: {error:#}");
-                StandaloneSession::default()
-            }
-        };
-        let initial_view =
-            if missing || resolved.len() > 1 && resolved.iter().any(|p| !docs::is_markdown(p)) {
-                WorkspaceView::Editor
-            } else {
-                view.unwrap_or_else(|| {
-                    if docs::is_markdown(&first) {
-                        if fragment.is_none() && session.view == Some(WorkspaceView::Editor) {
-                            WorkspaceView::Editor
-                        } else {
-                            WorkspaceView::Docs
-                        }
-                    } else {
-                        WorkspaceView::Editor
-                    }
-                })
-            };
-        let prepared = (initial_view == WorkspaceView::Docs && resolved.len() == 1).then(|| {
+        let files = StandaloneFiles::new(&store, resolved, fragment.as_deref(), view);
+        let first = &files.paths[0];
+        let initial_view = files.view;
+        let prepared = (initial_view == WorkspaceView::Docs && files.paths.len() == 1).then(|| {
             let path = first.clone();
             cx.background_spawn(async move { docs::load_local(&path) })
         });
         let mut options = Self::window_options(&config);
         if let Some(titlebar) = options.titlebar.as_mut() {
-            titlebar.title = Some(file_name(&first).to_owned().into());
+            titlebar.title = Some(file_name(first).to_owned().into());
         }
         options.app_id = Some("io.stroll.Stroll".to_owned());
         options.window_decorations = Some(WindowDecorations::Client);
@@ -143,34 +431,7 @@ impl Workspace {
                 .unwrap_or(true)
             });
             workspace.update(cx, |this, cx| {
-                this.set_standalone_session_baseline(&first, &session);
-                this.session.view = session.view;
-                this.session.panels = session.panels;
-                this.session.editor_markdown_split = session.editor_markdown_split;
-                this.session.editor_svg_split = session.editor_svg_split;
-                if let Some(position) = session.file_position {
-                    this.session.files.insert(first.clone(), position);
-                }
-                if let Some(position) = session.document_position {
-                    this.session.documents.insert(first.clone(), position);
-                }
-                if let Some(mode) = session.editor_preview {
-                    this.session.editor_previews.insert(first.clone(), mode);
-                }
-                this.restore_panel_preferences();
-                if initial_view == WorkspaceView::Docs && resolved.len() == 1 {
-                    let _ = this.store.record_standalone_opened(&first);
-                    this.open_doc_at(first, fragment, None, prepared, window, cx);
-                    this.sync_standalone_watcher(window, cx);
-                } else {
-                    this.open_files_in_standalone(
-                        resolved,
-                        fragment,
-                        Some(initial_view),
-                        window,
-                        cx,
-                    );
-                }
+                files.open(this, fragment, prepared, window, cx);
             });
             cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
         })?;
@@ -289,7 +550,11 @@ impl Workspace {
                 .as_deref()
                 .is_some_and(|docs| docs.iter().any(|doc| doc.path == path))
         {
-            self.switch_view_to(WorkspaceView::Docs, Some((path, None)), window, cx);
+            if self.view == WorkspaceView::Docs {
+                self.open_doc(path, None, window, cx);
+            } else {
+                self.switch_view_to(WorkspaceView::Docs, Some((path, None)), window, cx);
+            }
         }
         self.sync_standalone_title(window, cx);
     }
@@ -425,7 +690,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.standalone {
-            if let Ok(resolved) = Self::resolve_standalone_path(&self.store, path) {
+            if let Ok(resolved) = Self::resolve_standalone_path(&self.store, &path) {
                 self.open_files_in_standalone(vec![resolved], fragment, None, window, cx);
             }
             return;
@@ -520,9 +785,18 @@ impl Workspace {
             prompt: Some(t!("workspace.open_local_file").into_owned().into()),
         });
         let preferred = window.window_handle();
+        let from_start = self.start_page_available();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(result) = selection.await {
                 _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(Some(paths)) if from_start => {
+                        let mode = if force_standalone {
+                            StartFileOpen::Standalone
+                        } else {
+                            StartFileOpen::Local
+                        };
+                        this.open_start_files(paths, mode, window, cx);
+                    }
                     Ok(Some(paths)) if !paths.is_empty() => {
                         if cx.has_global::<app_coordinator::AppCoordinator>() {
                             let ws = cx.weak_entity();

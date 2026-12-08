@@ -246,6 +246,36 @@ impl AppCoordinator {
         });
     }
 
+    pub(super) fn replace_workspace(window: &Window, workspace: &Entity<Workspace>, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            let handle = window.window_handle();
+            cx.update_global::<Self, _>(|this, _| {
+                if let Some(item) = this.windows.iter_mut().find(|item| item.handle == handle) {
+                    item.workspace = workspace.downgrade();
+                }
+            });
+        }
+    }
+
+    pub(super) fn dismiss_start_window(window: &mut Window, target: AnyWindowHandle, cx: &mut App) {
+        let source = window.window_handle();
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|this, _| {
+                let Some(destination) = this.windows.iter().position(|item| item.handle == target)
+                else {
+                    return;
+                };
+                if let Some(origin) = this.windows.iter().position(|item| item.handle == source) {
+                    let waiters = std::mem::take(&mut this.windows[origin].waiters);
+                    this.windows[destination].waiters.extend(waiters);
+                }
+            });
+        }
+        window.remove_window();
+        Self::unregister_window(source, cx);
+        cx.activate(true);
+    }
+
     pub(super) fn managed_windows(cx: &App) -> Vec<(u64, AnyWindowHandle, bool, String, bool)> {
         let Some(this) = cx.try_global::<Self>() else {
             return Vec::new();
@@ -537,6 +567,7 @@ impl AppCoordinator {
                 cx,
             );
         }
+        handle.update(cx, |_, window, _| window.activate_window())?;
         cx.activate(true);
         Ok(handle.into())
     }
@@ -557,56 +588,15 @@ impl AppCoordinator {
             (state.store.clone(), state.config.clone())
         };
 
-        let mut repo_candidates = Self::windows_by_recency(cx)
-            .into_iter()
-            .filter(|(_, ws)| {
-                let ws = ws.read(cx);
-                !ws.standalone && ws.repository.is_some()
-            })
-            .collect::<Vec<_>>();
-        if let Some(preferred) = preferred_window
-            && let Some(pos) = repo_candidates.iter().position(|(h, _)| *h == preferred)
-        {
-            let item = repo_candidates.remove(pos);
-            repo_candidates.insert(0, item);
-        }
-
-        let mut repo_routes: Vec<(AnyWindowHandle, Entity<Workspace>, PathBuf)> = Vec::new();
-        let mut standalone_paths: Vec<PathBuf> = Vec::new();
-
-        for original in paths {
-            let resolved = resolve_standalone_or_repo_file(&store, &original)?;
-            if !force_standalone && !new_window {
-                let mut matched = None;
-                for (handle, workspace) in &repo_candidates {
-                    if let Some(repo) = &workspace.read(cx).repository
-                        && let Ok(key) = repo.local_file_key(&resolved)
-                        && !key.is_absolute()
-                    {
-                        matched = Some((*handle, workspace.clone(), key));
-                        break;
-                    }
-                }
-                if let Some(route) = matched {
-                    repo_routes.push(route);
-                    continue;
-                }
-            }
-            standalone_paths.push(resolved);
-        }
-
-        let mut handles = Vec::new();
-        for (handle, workspace, key) in repo_routes {
-            _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                workspace.update(cx, |this, cx| {
-                    this.open_location_in_current_repository(Some(key), None, view, window, cx);
-                });
-            });
-            if !handles.contains(&handle) {
-                handles.push(handle);
-            }
-        }
+        let paths = paths
+            .iter()
+            .map(|path| Workspace::resolve_standalone_path(&store, path))
+            .collect::<Result<_>>()?;
+        let (mut handles, standalone_paths) = if force_standalone || new_window {
+            (Vec::new(), paths)
+        } else {
+            Self::open_files_in_repositories(paths, preferred_window, None, view, cx)
+        };
 
         if !standalone_paths.is_empty() {
             let handle = Workspace::open_standalone_files(
@@ -618,13 +608,70 @@ impl AppCoordinator {
                 new_window,
                 cx,
             )?;
-            if !handles.contains(&handle) {
-                handles.push(handle);
-            }
+            handles.push(handle);
         }
 
         cx.activate(true);
         Ok(handles)
+    }
+
+    pub(super) fn open_files_in_repositories(
+        paths: Vec<PathBuf>,
+        preferred_window: Option<AnyWindowHandle>,
+        excluded_window: Option<AnyWindowHandle>,
+        view: Option<WorkspaceView>,
+        cx: &mut App,
+    ) -> (Vec<AnyWindowHandle>, Vec<PathBuf>) {
+        let mut repo_candidates = Self::windows_by_recency(cx)
+            .into_iter()
+            .filter(|(handle, _)| Some(*handle) != excluded_window)
+            .filter(|(_, ws)| {
+                let ws = ws.read(cx);
+                !ws.standalone
+                    && ws.repository.is_some()
+                    && !ws.confirming_close
+                    && ws.repository_ui.opening.is_none()
+            })
+            .collect::<Vec<_>>();
+        if let Some(preferred) = preferred_window
+            && let Some(pos) = repo_candidates.iter().position(|(h, _)| *h == preferred)
+        {
+            let item = repo_candidates.remove(pos);
+            repo_candidates.insert(0, item);
+        }
+
+        let mut handles = Vec::new();
+        let mut standalone_paths = Vec::new();
+        for path in paths {
+            let route = repo_candidates.iter().find_map(|(handle, workspace)| {
+                let repo = workspace.read(cx).repository.as_ref()?;
+                let key = repo.local_file_key(&path).ok()?;
+                (!key.is_absolute()).then_some((*handle, workspace, key))
+            });
+            if let Some((handle, workspace, key)) = route
+                && handle
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        workspace.update(cx, |this, cx| {
+                            this.open_location_in_current_repository(
+                                Some(key),
+                                None,
+                                view,
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .is_ok()
+            {
+                if !handles.contains(&handle) {
+                    handles.push(handle);
+                }
+            } else {
+                standalone_paths.push(path);
+            }
+        }
+        (handles, standalone_paths)
     }
 
     pub fn open_new_file(new_window: bool, cx: &mut App) -> Result<AnyWindowHandle> {
@@ -651,6 +698,23 @@ impl AppCoordinator {
         wait: Option<WaitToken>,
         cx: &mut App,
     ) -> Result<()> {
+        Self::route_launch(request, wait, false, cx)
+    }
+
+    pub fn handle_forwarded_launch_request(
+        request: LaunchRequest,
+        wait: Option<WaitToken>,
+        cx: &mut App,
+    ) -> Result<()> {
+        Self::route_launch(request, wait, true, cx)
+    }
+
+    fn route_launch(
+        request: LaunchRequest,
+        wait: Option<WaitToken>,
+        forwarded: bool,
+        cx: &mut App,
+    ) -> Result<()> {
         if let Some((host, path)) = request.ssh {
             let root = PathBuf::from(format!("ssh://{host}{path}"));
             let (loc, directory) = resolve_repository_location(root, request.repo_file, cx);
@@ -671,6 +735,22 @@ impl AppCoordinator {
         if request.paths.is_empty() {
             let handle = if request.new_window {
                 Self::open_repository_window(None, request.view, true, false, cx)?
+            } else if forwarded && !request.reuse_window {
+                if let Some((handle, workspace)) = Self::windows_by_recency(cx)
+                    .into_iter()
+                    .find(|(_, workspace)| workspace.read(cx).start_page_available())
+                {
+                    handle.update(cx, |_, window, cx| {
+                        if let Some(view) = request.view {
+                            workspace.update(cx, |this, _| this.startup_view = Some(view));
+                        }
+                        window.activate_window();
+                    })?;
+                    cx.activate(true);
+                    handle
+                } else {
+                    Self::open_repository_window(None, request.view, true, false, cx)?
+                }
             } else {
                 Self::open_startup_repository_window(request.view, cx)?
             };
@@ -1247,26 +1327,6 @@ fn normalize_repo_path(path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_standalone_or_repo_file(store: &Store, path: &Path) -> Result<PathBuf> {
-    match path.canonicalize() {
-        Ok(canonical) => {
-            anyhow::ensure!(canonical.is_file(), t!("storage.local_regular_file"));
-            Ok(canonical)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let abs = std::path::absolute(path)?;
-            anyhow::ensure!(
-                abs.symlink_metadata()
-                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-                    && store.editor_draft(None, &abs)?.is_some(),
-                t!("storage.local_regular_file")
-            );
-            Ok(abs)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,7 +1393,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn launch_without_paths_opens_and_reuses_a_repository_while_standalone_is_open() -> Result<()> {
+    fn reopen_and_recent_repository_selection_reuse_the_repository_window() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
         let repo = root.join("repo");
@@ -1372,7 +1432,7 @@ mod tests {
             Ok::<_, anyhow::Error>(AppCoordinator::find_standalone_window(cx).unwrap())
         })?;
         let repository = app.update(|cx| {
-            AppCoordinator::handle_launch_request(LaunchRequest::default(), None, cx)?;
+            AppCoordinator::handle_reopen(cx);
             assert_eq!(cx.windows().len(), 2);
             assert_eq!(AppCoordinator::find_standalone_window(cx), Some(standalone));
             let handle = cx.active_window().unwrap();
@@ -1400,9 +1460,78 @@ mod tests {
         app.run_until_parked();
         app.update(|cx| {
             assert_eq!(cx.active_window(), Some(standalone));
-            AppCoordinator::handle_launch_request(LaunchRequest::default(), None, cx)?;
+            AppCoordinator::handle_reopen(cx);
             assert_eq!(cx.active_window(), Some(repository));
             assert_eq!(cx.windows().len(), 2);
+            AppCoordinator::handle_forwarded_launch_request(LaunchRequest::default(), None, cx)?;
+            let (start, workspace) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+            assert_ne!(start, repository);
+            assert!(workspace.read(cx).start_page_available());
+            assert_eq!(cx.windows().len(), 3);
+            start.update(cx, |_, window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.select_recent_repository(repo.clone(), false, false, window, cx);
+                });
+            })?;
+            assert_eq!(cx.active_window(), Some(repository));
+            assert!(!cx.windows().contains(&start));
+            assert_eq!(cx.windows().len(), 2);
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn forwarded_launch_reuses_a_start_page_and_respects_explicit_window_flags() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store, config, cx);
+            let standalone = AppCoordinator::open_new_file(true, cx)?;
+            AppCoordinator::handle_forwarded_launch_request(LaunchRequest::default(), None, cx)?;
+            let start = cx.active_window().unwrap();
+            assert_ne!(start, standalone);
+            assert_eq!(cx.windows().len(), 2);
+            assert!(
+                AppCoordinator::active_workspace_and_window(cx)
+                    .unwrap()
+                    .1
+                    .read(cx)
+                    .start_page_available()
+            );
+
+            standalone.update(cx, |_, window, _| window.activate_window())?;
+            AppCoordinator::handle_forwarded_launch_request(LaunchRequest::default(), None, cx)?;
+            assert_eq!(cx.active_window(), Some(start));
+            assert_eq!(cx.windows().len(), 2);
+
+            AppCoordinator::handle_forwarded_launch_request(
+                LaunchRequest {
+                    new_window: true,
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )?;
+            let explicit = cx.active_window().unwrap();
+            assert_ne!(explicit, start);
+            assert_eq!(cx.windows().len(), 3);
+            AppCoordinator::handle_forwarded_launch_request(
+                LaunchRequest {
+                    reuse_window: true,
+                    ..Default::default()
+                },
+                None,
+                cx,
+            )?;
+            assert_eq!(cx.active_window(), Some(explicit));
+            assert_eq!(cx.windows().len(), 3);
             Ok(())
         })
     }

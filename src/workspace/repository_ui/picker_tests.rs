@@ -1,11 +1,370 @@
 use super::*;
 use crate::{config::ConfigFile, workspace::WorkspaceView};
-use gpui_component::{Theme, scroll::ScrollbarMode};
+use gpui_component::{Theme, WindowExt as _, scroll::ScrollbarMode};
 use std::{fs, process::Command, sync::Arc};
 
 fn frame(visual: &mut VisualTestContext) {
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[::core::prelude::v1::test]
+fn start_page_recent_files_support_keyboard_open_and_window_reuse() -> anyhow::Result<()> {
+    use crate::workspace::app_coordinator::AppCoordinator;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let mut recent = Vec::new();
+    for index in 0..=crate::workspace::app_menu::RECENT_FILE_LIMIT {
+        let directory = root.join(format!("folder-{index}"));
+        fs::create_dir(&directory)?;
+        let path = directory.join("notes.txt");
+        fs::write(&path, format!("Notes {index}\n"))?;
+        store.record_standalone_opened(&path)?;
+        recent.push(path);
+    }
+    let latest = recent.last().unwrap();
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    let first = app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store.clone(), config, cx);
+        crate::workspace::app_menu::init(cx);
+        cx.set_reduce_motion(true);
+        AppCoordinator::open_repository_window(None, None, true, false, cx)
+    })?;
+    let mut visual = VisualTestContext::from_window(first, &app);
+    visual.simulate_resize(size(px(740.), px(480.)));
+    let open_menu = |visual: &mut VisualTestContext| {
+        frame(visual);
+        let trigger = visual.debug_bounds("recent-files-start").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        frame(visual);
+    };
+    let latest_row: &'static str = format!("recent-file-start:{}", paths::display(latest)).leak();
+    let oldest_row: &'static str =
+        format!("recent-file-start:{}", paths::display(&recent[0])).leak();
+    open_menu(&mut visual);
+    let first_row = visual.debug_bounds(latest_row).unwrap();
+    assert!(first_row.top() >= px(0.) && first_row.bottom() <= px(480.));
+    let trigger = visual.debug_bounds("recent-files-start").unwrap();
+    assert!(visual.debug_bounds("popup-menu-surface").unwrap().bottom() <= trigger.top());
+    assert!(visual.debug_bounds(oldest_row).is_none());
+    visual.simulate_keystrokes("escape");
+    frame(&mut visual);
+    assert!(visual.debug_bounds(latest_row).is_none());
+
+    open_menu(&mut visual);
+    visual.simulate_keystrokes("down enter");
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [first]);
+        let ws = AppCoordinator::active_workspace_and_window(cx).unwrap().1;
+        assert_eq!(ws.read(cx).standalone_active_path(), Some(latest.as_path()));
+    });
+
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    let missing = root.join("deleted.txt");
+    store.record_standalone_opened(&missing)?;
+    open_menu(&mut visual);
+    visual.simulate_keystrokes("down enter");
+    app.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(cx.windows().contains(&start));
+        assert!(!window.notifications(cx).is_empty());
+    });
+
+    store.record_standalone_opened(latest)?;
+    open_menu(&mut visual);
+    visual.simulate_keystrokes("down enter");
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [first]);
+        assert_eq!(cx.active_window(), Some(first));
+    });
+
+    let another = &recent[recent.len() - 2];
+    store.record_standalone_opened(another)?;
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    open_menu(&mut visual);
+    let row = format!("recent-file-start:{}", paths::display(another)).leak();
+    let position = visual.debug_bounds(row).unwrap().center();
+    visual.simulate_click(position, Modifiers::none());
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [first]);
+        let ws = AppCoordinator::active_workspace_and_window(cx).unwrap().1;
+        let ws = ws.read(cx);
+        assert_eq!(ws.tabs.paths(), &[latest.clone(), another.clone()]);
+        assert_eq!(ws.standalone_active_path(), Some(another.as_path()));
+    });
+
+    let mut visual = VisualTestContext::from_window(first, &app);
+    frame(&mut visual);
+    app.update(|cx| {
+        cx.dispatch_action(&crate::workspace::app_menu::OpenRecentFile(latest.clone()))
+    });
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [first]);
+        let ws = AppCoordinator::active_workspace_and_window(cx).unwrap().1;
+        assert_eq!(ws.read(cx).standalone_active_path(), Some(latest.as_path()));
+    });
+
+    app.update(|cx| {
+        cx.dispatch_action(&crate::workspace::app_menu::OpenRecentFile(missing.clone()))
+    });
+    frame(&mut visual);
+    visual.update(|window, cx| assert!(!window.notifications(cx).is_empty()));
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn start_page_file_picker_can_cancel_or_open_a_document_in_place() -> anyhow::Result<()> {
+    use crate::workspace::{OpenLocalFile, app_coordinator::AppCoordinator};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let path = root.join("notes.md");
+    fs::write(&path, "# Notes\n")?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    let handle = app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store.clone(), config, cx);
+        AppCoordinator::open_repository_window(None, None, true, false, cx)
+    })?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    frame(&mut visual);
+    visual.dispatch_action(OpenLocalFile);
+    assert!(app.did_prompt_for_paths());
+    app.simulate_path_prompt_response(|_| None);
+    frame(&mut visual);
+    app.read(|cx| {
+        let (start, workspace) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+        assert_eq!(start, handle);
+        assert!(workspace.read(cx).start_page_available());
+    });
+    visual.dispatch_action(OpenLocalFile);
+    app.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    frame(&mut visual);
+    app.read(|cx| {
+        let (start, workspace) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+        assert_eq!(start, handle);
+        let ws = workspace.read(cx);
+        assert!(ws.standalone);
+        assert_eq!(ws.view, WorkspaceView::Docs);
+        assert_eq!(ws.standalone_active_path(), Some(path.as_path()));
+    });
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn start_page_recent_file_activates_an_inactive_document_in_the_existing_reader()
+-> anyhow::Result<()> {
+    use crate::workspace::{app_coordinator::AppCoordinator, app_menu};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let notes = root.join("notes.md");
+    let guide = root.join("guide.md");
+    fs::write(&notes, "# Notes\n")?;
+    fs::write(&guide, "# Guide\n")?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    let reader = app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store, config, cx);
+        app_menu::init(cx);
+        AppCoordinator::open_local_files(vec![notes.clone()], None, true, None, None, false, cx)
+            .map(|handles| handles[0])
+    })?;
+    app.run_until_parked();
+    app.update(|cx| {
+        AppCoordinator::open_local_files(vec![guide.clone()], None, true, None, None, false, cx)
+    })?;
+    app.run_until_parked();
+    app.read(|cx| {
+        let (active, ws) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+        assert_eq!(active, reader);
+        assert_eq!(ws.read(cx).standalone_active_path(), Some(guide.as_path()));
+    });
+
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    frame(&mut visual);
+    visual.dispatch_action(app_menu::OpenRecentFile(notes.clone()));
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [reader]);
+        let ws = AppCoordinator::active_workspace_and_window(cx).unwrap().1;
+        let ws = ws.read(cx);
+        assert_eq!(ws.view, WorkspaceView::Docs);
+        assert_eq!(ws.standalone_active_path(), Some(notes.as_path()));
+    });
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn start_page_file_picker_routes_to_existing_repository_and_standalone_windows()
+-> anyhow::Result<()> {
+    use crate::workspace::{
+        OpenLocalFile, OpenLocalFileStandalone, app_coordinator::AppCoordinator,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let repository = root.join("repo");
+    fs::create_dir(&repository)?;
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(&repository)
+            .status()?
+            .success()
+    );
+    let project_file = repository.join("project.txt");
+    let local_file = root.join("local.txt");
+    fs::write(&project_file, "Project\n")?;
+    fs::write(&local_file, "Local\n")?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    let (repository, standalone) = app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store, config, cx);
+        let repository = AppCoordinator::open_repository_window(
+            Some(Location {
+                root: repository,
+                file: None,
+            }),
+            Some(WorkspaceView::Editor),
+            true,
+            false,
+            cx,
+        )?;
+        let standalone = AppCoordinator::open_local_files(
+            vec![local_file.clone()],
+            None,
+            true,
+            None,
+            None,
+            false,
+            cx,
+        )?[0];
+        Ok::<_, anyhow::Error>((repository, standalone))
+    })?;
+    app.run_until_parked();
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    frame(&mut visual);
+    visual.dispatch_action(OpenLocalFile);
+    app.simulate_path_prompt_response(|_| Some(vec![project_file.clone()]));
+    app.run_until_parked();
+    app.read(|cx| {
+        assert!(!cx.windows().contains(&start));
+        let (active, ws) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+        assert_eq!(active, repository);
+        assert_eq!(ws.read(cx).tabs.paths(), [PathBuf::from("project.txt")]);
+    });
+
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    frame(&mut visual);
+    visual.dispatch_action(OpenLocalFileStandalone);
+    app.simulate_path_prompt_response(|_| Some(vec![project_file.clone()]));
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!cx.windows().contains(&start));
+        let (active, ws) = AppCoordinator::active_workspace_and_window(cx).unwrap();
+        assert_eq!(active, standalone);
+        let ws = ws.read(cx);
+        assert_eq!(ws.tabs.paths(), &[local_file, project_file.clone()]);
+        assert_eq!(ws.standalone_active_path(), Some(project_file.as_path()));
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+#[::core::prelude::v1::test]
+fn start_page_recent_file_recovers_a_draft_when_disk_access_is_denied() -> anyhow::Result<()> {
+    use crate::workspace::app_coordinator::AppCoordinator;
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let path = root.join("private.txt");
+    fs::write(&path, "On disk\n")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    match fs::File::open(&path) {
+        Ok(_) => return Ok(()), // A privileged test process can still read this file.
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+    }
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let draft = "Recovered draft\n";
+    store.update_editor_draft(None, &path, Some([0; 32]), Some(draft))?;
+    store.record_standalone_opened(&path)?;
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    let start = app.update(|cx| {
+        gpui_component::init(cx);
+        AppCoordinator::init(store, config, cx);
+        cx.set_reduce_motion(true);
+        AppCoordinator::open_repository_window(None, None, true, false, cx)
+    })?;
+    let mut visual = VisualTestContext::from_window(start, &app);
+    visual.simulate_resize(size(px(740.), px(480.)));
+    frame(&mut visual);
+    let button = visual.debug_bounds("recent-files-start").unwrap().center();
+    visual.simulate_click(button, Modifiers::none());
+    frame(&mut visual);
+    visual.simulate_keystrokes("down enter");
+    app.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(cx.windows(), [start]);
+        let ws = AppCoordinator::active_workspace_and_window(cx).unwrap().1;
+        let ws = ws.read(cx);
+        assert_eq!(ws.standalone_active_path(), Some(path.as_path()));
+        let file = ws.active_file().unwrap();
+        assert_eq!(file.editor.read(cx).text().to_string(), draft);
+        assert_eq!(
+            file.document.disk_issue,
+            Some(crate::repository::FileReadIssue::PermissionDenied)
+        );
+    });
+    Ok(())
 }
 
 #[::core::prelude::v1::test]

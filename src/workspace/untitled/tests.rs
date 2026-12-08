@@ -164,6 +164,34 @@ fn new_standalone_file_menu_opens_a_fresh_window_each_time() -> Result<()> {
 }
 
 #[::core::prelude::v1::test]
+fn new_file_replaces_the_start_page_even_with_another_standalone_window() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let mut app = app(&root)?;
+    let standalone = app.update(|cx| AppCoordinator::open_new_file(true, cx))?;
+    let start =
+        app.update(|cx| AppCoordinator::open_repository_window(None, None, true, false, cx))?;
+    let before = app.update_window(start, |_, window, _| window.window_bounds().get_bounds())?;
+    let _ = workspace(&mut app, start)?;
+    app.simulate_keystrokes(start, new_file_key());
+    let converted = workspace(&mut app, start)?;
+    let existing = workspace(&mut app, standalone)?;
+    app.update_window(start, |_, window, cx| {
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(window.window_bounds().get_bounds(), before);
+        assert!(converted.read(cx).standalone);
+        assert_eq!(converted.read(cx).tab_labels(), ["Untitled"]);
+        assert_eq!(existing.read(cx).tab_labels(), ["Untitled"]);
+        assert!(
+            AppCoordinator::windows_by_recency(cx)
+                .iter()
+                .any(|(handle, ws)| { *handle == start && ws == &converted })
+        );
+    })?;
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn new_file_and_first_save_stay_in_the_dispatching_window_and_tab() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;

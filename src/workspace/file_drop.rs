@@ -1,5 +1,6 @@
 use gpui_component::notification::NotificationType;
 
+use super::standalone::StartFileOpen;
 use super::toast::{self, Message};
 use rust_i18n::t;
 
@@ -9,6 +10,17 @@ enum DroppedFile {
     Editor(Option<EditorLoad>),
     Image,
     Document(Option<docs::PreparedDocument>),
+}
+
+pub(super) fn report_errors(errors: &[String], window: &mut Window, cx: &mut App) {
+    if !errors.is_empty() {
+        toast::post(
+            Message::new(NotificationType::Error, t!("workspace.drop_failed"))
+                .detail(errors.join("\n")),
+            window,
+            cx,
+        );
+    }
 }
 
 impl Workspace {
@@ -66,9 +78,12 @@ impl Workspace {
             return;
         }
         let paths = paths.paths().to_vec();
+        if self.start_page_available() {
+            self.open_start_files(paths, StartFileOpen::Drop, window, cx);
+            return;
+        }
         let repo = self.repository.clone();
-        let welcome = repo.is_none() && !self.standalone;
-        let read_markdown = !welcome && self.view != WorkspaceView::Editor;
+        let read_markdown = self.view != WorkspaceView::Editor;
         let store = self.store.clone();
         let loaded = self.files.keys().cloned().collect::<HashSet<_>>();
         let texts = if read_markdown {
@@ -110,14 +125,13 @@ impl Workspace {
                                     )?)
                                 };
                                 DroppedFile::Document(prepared)
-                            } else if !welcome
-                                && !loaded.contains(&path)
+                            } else if !loaded.contains(&path)
                                 && crate::image_viewer::is_image(&path)
                                 && PreviewKind::for_path(&path) != Some(PreviewKind::Svg)
                             {
                                 DroppedFile::Image
                             } else {
-                                let buffer = (!welcome && !loaded.contains(&path))
+                                let buffer = (!loaded.contains(&path))
                                     .then(|| EditorLoad::read(repo.as_deref(), &path, &store))
                                     .transpose()?;
                                 DroppedFile::Editor(buffer)
@@ -150,18 +164,6 @@ impl Workspace {
                 let mut view = None;
                 for result in files {
                     match result {
-                        Ok((path, DroppedFile::Editor(_))) if welcome => {
-                            if let Err(error) = Self::open_standalone_in_view(
-                                this.store.clone(),
-                                this.config.clone(),
-                                path.clone(),
-                                None,
-                                Some(WorkspaceView::Editor),
-                                cx,
-                            ) {
-                                errors.push(format!("{} — {error:#}", paths::display(&path)));
-                            }
-                        }
                         Ok((path, DroppedFile::Image)) => {
                             this.file_information.remove(&path);
                             if !this.images.contains_key(&path) {
@@ -223,14 +225,7 @@ impl Workspace {
                     this.sync_standalone_watcher(window, cx);
                     this.sync_standalone_title(window, cx);
                 }
-                if !errors.is_empty() {
-                    toast::post(
-                        Message::new(NotificationType::Error, t!("workspace.drop_failed"))
-                            .detail(errors.join("\n")),
-                        window,
-                        cx,
-                    );
-                }
+                report_errors(&errors, window, cx);
             });
         })
         .detach();
@@ -294,9 +289,6 @@ mod tests {
         });
         let workspace = workspace.unwrap();
         visual.simulate_resize(size(px(1150.), px(760.)));
-
-        drop_files(visual, std::slice::from_ref(&notes));
-        visual.update(|_, cx| assert_eq!(cx.windows().len(), 2));
 
         let repo = Repository::open(&root)?;
         visual.update(|window, cx| {
@@ -363,6 +355,86 @@ mod tests {
             let this = workspace.read(cx);
             assert_eq!(this.view, WorkspaceView::Editor);
             assert_eq!(this.tabs.active(), Some(Path::new("existing.txt")));
+        });
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn start_page_opens_valid_drops_and_reports_invalid_paths() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let notes = root.join("notes.md");
+        let text = root.join("letter.txt");
+        let directory = root.join("directory");
+        let missing = root.join("missing.txt");
+        fs::write(&notes, "# Notes\n")?;
+        fs::write(&text, "Letter\n")?;
+        fs::create_dir(&directory)?;
+        let store = Arc::new(Store::new(root.join("state"))?);
+        let config = ConfigFile::load(Some(root.join("config.toml")));
+        let app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        let handle = app.update(|cx| {
+            gpui_component::init(cx);
+            app_coordinator::AppCoordinator::init(store, config, cx);
+            app_coordinator::AppCoordinator::open_repository_window(None, None, true, false, cx)
+        })?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        visual.simulate_resize(size(px(900.), px(630.)));
+        let bounds = visual.update(|window, _| window.window_bounds());
+        drop_files(&mut visual, &[directory.clone(), missing.clone()]);
+        visual.update(|window, cx| {
+            assert_eq!(cx.windows(), [handle]);
+            let workspace = Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            assert!(workspace.read(cx).start_page_available());
+            assert!(!window.notifications(cx).is_empty());
+        });
+
+        drop_files(
+            &mut visual,
+            &[notes.clone(), directory, missing.clone(), text.clone()],
+        );
+        let notifications = visual.update(|window, cx| {
+            assert_eq!(cx.windows(), [handle]);
+            assert_eq!(window.window_bounds(), bounds);
+            let root = Root::read(window, cx);
+            let workspace = root.view().clone().downcast::<Workspace>().unwrap();
+            let ws = workspace.read(cx);
+            assert!(ws.standalone);
+            assert_eq!(ws.tabs.paths(), &[notes.clone(), text.clone()]);
+            assert_eq!(ws.tabs.active(), Some(text.as_path()));
+            let notifications = window.notifications(cx).len();
+            assert!(notifications > 0);
+            notifications
+        });
+
+        let extra = root.join("extra.txt");
+        fs::write(&extra, "Extra\n")?;
+        let start = app.update(|cx| {
+            app_coordinator::AppCoordinator::open_repository_window(None, None, true, false, cx)
+        })?;
+        let mut start_visual = VisualTestContext::from_window(start, &app);
+        start_visual.simulate_resize(size(px(900.), px(630.)));
+        drop_files(&mut start_visual, &[missing, extra.clone()]);
+        visual.update(|window, cx| {
+            assert_eq!(cx.windows(), [handle]);
+            assert_eq!(cx.active_window(), Some(handle));
+            let workspace = Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tabs.paths(), &[notes, text, extra.clone()]);
+            assert_eq!(ws.tabs.active(), Some(extra.as_path()));
+            assert!(window.notifications(cx).len() > notifications);
         });
         Ok(())
     }

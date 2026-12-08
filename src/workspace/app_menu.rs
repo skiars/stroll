@@ -18,7 +18,7 @@ use crate::paths;
 use super::{
     CloseTab, FindInDocument, FindReferences, FormatDocument, OpenLocator, OpenRepository,
     SaveFile, SwitchWorkspaceView, ToggleSettings, ToggleTerminal, ToggleWrap, Workspace,
-    WorkspaceView, app_coordinator::AppCoordinator, ui_scale::AdjustUiScale, untitled,
+    WorkspaceView, app_coordinator::AppCoordinator, toast, ui_scale::AdjustUiScale, untitled,
 };
 #[cfg(not(target_os = "macos"))]
 use super::{Palette, icon_button, quiet_button, titlebar_actions, topbar_segments};
@@ -58,6 +58,8 @@ pub struct OpenRecentFile(pub PathBuf);
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = workspace, no_json, no_register)]
 pub struct FocusManagedWindow(pub u64);
+
+pub(super) const RECENT_FILE_LIMIT: usize = 20;
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &NewFile, cx| {
@@ -120,15 +122,33 @@ pub fn init(cx: &mut App) {
         );
     });
     cx.on_action(|action: &OpenRecentFile, cx| {
-        let _ = AppCoordinator::open_local_files(
-            vec![action.0.clone()],
-            None,
-            true,
-            None,
-            None,
-            false,
-            cx,
-        );
+        let path = action.0.clone();
+        let origin = cx
+            .active_window()
+            .or_else(|| AppCoordinator::active_workspace_and_window(cx).map(|(handle, _)| handle));
+        cx.defer(move |cx| {
+            if let Err(error) = AppCoordinator::open_local_files(
+                vec![path.clone()],
+                None,
+                true,
+                None,
+                None,
+                false,
+                cx,
+            ) {
+                let message = format!("{}: {error:#}", paths::display(&path));
+                if let Some(handle) = origin
+                    && handle
+                        .update(cx, |_, window, cx| {
+                            toast::error(window, cx, message.clone())
+                        })
+                        .is_ok()
+                {
+                    return;
+                }
+                eprintln!("{message}");
+            }
+        });
     });
     cx.on_action(|action: &FocusManagedWindow, cx| {
         AppCoordinator::focus_window(action.0, cx);
@@ -430,7 +450,9 @@ fn build_recent_menu(cx: &App) -> Menu {
     };
 
     let recent_repos = store.recent_repositories().unwrap_or_default();
-    let recent_files = store.recent_standalone_files(8).unwrap_or_default();
+    let recent_files = store
+        .recent_standalone_files(RECENT_FILE_LIMIT)
+        .unwrap_or_default();
 
     for repo in &recent_repos {
         let label = paths::display(&repo.root);

@@ -115,6 +115,7 @@ impl MessageAction {
 #[derive(Clone)]
 pub(super) struct Message {
     kind: NotificationType,
+    title: Option<SharedString>,
     text: SharedString,
     detail: Option<SharedString>,
     file_failure: Option<FileFailure>,
@@ -122,12 +123,14 @@ pub(super) struct Message {
     actions: Vec<MessageAction>,
     occlude_background: bool,
     show_toast: bool,
+    without_history: bool,
 }
 
 impl Message {
     pub(super) fn new(kind: NotificationType, text: impl Into<SharedString>) -> Self {
         Self {
             kind,
+            title: None,
             text: text.into(),
             detail: None,
             file_failure: None,
@@ -135,6 +138,7 @@ impl Message {
             actions: Vec::new(),
             occlude_background: true,
             show_toast: true,
+            without_history: false,
         }
     }
 
@@ -146,6 +150,21 @@ impl Message {
     pub(super) fn center_only(mut self) -> Self {
         self.show_toast = false;
         self
+    }
+
+    /// Requests a window toast without a Messages entry for informational feedback.
+    pub(super) fn without_history(mut self) -> Self {
+        self.without_history = true;
+        self
+    }
+
+    fn skips_history(&self) -> bool {
+        self.without_history
+            && self.show_toast
+            && matches!(
+                self.kind,
+                NotificationType::Info | NotificationType::Success
+            )
     }
 
     pub(super) fn key(mut self, key: SharedString) -> Self {
@@ -174,11 +193,18 @@ impl Message {
 
     fn notification(&self, id: Option<u64>) -> Notification {
         let actions = self.actions.clone();
-        Notification::new()
-            .when_some(id, |note, id| {
-                note.id1::<Message>(id)
-                    .stack_retention(self.stack_retention())
-            })
+        let mut note = Notification::new();
+        if let Some(id) = id {
+            note = note.id1::<Message>(id);
+            if !self.skips_history() {
+                note = note.stack_retention(self.stack_retention());
+            }
+        } else if self.skips_history()
+            && let Some(key) = &self.key
+        {
+            note = note.id1::<TransientMessage>(key.clone());
+        }
+        note.when_some(self.title.clone(), Notification::title)
             .with_type(self.kind)
             .message(self.text.clone())
             .occlude_background(self.occlude_background)
@@ -207,7 +233,7 @@ struct Entry {
 }
 
 struct DocumentLoading;
-struct PathAndLineCopied;
+struct TransientMessage;
 
 #[derive(Default)]
 pub(super) struct Messages {
@@ -228,8 +254,15 @@ impl Messages {
     ) -> Entity<Self> {
         let id = window.window_handle().window_id();
         let messages = cx.new(|cx| {
+            let entity_id = cx.entity_id();
             cx.on_release(move |_, cx| {
-                cx.global_mut::<WindowMessages>().0.remove(&id);
+                let messages = &mut cx.global_mut::<WindowMessages>().0;
+                if messages
+                    .get(&id)
+                    .is_some_and(|entry| entry.entity_id() == entity_id)
+                {
+                    messages.remove(&id);
+                }
             })
             .detach();
             Self {
@@ -293,9 +326,8 @@ impl Messages {
             return None;
         }
 
-        self.next_id += 1;
-        let id = self.next_id;
-        let show = message.show_toast && !self.open && !self.do_not_disturb;
+        let id = self.allocate_id();
+        let show = self.should_show_toast(&message);
         if self.entries.len() == HISTORY_LIMIT {
             self.entries.pop_front();
         }
@@ -307,6 +339,15 @@ impl Messages {
             last_seen: now,
         });
         Some((id, show))
+    }
+
+    fn allocate_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn should_show_toast(&self, message: &Message) -> bool {
+        message.show_toast && !self.open && !self.do_not_disturb
     }
 
     fn unread_dot_color(&self, colors: Palette, cx: &App) -> Option<Hsla> {
@@ -343,15 +384,12 @@ pub(super) fn info(window: &mut Window, cx: &mut App, text: impl Into<SharedStri
 }
 
 pub(super) fn path_and_line_copied(path: &str, window: &mut Window, cx: &mut App) {
-    window.push_notification(
-        Notification::success(path.to_owned())
-            .title(t!("editor.path_and_line_copied"))
-            .id::<PathAndLineCopied>()
-            .delivery(NotificationDelivery::InApp)
-            .placement(PLACEMENT)
-            .occlude_background(false),
-        cx,
-    );
+    let mut message = Message::new(NotificationType::Success, path.to_owned())
+        .key("path-and-line-copied".into())
+        .occlude_background(false)
+        .without_history();
+    message.title = Some(t!("editor.path_and_line_copied").into_owned().into());
+    post(message, window, cx);
 }
 
 pub(super) fn warning(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
@@ -447,7 +485,27 @@ pub(super) fn file_failure(
 }
 
 pub(super) fn post(message: Message, window: &mut Window, cx: &mut App) {
-    let Some(entity) = Messages::for_window(window, cx) else {
+    let entity = Messages::for_window(window, cx);
+    if message.skips_history() {
+        if entity
+            .as_ref()
+            .is_some_and(|entity| !entity.read(cx).should_show_toast(&message))
+        {
+            return;
+        }
+        let id = entity
+            .filter(|_| !message.actions.is_empty())
+            .map(|entity| entity.update(cx, |messages, _| messages.allocate_id()));
+        window.push_notification(
+            message
+                .notification(id)
+                .delivery(NotificationDelivery::InApp)
+                .placement(PLACEMENT),
+            cx,
+        );
+        return;
+    }
+    let Some(entity) = entity else {
         if message.show_toast {
             window.push_notification(message.notification(None).placement(PLACEMENT), cx);
         }
@@ -891,6 +949,99 @@ mod tests {
             messages.record(failed_save(FAILED_PATH), now + REPEAT_INTERVAL),
             Some((4, true)),
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_bypass_applies_only_to_informational_toasts() {
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx.new(|_| Probe);
+            Root::new(view, window, cx)
+        });
+        visual.simulate_resize(size(px(600.), px(400.)));
+        let messages = visual.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            let messages = cx.new(|_| Messages::default());
+            cx.default_global::<WindowMessages>()
+                .0
+                .insert(window.window_handle().window_id(), messages.downgrade());
+            for kind in [NotificationType::Info, NotificationType::Success] {
+                post(
+                    Message::new(kind, "Only a toast").without_history(),
+                    window,
+                    cx,
+                );
+            }
+            assert_eq!(window.notifications(cx).len(), 2);
+            assert!(messages.read(cx).entries.is_empty());
+            Messages::set_do_not_disturb(&messages, true, window, cx);
+            messages
+        });
+        draw_frames(visual);
+        visual.update(|window, cx| {
+            post(
+                Message::new(NotificationType::Info, "Muted toast").without_history(),
+                window,
+                cx,
+            );
+            post(
+                Message::new(NotificationType::Info, "Default info"),
+                window,
+                cx,
+            );
+            post(
+                Message::new(NotificationType::Success, "Default success"),
+                window,
+                cx,
+            );
+            post(
+                Message::new(NotificationType::Warning, "Warning").without_history(),
+                window,
+                cx,
+            );
+            post(
+                Message::new(NotificationType::Error, "Error").without_history(),
+                window,
+                cx,
+            );
+            post(
+                Message::new(NotificationType::Info, "Center only")
+                    .without_history()
+                    .center_only(),
+                window,
+                cx,
+            );
+            assert!(window.notifications(cx).is_empty());
+            let entries = &messages.read(cx).entries;
+            assert!(entries.iter().all(|entry| entry.unread));
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.message.text.as_ref())
+                    .collect::<Vec<_>>(),
+                [
+                    "Default info",
+                    "Default success",
+                    "Warning",
+                    "Error",
+                    "Center only"
+                ],
+            );
+            Messages::set_do_not_disturb(&messages, false, window, cx);
+            messages.update(cx, |messages, _| messages.open = true);
+            post(
+                Message::new(NotificationType::Success, "Panel open").without_history(),
+                window,
+                cx,
+            );
+            assert!(window.notifications(cx).is_empty());
+            assert_eq!(messages.read(cx).entries.len(), 5);
+        });
     }
 
     #[::core::prelude::v1::test]

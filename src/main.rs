@@ -72,7 +72,9 @@ fn launch() -> Result<()> {
                 let req = incoming.request.clone();
                 let wait = incoming.respond(Ok(()));
                 let _ = cx.update(|cx| {
-                    if let Err(error) = AppCoordinator::handle_launch_request(req, wait, cx) {
+                    if let Err(error) =
+                        AppCoordinator::handle_forwarded_launch_request(req, wait, cx)
+                    {
                         eprintln!("{error:#}");
                     }
                 });
