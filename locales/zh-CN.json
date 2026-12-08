@@ -6,6 +6,7 @@
   "ai.credential_error": "无法访问系统凭证库中的 API 密钥",
   "ai.fetch_models": "获取模型",
   "ai.generate_commit": "生成提交信息",
+  "ai.generating_commit": "正在生成提交信息…",
   "ai.invalid_key": "请输入有效的 API 密钥",
   "ai.invalid_url": "请输入不含凭证、查询参数或片段的 HTTP 或 HTTPS 服务地址",
   "ai.key_required": "请输入此服务地址的 API 密钥",

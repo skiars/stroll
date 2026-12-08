@@ -6,6 +6,7 @@
   "ai.credential_error": "Could not access the API key in the system credential store",
   "ai.fetch_models": "Fetch models",
   "ai.generate_commit": "Generate message",
+  "ai.generating_commit": "Generating commit message…",
   "ai.invalid_key": "Enter a valid API key",
   "ai.invalid_url": "Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment",
   "ai.key_required": "Enter an API key for this base URL",

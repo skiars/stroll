@@ -3,7 +3,7 @@ use std::path::Path;
 use gpui::{PromptButton, PromptLevel};
 use gpui_component::{
     WindowExt as _,
-    button::DropdownButton,
+    button::{ButtonCustomVariant, DropdownButton},
     input::{InputGroup, InputGroupAddon, InputGroupAddonAlignment, Textarea},
 };
 
@@ -386,11 +386,72 @@ impl GitPanel {
         .inset_0()
     }
 
+    fn generate_commit_button(&self, cx: &Context<Self>) -> Button {
+        let pending = self.ai_commit_pending;
+        let reason = if pending {
+            Some(t!("ai.generating_commit"))
+        } else {
+            self.ai_disabled_reason(cx)
+        };
+        let disabled = reason.is_some();
+        let label = t!("ai.generate_commit");
+        let icon_size = px(14.);
+        action_button("git-generate-commit-message")
+            .debug_selector(|| "git-generate-commit-message".into())
+            .custom(ButtonCustomVariant::new(cx))
+            .small()
+            .aspect_ratio(1.)
+            .p_0()
+            .flex_shrink_0()
+            .when(!disabled, |button| button.cursor_pointer())
+            .accessibility_label(label.clone())
+            .tooltip(reason.unwrap_or(label))
+            .loading(pending)
+            .disabled(disabled)
+            .when_else(
+                pending,
+                |button| button.icon(IconName::Loader).icon_size(icon_size),
+                |button| {
+                    let [wand, gold, blue] = if cx.theme().mode.is_dark() {
+                        [0xb596ff, 0xf5bd5d, 0x85aaff]
+                    } else {
+                        [0x7042d3, 0xa36512, 0x3166d3]
+                    };
+                    button.child(
+                        div()
+                            .relative()
+                            .size(icon_size)
+                            .when(disabled, |glyph| glyph.opacity(0.5))
+                            .children(
+                                [
+                                    (include_bytes!("../icons/commit-wand.svg").as_slice(), wand),
+                                    (
+                                        include_bytes!("../icons/commit-wand-gold.svg").as_slice(),
+                                        gold,
+                                    ),
+                                    (
+                                        include_bytes!("../icons/commit-wand-blue.svg").as_slice(),
+                                        blue,
+                                    ),
+                                ]
+                                .map(|(data, color)| {
+                                    svg()
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .data(data)
+                                        .text_color(rgb(color))
+                                }),
+                            ),
+                    )
+                },
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.generate_commit_message(window, cx)))
+    }
+
     pub(super) fn commit_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let amend = self.commit_amend.is_some();
         let reason = self.commit_disabled_reason(cx);
-        let ai_enabled = self.commit_ai(cx).is_some();
-        let ai_reason = ai_enabled.then(|| self.ai_disabled_reason(cx)).flatten();
         let commit = action_button("git-create-commit")
             .debug_selector(|| "git-create-commit".into())
             .secondary()
@@ -402,7 +463,7 @@ impl GitPanel {
                 t!("git.commit_action")
             })
             .disabled(reason.is_some())
-            .when_some(reason, |button, reason| button.tooltip(reason))
+            .when_some(reason.clone(), |button, reason| button.tooltip(reason))
             .on_click(cx.listener(|this, _, window, cx| this.submit_commit(window, cx)));
         let commit = if self.backend.supports_history_edit() {
             let owner = cx.weak_entity();
@@ -428,6 +489,7 @@ impl GitPanel {
                 });
             div()
                 .debug_selector(|| "git-commit-split".into())
+                .flex_shrink_0()
                 .child(split)
                 .into_any_element()
         } else {
@@ -447,23 +509,21 @@ impl GitPanel {
                             .align(InputGroupAddonAlignment::BlockEnd)
                             .justify_end()
                             .pb_2()
-                            .when(ai_enabled, |addon| {
-                                addon.gap_2().child(
-                                    action_button("git-generate-commit-message")
-                                        .debug_selector(|| "git-generate-commit-message".into())
-                                        .secondary()
-                                        .small()
-                                        .flex_shrink_0()
-                                        .label(t!("ai.generate_commit"))
-                                        .loading(self.ai_commit_pending)
-                                        .disabled(ai_reason.is_some() || self.ai_commit_pending)
-                                        .when_some(ai_reason, |button, reason| {
-                                            button.tooltip(reason)
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.generate_commit_message(window, cx)
-                                        })),
+                            .when_some(reason, |addon, reason| {
+                                addon.child(
+                                    div()
+                                        .debug_selector(|| "git-commit-disabled-reason".into())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_normal()
+                                        .text_color(Palette::for_mode(cx.theme().mode).warning)
+                                        .child(reason.replace(['\r', '\n'], " ")),
                                 )
+                            })
+                            .when(self.commit_ai(cx).is_some(), |addon| {
+                                addon.child(self.generate_commit_button(cx))
                             })
                             .child(commit),
                     ),

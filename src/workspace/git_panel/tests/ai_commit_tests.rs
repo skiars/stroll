@@ -34,9 +34,14 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
         platform.text_system(),
     );
     app.update(gpui_component::init);
-    let (workspace, visual) = app.add_window_view(|window, cx| {
-        Workspace::with_config(store, config, WorkspaceView::Git, window, cx)
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
     });
+    let workspace = workspace.unwrap();
     visual.simulate_resize(size(px(1280.), px(850.)));
     visual.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
@@ -69,9 +74,30 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
             panel.detail_loading = true;
             cx.notify();
         });
+        cx.set_reduce_motion(true);
+        gpui_component::Theme::global_mut(cx).colors.popover = rgb(0x714269).into();
         window.draw(cx).clear(cx);
     });
+    let hover_has_tooltip = |visual: &mut VisualTestContext, position| {
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let fill: Hsla = rgb(0x714269).into();
+            window.painted_quads().iter().any(|quad| {
+                quad.background == fill.into() || quad.background == fill.alpha(0.5).into()
+            })
+        })
+    };
+    let reason = visual.debug_bounds("git-commit-disabled-reason").unwrap();
+    assert!(!hover_has_tooltip(visual, reason.center()));
     let button = visual.debug_bounds("git-generate-commit-message").unwrap();
+    let commit = visual.debug_bounds("git-create-commit").unwrap();
+    assert_eq!(button.size, size(commit.size.height, commit.size.height));
+    assert!(reason.right() <= button.left());
+    assert!(hover_has_tooltip(visual, button.center()));
     visual.simulate_click(button.center(), Modifiers::default());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -90,6 +116,18 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
             input.set_value("An edited message", window, cx)
         });
         assert_eq!(input.read(cx).value(), "An edited message");
+    });
+    assert!(!hover_has_tooltip(visual, point(px(1.), px(1.))));
+    assert!(visual.debug_bounds("git-commit-disabled-reason").is_none());
+    let button = visual.debug_bounds("git-generate-commit-message").unwrap();
+    assert!(hover_has_tooltip(visual, button.center()));
+    visual.simulate_click(button.center(), Modifiers::default());
+    visual.update(|_, cx| {
+        assert!(!panel.read(cx).ai_commit_pending);
+        assert_eq!(
+            panel.read(cx).commit_message.read(cx).value(),
+            "An edited message"
+        );
     });
     let requests = provider.join().unwrap();
     let sent = requests[0]["messages"][1]["content"].as_str().unwrap();

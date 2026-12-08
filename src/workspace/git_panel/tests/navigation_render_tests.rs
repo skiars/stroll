@@ -2177,6 +2177,32 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     let field = visual.debug_bounds("git-commit-message-entry").unwrap();
     assert!(field.size.width >= px(140.));
     assert!(field.top() >= toolbar.bottom());
+    let reason = visual.debug_bounds("git-commit-disabled-reason").unwrap();
+    let commit = visual.debug_bounds("git-create-commit").unwrap();
+    assert!(reason.right() <= commit.left());
+    assert_eq!(reason.center().y, commit.center().y);
+    let commit_state = visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let error = "Check the staged changes before committing.\n".repeat(30);
+            let previous = panel.commit_state.replace(Err(error));
+            App::notify(cx, panel.review_pane.entity_id());
+            previous
+        })
+    });
+    settle(visual);
+    assert_eq!(visual.debug_bounds("git-commit-message-entry"), Some(field));
+    assert_eq!(
+        visual.debug_bounds("git-commit-disabled-reason"),
+        Some(reason)
+    );
+    assert_eq!(visual.debug_bounds("git-create-commit"), Some(commit));
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.commit_state = commit_state;
+            App::notify(cx, panel.review_pane.entity_id());
+        })
+    });
+    settle(visual);
     let summary = visual.debug_bounds("git-review-summary").unwrap();
     assert!(summary.contains(&field.center()));
     let file_header = visual
@@ -2198,6 +2224,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
         panel.update(cx, |_, cx| cx.notify());
     });
     settle(visual);
+    assert!(visual.debug_bounds("git-commit-disabled-reason").is_none());
     let summary = visual.debug_bounds("git-review-summary").unwrap();
     assert_eq!(visual.debug_bounds("git-toolbar"), Some(toolbar));
     let field = visual.debug_bounds("git-commit-message-entry").unwrap();
