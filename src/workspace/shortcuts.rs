@@ -17,6 +17,7 @@ use super::{
     caret_hints::ShowSignatureHelp,
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
     file_tree,
+    locator::NavigateLocator,
     source_history::{SourceBack, SourceForward},
     terminal::{CopyTerminal, FindInTerminal, NewTerminal, PasteTerminal, ToggleTerminalMaximized},
     tree_transfer::{CopyTreeEntry, CutTreeEntry, MoveTreeClipboard, PasteTreeEntry},
@@ -517,6 +518,18 @@ fn fixed_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("left", file_tree::NavigateTree::Left, Some(FILE_TREE)),
         KeyBinding::new("right", file_tree::NavigateTree::Right, Some(FILE_TREE)),
     ];
+    for (key, action) in [
+        ("tab", NavigateLocator::NextTab),
+        ("shift-tab", NavigateLocator::PreviousTab),
+        ("ctrl-tab", NavigateLocator::NextControl),
+        ("ctrl-shift-tab", NavigateLocator::PreviousControl),
+    ] {
+        bindings.push(KeyBinding::new(
+            key,
+            action,
+            Some("(LocatorTabs > Input) || LocatorTabs"),
+        ));
+    }
     let clipboard = if cfg!(target_os = "macos") {
         ["cmd-c", "cmd-v"]
     } else {
@@ -1163,9 +1176,13 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         ("locator", &["WorkspaceEditor", "Locator", "Input"]),
         (
             "locator",
+            &["WorkspaceEditor", "Locator LocatorTabs", "Input"],
+        ),
+        (
+            "locator",
             &[
                 "WorkspaceEditor",
-                "Locator",
+                "Locator LocatorTabs",
                 "LocatorPreview",
                 "Input mode=editor LineCommands",
             ],

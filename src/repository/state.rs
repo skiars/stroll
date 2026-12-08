@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -125,6 +125,9 @@ impl Store {
         }
         if version < 10 {
             tx.execute_batch("DROP TABLE IF EXISTS search_history_settings")?;
+        }
+        if version < 11 {
+            tx.execute_batch("ALTER TABLE locator_layout ADD COLUMN last_tab TEXT")?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

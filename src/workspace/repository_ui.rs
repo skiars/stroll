@@ -114,10 +114,10 @@ pub(super) struct RepositoryUi {
     recents: Vec<RecentRepository>,
     unavailable: BTreeSet<PathBuf>,
     recents_task: Task<()>,
-    worktrees: Vec<Worktree>,
+    pub(super) worktrees: Vec<Worktree>,
     branch_hover: super::hover_info::BranchHover,
-    worktree_error: Option<String>,
-    worktrees_loading: bool,
+    pub(super) worktree_error: Option<String>,
+    pub(super) worktrees_loading: bool,
     worktree_task: Task<()>,
     directory: Option<DirectoryListing>,
     directory_scroll: ScrollHandle,
@@ -1222,6 +1222,7 @@ impl Workspace {
         if let Ok(recents) = self.store.recent_repositories() {
             self.repository_ui.recents = recents;
         }
+        self.refresh_project_locator(cx);
         let paths: Vec<_> = self
             .repository_ui
             .recents
@@ -1247,6 +1248,7 @@ impl Workspace {
             _ = this.update(cx, |this, cx| {
                 this.repository_ui.unavailable = unavailable;
                 this.update_repository_menu_focus(cx);
+                this.refresh_project_locator(cx);
                 cx.notify();
             });
         });
@@ -1271,7 +1273,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.repository.clone() else {
             return;
         };
@@ -1293,6 +1295,9 @@ impl Workspace {
         self.repository_ui.worktree_task = cx.spawn(async move |this, cx| {
             let result = query.await;
             _ = this.update(cx, |this, cx| {
+                if let Ok(trees) = &result {
+                    this.cache_current_project_worktrees(trees);
+                }
                 let ui = &mut this.repository_ui;
                 ui.worktrees_loading = false;
                 match result {
@@ -1305,6 +1310,7 @@ impl Workspace {
                     }
                 }
                 this.update_repository_menu_focus(cx);
+                this.refresh_project_locator(cx);
                 cx.notify();
             });
         });
@@ -1360,7 +1366,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn quick_recents(&self) -> impl Iterator<Item = &RecentRepository> {
+    pub(super) fn quick_recents(&self) -> impl Iterator<Item = &RecentRepository> {
         self.repository_ui.recents.iter().filter(|item| {
             self.repository
                 .as_ref()
@@ -2434,42 +2440,61 @@ impl Workspace {
             } else {
                 event.modifiers().control
             };
-            if cx.has_global::<super::app_coordinator::AppCoordinator>()
-                && (new_window
-                    || super::app_coordinator::AppCoordinator::is_repository_open_elsewhere(
-                        &root,
-                        cx.entity_id(),
-                        cx,
-                    ))
-            {
-                this.repository_ui.menu_open = false;
-                this.repository_ui.picker_open = false;
-                let ws = cx.weak_entity();
-                let handle = window.window_handle();
-                let target = root.clone();
-                cx.defer(move |cx| {
-                    if let Err(error) =
-                        super::app_coordinator::AppCoordinator::open_repository_window(
-                            Some(crate::repository::Location {
-                                root: target,
-                                file: None,
-                            }),
-                            None,
-                            new_window,
-                            false,
-                            cx,
-                        )
-                    {
-                        _ = handle.update(cx, |_, window, cx| {
-                            _ = ws.update(cx, |this, cx| this.show_error(error, window, cx));
-                        });
-                    }
-                });
-                cx.notify();
-                return;
-            }
-            this.open_recent_repository(root.clone(), window, cx)
+            this.select_recent_repository(root.clone(), new_window, false, window, cx);
         }))
+    }
+
+    pub(super) fn select_recent_repository(
+        &mut self,
+        root: PathBuf,
+        new_window: bool,
+        from_locator: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::app_coordinator::AppCoordinator;
+
+        if cx.has_global::<AppCoordinator>()
+            && (new_window
+                || AppCoordinator::is_repository_open_elsewhere(&root, cx.entity_id(), cx))
+        {
+            self.repository_ui.menu_open = false;
+            self.repository_ui.picker_open = false;
+            let workspace = cx.weak_entity();
+            let handle = window.window_handle();
+            cx.defer(move |cx| {
+                let result = AppCoordinator::open_repository_window(
+                    Some(Location { root, file: None }),
+                    None,
+                    new_window,
+                    false,
+                    cx,
+                );
+                _ = handle.update(cx, |_, window, cx| {
+                    _ = workspace.update(cx, |this, cx| match result {
+                        Ok(_) if from_locator && this.project_locator_active() => {
+                            this.close_locator(true, window, cx);
+                        }
+                        Err(error) if from_locator => {
+                            this.locator_project_open_failed(error, window, cx)
+                        }
+                        Err(error) => this.show_error(error, window, cx),
+                        Ok(_) => {}
+                    });
+                });
+            });
+            cx.notify();
+        } else if from_locator {
+            self.open_repository_inner(
+                Location { root, file: None },
+                None,
+                RepositoryOpen::Locator { remembered: true },
+                window,
+                cx,
+            );
+        } else {
+            self.open_recent_repository(root, window, cx);
+        }
     }
 
     fn online_repository_ssh(&self, root: &Path) -> Option<&SshSession> {

@@ -423,6 +423,33 @@ impl Store {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn last_locator_tab(&self) -> Result<Option<String>> {
+        self.with_state(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT last_tab FROM locator_layout WHERE id = 1",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_last_locator_tab(&self, tab: &str) -> Result<()> {
+        self.with_state(|db| {
+            db.execute(
+                "INSERT INTO locator_layout (id, last_tab) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET last_tab = excluded.last_tab
+                 WHERE locator_layout.last_tab IS NOT excluded.last_tab",
+                [tab],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn editor_preview_preference(&self, format: &str) -> Result<EditorPreviewMode> {
         self.with_state(|db| {
             let value: Option<Vec<u8>> = db

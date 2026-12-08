@@ -1134,6 +1134,7 @@ enum RepositoryOpen {
     Direct,
     Remembered,
     Recovery,
+    Locator { remembered: bool },
 }
 
 enum AfterTabClose {
@@ -1521,6 +1522,9 @@ impl Workspace {
         self.repository_ui.error = None;
         self.repository_ui.menu_error = None;
         let from_menu = self.repository_ui.menu_open;
+        let from_locator = matches!(open, RepositoryOpen::Locator { .. });
+        let remembered = open == RepositoryOpen::Remembered
+            || matches!(open, RepositoryOpen::Locator { remembered: true });
         self.audio_preview.stop();
         self.repository_ui.opening = Some(location.root.clone());
         let store = self.store.clone();
@@ -1544,7 +1548,7 @@ impl Workspace {
         let has_file = file.is_some();
         let task = cx.background_spawn(async move {
             let mut resolved = false;
-            if open == RepositoryOpen::Remembered
+            if remembered
                 && crate::remote::SshTarget::parse(&location.root)?.is_none()
                 && let Some(root) = opening_store.resolve_saved_worktree(&location.root)?
             {
@@ -1579,7 +1583,7 @@ impl Workspace {
                     }
                     _ => crate::remote::SshSession::connect(target)?,
                 };
-                if open == RepositoryOpen::Remembered
+                if remembered
                     && let Some(replacement) =
                         opening_store.resolve_saved_ssh_worktree(&location.root, &ssh)?
                 {
@@ -1768,15 +1772,19 @@ impl Workspace {
                         }
                         this.dismiss_repository_picker(window, cx);
                         this.repository_ui.menu_open = false;
+                        if from_locator && this.project_locator_active() {
+                            this.close_locator(true, window, cx);
+                        }
                     }
                     Ok(())
                 });
                 if let Err(error) = result {
-                    let message = Some(format!("{error:#}"));
-                    if from_menu {
-                        this.repository_ui.menu_error = message;
+                    if from_locator {
+                        this.locator_project_open_failed(error, window, cx);
+                    } else if from_menu {
+                        this.repository_ui.menu_error = Some(format!("{error:#}"));
                     } else {
-                        this.repository_ui.error = message;
+                        this.repository_ui.error = Some(format!("{error:#}"));
                     }
                     if this.repository.is_none() {
                         this.show_repository_start(window, cx);
@@ -1924,6 +1932,7 @@ impl Workspace {
             *repo.worktree_lsp.write().unwrap() = Arc::default();
         }
         self.repository = Some(Arc::new(repo));
+        self.refresh_worktrees(cx);
         self.git = None;
         self.git_edit.clear();
         self.git_history.busy = false;
@@ -2141,6 +2150,7 @@ impl Workspace {
         }
         self.terminal_view_changed();
         self.repository = Some(Arc::new(repo));
+        self.refresh_worktrees(cx);
         self.restore_terminals(window, cx);
         self.watch_connection(window, cx);
         self.rebuild_tree();

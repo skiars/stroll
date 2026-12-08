@@ -2,13 +2,14 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, TestAppContext, TestDispatcher, VisualTestContext, point, px, size,
+    AppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, TestAppContext, TestDispatcher, VisualTestContext, point, px,
+    size,
 };
 use gpui_component::{ActiveTheme as _, Root, ThemeMode};
 use rust_i18n::t;
 
-use super::{Entry, LocatorLayout, Preview, Results, Workspace, WorkspaceView};
+use super::{Entry, LocatorLayout, Mode, Preview, Results, Workspace, WorkspaceView};
 use crate::{
     config::ConfigFile,
     repository::{Repository, Store},
@@ -97,6 +98,345 @@ fn test_repository(temp: &Path) -> Result<Arc<Repository>> {
             .success()
     );
     Ok(Arc::new(Repository::open(&repo)?))
+}
+
+#[test]
+fn locator_shortcut_restores_the_last_tab_across_repositories() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let state = first.path().join("state");
+    let store = Arc::new(Store::new(state.clone())?);
+    store.save_locator_layout(super::LocatorLayoutChange::Split(Some(0.4)))?;
+    let config_path = first.path().join("config.toml");
+    std::fs::write(&config_path, "[keyboard]\nvim_mode = true\n")?;
+    let config = ConfigFile::load(Some(config_path));
+    let open = if cfg!(target_os = "macos") {
+        "cmd-p"
+    } else {
+        "ctrl-p"
+    };
+    let cx = &mut test_app();
+    let (workspace, visual) = workspace_window(
+        cx,
+        store.clone(),
+        config.clone(),
+        test_repository(first.path())?,
+    );
+    visual.update(|window, _| window.activate_window());
+    redraw(visual);
+    visual.simulate_keystrokes(open);
+    visual.update(|_, cx| assert!(workspace.read(cx).locator.mode == Mode::Files));
+    visual.simulate_keystrokes("tab tab escape");
+    assert_eq!(store.last_locator_tab()?.as_deref(), Some("symbols"));
+    assert_eq!(store.locator_layout()?.split, Some(0.4));
+
+    let reopened = Arc::new(Store::new(state)?);
+    let (other, visual) = workspace_window(
+        cx,
+        reopened.clone(),
+        config,
+        test_repository(second.path())?,
+    );
+    visual.update(|window, cx| {
+        window.activate_window();
+        other.update(cx, |this, cx| {
+            this.view = WorkspaceView::Docs;
+            this.focus.focus(window, cx);
+            cx.notify();
+        });
+    });
+    redraw(visual);
+    visual.simulate_keystrokes(open);
+    visual.update(|_, cx| {
+        let this = other.read(cx);
+        assert!(this.locator.open && this.locator.mode == Mode::Files);
+    });
+    visual.simulate_keystrokes("escape");
+    assert_eq!(reopened.last_locator_tab()?.as_deref(), Some("symbols"));
+    visual.update(|window, cx| {
+        other.update(cx, |this, cx| {
+            this.view = WorkspaceView::Editor;
+            this.focus.focus(window, cx);
+            cx.notify();
+        });
+    });
+    redraw(visual);
+    visual.simulate_keystrokes(open);
+    visual.update(|_, cx| {
+        let this = other.read(cx);
+        assert!(this.locator.open && this.locator.mode == Mode::Symbols);
+    });
+    visual.simulate_keystrokes("escape space space");
+    visual.update(|_, cx| {
+        let this = other.read(cx);
+        assert!(this.locator.open && this.locator.mode == Mode::Files);
+    });
+    assert_eq!(store.last_locator_tab()?.as_deref(), Some("symbols"));
+    visual.simulate_keystrokes("tab");
+    visual.update(|_, cx| assert!(other.read(cx).locator.mode == Mode::Text));
+    assert_eq!(store.last_locator_tab()?.as_deref(), Some("symbols"));
+    visual.simulate_keystrokes("escape");
+    visual.simulate_keystrokes(open);
+    visual.update(|_, cx| {
+        let this = other.read(cx);
+        assert!(this.locator.open && this.locator.mode == Mode::Symbols);
+    });
+    visual.simulate_keystrokes("tab escape");
+    assert_eq!(store.last_locator_tab()?.as_deref(), Some("projects"));
+    Ok(())
+}
+
+#[test]
+fn locator_projects_switch_tabs_focus_and_worktrees_from_the_keyboard() -> Result<()> {
+    let cx = &mut test_app();
+    let temp = tempfile::tempdir()?;
+    let repository = test_repository(temp.path())?;
+    let git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .current_dir(&repository.root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    git(&["commit", "--quiet", "--allow-empty", "-m", "Initial"])?;
+    let worktree = temp.path().join("checkout-red");
+    let other = temp.path().join("checkout-blue");
+    for (branch, path) in [("feature/red", &worktree), ("feature/blue", &other)] {
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ])?;
+    }
+    let recent_root = temp.path().join("recent-project");
+    git(&["init", "-q", recent_root.to_str().unwrap()])?;
+    let saved_repo = temp.path().join("saved-project");
+    let saved_checkout = temp.path().join("last-used-checkout");
+    git(&["init", "-q", saved_repo.to_str().unwrap()])?;
+    let saved_path = saved_repo.to_str().unwrap();
+    git(&[
+        "-C",
+        saved_path,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "Initial",
+    ])?;
+    git(&[
+        "-C",
+        saved_path,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "last-used",
+        saved_checkout.to_str().unwrap(),
+    ])?;
+    let saved_checkout = saved_checkout.canonicalize()?;
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    store.remember_repository(&Repository::open(&recent_root)?)?;
+    store.remember_repository(&Repository::open(&saved_checkout)?)?;
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )?;
+    let (workspace, visual) = workspace_window(
+        cx,
+        store,
+        ConfigFile::load(Some(config)),
+        repository.clone(),
+    );
+    visual.simulate_resize(size(px(960.), px(620.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| this.focus.focus(window, cx));
+    });
+    redraw(visual);
+
+    let check_mode = |visual: &mut VisualTestContext, mode| {
+        visual.update(|window, cx| {
+            let this = workspace.read(cx);
+            assert!(this.locator.open && this.locator.mode == mode);
+            assert!(
+                this.locator
+                    .inputs()
+                    .query
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    };
+    visual.simulate_keystrokes("space p");
+    visual.run_until_parked();
+    check_mode(visual, Mode::Projects);
+    for width in [520., 960.] {
+        visual.simulate_resize(size(px(width), px(620.)));
+        redraw(visual);
+        let repositories = bounds(visual, "locator-project-repositories");
+        let worktrees = bounds(visual, "locator-project-worktrees");
+        let divider = bounds(visual, "locator-project-divider");
+        let repository_row = bounds(visual, "locator-project-repository:0");
+        let worktree_row = bounds(visual, "locator-project-worktree:0");
+        assert_eq!(repositories.top(), worktrees.top());
+        assert_eq!(repositories.bottom(), worktrees.bottom());
+        assert_eq!(repository_row.top(), worktree_row.top());
+        assert!((repositories.size.width - worktrees.size.width).abs() <= px(1.));
+        assert!((divider.left() - worktrees.left()).abs() <= px(1.));
+        assert_eq!(divider.top(), repositories.top());
+        assert_eq!(divider.bottom(), repositories.bottom());
+        assert_eq!(divider.size.width, px(1.));
+        let repository_badge = bounds(visual, "locator-project-repository-current-badge");
+        let worktree_badge = bounds(visual, "locator-project-worktree-current-badge");
+        assert!((repository_row.right() - repository_badge.right() - px(10.)).abs() <= px(1.));
+        assert!((worktree_row.right() - worktree_badge.right() - px(10.)).abs() <= px(1.));
+    }
+    let initial_worktree = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .locator
+            .projects
+            .selected_worktree_root()
+            .unwrap()
+            .to_owned()
+    });
+    visual.simulate_keystrokes("down");
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).locator.projects.selected_worktree_root(),
+            Some(saved_checkout.as_path())
+        )
+    });
+    visual.simulate_keystrokes("down");
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).locator.projects.selected_worktree_root(),
+            Some(recent_root.canonicalize().unwrap().as_path())
+        )
+    });
+    visual.simulate_keystrokes("up up");
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).locator.projects.selected_worktree_root(),
+            Some(initial_worktree.as_path())
+        )
+    });
+    visual.simulate_keystrokes("tab");
+    check_mode(visual, Mode::Files);
+    visual.simulate_input("file query");
+    visual.simulate_keystrokes("tab");
+    check_mode(visual, Mode::Text);
+    visual.simulate_keystrokes("tab");
+    check_mode(visual, Mode::Symbols);
+    visual.simulate_keystrokes("tab");
+    check_mode(visual, Mode::Projects);
+    visual.simulate_keystrokes("tab");
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).locator_tab().query.query, "file query"));
+    visual.simulate_keystrokes("shift-tab");
+    check_mode(visual, Mode::Projects);
+
+    visual.simulate_input("feature");
+    visual.run_until_parked();
+    let selected = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .locator
+                .projects
+                .selected_worktree()
+                .unwrap()
+        })
+    };
+    let first = selected(visual);
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.update(|window, cx| {
+        let this = workspace.read(cx);
+        assert!(this.locator.mode == Mode::Projects);
+        assert!(
+            this.locator
+                .inputs()
+                .project_results_focus
+                .is_focused(window)
+        );
+    });
+    visual.simulate_keystrokes("alt-down");
+    assert_eq!(selected(visual), first + 1);
+    visual.simulate_keystrokes("alt-up");
+    assert_eq!(selected(visual), first);
+    visual.simulate_keystrokes("ctrl-shift-tab");
+    check_mode(visual, Mode::Projects);
+    visual.simulate_input(" RED");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(!this.locator.open);
+        assert_eq!(
+            this.repository.as_ref().unwrap().root,
+            worktree.canonicalize().unwrap()
+        );
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_project_locator(window, cx))
+    });
+    visual.run_until_parked();
+    visual.simulate_input("recent-project");
+    std::fs::remove_dir_all(&recent_root)?;
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(this.project_locator_active());
+        assert!(this.locator.error.is_some());
+        assert_eq!(this.locator_tab().query.query, "recent-project");
+    });
+    git(&["init", "-q", recent_root.to_str().unwrap()])?;
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(!this.locator.open);
+        assert_eq!(
+            this.repository.as_ref().unwrap().root,
+            recent_root.canonicalize().unwrap()
+        );
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_project_locator(window, cx))
+    });
+    visual.simulate_input("saved-project");
+    let check_remembered = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            assert_eq!(
+                workspace.read(cx).locator.projects.selected_worktree_root(),
+                Some(saved_checkout.as_path())
+            );
+        });
+    };
+    check_remembered(visual);
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    visual.run_until_parked();
+    redraw(visual);
+    assert!(visual.debug_bounds("locator-project-worktree:1").is_some());
+    check_remembered(visual);
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(!this.locator.open);
+        assert_eq!(this.repository.as_ref().unwrap().root, saved_checkout);
+    });
+    Ok(())
 }
 
 #[test]
@@ -641,6 +981,16 @@ fn locator_result_actions_float_compactly_and_reveal_on_hover() -> Result<()> {
         visual.update(|_, cx| crate::workspace::apply_theme(mode, cx));
         visual.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
         redraw(visual);
+        visual.update(|window, _| {
+            let bounds = row.scale(window.scale_factor());
+            let selected = super::Palette::for_mode(mode).accent.alpha(0.15);
+            let highlight = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| quad.bounds == bounds && quad.background.as_solid() == Some(selected))
+                .expect("selected result background");
+            assert_eq!(highlight.corner_radii, gpui::Corners::default());
+        });
         assert!(
             pill_alpha(visual, mode).is_none_or(|alpha| alpha <= 0.01),
             "{mode:?}: expected actions hidden when pointer is outside row"

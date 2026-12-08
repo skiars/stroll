@@ -52,6 +52,18 @@ use super::{
 #[cfg(test)]
 #[path = "locator_layout_tests.rs"]
 mod layout_tests;
+mod projects;
+
+use projects::ProjectResults;
+
+#[derive(Action, Clone, Copy, PartialEq)]
+#[action(namespace = workspace, no_json, no_register)]
+pub(super) enum NavigateLocator {
+    NextTab,
+    PreviousTab,
+    NextControl,
+    PreviousControl,
+}
 
 const LOCATOR_MARGIN: Pixels = px(12.);
 const DEFAULT_SPLIT: f32 = 0.43;
@@ -156,17 +168,30 @@ enum Mode {
     Files,
     Text,
     Symbols,
+    Projects,
     References,
 }
 
 impl Mode {
-    const ALL: [Self; 3] = [Self::Files, Self::Text, Self::Symbols];
+    const ALL: [Self; 4] = [Self::Files, Self::Text, Self::Symbols, Self::Projects];
+    const DOCS: [Self; 3] = [Self::Files, Self::Text, Self::Projects];
+
+    fn tab_key(self) -> Option<&'static str> {
+        match self {
+            Self::Files => Some("files"),
+            Self::Text => Some("text"),
+            Self::Symbols => Some("symbols"),
+            Self::Projects => Some("projects"),
+            Self::References => None,
+        }
+    }
 
     fn label(self) -> SharedString {
         match self {
             Self::Files => t!("locator.files"),
             Self::Text => t!("locator.text"),
             Self::Symbols => t!("locator.symbols"),
+            Self::Projects => t!("locator.projects"),
             Self::References => t!("lsp.find_references"),
         }
         .into_owned()
@@ -178,6 +203,7 @@ impl Mode {
             Self::Files => t!("locator.files_prompt"),
             Self::Text => t!("locator.text_prompt"),
             Self::Symbols => t!("locator.symbols_prompt"),
+            Self::Projects => t!("locator.projects_prompt"),
             Self::References => return SharedString::default(),
         }
         .into_owned()
@@ -192,7 +218,7 @@ impl Mode {
 struct Tab {
     query: TextQuery,
     selected: usize,
-    scroll: ListState,
+    scroll: ScrollHandle,
 }
 
 impl Default for Tab {
@@ -200,24 +226,15 @@ impl Default for Tab {
         Self {
             query: TextQuery::default(),
             selected: 0,
-            scroll: ListState::new(0, ListAlignment::Top, px(75.)),
+            scroll: ScrollHandle::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ResultRow {
     Heading(usize),
     Entry(usize),
-}
-
-impl ResultRow {
-    fn height(&self) -> Pixels {
-        match self {
-            Self::Heading(_) => px(36.),
-            Self::Entry(_) => px(51.),
-        }
-    }
 }
 
 struct Session {
@@ -529,7 +546,10 @@ struct LocatorInputs {
     query: Entity<InputState>,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
-    references_focus: FocusHandle,
+    panel_focus: FocusHandle,
+    results_focus: FocusHandle,
+    project_results_focus: FocusHandle,
+    project_worktrees_focus: FocusHandle,
     help_focus: FocusHandle,
     _help_focus_events: [Subscription; 2],
     _events: [Subscription; 3],
@@ -569,6 +589,7 @@ pub(super) struct Locator {
     return_focus: Option<FocusHandle>,
     history_origin: Option<crate::session::SourceLocation>,
     mode: Mode,
+    track_tab_preference: bool,
     query_history: SearchHistoryCursor<TextQuery>,
     query_changed: bool,
     sessions: HashMap<Vec<u8>, Session>,
@@ -578,6 +599,7 @@ pub(super) struct Locator {
     items: Vec<Entry>,
     rows: Vec<ResultRow>,
     entry_rows: Vec<usize>,
+    projects: ProjectResults,
     busy: bool,
     error: Option<String>,
     truncated: bool,
@@ -615,13 +637,14 @@ impl LocatorInputs {
                 match event {
                     InputEvent::Change => this.locator_changed(window, cx),
                     InputEvent::PressEnter { .. }
-                        if this
-                            .locator
-                            .inputs()
-                            .query
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window) =>
+                        if !this.locator_composing(window, cx)
+                            && this
+                                .locator
+                                .inputs()
+                                .query
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window) =>
                     {
                         this.locator_accept(window, cx)
                     }
@@ -639,7 +662,10 @@ impl LocatorInputs {
             query,
             include,
             exclude,
-            references_focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
+            results_focus: cx.focus_handle(),
+            project_results_focus: cx.focus_handle(),
+            project_worktrees_focus: cx.focus_handle(),
             help_focus,
             _help_focus_events: help_focus_events,
             _events: inputs,
@@ -668,6 +694,7 @@ impl Locator {
             return_focus: None,
             history_origin: None,
             mode: Mode::Files,
+            track_tab_preference: false,
             query_history: SearchHistoryCursor::default(),
             query_changed: false,
             sessions: HashMap::new(),
@@ -677,6 +704,7 @@ impl Locator {
             items: Vec::new(),
             rows: Vec::new(),
             entry_rows: Vec::new(),
+            projects: ProjectResults::default(),
             busy: false,
             error: None,
             truncated: false,
@@ -1098,14 +1126,53 @@ impl Workspace {
     }
 
     pub(super) fn open_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_locator(Mode::Files, window, cx) {
-            self.locator_mode(Mode::Files, window, cx);
+        let tab = self.store.last_locator_tab().unwrap_or_else(|error| {
+            eprintln!("Could not load last Locator tab: {error:#}");
+            None
+        });
+        let mode = tab
+            .as_deref()
+            .and_then(|tab| {
+                self.locator_modes()
+                    .iter()
+                    .copied()
+                    .find(|mode| mode.tab_key() == Some(tab))
+            })
+            .unwrap_or_default();
+        if self.show_locator(mode, window, cx) {
+            self.locator.track_tab_preference = true;
+            self.locator_mode(mode, window, cx);
         }
     }
 
+    fn open_locator_tab(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator_modes().contains(&mode) && self.show_locator(mode, window, cx) {
+            self.locator_mode(mode, window, cx);
+        }
+    }
+
+    pub(super) fn open_file_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_locator_tab(Mode::Files, window, cx);
+    }
+
     pub(super) fn open_text_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_locator(Mode::Text, window, cx) {
-            self.locator_mode(Mode::Text, window, cx);
+        self.open_locator_tab(Mode::Text, window, cx);
+    }
+
+    pub(super) fn open_project_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_locator_tab(Mode::Projects, window, cx);
+    }
+
+    fn locator_modes(&self) -> &'static [Mode] {
+        let modes = if self.view == WorkspaceView::Docs {
+            Mode::DOCS.as_slice()
+        } else {
+            Mode::ALL.as_slice()
+        };
+        if self.standalone {
+            &modes[..modes.len() - 1]
+        } else {
+            modes
         }
     }
 
@@ -1124,9 +1191,7 @@ impl Workspace {
     }
 
     pub(super) fn open_symbol_locator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != WorkspaceView::Docs && self.show_locator(Mode::Symbols, window, cx) {
-            self.locator_mode(Mode::Symbols, window, cx);
-        }
+        self.open_locator_tab(Mode::Symbols, window, cx);
     }
 
     fn locator_source<'a>(&'a self, cx: &'a App) -> Option<&'a Path> {
@@ -1165,7 +1230,7 @@ impl Workspace {
         if self.show_locator(Mode::References, window, cx) {
             self.locator_session_mut().tabs[Mode::References as usize] = Tab::default();
             self.locator.references = Some(search);
-            self.locator.inputs().references_focus.focus(window, cx);
+            self.locator.inputs().panel_focus.focus(window, cx);
             self.locator_search(window, cx);
         }
     }
@@ -1192,6 +1257,7 @@ impl Workspace {
             self.locator_set_items(Vec::new());
         }
         self.locator.mode = mode;
+        self.locator.track_tab_preference = false;
         self.locator.references = None;
         self.locator.summary = None;
         self.locator.error = None;
@@ -1266,7 +1332,8 @@ impl Workspace {
         self.locator.position = None;
         self.locator.references = None;
         self.locator.reset_preview();
-        self.locator_set_items(Vec::new());
+        self.clear_locator_results();
+        self.locator.projects.clear();
     }
 
     pub(super) fn locator_overlay(
@@ -1303,9 +1370,7 @@ impl Workspace {
             self.record_locator_history(false, window, cx);
             self.reset_locator_history();
         }
-        self.locator.items.clear();
-        self.locator.rows.clear();
-        self.locator.entry_rows.clear();
+        self.clear_locator_results();
         self.locator.reset_preview();
         self.locator.summary = None;
         self.locator.error = None;
@@ -1323,10 +1388,19 @@ impl Workspace {
         self.locator.inputs().exclude.update(cx, |input, cx| {
             input.set_value(query.scope.exclude, window, cx)
         });
+        if mode == Mode::Projects {
+            if !self.repository_ui.worktrees_loading {
+                self.refresh_worktrees(cx);
+            }
+            self.refresh_recents(cx);
+        }
         self.locator_search(window, cx);
     }
 
     fn locator_activate_tab(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator.track_tab_preference {
+            self.remember_locator_tab(mode);
+        }
         if self.locator.mode == mode {
             self.locator.inputs().query.update(cx, |input, cx| {
                 input.focus(window, cx);
@@ -1335,6 +1409,74 @@ impl Workspace {
         } else {
             self.locator_mode(mode, window, cx);
         }
+    }
+
+    fn remember_locator_tab(&self, mode: Mode) {
+        if let Some(tab) = mode.tab_key()
+            && let Err(error) = self.store.save_last_locator_tab(tab)
+        {
+            eprintln!("Could not save last Locator tab: {error:#}");
+        }
+    }
+
+    fn locator_navigate(
+        &mut self,
+        action: &NavigateLocator,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locator.mode == Mode::References {
+            return;
+        }
+        if self.locator_composing(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        match action {
+            NavigateLocator::NextTab | NavigateLocator::PreviousTab => {
+                let modes = self.locator_modes();
+                let Some(index) = modes.iter().position(|mode| *mode == self.locator.mode) else {
+                    return;
+                };
+                let delta = if *action == NavigateLocator::NextTab {
+                    1
+                } else {
+                    modes.len() - 1
+                };
+                self.locator_activate_tab(modes[(index + delta) % modes.len()], window, cx);
+            }
+            NavigateLocator::NextControl | NavigateLocator::PreviousControl => {
+                let advance = if *action == NavigateLocator::NextControl {
+                    Window::focus_next
+                } else {
+                    Window::focus_prev
+                };
+                // The popup's tab group keeps its stops together in the window's focus order.
+                let mut visited = Vec::new();
+                loop {
+                    advance(window, cx);
+                    if self
+                        .locator
+                        .inputs()
+                        .panel_focus
+                        .contains_focused(window, cx)
+                    {
+                        break;
+                    }
+                    let focus = window.focused(cx);
+                    if visited.contains(&focus) {
+                        self.locator
+                            .inputs()
+                            .query
+                            .focus_handle(cx)
+                            .focus(window, cx);
+                        break;
+                    }
+                    visited.push(focus);
+                }
+            }
+        }
+        cx.stop_propagation();
     }
 
     fn locator_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1358,6 +1500,9 @@ impl Workspace {
         if mode == Mode::Text {
             self.locator.query_changed = true;
             self.locator.query_history.reset();
+        }
+        if mode == Mode::Projects {
+            self.locator.error = None;
         }
         self.locator_search_with_selection(false, window, cx);
     }
@@ -1455,6 +1600,10 @@ impl Workspace {
         if self.locator_composing(window, cx) || self.locator_preview_focused(window, cx) {
             return false;
         }
+        if self.locator.mode == Mode::Projects {
+            self.move_project_selection(previous, cx);
+            return true;
+        }
         let index = self.locator_navigation_index();
         let next = if previous {
             index.saturating_sub(1)
@@ -1482,8 +1631,12 @@ impl Workspace {
         self.locator.truncated = false;
         self.locator.skipped = 0;
         self.locator.busy = false;
-        let tab = self.locator_tab();
         let mode = self.locator.mode;
+        if mode == Mode::Projects {
+            self.refresh_project_locator(cx);
+            return;
+        }
+        let tab = self.locator_tab();
         let query = tab.query.clone();
         let skip_search =
             self.locator.line_command(tab) || (mode == Mode::Text && query.query.is_empty());
@@ -1554,7 +1707,7 @@ impl Workspace {
                 (!warm).then_some(Duration::from_millis(40))
             }
             Mode::Text => Some(Duration::from_millis(180)),
-            Mode::Symbols => unreachable!(),
+            Mode::Symbols | Mode::Projects => unreachable!(),
         };
         let remote = repo
             .as_ref()
@@ -1844,7 +1997,7 @@ impl Workspace {
                 return;
             }
             if self.locator.results_current {
-                self.locator_append_items(result.items);
+                self.locator_push_rows(result.items);
                 self.locator_update_summary();
                 self.notify_locator(cx);
                 return;
@@ -1964,18 +2117,6 @@ impl Workspace {
             locator.rows.push(ResultRow::Entry(index));
             locator.items.push(entry);
         }
-    }
-
-    fn locator_append_items(&mut self, items: Vec<Entry>) {
-        if items.is_empty() {
-            return;
-        }
-        let start = self.locator.rows.len();
-        self.locator_push_rows(items);
-        self.locator_tab().scroll.splice_with_height_hints(
-            start..start,
-            self.locator.rows[start..].iter().map(ResultRow::height),
-        );
     }
 
     fn locator_search_symbols(
@@ -2134,27 +2275,19 @@ impl Workspace {
 
     fn locator_set_items(&mut self, items: Vec<Entry>) {
         let locator = &mut self.locator;
-        let old_rows = std::mem::take(&mut locator.rows);
+        locator.rows.clear();
         locator.entry_rows.clear();
         locator.items.clear();
         self.locator_push_rows(items);
+    }
 
-        let scroll = &self.locator_tab().scroll;
-        if old_rows == self.locator.rows && scroll.item_count() == old_rows.len() {
-            return;
-        }
-        let anchor = scroll.logical_scroll_top();
-        scroll.splice_with_height_hints(
-            0..scroll.item_count(),
-            self.locator.rows.iter().map(ResultRow::height),
-        );
-        let count = self.locator.rows.len();
-        if count > 0 {
-            scroll.scroll_to(ListOffset {
-                item_ix: anchor.item_ix.min(count - 1),
-                offset_in_item: anchor.offset_in_item,
-            });
-        }
+    fn clear_locator_results(&mut self) {
+        self.locator_set_items(Vec::new());
+        let scroll = &mut self.locator_tab_mut().scroll;
+        let offset = scroll.offset();
+        // Retain the position without keeping every row's layout for inactive tabs.
+        *scroll = ScrollHandle::new();
+        scroll.set_offset(offset);
     }
 
     fn locator_requested_index(&self) -> usize {
@@ -2560,17 +2693,23 @@ impl Workspace {
         let tab = self.locator_tab_mut();
         tab.selected = next.selected;
         if next.reset_scroll {
-            tab.scroll.scroll_to(ListOffset::default());
+            tab.scroll.set_offset(point(px(0.), px(0.)));
         } else if next.reveal
             && let Some(row) = row
         {
-            tab.scroll.scroll_to_reveal_item(row);
+            tab.scroll.scroll_to_item(row);
         }
         self.locator_update_summary();
         self.notify_locator(cx);
     }
 
     fn locator_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locator.mode == Mode::Projects {
+            if let Some(index) = self.locator.projects.selected_worktree() {
+                self.open_locator_project(index, window, cx);
+            }
+            return;
+        }
         if self.locator.mode == Mode::References && !self.reference_source_is_current(cx) {
             self.locator.error = Some(t!("lsp.references_source_changed").into_owned());
             self.notify_locator(cx);
@@ -3044,12 +3183,8 @@ impl Workspace {
         let locator = &self.locator;
         let mode = locator.mode;
         let references = mode == Mode::References;
-        let markdown = self.view == WorkspaceView::Docs;
-        let modes = if markdown {
-            &Mode::ALL[..2]
-        } else {
-            &Mode::ALL[..]
-        };
+        let projects = mode == Mode::Projects;
+        let modes = self.locator_modes();
         let tab = self.locator_tab();
         let line_only = locator.line_command(tab);
         let viewport = window.viewport_size();
@@ -3099,11 +3234,8 @@ impl Workspace {
                     };
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.locator_activate_tab(
-                        modes[(value as usize + delta) % modes.len()],
-                        window,
-                        cx,
-                    );
+                    let index = modes.iter().position(|mode| *mode == value).unwrap();
+                    this.locator_activate_tab(modes[(index + delta) % modes.len()], window, cx);
                 }))
         };
         let tabs = if stacked_tabs {
@@ -3178,6 +3310,12 @@ impl Workspace {
                     if this.locator.busy {
                         return;
                     }
+                    if this.locator.mode == Mode::Projects {
+                        this.locator.error = None;
+                        this.refresh_worktrees(cx);
+                        this.refresh_recents(cx);
+                        this.schedule_project_worktrees(true, cx);
+                    }
                     if this.locator.mode.has_scope() {
                         this.invalidate_locator_paths();
                     }
@@ -3221,18 +3359,21 @@ impl Workspace {
             .id("locator")
             .relative()
             .debug_selector(|| "locator-panel".into())
-            .key_context("Locator")
+            .key_context(if references {
+                "Locator"
+            } else {
+                "Locator LocatorTabs"
+            })
             .role(Role::Dialog)
             .aria_label(if references {
                 mode.label()
             } else {
                 t!("locator.title").into_owned().into()
             })
-            .when(references, |popup| {
-                popup.track_focus(&locator.inputs().references_focus)
-            })
+            .track_focus(&locator.inputs().panel_focus)
             .tab_group()
             .occlude()
+            .capture_action(cx.listener(Self::locator_navigate))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.close_locator(true, window, cx);
                 cx.stop_propagation();
@@ -3259,11 +3400,20 @@ impl Workspace {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if this.locator_composing(window, cx) {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
+                if projects
+                    && event.keystroke.modifiers == Modifiers::alt()
+                    && matches!(key, "up" | "down")
+                {
+                    this.move_project_worktree(key == "up", cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.modifiers == Modifiers::alt()
                     && matches!(key, "up" | "down")
                     && this.locator_text_query_focused(window, cx)
@@ -3292,7 +3442,7 @@ impl Workspace {
                     }
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if this.locator_composing(window, cx)
                     || (this.locator.mode == Mode::Text && event.keystroke.modifiers.modified())
                 {
@@ -3300,8 +3450,33 @@ impl Workspace {
                 }
                 match event.keystroke.key.as_str() {
                     "escape" => this.close_locator(true, window, cx),
-                    "enter" if this.locator.inputs().references_focus.is_focused(window) => {
+                    "enter"
+                        if references && this.locator.inputs().panel_focus.is_focused(window)
+                            || this.locator.inputs().results_focus.is_focused(window)
+                            || this
+                                .locator
+                                .inputs()
+                                .project_results_focus
+                                .is_focused(window)
+                            || this
+                                .locator
+                                .inputs()
+                                .project_worktrees_focus
+                                .is_focused(window) =>
+                    {
                         this.locator_accept(window, cx)
+                    }
+                    "j" | "k"
+                        if projects
+                            && this.config.current().keyboard.vim_mode
+                            && event.keystroke.modifiers == Modifiers::none()
+                            && this
+                                .locator
+                                .inputs()
+                                .project_results_focus
+                                .is_focused(window) =>
+                    {
+                        this.move_project_selection(event.keystroke.key == "k", cx);
                     }
                     "up" if this.navigate_locator_results(true, window, cx) => {}
                     "down" if this.navigate_locator_results(false, window, cx) => {}
@@ -3330,8 +3505,13 @@ impl Workspace {
                         .child(self.locator_query(width, colors, window, cx)),
                 )
             })
-            .child(self.locator_options(cx, colors, height))
-            .when(!line_only, |popup| {
+            .when(projects, |popup| {
+                popup.child(self.locator_project_results(cx, colors))
+            })
+            .when(!projects, |popup| {
+                popup.child(self.locator_options(cx, colors, height))
+            })
+            .when(!line_only && !projects, |popup| {
                 popup.child(
                     div()
                         .flex()
@@ -3515,6 +3695,9 @@ impl Workspace {
         let tab = self.locator_tab();
         if let Some(error) = &locator.error {
             return error.clone();
+        }
+        if locator.mode == Mode::Projects {
+            return self.locator_project_status();
         }
         if locator.line_command(tab) {
             return locator
@@ -3792,32 +3975,41 @@ impl Workspace {
         colors: Palette,
         split: Option<Pixels>,
     ) -> impl IntoElement {
-        let scroll = self.locator_tab().scroll.clone();
-        let owner = cx.weak_entity();
-        let list_state = if self.locator.rows.is_empty() {
-            ListState::new(0, ListAlignment::Top, px(0.))
+        let scroll = if self.locator.rows.is_empty() {
+            ScrollHandle::new()
         } else {
-            scroll
+            self.locator_tab().scroll.clone()
         };
-        let results = list(list_state.clone(), move |row, _, cx| {
-            owner
-                .update(cx, |this, cx| this.locator_result_row(row, colors, cx))
-                .unwrap_or_else(|_| div().into_any_element())
-        })
-        .size_full()
-        .px_2()
-        .pb_2();
+        let results = v_flex()
+            .id("locator-result-scroll")
+            .size_full()
+            .min_h_0()
+            .px_2()
+            .pb_2()
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .children(
+                (0..self.locator.rows.len()).map(|row| self.locator_result_row(row, colors, cx)),
+            );
+        let focus = self
+            .locator
+            .inputs()
+            .results_focus
+            .clone()
+            .tab_stop(!self.locator.items.is_empty());
 
         v_flex()
             .id("locator-results")
             .partial_repaint()
             .role(Role::ListBox)
+            .track_focus(&focus)
             .min_h_0()
             .min_w_0()
             .when(split.is_none(), |list| list.flex_1())
             .when_some(split, |list, split| list.w(split).flex_shrink_0())
             .child(results)
-            .vertical_popup_scrollbar(&list_state)
+            .vertical_popup_scrollbar(&scroll)
     }
 
     fn locator_result_row(&self, row: usize, colors: Palette, cx: &Context<Self>) -> AnyElement {
@@ -3827,6 +4019,7 @@ impl Workspace {
         let index = match row {
             ResultRow::Heading(index) => {
                 return div()
+                    .flex_none()
                     .pb(px(3.))
                     .child(
                         div()
@@ -3917,6 +4110,7 @@ impl Workspace {
                 .into_any_element()
         };
         div()
+            .flex_none()
             .pb(px(3.))
             .child(
                 h_flex()
@@ -3925,24 +4119,16 @@ impl Workspace {
                     .role(Role::ListBoxOption)
                     .aria_label(subtitle.clone())
                     .aria_selected(selected)
-                    .tab_stop(selected)
                     .group("locator-result")
                     .flex_shrink_0()
                     .relative()
                     .px(px(10.))
                     .py(px(5.))
-                    .rounded(px(6.))
+                    .when(!selected, |row| row.rounded(px(6.)))
                     .hover(|style| style.bg(colors.hover))
                     .when(selected, |row| {
-                        row.bg(colors.accent.alpha(0.15)).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left_0()
-                                .w(px(3.))
-                                .bg(colors.accent),
-                        )
+                        row.bg(colors.accent.alpha(0.15))
+                            .child(locator_selection_bar(colors))
                     })
                     .child(
                         v_flex()
@@ -4062,13 +4248,6 @@ impl Workspace {
                         } else if this.locator.results_current && this.locator.mode == Mode::Symbols
                         {
                             this.locator.symbol_selected = true;
-                        }
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            this.locator_open_row(index, window, cx);
                         }
                     })),
             )
@@ -4324,14 +4503,30 @@ fn path_with_line(entry: &Entry) -> String {
 mod tests;
 
 fn locator_shortcut_help(mode: Mode, can_reveal: bool, cx: &App) -> String {
-    let mut parts = vec![if mode == Mode::Text {
-        t!("locator.text_navigation_hint").into_owned()
-    } else {
-        t!("locator.navigation_hint").into_owned()
+    let mut parts = vec![match mode {
+        Mode::Text => t!("locator.text_navigation_hint").into_owned(),
+        Mode::Projects => t!("locator.projects_navigation_hint").into_owned(),
+        _ => t!("locator.navigation_hint").into_owned(),
     }];
-    if can_reveal && let Some(key) = super::shortcuts::display("locator.reveal", cx) {
+    if mode != Mode::References {
+        parts.push(t!("locator.tab_navigation_hint").into_owned());
+    }
+    if can_reveal
+        && mode != Mode::Projects
+        && let Some(key) = super::shortcuts::display("locator.reveal", cx)
+    {
         parts.push(t!("locator.reveal_hint", key = key).into_owned());
     }
     parts.push(t!("locator.close_hint").into_owned());
     parts.join(" · ")
+}
+
+fn locator_selection_bar(colors: Palette) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(3.))
+        .bg(colors.accent)
 }

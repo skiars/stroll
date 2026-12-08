@@ -177,6 +177,7 @@ mod tests {
                     persistent INTEGER NOT NULL
                  );
                  INSERT INTO search_history_settings VALUES (1, 0);
+                 ALTER TABLE locator_layout DROP COLUMN last_tab;
                  PRAGMA user_version = 9;",
             )?;
             Ok(())

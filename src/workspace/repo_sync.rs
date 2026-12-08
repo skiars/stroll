@@ -1369,6 +1369,9 @@ impl Workspace {
             self.refresh_worktree_language(window, cx);
         }
         let git_rescan = changes.rescan;
+        if !self.standalone && (git_rescan || changes.refs) {
+            self.refresh_worktrees(cx);
+        }
         changes.rescan |= changes.ignored_paths.iter().any(|path| {
             Path::new(path)
                 .file_name()

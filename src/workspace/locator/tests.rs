@@ -28,6 +28,79 @@ fn wait_for(
 }
 
 #[::core::prelude::v1::test]
+fn locator_text_scroll_reveals_a_selection_after_multiple_search_batches() -> Result<()> {
+    const MATCHES: usize = 2_500;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    fs::write(root.join("matches.txt"), "needle\n".repeat(MATCHES))?;
+    let repository = Arc::new(Repository::open(&root)?);
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    let config = ConfigFile::load(Some(temp.path().join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut this = Workspace::with_config(store, config, WorkspaceView::Editor, window, cx);
+            this.repository = Some(repository);
+            this
+        });
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(960.), px(620.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_text_locator(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    visual.simulate_input("needle");
+    wait_for(visual, "all text result batches", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.streaming && locator.items.len() == MATCHES && locator.preview.is_some()
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.locator_choose(MATCHES - 1, true, window, cx)
+        });
+    });
+    wait_for(visual, "last text result and its preview", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.locator_tab().selected == MATCHES - 1 && this.locator.pending.is_none()
+        })
+    })?;
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        let scroll = &this.locator_tab().scroll;
+        let row = this.locator.entry_rows[MATCHES - 1];
+        let bounds = scroll.bounds_for_item(row).unwrap();
+        assert!(scroll.offset().y < px(0.));
+        assert!(bounds.bottom() + scroll.offset().y <= scroll.bounds().bottom() + px(0.5));
+    });
+    visual.simulate_keystrokes("up");
+    wait_for(
+        visual,
+        "previous text result reached by keyboard",
+        |visual| visual.update(|_, cx| workspace.read(cx).locator_tab().selected == MATCHES - 2),
+    )?;
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn locator_text_search_keeps_matches_and_preview_while_typing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("repo");

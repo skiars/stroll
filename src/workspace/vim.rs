@@ -101,6 +101,7 @@ enum Command {
     Files,
     Text,
     Symbols,
+    Projects,
     View(WorkspaceView),
     Tree,
     Git,
@@ -159,6 +160,11 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "ss",
         command: Command::Symbols,
         label: "locator.symbols",
+    },
+    Binding {
+        keys: "p",
+        command: Command::Projects,
+        label: "repository.switch",
     },
     Binding {
         keys: "1",
@@ -1226,6 +1232,7 @@ impl Workspace {
         let source = self.vim_source(window, cx);
         match command {
             Command::Symbols => self.locator_symbols_available(cx),
+            Command::Projects => self.repository.is_some() && !self.standalone,
             Command::Terminal => self.can_open_terminal(),
             Command::Close => self.view == WorkspaceView::Editor && self.tabs.active().is_some(),
             Command::Comment => source.is_some_and(|file| !self.file_editor_locked(file)),
@@ -1258,9 +1265,10 @@ impl Workspace {
 
     fn run_vim_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Files => self.open_locator(window, cx),
+            Command::Files => self.open_file_locator(window, cx),
             Command::Text => self.open_text_locator(window, cx),
             Command::Symbols => self.open_symbol_locator(window, cx),
+            Command::Projects => self.open_project_locator(window, cx),
             Command::View(view) => {
                 self.switch_view_shortcut(&super::SwitchWorkspaceView(view), window, cx);
             }
