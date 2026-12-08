@@ -3333,7 +3333,8 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
         git(&root, &["commit", "-qm", title]);
         commits.push(git::head(&root)?.unwrap());
     }
-    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let state_path = fixture.path().join("state");
+    let store = Arc::new(Store::new(state_path.clone())?);
     let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
     let platform = gpui_platform::current_platform(true);
     let mut cx = TestAppContext::build_with_text_system(
@@ -3344,8 +3345,9 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     cx.update(gpui_component::init);
     let mut workspace = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let view =
-            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        let view = cx.new(|cx| {
+            Workspace::with_config(store.clone(), config, WorkspaceView::Git, window, cx)
+        });
         workspace = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -3445,15 +3447,102 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     assert_eq!(commit.subject, "Second");
     assert_eq!(commit.body, "Third");
 
-    let renamed = {
+    let open_reword = |visual: &mut VisualTestContext| {
         let newest = row(visual, 1);
         visual.simulate_click(newest, Modifiers::default());
         draw(visual);
         visual.simulate_keystrokes("f2");
         draw(visual);
         assert!(visual.debug_bounds("git-history-message").is_some());
+    };
+    let drag_message_corner = |visual: &mut VisualTestContext, delta: Point<Pixels>| {
+        let saved = store.commit_message_dialog_size().unwrap();
+        let start = visual
+            .debug_bounds("git-history-message-resize")
+            .unwrap()
+            .center();
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for fraction in [0.5, 1.] {
+            visual.simulate_mouse_move(
+                start + delta * fraction,
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+            draw(visual);
+        }
+        assert_eq!(store.commit_message_dialog_size().unwrap(), saved);
+        visual.simulate_mouse_up(start + delta, MouseButton::Left, Modifiers::none());
+        draw(visual);
+    };
+
+    open_reword(visual);
+    let initial = visual.debug_bounds("dialog-0").unwrap();
+    let input = visual.debug_bounds("git-history-message").unwrap();
+    drag_message_corner(visual, point(px(80.), px(60.)));
+    let grown = visual.debug_bounds("dialog-0").unwrap();
+    let grown_input = visual.debug_bounds("git-history-message").unwrap();
+    assert!(grown.size.width > initial.size.width && grown.size.height > initial.size.height);
+    assert!(
+        grown_input.size.width > input.size.width && grown_input.size.height > input.size.height
+    );
+    drag_message_corner(visual, point(px(-40.), px(-30.)));
+    let shrunk = visual.debug_bounds("dialog-0").unwrap();
+    assert!(shrunk.size.width < grown.size.width && shrunk.size.height < grown.size.height);
+    let saved = Some((shrunk.size.width.as_f32(), shrunk.size.height.as_f32()));
+    assert_eq!(
+        Store::new(state_path.clone())?.commit_message_dialog_size()?,
+        saved
+    );
+
+    visual.simulate_resize(size(px(420.), px(330.)));
+    draw(visual);
+    let fitted = visual.debug_bounds("dialog-0").unwrap();
+    let apply = visual.debug_bounds("git-history-edit-apply").unwrap();
+    assert!(fitted.right() <= px(420.) && fitted.bottom() <= px(330.));
+    assert!(fitted.contains(&apply.bottom_right()));
+    visual.simulate_resize(size(px(1280.), px(760.)));
+    draw(visual);
+
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("Draft to cancel");
+    visual.simulate_keystrokes("escape");
+    draw(visual);
+    visual.simulate_click(point(px(10.), px(100.)), Modifiers::none());
+    draw(visual);
+    assert!(visual.debug_bounds("git-history-message").is_some());
+    let cancel = visual
+        .debug_bounds("git-history-edit-cancel")
+        .unwrap()
+        .center();
+    visual.simulate_click(cancel, Modifiers::none());
+    draw(visual);
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    assert_eq!(git::head(&root)?.unwrap(), squashed);
+
+    open_reword(visual);
+    assert_eq!(visual.debug_bounds("dialog-0").unwrap().size, shrunk.size);
+    visual.simulate_resize(size(px(420.), px(330.)));
+    draw(visual);
+    assert_eq!(visual.debug_bounds("dialog-0").unwrap().size, fitted.size);
+    visual.simulate_resize(size(px(1280.), px(760.)));
+    draw(visual);
+    let restored = visual.debug_bounds("dialog-0").unwrap();
+    assert_eq!(restored.size, shrunk.size);
+    assert_eq!(store.commit_message_dialog_size()?, saved);
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("Draft to close");
+    draw(visual);
+    let close = point(restored.right() - px(20.), restored.top() + px(20.));
+    visual.simulate_click(close, Modifiers::none());
+    draw(visual);
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    assert_eq!(git::head(&root)?.unwrap(), squashed);
+
+    let renamed = {
+        open_reword(visual);
         visual.simulate_keystrokes("ctrl-a");
         visual.simulate_input("Squashed changes");
+        visual.simulate_keystrokes("escape");
         visual.simulate_keystrokes("ctrl-enter");
         draw(visual);
         let renamed = git::head(&root)?.unwrap();

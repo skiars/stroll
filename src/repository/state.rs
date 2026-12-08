@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -128,6 +128,15 @@ impl Store {
         }
         if version < 11 {
             tx.execute_batch("ALTER TABLE locator_layout ADD COLUMN last_tab TEXT")?;
+        }
+        if version < 12 {
+            tx.execute_batch(
+                "CREATE TABLE commit_message_dialog (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    width REAL NOT NULL,
+                    height REAL NOT NULL
+                )",
+            )?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -334,6 +334,7 @@
   "git.history_edit_action_fixup": "保留目标信息（Fixup）",
   "git.history_edit_action_drop": "丢弃（Drop）",
   "git.history_edit_range": "改写范围：%{count} 个提交",
+  "git.history_edit_resize": "调整提交信息弹窗大小",
   "git.history_edit_order_help": "%{count} 个提交，最早的在前。拖动可调整提交顺序。",
   "git.history_edit_apply": "应用",
   "git.amend_commit": "修订提交",

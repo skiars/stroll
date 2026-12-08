@@ -5,10 +5,13 @@ use gpui_component::{
 };
 
 use super::*;
-use crate::git::{
-    CommitRange, HistoryAction, HistoryEdit, HistoryPlan, HistoryProgress, HistoryResolution,
-    HistoryTip, Integration, PublishedHistory, PullDiverged, ResetMode, ResetPlan, RewriteKind,
-    RewriteRecord, SavedChanges,
+use crate::{
+    git::{
+        CommitRange, HistoryAction, HistoryEdit, HistoryPlan, HistoryProgress, HistoryResolution,
+        HistoryTip, Integration, PublishedHistory, PullDiverged, ResetMode, ResetPlan, RewriteKind,
+        RewriteRecord, SavedChanges,
+    },
+    repository::Store,
 };
 
 #[derive(Default)]
@@ -539,7 +542,7 @@ impl GitPanel {
             HistoryDialog::open(
                 command.label(),
                 DialogBody::Confirm(detail.into(), HistoryEdit::Revert(tip, oid)),
-                cx.weak_entity(),
+                self,
                 window,
                 cx,
             );
@@ -583,7 +586,7 @@ impl GitPanel {
                         return;
                     }
                 };
-                HistoryDialog::open(command.label(), body, cx.weak_entity(), window, cx);
+                HistoryDialog::open(command.label(), body, panel, window, cx);
             });
         })
         .detach();
@@ -731,7 +734,7 @@ impl GitPanel {
                     HistoryDialog::open(
                         t!("git.history_edit_published_title"),
                         DialogBody::ConfirmPublished(edit),
-                        cx.weak_entity(),
+                        panel,
                         window,
                         cx,
                     );
@@ -776,7 +779,7 @@ impl GitPanel {
                                 },
                             ),
                         ),
-                        cx.weak_entity(),
+                        panel,
                         window,
                         cx,
                     );
@@ -955,7 +958,7 @@ impl GitPanel {
                             .small()
                             .label(abort_label.clone())
                             .disabled(busy)
-                            .on_click(cx.listener(move |_, _, window, cx| {
+                            .on_click(cx.listener(move |panel, _, window, cx| {
                                 HistoryDialog::open(
                                     abort_label.clone(),
                                     DialogBody::Confirm(
@@ -965,7 +968,7 @@ impl GitPanel {
                                             HistoryResolution::Abort,
                                         ),
                                     ),
-                                    cx.weak_entity(),
+                                    panel,
                                     window,
                                     cx,
                                 );
@@ -1182,7 +1185,14 @@ enum DialogBody {
 enum DialogContent {
     Confirm(SharedString, Option<HistoryEdit>, bool),
     Reset(ResetPlan, SharedString, ResetMode),
-    Message(HistoryPlan, Entity<TextareaState>, String),
+    Message {
+        plan: HistoryPlan,
+        input: Entity<TextareaState>,
+        original: String,
+        dimensions: Size<Pixels>,
+        store: Option<Arc<Store>>,
+        resize_changed: bool,
+    },
     Plan {
         plan: HistoryPlan,
         original: Vec<String>,
@@ -1191,23 +1201,65 @@ enum DialogContent {
     },
 }
 
+const DEFAULT_MESSAGE_DIALOG_SIZE: Size<Pixels> = Size {
+    width: px(500.),
+    height: px(280.),
+};
+
+struct MessageDialogDrag {
+    dialog: WeakEntity<HistoryDialog>,
+    origin: Rc<Cell<Point<Pixels>>>,
+    dimensions: Size<Pixels>,
+}
+
+impl MessageDialogDrag {
+    fn resize(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        // The dialog is centered, so each edge moves half the size change.
+        let delta = (position - self.origin.get()) * 2.;
+        let resized = HistoryDialog::fit_message_size(
+            size(
+                self.dimensions.width + delta.x,
+                self.dimensions.height + delta.y,
+            ),
+            window,
+            cx,
+        );
+        _ = self.dialog.update(cx, |this, cx| {
+            if let DialogContent::Message {
+                dimensions,
+                resize_changed,
+                ..
+            } = &mut this.content
+                && HistoryDialog::fit_message_size(*dimensions, window, cx) != resized
+            {
+                *dimensions = resized;
+                *resize_changed = true;
+                cx.notify();
+                window.refresh();
+            }
+        });
+    }
+}
+
 struct HistoryDialog {
     owner: WeakEntity<GitPanel>,
     content: DialogContent,
     order_focus: FocusHandle,
     order_scroll: ScrollHandle,
+    resize_origin: Rc<Cell<Point<Pixels>>>,
 }
 
 impl HistoryDialog {
     fn open(
         title: Cow<'static, str>,
         body: DialogBody,
-        owner: WeakEntity<GitPanel>,
+        panel: &GitPanel,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<GitPanel>,
     ) {
         let mut focus = None;
         let mut wide = false;
+        let owner = cx.weak_entity();
         let state = cx.new(|cx| {
             let order_focus = cx.focus_handle();
             let content = match body {
@@ -1224,9 +1276,33 @@ impl HistoryDialog {
                 }
 
                 DialogBody::Message(plan, message) => {
-                    let input = Self::message_input(&message, window, cx);
+                    let input = Self::message_input(&message, false, window, cx);
                     focus = Some(input.focus_handle(cx));
-                    DialogContent::Message(plan, input, message)
+                    let store = panel
+                        .workspace
+                        .read_with(cx, |workspace, _| workspace.store.clone())
+                        .ok();
+                    let dimensions = store
+                        .as_ref()
+                        .and_then(|store| {
+                            store.commit_message_dialog_size().unwrap_or_else(|error| {
+                                eprintln!("Could not load commit message dialog size: {error:#}");
+                                None
+                            })
+                        })
+                        .filter(|(width, height)| {
+                            width.is_finite() && *width > 0. && height.is_finite() && *height > 0.
+                        })
+                        .map(|(width, height)| size(px(width), px(height)))
+                        .unwrap_or(DEFAULT_MESSAGE_DIALOG_SIZE);
+                    DialogContent::Message {
+                        plan,
+                        input,
+                        original: message,
+                        dimensions,
+                        store,
+                        resize_changed: false,
+                    }
                 }
                 DialogBody::Plan(plan, original) => {
                     wide = true;
@@ -1244,14 +1320,24 @@ impl HistoryDialog {
                 content,
                 order_focus,
                 order_scroll: ScrollHandle::new(),
+                resize_origin: Rc::default(),
             }
         });
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let dialog = dialog.centered().title(title.clone());
+            if let DialogContent::Message { dimensions, .. } = &state.read(cx).content {
+                let state = state.clone();
+                return dialog
+                    .width(dimensions.width)
+                    .h(dimensions.height)
+                    .keyboard(false)
+                    .overlay_closable(false)
+                    .on_ok(|_, _, _| false)
+                    .content(move |body, _, _| body.child(state.clone()));
+            }
             let confirm = state.clone();
             dialog
-                .centered()
                 .width(px(if wide { 680. } else { 500. }))
-                .title(title.clone())
                 .child(state.clone())
                 .on_ok(move |_, window, cx| {
                     confirm.update(cx, |this, cx| {
@@ -1273,13 +1359,18 @@ impl HistoryDialog {
 
     fn message_input(
         message: &str,
+        auto_grow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 8)
-                .default_value(message)
+            let input = TextareaState::new(window, cx);
+            let input = if auto_grow {
+                input.auto_grow(3, 8)
+            } else {
+                input
+            };
+            input.default_value(message)
         });
         cx.subscribe(&input, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -1290,11 +1381,97 @@ impl HistoryDialog {
         input
     }
 
+    fn fit_message_size(dimensions: Size<Pixels>, window: &Window, cx: &App) -> Size<Pixels> {
+        let padding = gpui_component::window_paddings(window);
+        let margin = cx.theme().spacing_tokens().lg * 2.;
+        let viewport = window.viewport_size();
+        size(
+            dimensions
+                .width
+                .max(px(340.))
+                .min((viewport.width - padding.left - padding.right - margin).max(px(0.))),
+            dimensions
+                .height
+                .max(px(200.))
+                .min((viewport.height - padding.top - padding.bottom - margin).max(px(0.))),
+        )
+    }
+
+    fn message_resize_handle(
+        &self,
+        dimensions: Size<Pixels>,
+        colors: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let origin = self.resize_origin.clone();
+        let drag = MessageDialogDrag {
+            dialog: cx.weak_entity(),
+            origin: origin.clone(),
+            dimensions: Self::fit_message_size(dimensions, window, cx),
+        };
+        div()
+            .id("git-history-message-resize")
+            .debug_selector(|| "git-history-message-resize".into())
+            .aria_label(t!("git.history_edit_resize"))
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .child(icon(IconName::MoveDiagonal2, colors.muted, 11.))
+            .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                origin.set(event.position)
+            })
+            .on_drag(drag, |drag, _, window, cx| {
+                drag.resize(window.mouse_position(), window, cx);
+                cx.new(|_| Empty)
+            })
+            .on_drag_move({
+                let dialog = cx.weak_entity();
+                move |event: &DragMoveEvent<MessageDialogDrag>, window, cx| {
+                    let drag = event
+                        .dragged_item()
+                        .downcast_ref::<MessageDialogDrag>()
+                        .unwrap();
+                    if drag.dialog == dialog && event.event.dragging() {
+                        drag.resize(event.event.position, window, cx);
+                    }
+                }
+            })
+    }
+
+    fn finish_message_resize(&mut self) {
+        if let DialogContent::Message {
+            dimensions,
+            store,
+            resize_changed,
+            ..
+        } = &mut self.content
+            && std::mem::take(resize_changed)
+            && let Some(store) = store
+            && let Err(error) = store.save_commit_message_dialog_size(
+                dimensions.width.as_f32(),
+                dimensions.height.as_f32(),
+            )
+        {
+            eprintln!("Could not save commit message dialog size: {error:#}");
+        }
+    }
+
     fn valid(&self, cx: &App) -> bool {
         match &self.content {
             DialogContent::Confirm(_, edit, _) => edit.is_some(),
             DialogContent::Reset(..) => true,
-            DialogContent::Message(plan, input, original) => {
+            DialogContent::Message {
+                plan,
+                input,
+                original,
+                ..
+            } => {
                 let value = input.read(cx).value();
                 git::valid_message(&value)
                     && (value.as_str() != original
@@ -1332,7 +1509,7 @@ impl HistoryDialog {
             DialogContent::Confirm(_, edit, _) => edit.take().unwrap(),
             DialogContent::Reset(plan, _, mode) => HistoryEdit::Reset(plan.clone(), *mode),
 
-            DialogContent::Message(plan, input, _) => {
+            DialogContent::Message { plan, input, .. } => {
                 plan.entries[0].message = input.read(cx).value().to_string();
                 HistoryEdit::Rebase(plan.clone())
             }
@@ -1386,7 +1563,7 @@ impl HistoryDialog {
             if action == HistoryAction::Reword {
                 let input = messages
                     .entry(oid.to_owned())
-                    .or_insert_with(|| Self::message_input(&row.message, window, cx));
+                    .or_insert_with(|| Self::message_input(&row.message, true, window, cx));
                 let focus = input.focus_handle(cx);
                 window.on_next_frame(move |window, cx| focus.focus(window, cx));
             }
@@ -1550,6 +1727,10 @@ impl Render for HistoryDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::for_mode(cx.theme().mode);
         let valid = self.valid(cx);
+        let message_size = match &self.content {
+            DialogContent::Message { dimensions, .. } => Some(*dimensions),
+            _ => None,
+        };
         let reset = matches!(self.content, DialogContent::Reset(..));
         let rebase_pull = matches!(
             &self.content,
@@ -1577,18 +1758,23 @@ impl Render for HistoryDialog {
                 Self::reset_controls(plan, subject, *mode, colors, cx).into_any_element()
             }
 
-            DialogContent::Message(plan, input, _) => v_flex()
+            DialogContent::Message { plan, input, .. } => v_flex()
+                .flex_1()
+                .min_h_0()
                 .gap_2()
                 .child(
                     div()
+                        .flex_none()
                         .text_xs()
                         .text_color(colors.muted)
                         .child(t!("git.history_edit_range", count = plan.entries.len())),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .debug_selector(|| "git-history-message".into())
-                        .child(super::operations::commit_message_editor(input, cx)),
+                        .child(super::operations::commit_message_editor(input, cx).h_full()),
                 )
                 .into_any_element(),
             DialogContent::Plan {
@@ -1753,6 +1939,29 @@ impl Render for HistoryDialog {
             }
         };
         v_flex()
+            .when(message_size.is_some(), |body| {
+                body.h_full().min_h_0().child(
+                    canvas(|_, _, _| (), {
+                        let dialog = cx.weak_entity();
+                        move |_, (), window, _| {
+                            let moved = dialog.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase.capture() && !event.dragging() {
+                                    _ = moved.update(cx, |this, _| this.finish_message_resize());
+                                }
+                            });
+                            let released = dialog.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase.capture() && event.button == MouseButton::Left {
+                                    _ = released.update(cx, |this, _| this.finish_message_resize());
+                                }
+                            });
+                        }
+                    })
+                    .absolute()
+                    .size_0(),
+                )
+            })
             .gap_3()
             .key_context("GitHistoryEdit")
             .capture_action(cx.listener(
@@ -1766,8 +1975,16 @@ impl Render for HistoryDialog {
                 h_flex()
                     .justify_end()
                     .gap_2()
+                    .when_some(message_size, |footer, dimensions| {
+                        footer
+                            .relative()
+                            .flex_none()
+                            .pr(px(22.))
+                            .child(self.message_resize_handle(dimensions, colors, window, cx))
+                    })
                     .child(crate::workspace::dialog_action_button(
                         action_button("git-history-edit-cancel")
+                            .debug_selector(|| "git-history-edit-cancel".into())
                             .secondary()
                             .small()
                             .label(t!("common.cancel")),

@@ -383,6 +383,31 @@ impl Store {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn commit_message_dialog_size(&self) -> Result<Option<(f32, f32)>> {
+        self.with_state(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT width, height FROM commit_message_dialog WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_commit_message_dialog_size(&self, width: f32, height: f32) -> Result<()> {
+        self.with_state(|db| {
+            db.execute(
+                "INSERT INTO commit_message_dialog VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET width = excluded.width, height = excluded.height",
+                params![width, height],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn locator_layout(&self) -> Result<LocatorLayout> {
         self.with_state(|db| {
             Ok(db

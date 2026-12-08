@@ -334,6 +334,7 @@
   "git.history_edit_action_fixup": "Fixup",
   "git.history_edit_action_drop": "Drop",
   "git.history_edit_range": "Commits in rewrite range: %{count}",
+  "git.history_edit_resize": "Resize commit message dialog",
   "git.history_edit_order_help": "%{count} commits, oldest first. Drag to move a row.",
   "git.history_edit_apply": "Apply",
   "git.amend_commit": "Amend Commit",
