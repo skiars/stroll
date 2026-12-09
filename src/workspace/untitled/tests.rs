@@ -91,6 +91,122 @@ fn edit(
     })
 }
 
+fn cli_request(root: &Path, args: &[&str]) -> Result<crate::instance::LaunchRequest> {
+    use crate::instance::{CliCommand, parse_cli_args};
+
+    let CliCommand::Launch(request) = parse_cli_args(args.iter().map(|arg| (*arg).into()), root)?
+    else {
+        unreachable!("Test arguments should launch Stroll");
+    };
+    Ok(request)
+}
+
+#[::core::prelude::v1::test]
+fn local_cli_opens_named_drafts_and_creates_even_an_empty_file_on_save() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let existing = root.join("existing.md");
+    fs::write(&existing, "Existing document\n")?;
+    let destination = root.join("nested/notes/draft.md");
+    let mut app = app(&root)?;
+    let handle = app.update(|cx| {
+        AppCoordinator::handle_launch_request(
+            cli_request(&root, &["existing.md", "nested/notes/draft.md"])?,
+            None,
+            cx,
+        )?;
+        Ok::<_, anyhow::Error>(AppCoordinator::find_standalone_window(cx).unwrap())
+    })?;
+    let view = workspace(&mut app, handle)?;
+    app.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.view, WorkspaceView::Editor);
+        assert_eq!(this.tab_labels(), ["existing.md", "draft.md"]);
+        let key = this.tabs.active().unwrap();
+        assert!(this.tab_is_dirty(key));
+        assert_eq!(this.active_file().unwrap().editor.read(cx).text(), "");
+    });
+    assert!(!root.join("nested").exists());
+
+    app.dispatch_action(handle, SaveFile);
+    app.run_until_parked();
+    assert_eq!(fs::read(&destination)?, b"");
+    assert_eq!(fs::read_to_string(existing)?, "Existing document\n");
+    app.read(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.tabs.active(), Some(destination.as_path()));
+        assert!(!this.tab_is_dirty(&destination));
+    });
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn local_repo_cli_keeps_the_draft_if_the_target_appears() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let repo = repo(&root, "repo")?;
+    let destination = repo.join("nested/draft.txt");
+    let discarded = repo.join("discarded/draft.txt");
+    let mut app = app(&root)?;
+    let request = cli_request(&repo, &[".", "nested/draft.txt"])?;
+    let handle = app.update(|cx| {
+        AppCoordinator::handle_launch_request(request.clone(), None, cx)?;
+        Ok::<_, anyhow::Error>(cx.active_window().unwrap())
+    })?;
+    app.run_until_parked();
+    let view = workspace(&mut app, handle)?;
+    assert!(!destination.parent().unwrap().exists());
+    let (draft, editor) = edit(&mut app, handle, &view, "Draft contents\n")?;
+    app.update(|cx| AppCoordinator::handle_forwarded_launch_request(request, None, cx))?;
+    app.read(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.tabs.paths(), &[draft.clone()]);
+        assert_eq!(this.active_file().unwrap().editor, editor);
+        assert_eq!(this.display_file_name(&draft), "draft.txt");
+    });
+    let request = cli_request(&repo, &["existing.txt", "nested/draft.txt"])?;
+    app.update(|cx| AppCoordinator::handle_forwarded_launch_request(request, None, cx))?;
+    app.run_until_parked();
+    app.read(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.tab_labels(), ["draft.txt", "existing.txt"]);
+        assert_eq!(this.active_file().unwrap().editor, editor);
+    });
+
+    // Even a file matching the draft's original empty baseline is a conflict.
+    fs::create_dir(destination.parent().unwrap())?;
+    fs::write(&destination, "")?;
+    app.dispatch_action(handle, SaveFile);
+    app.run_until_parked();
+    assert_eq!(fs::read(&destination)?, b"");
+    app.update_window(handle, |_, window, cx| {
+        let this = view.read(cx);
+        assert!(this.tab_is_dirty(&draft));
+        assert_eq!(this.tabs.active(), Some(draft.as_path()));
+        assert_eq!(editor.read(cx).text(), "Draft contents\n");
+        assert!(!window.notifications(cx).is_empty());
+    })?;
+
+    fs::remove_file(&destination)?;
+    app.dispatch_action(handle, SaveFile);
+    app.run_until_parked();
+    assert_eq!(fs::read_to_string(&destination)?, "Draft contents\n");
+
+    let request = cli_request(&repo, &[".", "discarded/draft.txt"])?;
+    app.update(|cx| AppCoordinator::handle_forwarded_launch_request(request, None, cx))?;
+    app.dispatch_action(handle, CloseTab);
+    app.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            assert!(this.confirming_close);
+            let draft = this.tabs.active().unwrap().to_path_buf();
+            this.resolve_tab_close(&draft, false, window, cx);
+        });
+    })?;
+    app.run_until_parked();
+    assert!(!discarded.parent().unwrap().exists());
+    Ok(())
+}
+
 #[::core::prelude::v1::test]
 fn new_standalone_file_menu_opens_a_fresh_window_each_time() -> Result<()> {
     use crate::workspace::OpenLocalFileStandalone;

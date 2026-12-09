@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::StandaloneSession;
 use anyhow::Context as _;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartFileOpen {
@@ -74,6 +75,7 @@ impl StandaloneFiles {
         workspace: &mut Workspace,
         fragment: Option<String>,
         prepared: Option<Task<Result<docs::PreparedDocument>>>,
+        drafts: &HashSet<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -103,7 +105,14 @@ impl StandaloneFiles {
             workspace.sync_standalone_watcher(window, cx);
             app_coordinator::AppCoordinator::broadcast_recents_changed(cx);
         } else {
-            workspace.open_files_in_standalone(self.paths, fragment, Some(self.view), window, cx);
+            workspace.open_standalone_batch(
+                self.paths,
+                drafts,
+                fragment,
+                Some(self.view),
+                window,
+                cx,
+            );
         }
     }
 }
@@ -211,6 +220,7 @@ impl Workspace {
                 let (repositories, standalone) = if mode == StartFileOpen::Local {
                     AppCoordinator::open_files_in_repositories(
                         paths,
+                        &HashSet::new(),
                         None,
                         Some(window.window_handle()),
                         None,
@@ -237,7 +247,7 @@ impl Workspace {
                     window,
                     cx,
                     move |this, window, cx| {
-                        files.open(this, None, None, window, cx);
+                        files.open(this, None, None, &HashSet::new(), window, cx);
                         file_drop::report_errors(&errors, window, cx);
                     },
                 );
@@ -371,7 +381,36 @@ impl Workspace {
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
         let (resolved, _) = StandaloneFiles::resolve(&store, paths, false)?;
+        Self::open_resolved_standalone_files(
+            store,
+            config,
+            resolved,
+            &HashSet::new(),
+            fragment,
+            view,
+            new_window,
+            cx,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_resolved_standalone_files(
+        store: Arc<Store>,
+        config: ConfigFile,
+        mut resolved: Vec<PathBuf>,
+        drafts: &HashSet<PathBuf>,
+        fragment: Option<String>,
+        view: Option<WorkspaceView>,
+        new_window: bool,
+        cx: &mut App,
+    ) -> Result<AnyWindowHandle> {
+        let mut seen = HashSet::new();
+        resolved.retain(|path| seen.insert(path.clone()));
+        let view = if resolved.iter().any(|path| drafts.contains(path)) {
+            Some(WorkspaceView::Editor)
+        } else {
+            view
+        };
         if !new_window && let Some(handle) = Self::find_standalone_window(cx) {
             let mut single_fragment = fragment.clone();
             handle.update(cx, |root, window, cx| {
@@ -383,8 +422,9 @@ impl Workspace {
                 };
                 window.activate_window();
                 workspace.update(cx, |this, cx| {
-                    this.open_files_in_standalone(
+                    this.open_standalone_batch(
                         resolved.clone(),
+                        drafts,
                         single_fragment.take(),
                         view,
                         window,
@@ -431,7 +471,7 @@ impl Workspace {
                 .unwrap_or(true)
             });
             workspace.update(cx, |this, cx| {
-                files.open(this, fragment, prepared, window, cx);
+                files.open(this, fragment, prepared, drafts, window, cx);
             });
             cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
         })?;
@@ -559,6 +599,23 @@ impl Workspace {
         self.sync_standalone_title(window, cx);
     }
 
+    fn open_standalone_batch(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        drafts: &HashSet<PathBuf>,
+        fragment: Option<String>,
+        view: Option<WorkspaceView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in &mut paths {
+            if drafts.contains(path) {
+                *path = self.named_draft(path.clone(), window, cx);
+            }
+        }
+        self.open_files_in_standalone(paths, fragment, view, window, cx);
+    }
+
     pub(super) fn open_files_in_standalone(
         &mut self,
         paths: Vec<PathBuf>,
@@ -597,7 +654,9 @@ impl Workspace {
         };
 
         for path in &paths {
-            let _ = self.store.record_standalone_opened(path);
+            if !untitled::is_untitled(path) {
+                let _ = self.store.record_standalone_opened(path);
+            }
         }
 
         if open_in_docs {
@@ -622,7 +681,9 @@ impl Workspace {
         let previous = self.tabs.active().map(Path::to_owned);
         for path in &paths {
             if self.tabs.index(path).is_none() {
-                if let Ok(session) = self.store.standalone_session(path) {
+                if !untitled::is_untitled(path)
+                    && let Ok(session) = self.store.standalone_session(path)
+                {
                     if let Some(pos) = session.file_position {
                         self.session.files.entry(path.clone()).or_insert(pos);
                     }

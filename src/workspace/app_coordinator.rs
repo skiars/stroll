@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    Workspace, WorkspaceView, app_menu, repository_window_bounds, settings::SettingsPage,
-    settings::SettingsWindow, untitled,
+    RepositoryOpen, Workspace, WorkspaceView, app_menu, repository_window_bounds,
+    settings::SettingsPage, settings::SettingsWindow, untitled,
 };
 
 pub(super) struct ManagedWindow {
@@ -427,6 +428,7 @@ impl AppCoordinator {
         Self::open_repository_window_with_directory(
             location,
             None,
+            RepositoryOpen::Direct,
             view,
             new_window,
             reuse_window,
@@ -437,6 +439,7 @@ impl AppCoordinator {
     fn open_repository_window_with_directory(
         location: Option<Location>,
         directory: Option<PathBuf>,
+        open: RepositoryOpen,
         view: Option<WorkspaceView>,
         new_window: bool,
         reuse_window: bool,
@@ -454,12 +457,22 @@ impl AppCoordinator {
                 && let Some((handle, workspace)) = Self::find_repository_window(&loc.root, cx)
             {
                 let file = loc.file.clone();
-                _ = handle.update(cx, |_, window, cx| {
+                handle.update(cx, |_, window, cx| {
                     window.activate_window();
                     workspace.update(cx, |this, cx| {
+                        if open == RepositoryOpen::Cli
+                            && let (Some(repo), Some(path)) = (&this.repository, &file)
+                            && let Some(destination) = this.cli_repository_draft(repo, path)?
+                        {
+                            this.switch_view(WorkspaceView::Editor, window, cx);
+                            let key = this.named_draft(destination, window, cx);
+                            this.open_file(key, false, window, cx);
+                            return Ok(());
+                        }
                         this.open_location_in_current_repository(file, directory, view, window, cx);
-                    });
-                });
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })??;
                 cx.activate(true);
                 return Ok(handle);
             }
@@ -488,7 +501,7 @@ impl AppCoordinator {
                         if let Some(view) = view {
                             this.startup_view = Some(view);
                         }
-                        this.open_repository_at_directory(loc, directory, window, cx);
+                        this.open_repository_at_directory(loc, directory, open, window, cx);
                     });
                 });
                 cx.activate(true);
@@ -498,7 +511,7 @@ impl AppCoordinator {
             return Self::spawn_repository_window(
                 store,
                 config,
-                Some(loc),
+                Some((loc, open)),
                 directory,
                 view,
                 false,
@@ -518,7 +531,7 @@ impl AppCoordinator {
     fn spawn_repository_window(
         store: Arc<Store>,
         config: ConfigFile,
-        requested: Option<Location>,
+        requested: Option<(Location, RepositoryOpen)>,
         directory: Option<PathBuf>,
         view: Option<WorkspaceView>,
         restore_if_empty: bool,
@@ -549,8 +562,8 @@ impl AppCoordinator {
                 .unwrap_or(true)
             });
             ws.update(cx, |workspace, cx| {
-                if let Some(location) = requested {
-                    workspace.open_repository_at_directory(location, directory, window, cx);
+                if let Some((location, open)) = requested {
+                    workspace.open_repository_at_directory(location, directory, open, window, cx);
                 } else if restore_if_empty {
                     workspace.restore_repository(window, cx);
                 } else {
@@ -582,6 +595,29 @@ impl AppCoordinator {
         new_window: bool,
         cx: &mut App,
     ) -> Result<Vec<AnyWindowHandle>> {
+        Self::open_local_files_inner(
+            paths,
+            preferred_window,
+            force_standalone,
+            view,
+            fragment,
+            new_window,
+            false,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_local_files_inner(
+        paths: Vec<PathBuf>,
+        preferred_window: Option<AnyWindowHandle>,
+        force_standalone: bool,
+        view: Option<WorkspaceView>,
+        fragment: Option<String>,
+        new_window: bool,
+        cli: bool,
+        cx: &mut App,
+    ) -> Result<Vec<AnyWindowHandle>> {
         let (store, config) = {
             let state = cx
                 .try_global::<Self>()
@@ -589,21 +625,34 @@ impl AppCoordinator {
             (state.store.clone(), state.config.clone())
         };
 
+        let mut drafts = HashSet::new();
         let paths = paths
             .iter()
-            .map(|path| Workspace::resolve_standalone_path(&store, path))
+            .map(|path| {
+                if cli && let Some(target) = untitled::new_local_destination(path)? {
+                    if store.editor_draft(None, path)?.is_some() {
+                        return Ok(path.clone());
+                    }
+                    if store.editor_draft(None, &target)?.is_none() {
+                        drafts.insert(target.clone());
+                    }
+                    return Ok(target);
+                }
+                Workspace::resolve_standalone_path(&store, path)
+            })
             .collect::<Result<_>>()?;
         let (mut handles, standalone_paths) = if force_standalone || new_window {
             (Vec::new(), paths)
         } else {
-            Self::open_files_in_repositories(paths, preferred_window, None, view, cx)
+            Self::open_files_in_repositories(paths, &drafts, preferred_window, None, view, cx)
         };
 
         if !standalone_paths.is_empty() {
-            let handle = Workspace::open_standalone_files(
+            let handle = Workspace::open_resolved_standalone_files(
                 store,
                 config,
                 standalone_paths,
+                &drafts,
                 fragment,
                 view,
                 new_window,
@@ -618,6 +667,7 @@ impl AppCoordinator {
 
     pub(super) fn open_files_in_repositories(
         paths: Vec<PathBuf>,
+        drafts: &HashSet<PathBuf>,
         preferred_window: Option<AnyWindowHandle>,
         excluded_window: Option<AnyWindowHandle>,
         view: Option<WorkspaceView>,
@@ -644,23 +694,49 @@ impl AppCoordinator {
         let mut handles = Vec::new();
         let mut standalone_paths = Vec::new();
         for path in paths {
+            let draft = drafts.contains(&path);
             let route = repo_candidates.iter().find_map(|(handle, workspace)| {
-                let repo = workspace.read(cx).repository.as_ref()?;
+                let workspace_state = workspace.read(cx);
+                let repo = workspace_state.repository.as_ref()?;
+                if draft {
+                    if repo.ssh.is_some() {
+                        return None;
+                    }
+                    let relative = path.strip_prefix(&repo.root).ok()?;
+                    return Some(if workspace_state.store.has_draft(repo, relative) {
+                        (*handle, workspace, relative.to_owned(), false)
+                    } else {
+                        (*handle, workspace, path.clone(), true)
+                    });
+                }
                 let key = repo.local_file_key(&path).ok()?;
-                (!key.is_absolute()).then_some((*handle, workspace, key))
+                (!key.is_absolute()).then_some((*handle, workspace, key, false))
             });
-            if let Some((handle, workspace, key)) = route
+            if let Some((handle, workspace, key, draft)) = route
                 && handle
                     .update(cx, |_, window, cx| {
                         window.activate_window();
                         workspace.update(cx, |this, cx| {
-                            this.open_location_in_current_repository(
-                                Some(key),
-                                None,
-                                view,
-                                window,
-                                cx,
-                            );
+                            if draft {
+                                this.switch_view(WorkspaceView::Editor, window, cx);
+                                let path = this.named_draft(key, window, cx);
+                                this.open_file(path, false, window, cx);
+                            } else {
+                                if !drafts.is_empty()
+                                    && !(view.is_none_or(|view| view == WorkspaceView::Docs)
+                                        && super::docs::is_markdown(&key))
+                                {
+                                    // A later target can take focus before this load completes.
+                                    this.tabs.open_in_background(key.clone());
+                                }
+                                this.open_location_in_current_repository(
+                                    Some(key),
+                                    None,
+                                    view,
+                                    window,
+                                    cx,
+                                );
+                            }
                         });
                     })
                     .is_ok()
@@ -722,6 +798,7 @@ impl AppCoordinator {
             let handle = Self::open_repository_window_with_directory(
                 Some(loc),
                 directory,
+                RepositoryOpen::Direct,
                 request.view,
                 request.new_window,
                 request.reuse_window,
@@ -767,11 +844,17 @@ impl AppCoordinator {
                 || request.paths[0].is_dir()
                 || request.paths[0].to_string_lossy().starts_with("ssh://"))
         {
+            let open = if request.paths[0].to_string_lossy().starts_with("ssh://") {
+                RepositoryOpen::Direct
+            } else {
+                RepositoryOpen::Cli
+            };
             let (loc, directory) =
                 resolve_repository_location(request.paths[0].clone(), request.repo_file, cx);
             let handle = Self::open_repository_window_with_directory(
                 Some(loc),
                 directory,
+                open,
                 request.view,
                 request.new_window,
                 request.reuse_window,
@@ -788,13 +871,14 @@ impl AppCoordinator {
         } else {
             None
         };
-        let handles = Self::open_local_files(
+        let handles = Self::open_local_files_inner(
             request.paths,
             preferred,
             request.standalone,
             request.view,
             None,
             request.new_window,
+            true,
             cx,
         )?;
         if let Some(token) = wait {
@@ -847,7 +931,7 @@ impl AppCoordinator {
                         if let Ok(handle) = Self::spawn_repository_window(
                             store.clone(),
                             config.clone(),
-                            Some(Location { root, file: None }),
+                            Some((Location { root, file: None }, RepositoryOpen::Direct)),
                             None,
                             view_override.or(view),
                             false,
@@ -934,6 +1018,7 @@ impl AppCoordinator {
             let _ = Self::open_repository_window_with_directory(
                 Some(loc),
                 directory,
+                RepositoryOpen::Direct,
                 None,
                 false,
                 false,
@@ -947,6 +1032,7 @@ impl AppCoordinator {
                 let _ = Self::open_repository_window_with_directory(
                     Some(loc),
                     directory,
+                    RepositoryOpen::Direct,
                     None,
                     false,
                     false,

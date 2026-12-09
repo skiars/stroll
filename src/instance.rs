@@ -249,7 +249,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = OsString>, cwd: &Path) -> R
     }))
 }
 
-fn resolve_cli_path(cwd: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_cli_path(cwd: &Path, path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {

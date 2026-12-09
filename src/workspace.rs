@@ -1091,6 +1091,7 @@ pub struct Workspace {
     standalone: bool,
     standalone_home: Option<PathBuf>,
     untitled_titles: HashMap<PathBuf, String>,
+    untitled_destinations: HashMap<PathBuf, PathBuf>,
     standalone_watched_dirs: BTreeSet<PathBuf>,
     language_picker: language_picker::LanguagePicker,
     editor_diagnostics: editor_diagnostics::EditorDiagnostics,
@@ -1183,6 +1184,7 @@ pub struct Workspace {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RepositoryOpen {
     Direct,
+    Cli,
     Remembered,
     Start { remembered: bool },
     Recovery,
@@ -1346,6 +1348,7 @@ impl Workspace {
                 .filter(|home| home.is_absolute())
                 .map(|home| home.canonicalize().unwrap_or(home)),
             untitled_titles: HashMap::new(),
+            untitled_destinations: HashMap::new(),
             standalone_watched_dirs: BTreeSet::new(),
             language_picker: language_picker::LanguagePicker::new(cx),
             editor_diagnostics: editor_diagnostics::EditorDiagnostics::new(cx),
@@ -1501,24 +1504,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repository_at_directory(location, None, window, cx);
+        self.open_repository_at_directory(location, None, RepositoryOpen::Direct, window, cx);
     }
 
-    pub(super) fn open_repository_at_directory(
+    fn open_repository_at_directory(
         &mut self,
         location: Location,
         directory: Option<PathBuf>,
+        open: RepositoryOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repository_with_directory(
-            location,
-            directory,
-            None,
-            RepositoryOpen::Direct,
-            window,
-            cx,
-        );
+        self.open_repository_with_directory(location, directory, None, open, window, cx);
     }
 
     fn open_repository_with_ssh(
@@ -1810,8 +1807,15 @@ impl Workspace {
                             {
                                 this.startup_view = Some(session.view.unwrap_or_default());
                             }
+                            let draft = if open == RepositoryOpen::Cli
+                                && let Some(path) = &file
+                            {
+                                this.cli_repository_draft(&repo, path)?
+                            } else {
+                                None
+                            };
                             this.apply_repository_at_directory(
-                                repo, session, file, directory, docs, window, cx,
+                                repo, session, file, directory, docs, draft, window, cx,
                             );
                             if reused && this.view != WorkspaceView::Docs {
                                 this.rescan_workspace(window, cx);
@@ -2059,7 +2063,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apply_repository_at_directory(repo, session, file, None, prepared_docs, window, cx);
+        self.apply_repository_at_directory(
+            repo,
+            session,
+            file,
+            None,
+            prepared_docs,
+            None,
+            window,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2070,6 +2083,7 @@ impl Workspace {
         file: Option<PathBuf>,
         directory: Option<PathBuf>,
         prepared_docs: Option<DocumentTree>,
+        draft: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2106,7 +2120,10 @@ impl Workspace {
         self.dismiss_repository_picker(window, cx);
         self.repository_ui.menu_open = false;
         self.repository_ui.reset_worktrees();
-        if let Some(view) = self.startup_view.take() {
+        let startup_view = self.startup_view.take();
+        if draft.is_some() {
+            self.view = WorkspaceView::Editor;
+        } else if let Some(view) = startup_view {
             self.view = view;
         } else if file.is_some() || directory.is_some() {
             self.view = WorkspaceView::Editor;
@@ -2144,6 +2161,7 @@ impl Workspace {
         self.files.clear();
         self.large_files.clear();
         self.untitled_titles.clear();
+        self.untitled_destinations.clear();
         self.file_information.clear();
         self.file_formats = Rc::default();
         self.file_probes = Default::default();
@@ -2236,7 +2254,10 @@ impl Workspace {
             WorkspaceView::Git => self.open_git_panel(window, cx),
             WorkspaceView::Editor => {
                 self.load_expanded_tree_directories(window, cx);
-                if let Some(file) = file {
+                if let Some(destination) = draft {
+                    let key = self.named_draft(destination, window, cx);
+                    self.request_file(key, FileOpen::Startup, window, cx);
+                } else if let Some(file) = file {
                     self.request_file(file, FileOpen::Startup, window, cx);
                 } else if let Some(directory) = directory {
                     self.restore_active_file_preserving_tree(window, cx);
@@ -4354,7 +4375,7 @@ impl Workspace {
         {
             self.keep_tab(&path, cx);
             if untitled::is_untitled(&path) {
-                self.start_save_as(path, false, window, cx);
+                self.save_new_file(path, false, window, cx);
             } else {
                 self.start_save(path, false, window, cx);
             }
@@ -4652,6 +4673,9 @@ impl Workspace {
     }
 
     pub(super) fn display_file_name(&self, path: &Path) -> String {
+        if let Some(destination) = self.untitled_destinations.get(path) {
+            return file_name(destination).to_owned();
+        }
         if let Some(title) = self.untitled_titles.get(path) {
             return title.clone();
         }
@@ -4664,7 +4688,9 @@ impl Workspace {
     }
 
     pub(super) fn display_file_path(&self, path: &Path) -> String {
-        if untitled::is_untitled(path) {
+        if let Some(destination) = self.untitled_destinations.get(path) {
+            paths::display(destination)
+        } else if untitled::is_untitled(path) {
             self.display_file_name(path)
         } else {
             paths::display(path)
@@ -4673,7 +4699,7 @@ impl Workspace {
 
     pub(super) fn tab_labels(&self) -> Vec<String> {
         let paths = self.tabs.paths();
-        if self.untitled_titles.is_empty() {
+        if self.untitled_titles.is_empty() && self.untitled_destinations.is_empty() {
             return crate::tabs::labels(paths);
         }
         let real: Vec<PathBuf> = paths
@@ -5386,6 +5412,9 @@ impl Workspace {
     }
 
     fn tab_is_dirty(&self, path: &Path) -> bool {
+        if self.untitled_destinations.contains_key(path) {
+            return true;
+        }
         if let Some(file) = self.files.get(path) {
             file.is_dirty()
         } else {
@@ -5693,6 +5722,7 @@ impl Workspace {
         self.files.remove(path);
         self.large_files.remove(path);
         self.untitled_titles.remove(path);
+        self.untitled_destinations.remove(path);
         self.file_information.remove(path);
         self.remove_image_tab(path, window);
         self.forget_editor_preview(path);
@@ -5816,7 +5846,7 @@ impl Workspace {
         }
         if save {
             if untitled::is_untitled(path) {
-                self.start_save_as(path.to_owned(), true, window, cx);
+                self.save_new_file(path.to_owned(), true, window, cx);
             } else {
                 self.start_save(path.to_owned(), true, window, cx);
             }

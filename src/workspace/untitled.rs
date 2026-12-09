@@ -49,6 +49,39 @@ pub(crate) fn title<'a>(path: &Path, existing: &'a HashMap<PathBuf, String>) -> 
     is_untitled(path).then(|| existing.get(path).map(String::as_str).unwrap_or("Untitled"))
 }
 
+pub(super) fn new_local_destination(path: &Path) -> Result<Option<PathBuf>> {
+    use std::{fs, io::ErrorKind};
+
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Resolve the existing ancestor so aliases use the same draft identity and
+    // the eventual write can validate the parent without following new links.
+    for ancestor in path.ancestors().skip(1) {
+        match ancestor.canonicalize() {
+            Ok(parent) => {
+                let target = parent.join(path.strip_prefix(ancestor)?);
+                anyhow::ensure!(
+                    parent.is_dir() && target.components().all(|part| part.as_os_str() != ".git"),
+                    t!("storage.local_regular_file")
+                );
+                return Ok(Some(target));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match fs::symlink_metadata(ancestor) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!(t!("storage.local_regular_file"))
+}
+
 impl Workspace {
     pub(super) fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirming_close
@@ -119,6 +152,69 @@ impl Workspace {
         path
     }
 
+    pub(super) fn named_draft(
+        &mut self,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PathBuf {
+        if let Some((key, _)) = self
+            .untitled_destinations
+            .iter()
+            .find(|(_, target)| **target == destination)
+        {
+            return key.clone();
+        }
+        let path = next_untitled_path();
+        self.untitled_destinations.insert(path.clone(), destination);
+        self.install_file(
+            &path,
+            FileBuffer::new(Document::untitled()),
+            None,
+            window,
+            cx,
+        );
+        path
+    }
+
+    pub(super) fn cli_repository_draft(
+        &self,
+        repo: &Repository,
+        path: &Path,
+    ) -> Result<Option<PathBuf>> {
+        if repo.ssh.is_some() {
+            return Ok(None);
+        }
+        let absolute = crate::instance::resolve_cli_path(&repo.root, path);
+        let Some(destination) = new_local_destination(&absolute)? else {
+            return Ok(None);
+        };
+        let relative = destination
+            .strip_prefix(&repo.root)
+            .map_err(|_| anyhow::anyhow!(t!("common.path_outside_repo")))?;
+        Ok((!self.store.has_draft(repo, relative)).then_some(destination))
+    }
+
+    pub(super) fn save_new_file(
+        &mut self,
+        source: PathBuf,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_busy || self.saving.contains(&source) {
+            return;
+        }
+        if let Some(destination) = self.untitled_destinations.get(&source).cloned() {
+            if close_after {
+                window.close_dialog(cx);
+            }
+            self.save_untitled(source, destination, close_after, window, cx);
+        } else {
+            self.start_save_as(source, close_after, window, cx);
+        }
+    }
+
     pub(super) fn prompt_untitled_destination(
         &mut self,
         source: PathBuf,
@@ -148,12 +244,23 @@ impl Workspace {
             );
             return;
         }
-        let directory = self
-            .repository
-            .as_ref()
-            .map(|repo| repo.root.clone())
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let (directory, suggested) = self
+            .untitled_destinations
+            .get(&source)
+            .and_then(|target| {
+                let directory = target.ancestors().skip(1).find(|parent| parent.is_dir())?;
+                Some((directory.to_path_buf(), title))
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.repository
+                        .as_ref()
+                        .map(|repo| repo.root.clone())
+                        .or_else(dirs::home_dir)
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                    suggested,
+                )
+            });
         let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let selected = prompt.await;
@@ -259,7 +366,8 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
-        let destination = untitled_destination(repo.as_deref(), dest).and_then(|path| {
+        let is_bound = self.untitled_destinations.get(&source) == Some(&dest);
+        let destination = untitled_destination(repo.as_deref(), dest, is_bound).and_then(|path| {
             anyhow::ensure!(
                 !is_untitled(&path) && self.tabs.index(&path).is_none(),
                 t!("workspace.tree_destination_exists")
@@ -341,6 +449,7 @@ impl Workspace {
         }
         let active = self.tabs.active() == Some(source);
         self.untitled_titles.remove(source);
+        self.untitled_destinations.remove(source);
         if let Some(format) = Rc::make_mut(&mut self.file_formats).remove(source) {
             Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), format);
         }
@@ -388,16 +497,23 @@ impl Workspace {
     }
 }
 
-fn untitled_destination(repo: Option<&Repository>, dest: PathBuf) -> Result<PathBuf> {
+fn untitled_destination(
+    repo: Option<&Repository>,
+    dest: PathBuf,
+    is_bound: bool,
+) -> Result<PathBuf> {
     if repo.is_some_and(|repo| repo.ssh.is_some()) {
         crate::remote::RepoPath::from_local(&dest)?;
         return Ok(dest);
     }
-    let normalized = dest
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(dest.file_name())
-        .map_or(dest.clone(), |(parent, name)| parent.join(name));
+    let normalized = if is_bound {
+        dest
+    } else {
+        dest.parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(dest.file_name())
+            .map_or(dest.clone(), |(parent, name)| parent.join(name))
+    };
     if let Some(repo) = repo {
         Ok(normalized
             .strip_prefix(&repo.root)
