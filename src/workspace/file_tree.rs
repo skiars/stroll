@@ -1506,8 +1506,8 @@ impl Workspace {
                 file.path = target.clone();
                 if file.language_override.is_none() {
                     self.source_resources(&target).configure_editor(&target, cx);
-                    let old_syntax = self.associated_highlight(&path).map(|(_, syntax)| syntax);
-                    let new_syntax = self.associated_highlight(&target).map(|(_, syntax)| syntax);
+                    let old_syntax = self.source_syntax_override(&path, language_for(&path));
+                    let new_syntax = self.source_syntax_override(&target, language_for(&target));
                     let syntax_changed = old_syntax != new_syntax;
                     file.editor.update(cx, |editor, cx| {
                         let language = self.source_language(&target, editor.text());

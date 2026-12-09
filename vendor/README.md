@@ -96,8 +96,8 @@
   close button without a preceding hover.
 
 The patched crates are the crates.io releases selected in Cargo.lock.
-The published Apache-2.0 licenses are included. The local manifests omit
-example and benchmark targets. The application tests live in `tests/`.
+The published licenses are included. The local manifests omit example and
+benchmark targets. The application integration tests live in `tests/`.
 
 - GPUI windows multiply display DPI by an independent UI scale, with native
   input and IME geometry converted at the platform boundary. Menus use the
@@ -114,6 +114,7 @@ example and benchmark targets. The application tests live in `tests/`.
 
 | Crate | Release | Local changes |
 | --- | --- | --- |
+| giallo | 0.6.0 | Stateful line tokenization with resumable grammar checkpoints and byte ranges. The crate retains its upstream EUPL-1.2 license. |
 | gpui-pre | 0.3.12 | Backdrop draw ordering, cached scene replay, paint-only exit frames, smooth wheel scrolling, touchpad momentum estimated from input timestamps with per-frame scroll delta coalescing, device-pixel alignment for scrolled document content, paint boundaries for overlays and scroll regions, detection of solid vector paths reusable as document content moves, per-frame atlas and bounds lookup reuse for repeated glyphs, document thumbnail caching by draw size, per-image linear or nearest-neighbor sampling, skipped texture atlas allocation for images outside the clip region, element bounds in release tests with `test-support`, client decorations in test windows, Linux and Windows text rendering presets with cached fractional glyph positions, dashed and dotted text underlines with device-pixel clipping, and typed file clipboard helpers |
 | gpui-pre-wgpu | 0.3.12 | Nearest-neighbor image sampling with exact atlas texel reads, region-limited two-pass blur, a copyable intermediate target, retained document content beneath overlays and GPU instances for stationary overlays, direct downsampling from document content with the first live-blur pass combined, blur texture reuse by sample tile, GPU timings for each blur stage, culling of outer-shadow geometry inside overlays, tile index buffer reuse, merging of adjacent repaint regions and skipping batches outside them, and Swash glyph rasterization with device-pixel offsets and configurable hinting |
 | gpui-pre-windows | 0.3.12 | Nearest-neighbor image sampling with exact atlas texel reads, region-limited two-pass backdrop blur in the DirectX renderer, support for overlay paint boundaries, configurable DirectWrite grid fitting and fractional glyph positioning, and native file clipboard formats |
@@ -607,10 +608,11 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   provider so it can request candidates for a shortened member name.
 
 - External TextMate highlighters retain syntax styles outside edited lines
-  and shift their byte ranges while background tokenization runs. Each edit
-  in a batch uses its own text snapshot. Run
-  `cargo test --release --locked textmate_` to verify comment styles across
-  individual and batched edits and re-tokenization.
+  and shift their byte ranges while background tokenization runs. The
+  tokenizer checkpoints the grammar at line boundaries, reuses unchanged
+  blocks once their input state matches, and indexes captures by byte range
+  for viewport queries. Run `cargo test --release --locked --lib textmate_`
+  to verify multiline state in large files and comment styles across edits.
 
 - C++ overload names use function captures, and primitive type captures
   recover after declaration macros. Boolean literals `true` and `false` use
@@ -708,7 +710,15 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   The `markdown_alerts` and `markdown_preview_find` tests cover these paths.
 
 - The Markdown highlight query exposes separate captures for heading text and
-  heading markers so code themes can style them independently.
+  heading markers so code themes can style them independently. Markdown
+  source editors and projected Git diffs can query Tree-sitter captures in
+  long-line viewport slices. Source, preview, and diffs resolve fenced
+  languages case-insensitively and share workspace TextMate aliases. Patch
+  detection also recognizes `.mdown` and `.mkd`. Git review can use prepared
+  hunk styles when a Markdown or TextMate snapshot is unavailable. Run the
+  `markdown_long_paragraph_keeps_highlights_in_scrolled_wrap_rows` unit test
+  and the `markdown_highlighting`, `bash_highlighting`, and
+  `cmake_highlighting` integration tests.
 - Scrollable Markdown text views can align a rendered range below the top edge.
   GPUI lists can reserve half a viewport after the last item and extend that
   space to preserve an explicit position near the end.

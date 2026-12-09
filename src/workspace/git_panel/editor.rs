@@ -1049,6 +1049,7 @@ impl ReviewEditor {
 
     pub(super) fn bind(
         &self,
+        diff: &Entity<DiffState>,
         cx: &mut Context<GitPanel>,
         window: &mut Window,
         workspace: WeakEntity<Workspace>,
@@ -1071,6 +1072,7 @@ impl ReviewEditor {
             );
             let projection = column.projection.clone();
             let workspace = workspace.clone();
+            let diff = diff.clone();
             column.editor.update(cx, |editor, _| {
                 let provider = Rc::new(ProjectedLanguageFeatures {
                     projection: projection.clone(),
@@ -1082,6 +1084,18 @@ impl ReviewEditor {
                         .projection
                         .borrow()
                         .language_source(offset, &source.workspace, cx)
+                });
+                editor.set_projected_syntax_fallback(move |offset, visible, resolver, cx| {
+                    let projection = projection.borrow();
+                    if projection.edited {
+                        return Vec::new();
+                    }
+                    projection
+                        .position(offset)
+                        .map_or_else(Vec::new, |(position, _)| {
+                            diff.read(cx)
+                                .editor_patch_syntax(&position, visible, resolver)
+                        })
                 });
                 let features = editor.lsp_mut();
                 features.hover_provider = Some(provider.clone());

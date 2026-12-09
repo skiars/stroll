@@ -758,6 +758,34 @@ impl DiffState {
             })
     }
 
+    /// Styles a visible portion of a projected row using the available patch hunk.
+    pub fn editor_patch_syntax(
+        &self,
+        position: &DiffLinePosition,
+        visible: Range<usize>,
+        resolver: &dyn gpui_base::input::HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let Some(file) = self.file_ix(position.path()) else {
+            return Vec::new();
+        };
+        let Some(line) = self.line_index(position) else {
+            return Vec::new();
+        };
+        let Some(presentation) = &self.presentations[file] else {
+            return Vec::new();
+        };
+        let side = position.side();
+        let row = &self.files[file].lines(side)[line];
+        presentation
+            .syntax_highlights(row, side, line, resolver)
+            .into_iter()
+            .filter_map(|(range, style)| {
+                let clipped = range.start.max(visible.start)..range.end.min(visible.end);
+                (!clipped.is_empty()).then_some((clipped, style))
+            })
+            .collect()
+    }
+
     pub fn show_editor_preamble(&mut self, cx: &mut Context<Self>) {
         if !self.has_preamble {
             self.sync_preamble(true);

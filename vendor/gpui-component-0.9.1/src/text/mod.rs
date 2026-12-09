@@ -117,11 +117,7 @@ fn component_code_block_highlighter_with_languages(
         let Some(lang) = block.lang() else {
             return Vec::new();
         };
-        let lang = languages
-            .as_ref()
-            .and_then(|languages| languages.get(&lang))
-            .cloned()
-            .unwrap_or(lang);
+        let lang = crate::highlighter::scoped_code_language(languages.as_ref(), lang);
         let code = block.code();
         HIGHLIGHTERS.with(|cache| {
             let mut cache = cache.borrow_mut();

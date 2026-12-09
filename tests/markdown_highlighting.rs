@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Root, ThemeMode,
-    diff::{Diff, DiffFile, DiffState},
+    diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState},
     highlighter::SyntaxColors,
     input::{Editor, EditorState, Rope},
 };
@@ -22,12 +22,12 @@ const LIST_MARKER: &str = "punctuation.list_marker";
 const INLINE_CODE: &str = "text.code.span";
 const HEADING: &str = "title.markdown";
 const HEADING_MARKER: &str = "punctuation.special.markdown_heading";
-const SOURCE: &str = "## Section\n\nUse `new` and ``a`b`` in prose.\n\n```bash\nif true; then echo new; fi\n```\n\n- Hyphen\n* Asterisk\n+ Plus\n1. Ordered\n";
+const SOURCE: &str = "## Section\n\nUse `new` and ``a`b`` in prose.\n\n```SH\nif true; then echo new; fi\n```\n\n- Hyphen\n* Asterisk\n+ Plus\n1. Ordered\n";
 const PATCH: &str = concat!(
-    "--- a/guide.markdown\n+++ b/guide.markdown\n@@ -1,12 +1,12 @@\n",
+    "--- a/guide.mdown\n+++ b/guide.mdown\n@@ -1,12 +1,12 @@\n",
     " ## Section\n \n",
     "-Use `old` and ``a`b`` in prose.\n+Use `new` and ``a`b`` in prose.\n",
-    " \n ```bash\n-if true; then echo old; fi\n+if true; then echo new; fi\n ```\n",
+    " \n ```SH\n-if true; then echo old; fi\n+if true; then echo new; fi\n ```\n",
     " \n",
     " - Hyphen\n",
     "-* Old asterisk\n+* Asterisk\n",
@@ -108,6 +108,11 @@ fn color(syntax: &SyntaxColors, capture: &str) -> Hsla {
 
 #[test]
 fn paints_markdown_code_and_list_markers_in_editor_and_diff() -> anyhow::Result<()> {
+    for extension in ["md", "markdown", "mdown", "mkd", "mdx"] {
+        let name = format!("guide.{extension}");
+        let patch = PATCH.replace("guide.mdown", &name);
+        assert_eq!(DiffFile::parse(&patch)?[0].language().as_str(), "markdown");
+    }
     let glyphs = GlyphColors::default();
     let mut app = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
@@ -126,6 +131,7 @@ fn paints_markdown_code_and_list_markers_in_editor_and_diff() -> anyhow::Result<
         gpui_component::init(cx);
         apply_theme(ThemeMode::Light, cx);
     });
+    let mut patch_state = None;
     let window = app.open_window(size(px(820.), px(720.)), |window, cx| {
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -138,10 +144,18 @@ fn paints_markdown_code_and_list_markers_in_editor_and_diff() -> anyhow::Result<
             state.prepare_language(window, cx);
             state
         });
-        let diff = cx.new(|cx| DiffState::new(DiffFile::parse(PATCH).unwrap(), cx));
+        let diff = cx.new(|cx| {
+            let files = DiffFile::parse(PATCH)
+                .unwrap()
+                .into_iter()
+                .map(|file| file.with_syntax_line_limit(64 * 1024));
+            DiffState::new(files, cx).with_syntax_max_line_length(0)
+        });
+        patch_state = Some(diff.clone());
         let scene = cx.new(|_| MarkdownSurfaces { editor, diff });
         cx.new(|cx| Root::new(scene, window, cx))
     })?;
+    let patch_state = patch_state.unwrap();
     let output = std::env::var_os("STROLL_THEME_SCREENSHOTS").map(PathBuf::from);
 
     for (mode, label) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
@@ -164,6 +178,15 @@ fn paints_markdown_code_and_list_markers_in_editor_and_diff() -> anyhow::Result<
                     EDITOR_HEIGHT * window.scale_factor(),
                 )
             })?;
+        app.update(|cx| {
+            let heading = DiffLinePosition::new("guide.mdown", DiffSide::Modified, 1);
+            let spans = patch_state
+                .read(cx)
+                .editor_patch_syntax(&heading, 0..2, &syntax);
+            assert!(spans.iter().any(|(range, style)| {
+                *range == (0..2) && style.color == Some(color(&syntax, HEADING_MARKER))
+            }));
+        });
         let glyphs = glyphs.borrow();
         let count = |colors: &[Hsla], in_diff| {
             glyphs

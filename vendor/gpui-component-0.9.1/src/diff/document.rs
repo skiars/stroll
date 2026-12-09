@@ -413,6 +413,7 @@ pub struct DiffFile {
     inner: Arc<DocumentInner>,
     language: Option<SharedString>,
     side_languages: [Option<SharedString>; 2],
+    syntax_line_limit: Option<usize>,
     view_path: Option<SharedString>,
 }
 
@@ -421,6 +422,7 @@ impl DiffFile {
         Arc::ptr_eq(&self.inner, &other.inner)
             && self.language == other.language
             && self.side_languages == other.side_languages
+            && self.syntax_line_limit == other.syntax_line_limit
             && self.view_path == other.view_path
     }
 
@@ -498,6 +500,7 @@ impl DiffFile {
             }),
             language: None,
             side_languages: Default::default(),
+            syntax_line_limit: None,
             view_path: None,
         }
     }
@@ -524,6 +527,16 @@ impl DiffFile {
         self.side_languages[side as usize]
             .as_ref()
             .or(self.language.as_ref())
+    }
+
+    /// Overrides the patch syntax line limit for this document.
+    pub fn with_syntax_line_limit(mut self, limit: usize) -> Self {
+        self.syntax_line_limit = Some(limit);
+        self
+    }
+
+    pub(crate) fn syntax_line_limit(&self, default: usize) -> usize {
+        self.syntax_line_limit.unwrap_or(default)
     }
     /// How the file changed.
     pub fn status(&self) -> DiffFileStatus {

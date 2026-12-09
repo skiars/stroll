@@ -58,7 +58,7 @@ fn paints_bash_keywords_in_editor_diff_and_markdown(cx: &mut TestAppContext) {
         let patch = "--- a/run\n+++ b/run\n@@ -1,2 +1,2 @@\n #!/bin/bash\n-if true; then echo old; fi\n+if true; then echo new; fi\n";
         let diff = cx.new(|cx| DiffState::new(DiffFile::parse(patch).unwrap(), cx));
         let markdown = cx.new(|cx| {
-            TextViewState::markdown("```sh\nif true; then echo markdown; fi\n```\n", cx)
+            TextViewState::markdown("```SH\nif true; then echo markdown; fi\n```\n", cx)
         });
         let scene = cx.new(|_| BashSurfaces { editor, diff, markdown, theme });
         Root::new(scene, window, cx)

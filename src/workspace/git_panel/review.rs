@@ -723,10 +723,16 @@ fn scope_diff_document(
         ]
         .map(|(side, path)| (side, path.cloned()))
         {
-            if let Some(language) = path.and_then(|path| {
-                let path = Path::new(path.as_ref());
-                workspace.source_resources(path).for_path(path)
-            }) {
+            if let Some(path) = path
+                && let Some(language) = workspace.path_highlight_override(Path::new(path.as_ref()))
+            {
+                let resources = workspace.source_resources(Path::new(path.as_ref()));
+                if language == "markdown"
+                    || resources.scoped_syntax("markdown").as_ref() == Some(&language)
+                    || resources.is_textmate_syntax(&language)
+                {
+                    document = document.with_syntax_line_limit(64 * 1024);
+                }
                 document = document.with_side_language(side, language);
             }
         }
@@ -749,7 +755,10 @@ impl GitPanel {
                     .map(|(_, syntax)| syntax)
                     .or_else(|| resources.for_path(path))
                     .unwrap_or_else(|| {
-                        super::super::language_for_source(path, editor.read(cx).text()).into()
+                        resources.syntax_for_language(super::super::language_for_source(
+                            path,
+                            editor.read(cx).text(),
+                        ))
                     });
                 if editor.read(cx).language_name() != language {
                     editor.update(cx, |editor, cx| {
@@ -3020,8 +3029,7 @@ impl GitPanel {
                             .map(|workspace| {
                                 let workspace = workspace.read(cx);
                                 workspace
-                                    .associated_highlight(path)
-                                    .map(|(_, syntax)| syntax)
+                                    .path_highlight_override(path)
                                     .unwrap_or_else(|| workspace.source_language(path, &source))
                             })
                             .unwrap_or_else(|| {

@@ -128,6 +128,7 @@ default = ["desktop"]
 desktop = ["dep:alacritty_terminal", "dep:arborium-scss", "dep:blocking", "dep:chrono", "dep:giallo", "dep:glob", "dep:gpui", "dep:gpui-base", "dep:gpui-component", "dep:gpui-kit-assets", "dep:gpui_platform", "dep:image", "dep:keyring", "dep:markdown", "dep:merman", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:percent-encoding", "dep:proxyres", "dep:ratex-layout", "dep:ratex-parser", "dep:ratex-svg", "dep:ratex-types", "dep:roxmltree", "dep:shlex", "dep:similar", "dep:sys-locale", "dep:toml_edit", "dep:tree-sitter", "dep:tree-sitter-less", "dep:tree-sitter-vue-next", "dep:tree-sitter-xml", "dep:unicode-normalization", "dep:unicode-segmentation", "dep:unicode-width"]
 
 [patch.crates-io]
+giallo = { path = "vendor/giallo-0.6.0" }
 gpui-base = { path = "vendor/gpui-base-0.9.1" }
 gpui-component = { path = "vendor/gpui-component-0.9.1" }
 gpui-pre = { path = "vendor/gpui-pre-0.3.12" }

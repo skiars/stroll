@@ -3774,6 +3774,17 @@ impl Workspace {
         self.associated_highlight(path)
             .map(|(_, syntax)| syntax)
             .or_else(|| self.source_resources(path).for_path(path))
+            .or_else(|| {
+                let language = language_for(path);
+                (language != "text")
+                    .then(|| self.source_resources(path).syntax_for_language(language))
+            })
+    }
+
+    fn source_syntax_override(&self, path: &Path, language: &str) -> Option<SharedString> {
+        self.associated_highlight(path)
+            .map(|(_, syntax)| syntax)
+            .or_else(|| self.source_resources(path).scoped_syntax(language))
     }
 
     fn install_large_file(
@@ -3838,23 +3849,23 @@ impl Workspace {
         let large_file = buffer.document.large_file;
         let longest_row = buffer.document.longest_row;
         let max_line_bytes = buffer.document.max_line_bytes;
-        let language = if untitled::is_untitled(path) {
-            SharedString::from("text")
-        } else if large_file {
-            SharedString::from(
-                viewport_highlight::LexicalKind::for_path(path)
-                    .map_or("text", viewport_highlight::LexicalKind::language_id),
-            )
-        } else {
-            self.source_language(path, &buffer.text)
-        };
         let lexical_kind = large_file
             .then(|| viewport_highlight::LexicalKind::for_path(path))
             .flatten();
-        let syntax = if untitled::is_untitled(path) || large_file {
+        let use_syntax = !large_file
+            || (lexical_kind.is_none()
+                && buffer.text.len() <= crate::repository::MAX_FILE_BYTES as usize);
+        let language = if untitled::is_untitled(path) {
+            SharedString::from("text")
+        } else if let Some(kind) = lexical_kind {
+            SharedString::from(kind.language_id())
+        } else {
+            self.source_language(path, &buffer.text)
+        };
+        let syntax = if untitled::is_untitled(path) || !use_syntax {
             None
         } else {
-            self.associated_highlight(path).map(|(_, syntax)| syntax)
+            self.source_syntax_override(path, &language)
         };
         if !untitled::is_untitled(path) && !large_file {
             self.source_resources(path).configure_editor(path, cx);
@@ -3936,20 +3947,20 @@ impl Workspace {
             if let Some(position) = restore_position {
                 session::restore_file_selection(editor, position, cx);
             }
-            if large_file {
-                if let Some(kind) = lexical_kind {
-                    let factory: gpui_base::input::InputHighlighterFactory = Rc::new(move |_| {
-                        Some(Box::new(
-                            viewport_highlight::ViewportLexicalHighlighter::new(kind),
-                        ))
-                    });
-                    editor.ensure_highlighter_factory(factory);
-                }
-            } else {
+            if let Some(kind) = lexical_kind {
+                let factory: gpui_base::input::InputHighlighterFactory = Rc::new(move |_| {
+                    Some(Box::new(
+                        viewport_highlight::ViewportLexicalHighlighter::new(kind),
+                    ))
+                });
+                editor.ensure_highlighter_factory(factory);
+            } else if use_syntax {
                 editor.ensure_highlighter_factory(source_highlighter_factory(syntax));
+            } else {
+                editor.ensure_highlighter_factory(Rc::new(|_| None));
             }
             editor.set_search_compiler(find::compile);
-            if !large_file || lexical_kind.is_some() {
+            if use_syntax || lexical_kind.is_some() {
                 editor.prepare_language(window, cx);
             }
         });
@@ -4610,7 +4621,7 @@ impl Workspace {
             if untitled::is_untitled(path) {
                 Some(SharedString::from("text"))
             } else {
-                self.associated_highlight(path).map(|(_, syntax)| syntax)
+                self.source_syntax_override(path, &target_id)
             }
         };
         let is_md = language_override.as_deref().map_or_else(

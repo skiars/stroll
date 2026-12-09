@@ -563,11 +563,48 @@ pub type LanguageParserFactory =
 pub type LanguageTokenizer =
     Arc<dyn Fn(&str) -> Vec<(std::ops::Range<usize>, SharedString)> + Send + Sync>;
 
+/// Reusable state of a completed incremental tokenization.
+pub type TokenizerState = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Tokenization of a source snapshot. Captures must be ordered and non-overlapping.
+pub struct TokenizedSource {
+    pub captures: Vec<(std::ops::Range<usize>, SharedString)>,
+    pub state: TokenizerState,
+}
+
+/// Produces captures and reusable state, or returns `None` when cancelled.
+pub type IncrementalLanguageTokenizer = Arc<
+    dyn Fn(&ropey::Rope, Option<&TokenizerState>, &dyn Fn() -> bool) -> Option<TokenizedSource>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub(crate) enum RegisteredTokenizer {
+    Stateless(LanguageTokenizer),
+    Incremental(IncrementalLanguageTokenizer),
+}
+
+pub(crate) fn scoped_code_language(
+    languages: Option<&crate::text::CodeLanguages>,
+    name: SharedString,
+) -> SharedString {
+    languages
+        .and_then(|languages| {
+            languages
+                .get(&name)
+                .or_else(|| languages.get(name.to_lowercase().as_str()))
+        })
+        .cloned()
+        .unwrap_or(name)
+}
+
 /// Registry for code highlighter languages.
 pub struct LanguageRegistry {
     languages: Mutex<HashMap<SharedString, GrammarConfig>>,
     parser_factories: Mutex<HashMap<SharedString, LanguageParserFactory>>,
-    tokenizers: Mutex<HashMap<SharedString, LanguageTokenizer>>,
+    tokenizers: Mutex<HashMap<SharedString, RegisteredTokenizer>>,
+    code_languages: Mutex<HashMap<SharedString, crate::text::CodeLanguages>>,
     /// Bumped by every registration; see [`Self::generation`].
     generation: AtomicU64,
 }
@@ -583,6 +620,7 @@ impl LanguageRegistry {
             ),
             parser_factories: Mutex::new(HashMap::new()),
             tokenizers: Mutex::new(HashMap::new()),
+            code_languages: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         });
         &INSTANCE
@@ -611,15 +649,43 @@ impl LanguageRegistry {
 
     /// Registers a tokenizer that supplies syntax colors without a parse tree.
     pub fn register_tokenizer(&self, name: &str, tokenizer: LanguageTokenizer) {
-        self.tokenizers
-            .lock()
-            .unwrap()
-            .insert(name.to_owned().into(), tokenizer);
+        self.tokenizers.lock().unwrap().insert(
+            name.to_owned().into(),
+            RegisteredTokenizer::Stateless(tokenizer),
+        );
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn tokenizer(&self, name: &str) -> Option<LanguageTokenizer> {
+    /// Registers a tokenizer that can reuse its previous document state.
+    pub fn register_incremental_tokenizer(
+        &self,
+        name: &str,
+        tokenizer: IncrementalLanguageTokenizer,
+    ) {
+        self.tokenizers.lock().unwrap().insert(
+            name.to_owned().into(),
+            RegisteredTokenizer::Incremental(tokenizer),
+        );
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tokenizer(&self, name: &str) -> Option<RegisteredTokenizer> {
         self.tokenizers.lock().unwrap().get(name).cloned()
+    }
+
+    /// Registers a named Markdown grammar with document-scoped code fence aliases.
+    pub fn register_scoped_markdown(&self, name: &str, code_languages: crate::text::CodeLanguages) {
+        if let Some(markdown) = self.language("markdown") {
+            self.code_languages
+                .lock()
+                .unwrap()
+                .insert(name.to_owned().into(), code_languages);
+            self.register(name, &markdown);
+        }
+    }
+
+    pub(crate) fn code_languages(&self, name: &str) -> Option<crate::text::CodeLanguages> {
+        self.code_languages.lock().unwrap().get(name).cloned()
     }
 
     /// Removes resources registered under an application-owned language identity.
@@ -627,6 +693,7 @@ impl LanguageRegistry {
         self.languages.lock().unwrap().remove(name);
         self.parser_factories.lock().unwrap().remove(name);
         self.tokenizers.lock().unwrap().remove(name);
+        self.code_languages.lock().unwrap().remove(name);
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -704,8 +771,14 @@ impl LanguageRegistry {
     pub fn language(&self, name: &str) -> Option<GrammarConfig> {
         let languages = self.languages.lock().unwrap();
         languages.get(name).cloned().or_else(|| {
-            languages::Language::from_name(name)
-                .and_then(|language| languages.get(language.name()).cloned())
+            let lower = name.to_ascii_lowercase();
+            languages.get(lower.as_str()).cloned().or_else(|| {
+                let canonical = super::language_name(&lower);
+                languages.get(&canonical).cloned().or_else(|| {
+                    languages::Language::from_name(&lower)
+                        .and_then(|language| languages.get(language.name()).cloned())
+                })
+            })
         })
     }
 }

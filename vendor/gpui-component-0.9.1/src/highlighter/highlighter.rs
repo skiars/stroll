@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::highlighter::HighlightTheme;
-use crate::highlighter::LanguageRegistry;
+use crate::highlighter::{LanguageRegistry, RegisteredTokenizer, TokenizerState};
 
 use anyhow::{Context, Result, anyhow};
 use gpui::{HighlightStyle, SharedString};
@@ -31,8 +31,11 @@ const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
 #[allow(unused)]
 pub struct SyntaxHighlighter {
     language: SharedString,
-    external: Option<super::LanguageTokenizer>,
+    external: Option<RegisteredTokenizer>,
     external_captures: Vec<HighlightItem>,
+    tokenizer_state: Option<TokenizerState>,
+    code_languages: Option<crate::text::CodeLanguages>,
+    injected_captures: Vec<HighlightItem>,
     query: Option<Arc<Query>>,
     /// The full injections query. This is used to build injection layers during parsing.
     injections_query: Option<Arc<Query>>,
@@ -71,6 +74,7 @@ pub(crate) struct InjectionParseData {
     pub(crate) query: Arc<Query>,
     pub(crate) content_capture_index: Option<u32>,
     pub(crate) language_capture_index: Option<u32>,
+    code_languages: Option<crate::text::CodeLanguages>,
     /// Old injection layers, edited to match the text being parsed, whose
     /// trees are reused as the old trees of the new layers.
     pub(crate) old_layers: Vec<ReusableInjectionLayer>,
@@ -97,6 +101,36 @@ impl From<InjectionLayer> for ReusableInjectionLayer {
 }
 
 struct TextProvider<'a>(&'a Rope);
+
+fn run_tokenizer(
+    tokenizer: &RegisteredTokenizer,
+    text: &Rope,
+    previous: Option<&TokenizerState>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<HighlightItem>, Option<TokenizerState>)> {
+    let (captures, state) = match tokenizer {
+        RegisteredTokenizer::Stateless(tokenize) => (tokenize(&text.to_string()), None),
+        RegisteredTokenizer::Incremental(tokenize) => {
+            let result = tokenize(text, previous, cancelled)?;
+            (result.captures, Some(result.state))
+        }
+    };
+    if cancelled() {
+        return None;
+    }
+    let captures = captures
+        .into_iter()
+        .filter_map(|(range, name)| {
+            (range.start < range.end
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end))
+            .then(|| HighlightItem::new(range, name))
+        })
+        .collect();
+    Some((captures, state))
+}
+
 struct ByteChunks<'a> {
     cursor: ChunkCursor<'a>,
     node_start: usize,
@@ -469,6 +503,9 @@ impl SyntaxHighlighter {
             language,
             external: None,
             external_captures: Vec::new(),
+            tokenizer_state: None,
+            code_languages: None,
+            injected_captures: Vec::new(),
             query: None,
             injections_query: None,
             injection_content_capture_index: None,
@@ -514,6 +551,9 @@ impl SyntaxHighlighter {
             language: config.name,
             external: None,
             external_captures: Vec::new(),
+            tokenizer_state: None,
+            code_languages: LanguageRegistry::singleton().code_languages(lang),
+            injected_captures: Vec::new(),
             query: Some(compiled.highlight),
             injections_query: compiled.injections,
             injection_content_capture_index: compiled.injection_content,
@@ -531,14 +571,15 @@ impl SyntaxHighlighter {
         text: Rope,
         previous: Option<&Tree>,
         injections: Option<InjectionParseData>,
+        tokenizer_state: Option<TokenizerState>,
         cancelled: impl Fn() -> bool,
     ) -> Option<()> {
         if self.external.is_some() {
             if cancelled() {
                 return None;
             }
-            self.tokenize(&text);
-            return (!cancelled()).then_some(());
+            self.tokenizer_state = tokenizer_state;
+            return self.tokenize(&text, &cancelled);
         }
         let mut progress = |_: &tree_sitter::ParseState| {
             if cancelled() {
@@ -556,9 +597,10 @@ impl SyntaxHighlighter {
             return None;
         }
         let injections = injections.or_else(|| self.injection_parse_data());
-        self.injection_layers = injections.map_or_else(Vec::new, |data| {
-            Self::compute_injection_layers_inner(data, &tree, &text, &cancelled)
-        });
+        (self.injection_layers, self.injected_captures) = injections
+            .map_or_else(Default::default, |data| {
+                Self::compute_injection_layers_inner(data, &tree, &text, &cancelled)
+            });
         if cancelled() {
             return None;
         }
@@ -575,6 +617,10 @@ impl SyntaxHighlighter {
     /// Get the parsed tree (if available)
     pub fn tree(&self) -> Option<&Tree> {
         self.tree.as_ref()
+    }
+
+    pub(crate) fn tokenizer_state(&self) -> Option<TokenizerState> {
+        self.tokenizer_state.clone()
     }
 
     /// Apply only the structural `edit` to the existing tree and update the stored text,
@@ -603,6 +649,7 @@ impl SyntaxHighlighter {
                 self.external_captures.clear();
             }
         }
+        self.injected_captures.clear();
         if let (Some(edit), Some(tree)) = (edit, self.tree.as_mut()) {
             tree.edit(&edit);
         }
@@ -636,8 +683,8 @@ impl SyntaxHighlighter {
         &self.language
     }
 
-    pub(crate) fn is_external(&self) -> bool {
-        self.external.is_some()
+    pub(crate) fn can_update_on_foreground(&self) -> bool {
+        self.external.is_none() && self.code_languages.is_none()
     }
 
     /// Returns a reference to the current text.
@@ -677,8 +724,7 @@ impl SyntaxHighlighter {
         self.visible_captures.get_mut().take();
 
         if self.external.is_some() {
-            self.tokenize(text);
-            return true;
+            return self.tokenize(text, &|| false).is_some();
         }
 
         // If there's no grammar for the language, just update the text.
@@ -758,6 +804,7 @@ impl SyntaxHighlighter {
             query,
             content_capture_index: self.injection_content_capture_index,
             language_capture_index: self.injection_language_capture_index,
+            code_languages: self.code_languages.clone(),
             old_layers: self
                 .injection_layers
                 .iter()
@@ -775,11 +822,11 @@ impl SyntaxHighlighter {
     /// Compute injection layers from a freshly-parsed main tree.
     /// This is pure computation with no side effects and is safe to run on a
     /// background thread.
-    pub(crate) fn compute_injection_layers(
+    fn compute_injection_layers(
         data: InjectionParseData,
         tree: &Tree,
         text: &Rope,
-    ) -> Vec<InjectionLayer> {
+    ) -> (Vec<InjectionLayer>, Vec<HighlightItem>) {
         Self::compute_injection_layers_inner(data, tree, text, &|| false)
     }
 
@@ -788,7 +835,7 @@ impl SyntaxHighlighter {
         tree: &Tree,
         text: &Rope,
         cancelled: &impl Fn() -> bool,
-    ) -> Vec<InjectionLayer> {
+    ) -> (Vec<InjectionLayer>, Vec<HighlightItem>) {
         struct CombinedRanges {
             ranges: Vec<tree_sitter::Range>,
             byte_count: usize,
@@ -881,10 +928,11 @@ impl SyntaxHighlighter {
         let mut resolved_languages: HashMap<SharedString, Option<(SharedString, Arc<Query>)>> =
             HashMap::new();
         let mut new_layers = Vec::new();
+        let mut injected_captures = Vec::new();
         let mut non_combined_parses = 0usize;
         while let Some(query_match) = matches.next() {
             if cancelled() {
-                return Vec::new();
+                return Default::default();
             }
             let mut language_name: Option<SharedString> = None;
             let mut combined = false;
@@ -913,12 +961,36 @@ impl SyntaxHighlighter {
                     .find(|cap| Some(cap.index) == data.language_capture_index)
                     .and_then(|capture| {
                         captured_injection_language(text, capture.node.byte_range())
-                    });
+                    })
+                    .map(|name| super::scoped_code_language(data.code_languages.as_ref(), name));
             }
 
             let Some(raw_language_name) = language_name else {
                 continue;
             };
+            let mut ranges = query_match
+                .captures
+                .iter()
+                .filter(|cap| Some(cap.index) == data.content_capture_index)
+                .map(|capture| capture.node.range())
+                .collect::<Vec<_>>();
+
+            if data.code_languages.is_some()
+                && !combined
+                && let [range] = ranges.as_slice()
+                && let Some(tokenizer) = LanguageRegistry::singleton().tokenizer(&raw_language_name)
+            {
+                non_combined_parses += 1;
+                let code = Rope::from(text.slice(range.start_byte..range.end_byte));
+                if let Some((captures, _)) = run_tokenizer(&tokenizer, &code, None, cancelled) {
+                    injected_captures.extend(captures.into_iter().map(|mut capture| {
+                        capture.range.start += range.start_byte;
+                        capture.range.end += range.start_byte;
+                        capture
+                    }));
+                }
+                continue;
+            }
             let resolved_language =
                 if let Some(resolved) = resolved_languages.get(&raw_language_name) {
                     resolved.clone()
@@ -930,13 +1002,6 @@ impl SyntaxHighlighter {
             let Some((language_name, highlight_query)) = resolved_language else {
                 continue;
             };
-
-            let mut ranges = query_match
-                .captures
-                .iter()
-                .filter(|cap| Some(cap.index) == data.content_capture_index)
-                .map(|capture| capture.node.range())
-                .collect::<Vec<_>>();
 
             if ranges.is_empty() {
                 continue;
@@ -979,7 +1044,7 @@ impl SyntaxHighlighter {
 
         for (language_name, combined) in combined_ranges {
             if cancelled() {
-                return Vec::new();
+                return Default::default();
             }
             let mut ranges = combined.ranges;
             if ranges.is_empty() {
@@ -1006,7 +1071,7 @@ impl SyntaxHighlighter {
             }
         }
         new_layers.sort_by_key(|layer| layer.byte_range.start);
-        new_layers
+        (new_layers, injected_captures)
     }
 
     /// Parse one injection layer over the given included ranges.
@@ -1059,6 +1124,7 @@ impl SyntaxHighlighter {
     fn parse_injection_layers(&mut self, tree: &Tree) {
         let Some(query) = self.injections_query.clone() else {
             self.injection_layers.clear();
+            self.injected_captures.clear();
             return;
         };
         // The old layers are replaced below, so move them instead of cloning.
@@ -1066,37 +1132,41 @@ impl SyntaxHighlighter {
             query,
             content_capture_index: self.injection_content_capture_index,
             language_capture_index: self.injection_language_capture_index,
+            code_languages: self.code_languages.clone(),
             old_layers: std::mem::take(&mut self.injection_layers)
                 .into_iter()
                 .map(ReusableInjectionLayer::from)
                 .collect(),
         };
-        self.injection_layers = Self::compute_injection_layers(data, tree, &self.text);
+        (self.injection_layers, self.injected_captures) =
+            Self::compute_injection_layers(data, tree, &self.text);
     }
 
-    fn tokenize(&mut self, text: &Rope) {
-        self.external_captures.clear();
-        let Some(tokenizer) = &self.external else {
-            return;
-        };
-        let source = text.to_string();
-        self.external_captures = tokenizer(&source)
-            .into_iter()
-            .filter_map(|(range, name)| {
-                (range.start < range.end
-                    && source.is_char_boundary(range.start)
-                    && source.is_char_boundary(range.end))
-                .then(|| HighlightItem::new(range, name))
-            })
-            .collect();
+    fn tokenize(&mut self, text: &Rope, cancelled: &dyn Fn() -> bool) -> Option<()> {
+        let (captures, state) = run_tokenizer(
+            self.external.as_ref()?,
+            text,
+            self.tokenizer_state.as_ref(),
+            cancelled,
+        )?;
+        self.external_captures = captures;
+        self.tokenizer_state = state;
         self.text = text.clone();
+        Some(())
     }
 
     /// Match the visible ranges of nodes in the Tree for highlighting.
     fn match_styles(&self, range: Range<usize>) -> Vec<HighlightItem> {
-        if self.external.is_some() {
-            return self
-                .external_captures
+        if let Some(tokenizer) = &self.external {
+            let captures = &self.external_captures;
+            let visible = if matches!(tokenizer, RegisteredTokenizer::Incremental(_)) {
+                let start = captures.partition_point(|capture| capture.range.end <= range.start);
+                let end = captures.partition_point(|capture| capture.range.start < range.end);
+                &captures[start..end.max(start)]
+            } else {
+                captures.as_slice()
+            };
+            return visible
                 .iter()
                 .filter(|capture| {
                     capture.range.end > range.start && capture.range.start < range.end
@@ -1206,6 +1276,14 @@ impl SyntaxHighlighter {
         // them last so their colors win over broad Markdown captures such as
         // `fenced_code_block @text.literal`.
         highlights.extend(injection_highlights);
+        highlights.extend(
+            self.injected_captures
+                .iter()
+                .filter(|capture| {
+                    capture.range.start < range.end && capture.range.end > range.start
+                })
+                .cloned(),
+        );
 
         // DO NOT REMOVE THIS PRINT, it's useful for debugging
         // for item in highlights {

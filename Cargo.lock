@@ -2363,8 +2363,6 @@ dependencies = [
 [[package]]
 name = "giallo"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b397068691df6eb2d82febec312dfbe2659387038559fd1c1f408fda177eded0"
 dependencies = [
  "fancy-regex 0.20.2",
  "log",

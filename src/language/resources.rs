@@ -1,10 +1,10 @@
 mod builtin;
+mod textmate_tokens;
 
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::Read as _,
-    ops::Range,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -84,6 +84,7 @@ pub(crate) struct LanguageResources {
     source_languages: HashSet<String>,
     registered: Vec<SharedString>,
     code_languages: Option<gpui_component::text::CodeLanguages>,
+    markdown_syntax: Option<SharedString>,
 }
 
 impl Drop for LanguageResources {
@@ -155,7 +156,14 @@ impl LanguageResources {
                     }
                 }
             }
-            result.code_languages = Some(Arc::new(names));
+            for (name, grammar) in names.clone() {
+                names.entry(name.to_lowercase().into()).or_insert(grammar);
+            }
+            let names = Arc::new(names);
+            let syntax = result.register_key();
+            LanguageRegistry::singleton().register_scoped_markdown(&syntax, names.clone());
+            result.markdown_syntax = Some(syntax);
+            result.code_languages = Some(names);
         }
         result
     }
@@ -251,11 +259,16 @@ impl LanguageResources {
         }
     }
 
-    fn register_name(&mut self, language: &str) -> SharedString {
+    fn register_key(&mut self) -> SharedString {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let key: SharedString =
             format!("stroll-language-{}", NEXT.fetch_add(1, Ordering::Relaxed)).into();
         self.registered.push(key.clone());
+        key
+    }
+
+    fn register_name(&mut self, language: &str) -> SharedString {
+        let key = self.register_key();
         self.names.insert(language.to_owned(), key.clone());
         key
     }
@@ -267,9 +280,10 @@ impl LanguageResources {
         let palette: HashMap<_, _> = SCOPE_STYLES
             .iter()
             .enumerate()
+            .filter(|(_, (_, name))| !name.is_empty())
             .map(|(index, &(_, name))| {
                 (
-                    format!("#{:06x}", index + 1).to_uppercase(),
+                    giallo::Color::from_hex(&format!("#{:06x}", index + 1)).unwrap(),
                     SharedString::new_static(name),
                 )
             })
@@ -291,15 +305,16 @@ impl LanguageResources {
         let palette = Arc::new(palette);
         for (language, (name, is_source)) in textmate.languages {
             let key = self.register_name(&language);
-            let options =
-                giallo::HighlightOptions::new(name, giallo::ThemeVariant::Single("stroll"))
-                    .merge_whitespace(false)
-                    .merge_same_style_tokens(false);
-            let registry = registry.clone();
-            let palette = palette.clone();
-            LanguageRegistry::singleton().register_tokenizer(
+            let tokenizer = textmate_tokens::Tokenizer {
+                registry: registry.clone(),
+                grammar: name,
+                palette: palette.clone(),
+            };
+            LanguageRegistry::singleton().register_incremental_tokenizer(
                 &key,
-                Arc::new(move |source| tokenize(source, &registry, &options, &palette)),
+                Arc::new(move |source, previous, cancelled| {
+                    tokenizer.tokenize(source, previous, cancelled)
+                }),
             );
             if is_source {
                 self.source_languages.insert(language);
@@ -309,6 +324,16 @@ impl LanguageResources {
 
     pub(crate) fn code_languages(&self) -> Option<gpui_component::text::CodeLanguages> {
         self.code_languages.clone()
+    }
+
+    pub(crate) fn scoped_syntax(&self, id: &str) -> Option<SharedString> {
+        (id == "markdown")
+            .then(|| self.markdown_syntax.clone())
+            .flatten()
+    }
+
+    pub(crate) fn is_textmate_syntax(&self, syntax: &SharedString) -> bool {
+        self.names.values().any(|name| name == syntax)
     }
 
     fn match_path(&self, path: &Path) -> Option<&Language> {
@@ -343,11 +368,15 @@ impl LanguageResources {
     }
 
     pub(crate) fn syntax_for_id(&self, id: &str) -> Option<SharedString> {
-        self.names.get(id).cloned().or_else(|| {
-            LanguageRegistry::singleton()
-                .language(id)
-                .map(|grammar| grammar.name)
-        })
+        self.names
+            .get(id)
+            .cloned()
+            .or_else(|| self.scoped_syntax(id))
+            .or_else(|| {
+                LanguageRegistry::singleton()
+                    .language(id)
+                    .map(|grammar| grammar.name)
+            })
     }
 
     pub(crate) fn display_name_for_path(&self, path: &Path) -> Option<SharedString> {
@@ -509,6 +538,7 @@ impl LanguageResources {
         self.names
             .get(id)
             .cloned()
+            .or_else(|| self.scoped_syntax(id))
             .unwrap_or_else(|| SharedString::from(id.to_owned()))
     }
 }
@@ -652,48 +682,6 @@ const SCOPE_STYLES: &[(&str, &str)] = &[
     ("meta.interpolation", ""),
     ("invalid", ""),
 ];
-
-fn tokenize(
-    source: &str,
-    registry: &giallo::Registry,
-    options: &giallo::HighlightOptions,
-    palette: &HashMap<String, SharedString>,
-) -> Vec<(Range<usize>, SharedString)> {
-    // The engine normalizes line endings. Index the original line starts
-    // independently so CRLF, Unicode, and newline bytes remain untouched.
-    if source.len() > 512 * 1024 {
-        return Vec::new();
-    }
-    let Ok(output) = registry.highlight(source, options) else {
-        return Vec::new();
-    };
-    let mut captures = Vec::new();
-    let mut base = 0;
-    let mut lines = source.split_inclusive('\n');
-    for tokens in output.tokens {
-        let Some(line) = lines.next() else { break };
-        let content = line
-            .strip_suffix('\n')
-            .unwrap_or(line)
-            .trim_end_matches('\r');
-        let mut offset = 0;
-        for token in tokens {
-            let end = offset + token.text.len();
-            if end > content.len() || content.get(offset..end) != Some(token.text.as_str()) {
-                break;
-            }
-            if let giallo::ThemeVariant::Single(style) = token.style
-                && let Some(name) = palette.get(&style.foreground.as_hex())
-                && !name.is_empty()
-            {
-                captures.push((base + offset..base + end, name.clone()));
-            }
-            offset = end;
-        }
-        base += line.len();
-    }
-    captures
-}
 
 fn decode<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<T> {
     let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
@@ -955,6 +943,24 @@ export const render = (visible: boolean) => <div>{visible}</div>
                 "{keyword}: {styles:?}"
             );
         }
+        let markdown = "```EXAMPLE\nlet x = 1\n```\n\n```PYTHON\ndef a(): pass\n```\n\n```python3\ndef b(): pass\n```\n";
+        let mut scoped = SyntaxHighlighter::new(&resources.syntax_for_language("markdown"));
+        let mut unscoped = SyntaxHighlighter::new("markdown");
+        let markdown_rope = Rope::from(markdown);
+        scoped.update(None, &markdown_rope, None);
+        unscoped.update(None, &markdown_rope, None);
+        let keyword_in = |syntax: &SyntaxHighlighter, word: &str| {
+            let start = markdown.find(word).unwrap();
+            let range = start..start + word.split_whitespace().next().unwrap().len();
+            syntax
+                .styles(&range, theme.as_ref())
+                .iter()
+                .any(|(span, style)| span == &range && Some(*style) == theme.style("keyword"))
+        };
+        assert!(keyword_in(&scoped, "let"));
+        assert!(!keyword_in(&unscoped, "let"));
+        assert!(keyword_in(&scoped, "def a"));
+        assert!(keyword_in(&unscoped, "def b"));
         assert_ne!(SyntaxHighlighter::new("example").language(), &lang);
         let second = tempfile::tempdir()?;
         assert!(

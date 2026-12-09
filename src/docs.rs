@@ -908,6 +908,18 @@ impl DocReader {
             )
             .child(translation)
             .child(
+                icon_button("document-source", IconName::Pencil, t!("docs.open_source")).on_click(
+                    {
+                        let workspace = self.workspace.clone();
+                        move |_, window, cx| {
+                            _ = workspace.update(cx, |workspace, cx| {
+                                workspace.open_document_source(path.clone(), window, cx);
+                            });
+                        }
+                    },
+                ),
+            )
+            .child(
                 icon_button(
                     "document-outline-toggle",
                     IconName::List,
@@ -924,21 +936,6 @@ impl DocReader {
                                 workspace.outline_visibility = doc.show_outline;
                             });
                             cx.notify();
-                        });
-                    }
-                }),
-            )
-            .child(
-                icon_button(
-                    "document-source",
-                    IconName::FileCode,
-                    t!("docs.open_source"),
-                )
-                .on_click({
-                    let workspace = self.workspace.clone();
-                    move |_, window, cx| {
-                        _ = workspace.update(cx, |workspace, cx| {
-                            workspace.open_document_source(path.clone(), window, cx);
                         });
                     }
                 }),

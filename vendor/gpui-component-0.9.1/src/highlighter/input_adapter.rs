@@ -30,6 +30,7 @@ pub fn input_highlighter_factory() -> InputHighlighterFactory {
 
 const PARSE_DEBOUNCE: Duration = Duration::from_millis(40);
 const SYNC_PARSE_BUDGET: Duration = Duration::from_millis(2);
+const MAX_SYNC_PARSE_BYTES: usize = 512 * 1024;
 
 struct TreeSitterInputHighlighter {
     language: SharedString,
@@ -66,10 +67,10 @@ impl TreeSitterInputHighlighter {
     ) {
         let edits: Vec<(InputEdit, &Rope)> = edits.into_iter().collect();
         let mut already_edited = false;
-        if !edits.is_empty() && !self.in_flight.get() {
+        if !edits.is_empty() && !self.in_flight.get() && text.len() < MAX_SYNC_PARSE_BYTES {
             let mut guard = self.inner.borrow_mut();
             if let Some(highlighter) = guard.as_mut()
-                && !highlighter.is_external()
+                && highlighter.can_update_on_foreground()
             {
                 let ts_edits: Vec<InputEdit> = edits.iter().map(|(edit, _)| *edit).collect();
                 if highlighter.update_edits(&ts_edits, text, Some(SYNC_PARSE_BUDGET)) {
@@ -99,19 +100,21 @@ impl TreeSitterInputHighlighter {
         let inner = self.inner.clone();
         let language = self.language.clone();
         let text = text.clone();
-        let (previous, injections) = if let Some(highlighter) = inner.borrow_mut().as_mut() {
-            if !already_edited {
-                for (edit, intermediate) in edits {
-                    highlighter.edit_tree(Some(edit), intermediate);
+        let (previous, injections, tokenizer_state) =
+            if let Some(highlighter) = inner.borrow_mut().as_mut() {
+                if !already_edited {
+                    for (edit, intermediate) in edits {
+                        highlighter.edit_tree(Some(edit), intermediate);
+                    }
                 }
-            }
-            (
-                highlighter.tree().cloned(),
-                highlighter.injection_parse_data(),
-            )
-        } else {
-            (None, None)
-        };
+                (
+                    highlighter.tree().cloned(),
+                    highlighter.injection_parse_data(),
+                    highlighter.tokenizer_state(),
+                )
+            } else {
+                (None, None, None)
+            };
         let debounce = self.in_flight.get();
         self.in_flight.set(true);
         let in_flight = self.in_flight.clone();
@@ -124,9 +127,13 @@ impl TreeSitterInputHighlighter {
                 .background_executor()
                 .spawn(async move {
                     let mut highlighter = SyntaxHighlighter::new(&language);
-                    highlighter.parse_background(text, previous.as_ref(), injections, || {
-                        worker_cancel.load(Ordering::Relaxed)
-                    })?;
+                    highlighter.parse_background(
+                        text,
+                        previous.as_ref(),
+                        injections,
+                        tokenizer_state,
+                        || worker_cancel.load(Ordering::Relaxed),
+                    )?;
                     let folds = if folding {
                         highlighter
                             .tree()
@@ -214,6 +221,11 @@ impl InputHighlighter for TreeSitterInputHighlighter {
             |highlighter| highlighter.styles(range, resolver),
         )
     }
+
+    fn supports_long_lines(&self) -> bool {
+        true
+    }
+
     fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
         self.inner
             .borrow()

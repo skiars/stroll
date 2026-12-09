@@ -653,11 +653,14 @@ impl Workspace {
                     continue;
                 }
                 let resources = self.source_resources(path);
+                let scoped = resources.scoped_syntax(&file.editor.read(cx).language_name());
                 let previous =
                     associated_highlight(&previous_file.file_associations, resources, path)
-                        .map(|(_, syntax)| syntax);
-                let next =
-                    associated_highlight(associations, resources, path).map(|(_, syntax)| syntax);
+                        .map(|(_, syntax)| syntax)
+                        .or_else(|| scoped.clone());
+                let next = associated_highlight(associations, resources, path)
+                    .map(|(_, syntax)| syntax)
+                    .or(scoped);
                 if previous != next {
                     file.editor.update(cx, |editor, cx| {
                         editor.set_highlighter_factory(source_highlighter_factory(next), cx);

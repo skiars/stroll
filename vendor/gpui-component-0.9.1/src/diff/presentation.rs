@@ -111,7 +111,7 @@ impl FilePresentation {
             let per_line = syntax_spans(
                 file,
                 side,
-                options.syntax_max_line_length,
+                file.syntax_line_limit(options.syntax_max_line_length),
                 &mut |language, text| match custom {
                     // A range that splits a character, such as one counted in
                     // characters rather than bytes, cannot be painted.
@@ -371,7 +371,7 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
             Some("cc" | "cxx" | "hpp" | "hxx") => "cpp",
             Some("h") => "c",
             Some("htm") => "html",
-            Some("markdown") => "markdown",
+            Some("markdown" | "mdown" | "mkd") => "markdown",
             Some("gql") => "graphql",
             Some("exs") => "elixir",
             Some(

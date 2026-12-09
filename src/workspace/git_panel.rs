@@ -613,7 +613,7 @@ impl GitPanel {
                     App::notify(cx, this.review_pane.entity_id());
                 }
             }),
-            editor.bind(cx, window, workspace.clone()),
+            editor.bind(&diff, cx, window, workspace.clone()),
             // Commands and data changes can affect more than one pane. Scroll
             // input dirties the pane that owns the viewport directly.
             cx.observe_self(|this, cx| {

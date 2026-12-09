@@ -5,11 +5,11 @@
 use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UTF16Selection, WeakFocusHandle, Window, actions, div, point,
-    prelude::FluentBuilder as _, px,
+    EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UTF16Selection, WeakFocusHandle,
+    Window, actions, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
 use ropey::{Rope, RopeSlice};
@@ -532,6 +532,14 @@ type GroupedHistoryHandler = std::rc::Rc<dyn Fn(u64, bool, &mut Window, &mut App
 type HistoryHandler = std::rc::Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 type SourceEditor = std::rc::Rc<dyn Fn(usize, &App) -> Option<(Entity<super::EditorState>, usize)>>;
+type ProjectedSyntax = std::rc::Rc<
+    dyn Fn(
+        usize,
+        Range<usize>,
+        &dyn crate::input::HighlightStyleResolver,
+        &App,
+    ) -> Vec<(Range<usize>, HighlightStyle)>,
+>;
 
 type EditGuard = std::rc::Rc<dyn Fn(&[Range<usize>], &App) -> bool>;
 type NewlineEditHandler = Box<dyn Fn(&Rope, usize) -> Option<NewlineEdit>>;
@@ -554,6 +562,7 @@ pub struct InputBaseState<M: InputModeKind> {
     edit_guard: Option<EditGuard>,
     newline_edit_handler: Option<NewlineEditHandler>,
     source_editor: Option<SourceEditor>,
+    pub(super) projected_syntax: Option<ProjectedSyntax>,
     history_handler: Option<HistoryHandler>,
     grouped_history_handler: Option<GroupedHistoryHandler>,
     pub(super) projected_block_heights: std::rc::Rc<Vec<(usize, Pixels)>>,
@@ -1208,6 +1217,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             edit_guard: None,
             newline_edit_handler: None,
             source_editor: None,
+            projected_syntax: None,
             history_handler: None,
             grouped_history_handler: None,
             projected_block_heights: std::rc::Rc::default(),
@@ -4435,6 +4445,20 @@ impl<M: InputModeKind> InputBaseState<M> {
         source: impl Fn(usize, &App) -> Option<(Entity<super::EditorState>, usize)> + 'static,
     ) {
         self.source_editor = Some(std::rc::Rc::new(source));
+    }
+
+    /// Supplies line-relative syntax styles for projected rows without a source editor.
+    pub fn set_projected_syntax_fallback(
+        &mut self,
+        syntax: impl Fn(
+            usize,
+            Range<usize>,
+            &dyn crate::input::HighlightStyleResolver,
+            &App,
+        ) -> Vec<(Range<usize>, HighlightStyle)>
+        + 'static,
+    ) {
+        self.projected_syntax = Some(std::rc::Rc::new(syntax));
     }
 
     pub(super) fn projected_source_editor(

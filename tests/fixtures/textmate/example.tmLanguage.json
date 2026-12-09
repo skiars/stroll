@@ -1,6 +1,7 @@
 {
   "scopeName": "source.example",
   "patterns": [
+    {"name": "comment.block.example", "begin": "/\\*", "end": "\\*/"},
     {"name": "comment.line.number-sign.example", "match": "#.*$"},
     {"name": "keyword.control.example", "match": "\\b(?:let|return)\\b"}
   ]

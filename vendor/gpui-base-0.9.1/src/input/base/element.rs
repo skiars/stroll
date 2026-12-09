@@ -4541,18 +4541,38 @@ impl<M: InputModeKind> TextElement<M> {
         if state.has_projected_source() {
             let resolver = state.editor_style.highlight_styles.as_ref();
             let mut styles = Vec::new();
-            for &line in visible_buffer_lines {
+            for (vi, &line) in visible_buffer_lines.iter().enumerate() {
                 let start = text.line_start_offset(line);
                 let end = text.line_end_offset(line);
-                if end - start > MAX_HIGHLIGHT_LINE_LENGTH {
-                    continue;
-                }
+                let active = match line_slices.get(vi).unwrap_or(&LineSliceSpec::Full) {
+                    LineSliceSpec::HorizontalWindow { byte_range, .. }
+                    | LineSliceSpec::SubrowSlice {
+                        source_byte_range: byte_range,
+                        ..
+                    } => byte_range.start.min(end - start)..byte_range.end.min(end - start),
+                    LineSliceSpec::Full => 0..end - start,
+                };
                 let Some((source, source_start)) = state.projected_source_editor(start, cx) else {
+                    if let Some(fallback) = &state.projected_syntax {
+                        styles.extend(
+                            fallback(start, active, resolver, cx).into_iter().map(
+                                |(range, style)| (start + range.start..start + range.end, style),
+                            ),
+                        );
+                    }
                     continue;
                 };
                 let source = source.read(cx);
-                let source_range = source_start..source_start + end - start;
-                if source_range.end > source.text().len() {
+                let source_range = source_start + active.start..source_start + active.end;
+                if source_range.end > source.text().len()
+                    || (end - start > MAX_HIGHLIGHT_LINE_LENGTH
+                        && !source.mode.highlighter().is_some_and(|highlighter| {
+                            highlighter
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|highlighter| highlighter.supports_long_lines())
+                        }))
+                {
                     continue;
                 }
                 styles.extend(
@@ -4560,7 +4580,7 @@ impl<M: InputModeKind> TextElement<M> {
                         .file_highlight_styles(&source_range, resolver)
                         .into_iter()
                         .filter_map(|(range, style)| {
-                            let lo = range.start.max(source_start);
+                            let lo = range.start.max(source_range.start);
                             let hi = range.end.min(source_range.end);
                             (lo < hi).then(|| {
                                 (start + lo - source_start..start + hi - source_start, style)

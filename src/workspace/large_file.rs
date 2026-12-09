@@ -2222,6 +2222,112 @@ mod tests {
         }
     }
 
+    #[test]
+    fn markdown_long_paragraph_keeps_highlights_in_scrolled_wrap_rows() -> anyhow::Result<()> {
+        use gpui::{TestAppContext, TestDispatcher, UnderlineStyle};
+        use gpui_base::input::RopeExt as _;
+        use gpui_component::{Root, Theme, highlighter::HighlightTheme};
+
+        use crate::{
+            config::ConfigFile,
+            repository::{Location, Store},
+            workspace::{Workspace, WorkspaceView},
+        };
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let path = Path::new("guide.mkd");
+        let sentence = "这是一行包含中文和标点的示例。";
+        let source = format!(
+            "# Guide\n\n**{}中间标记{}**\n",
+            sentence.repeat(480),
+            sentence.repeat(480)
+        );
+        let middle = source.find("中间标记").unwrap();
+        std::fs::write(root.join(path), &source)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut owner = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let workspace = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            owner = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let owner = owner.unwrap();
+        visual.simulate_resize(size(px(1080.), px(550.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            owner.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    Location {
+                        root,
+                        file: Some(path.to_owned()),
+                    },
+                    window,
+                    cx,
+                )
+            });
+        });
+        wait_for(visual, |visual| {
+            visual.update(|_, cx| owner.read(cx).files.contains_key(path))
+        });
+        let editor = visual.update(|window, cx| {
+            let file = &owner.read(cx).files[path];
+            assert!(file.large_file);
+            let editor = file.editor.clone();
+            let mut theme = (*HighlightTheme::default_dark()).clone();
+            theme
+                .style
+                .syntax
+                .emphasis_strong
+                .as_mut()
+                .unwrap()
+                .underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(gpui::red()),
+                ..Default::default()
+            });
+            Theme::global_mut(cx).highlight_theme = Arc::new(theme);
+            window.refresh();
+            editor.update(cx, |editor, cx| {
+                assert_eq!(editor.language_name().as_str(), "markdown");
+                editor.set_soft_wrap(true, window, cx);
+                editor.set_cursor_position(editor.text().offset_to_position(middle), window, cx);
+            });
+            editor
+        });
+        wait_for(visual, |visual| {
+            visual.update(|window, cx| {
+                let state = editor.read(cx);
+                if state.scroll_offset().y >= -px(500.) {
+                    return false;
+                }
+                let Some(marker) = state.range_to_bounds(&(middle..middle + "中".len())) else {
+                    return false;
+                };
+                window.painted_underlines().iter().any(|underline| {
+                    let y = px(underline.bounds.origin.y.0 / window.scale_factor());
+                    underline.color == gpui::red() && (marker.top()..marker.bottom()).contains(&y)
+                })
+            })
+        });
+        Ok(())
+    }
+
     fn percentile_ms(samples: &mut [Duration], num: usize, den: usize) -> f64 {
         if samples.is_empty() {
             return 0.0;
