@@ -655,6 +655,42 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn shift_insert_pastes_into_source_and_find() -> Result<()> {
+        let source = "alpha needle beta\n";
+        with_file(source, |visual, _, editor| {
+            for paste in ["ctrl-v", "shift-insert"] {
+                visual.update(|window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.focus(window, cx);
+                        editor.set_selected_range(0..5, cx);
+                    });
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("needle".into()));
+                });
+                visual.simulate_keystrokes(paste);
+                visual.update(|_, cx| {
+                    assert_eq!(editor.read(cx).text(), "needle needle beta\n");
+                });
+                visual.simulate_keystrokes("ctrl-z");
+                visual.update(|_, cx| assert_eq!(editor.read(cx).text(), source));
+            }
+            visual.update(|_, cx| {
+                editor.update(cx, |editor, cx| editor.set_selected_range(0..0, cx));
+            });
+            visual.simulate_keystrokes("ctrl-f");
+            frame(visual);
+            visual.update(|window, cx| assert!(Editor::search_has_focus(editor, window, cx)));
+            visual.simulate_keystrokes("shift-insert");
+            frame(visual);
+            visual.update(|_, cx| {
+                assert_eq!(editor.read(cx).search_session().query, "needle");
+                assert_eq!(editor.read(cx).search_session().matcher.len(), 1);
+                assert_eq!(editor.read(cx).text(), source);
+            });
+        })
+    }
+
+    #[test]
     fn advanced_find_multiline_fields_keep_navigation_and_replace_focus() -> Result<()> {
         let source = "foo\r\nbar\r\nfoo\r\nbar\r\n";
         with_file(source, |visual, workspace, editor| {

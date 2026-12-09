@@ -7668,6 +7668,9 @@ impl Render for Workspace {
         let switching = self.repository_overlay_open();
         let mut key_context = KeyContext::default();
         if !switching {
+            if self.config.current().keyboard.vim_mode {
+                key_context.add("VimMode");
+            }
             match self.view {
                 WorkspaceView::Git => key_context.add("Reader"),
                 WorkspaceView::Docs => {

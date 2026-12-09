@@ -31,6 +31,7 @@ pub(super) type Overrides = BTreeMap<String, Vec<String>>;
 
 const INPUT: &str = "Input";
 const EDITOR: &str = "Input && mode == editor";
+const INPUT_PASTE_ALIAS: &str = "Input && (mode != editor || !VimMode)";
 const SOURCE_EDITOR: &str = "WorkspaceEditor > (Input && mode == editor && !Locator)";
 const OUTSIDE_TERMINAL: &str = "!Terminal && !Locator";
 const FILE_TREE: &str = "FileTree && !Input";
@@ -561,7 +562,7 @@ fn shared_command(binding: &KeyBinding) -> Option<SharedCommand> {
     let context = binding.predicate()?.to_string();
     let action = binding.action().as_any();
     let mut keep_in_other_inputs = false;
-    let id = if context == INPUT {
+    let id = if context == INPUT || context == INPUT_PASTE_ALIAS {
         keep_in_other_inputs = true;
         if action.is::<input::Copy>() {
             "editor.copy"
@@ -642,6 +643,14 @@ pub(super) fn ensure(cx: &mut App) {
     let mut original = registered_bindings(cx, 0);
     if !cfg!(target_os = "macos") {
         original.push(KeyBinding::new("ctrl-shift-z", input::Redo, Some(INPUT)));
+    }
+    if cfg!(any(target_os = "linux", target_os = "windows")) {
+        // GPUI dispatches bindings before the editor's Vim key handler.
+        original.push(KeyBinding::new(
+            "shift-insert",
+            input::Paste,
+            Some(INPUT_PASTE_ALIAS),
+        ));
     }
     let compiled =
         compile(&Overrides::new(), &original, cx).expect("the built-in shortcuts must be valid");
@@ -1135,7 +1144,7 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         (
             "editor",
             &[
-                "WorkspaceEditor",
+                "WorkspaceEditor VimMode",
                 "Input mode=editor LineCommands VimSource",
             ],
         ),
@@ -1204,7 +1213,7 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         (
             "git",
             &[
-                "Reader",
+                "Reader VimMode",
                 "GitReview",
                 "Input mode=editor LineCommands VimSource",
             ],

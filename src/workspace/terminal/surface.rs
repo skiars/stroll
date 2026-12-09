@@ -3229,10 +3229,17 @@ IFS= read -r line || exit 130
     fn terminal_find_searches_scrollback_and_keeps_input_local(cx: &mut TestAppContext) {
         let output = format!("MATCH 中\r\n{}match 中", "filler\r\n".repeat(100));
         let (terminal, input, cx) = terminal_fixture(cx, &output);
-        let (find, paste) = if cfg!(target_os = "macos") {
-            ("cmd-f", "cmd-v")
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
         } else {
-            ("ctrl-shift-f", "ctrl-v")
+            "ctrl-shift-f"
+        };
+        let paste = if cfg!(any(target_os = "linux", target_os = "windows")) {
+            "shift-insert"
+        } else if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
         };
         let active_row = |this: &Session| {
             this.frame.rows.iter().enumerate().find_map(|(row, cells)| {
