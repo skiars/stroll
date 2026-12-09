@@ -1126,6 +1126,7 @@
   "workspace.tree_conflict_move_title": "Confirm Move",
   "workspace.tree_conflict_import_title": "Confirm Import",
   "workspace.tree_conflict_same_dir_detail": "%{name} already exists in this folder. Enter a new name for the copy:",
+  "workspace.tree_conflict_batch_detail": "Another item in this transfer uses the name %{name}. Enter a different name.",
   "workspace.tree_conflict_existing_detail": "%{path} already exists in the destination.",
   "workspace.tree_conflict_rename_detail": "Enter a new name in %{target}:",
   "workspace.tree_conflict_replace_dir_warning": "Replacing this folder removes its existing contents.",

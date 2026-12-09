@@ -1126,6 +1126,7 @@
   "workspace.tree_conflict_move_title": "确认移动",
   "workspace.tree_conflict_import_title": "确认导入",
   "workspace.tree_conflict_same_dir_detail": "当前目录中已存在 %{name}，请为副本输入新名称：",
+  "workspace.tree_conflict_batch_detail": "本次传输中的另一项使用了名称 %{name}。请输入其他名称。",
   "workspace.tree_conflict_existing_detail": "目标位置已存在 %{path}。",
   "workspace.tree_conflict_rename_detail": "请输入在 %{target} 中的新名称：",
   "workspace.tree_conflict_replace_dir_warning": "替换此目录会移除其中现有的全部内容。",

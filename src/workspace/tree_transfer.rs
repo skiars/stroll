@@ -60,6 +60,19 @@ impl Source {
             Self::Worktree(path) | Self::Local(path, _) => path,
         }
     }
+
+    fn worktree_path(&self, repo: &Repository) -> Option<PathBuf> {
+        match self {
+            Self::Worktree(path) => Some(path.clone()),
+            Self::Local(path, _) if repo.ssh.is_none() => {
+                // Resolve the clipboard path without following a symbolic link at the source entry.
+                let parent = path.parent()?.canonicalize().ok()?;
+                let relative = parent.strip_prefix(&repo.root).ok()?;
+                Some(relative.join(path.file_name()?))
+            }
+            Self::Local(..) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,12 +85,28 @@ enum Paste {
 enum ConflictKind {
     None,
     SamePath,
+    BatchSource,
+    BatchDestination { existing: Option<bool> },
     Existing { dest_is_dir: bool },
+}
+
+impl ConflictKind {
+    fn from_existing(existing: Option<bool>) -> Self {
+        existing.map_or(Self::None, |dest_is_dir| Self::Existing { dest_is_dir })
+    }
+
+    fn needs_new_name(self) -> bool {
+        matches!(
+            self,
+            Self::SamePath | Self::BatchSource | Self::BatchDestination { .. }
+        )
+    }
 }
 
 #[derive(Clone)]
 struct TransferPlanItem {
     source: Source,
+    worktree_source: Option<PathBuf>,
     source_is_dir: bool,
     original_name: String,
     destination: PathBuf,
@@ -514,11 +543,22 @@ impl Workspace {
         let working = repo.clone();
         let working_dir = directory.clone();
         let preflight = cx.background_spawn(async move {
+            let sources: Vec<_> = sources
+                .into_iter()
+                .map(|source| {
+                    let worktree_path = source.worktree_path(&working);
+                    (source, worktree_path)
+                })
+                .collect();
+            let worktree_sources: BTreeSet<_> = sources
+                .iter()
+                .filter_map(|(_, path)| path.clone())
+                .collect();
             let mut seen = BTreeSet::new();
             let mut planned_destinations = BTreeSet::new();
             let mut items = Vec::new();
             let mut errors = Vec::new();
-            for source in sources {
+            for (source, worktree_source) in sources {
                 let raw_path = source.path().to_owned();
                 if !seen.insert(raw_path.clone()) {
                     continue;
@@ -545,39 +585,32 @@ impl Workspace {
                         path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
                     }
                 };
-                let same_path = match &source {
-                    Source::Worktree(path) => path == &destination,
-                    Source::Local(path, _) if working.ssh.is_none() => {
-                        let resolved_source = path
-                            .parent()
-                            .and_then(|parent| parent.canonicalize().ok())
-                            .map(|parent| parent.join(&name));
-                        resolved_source.as_ref() == Some(&working.root.join(&destination))
-                    }
-                    Source::Local(..) => false,
-                };
+                let same_path = worktree_source.as_ref() == Some(&destination);
                 if same_path && move_entry {
                     continue;
                 }
                 let conflict = if same_path {
                     ConflictKind::SamePath
-                } else if planned_destinations.contains(&destination) {
-                    ConflictKind::Existing { dest_is_dir: false }
+                } else if worktree_sources.contains(&destination) {
+                    ConflictKind::BatchSource
                 } else {
-                    match working.entry_exists_for_transfer(&destination) {
-                        Ok(Some(dest_is_dir)) => ConflictKind::Existing { dest_is_dir },
-                        Ok(None) => ConflictKind::None,
+                    let existing = match working.entry_exists_for_transfer(&destination) {
+                        Ok(existing) => existing,
                         Err(error) => {
                             errors.push((raw_path, error));
                             continue;
                         }
+                    };
+                    if planned_destinations.contains(&destination) {
+                        ConflictKind::BatchDestination { existing }
+                    } else {
+                        ConflictKind::from_existing(existing)
                     }
                 };
-                if conflict == ConflictKind::None {
-                    planned_destinations.insert(destination.clone());
-                }
+                planned_destinations.insert(destination.clone());
                 items.push(TransferPlanItem {
                     source,
+                    worktree_source,
                     source_is_dir,
                     original_name: name,
                     destination,
@@ -679,11 +712,16 @@ impl Workspace {
         self.tree_busy = true;
         let working = repo.clone();
         let work = cx.background_spawn(async move {
+            let mut completed_destinations = BTreeSet::new();
             active_items
                 .into_iter()
                 .map(|item| {
                     let raw_path = item.source.path().to_owned();
                     let result = (|| -> Result<_> {
+                        anyhow::ensure!(
+                            !completed_destinations.contains(&item.destination),
+                            t!("workspace.tree_destination_exists")
+                        );
                         let existing_dir = if item.overwrite {
                             match item.conflict {
                                 ConflictKind::Existing { dest_is_dir } => dest_is_dir,
@@ -713,6 +751,7 @@ impl Workspace {
                                 item.overwrite,
                             )?,
                         };
+                        completed_destinations.insert(item.destination.clone());
                         Ok((
                             item.destination,
                             old,
@@ -1118,7 +1157,7 @@ impl TransferConflictDialog {
         let Some(item) = self.current_item().cloned() else {
             return;
         };
-        self.rename_mode = matches!(item.conflict, ConflictKind::SamePath);
+        self.rename_mode = item.conflict.needs_new_name();
         self.apply_all = false;
         self.checking = false;
         self.error = None;
@@ -1178,30 +1217,12 @@ impl TransferConflictDialog {
             return;
         }
         let candidate = self.directory.join(&name);
-        let current = &self.items[current_ix];
-        let same_as_source = match &current.source {
-            Source::Worktree(path) => path == &candidate,
-            Source::Local(path, _) if self.repo.ssh.is_none() => {
-                let resolved_source = path
-                    .parent()
-                    .and_then(|parent| parent.canonicalize().ok())
-                    .map(|parent| parent.join(&name));
-                resolved_source.as_ref() == Some(&self.repo.root.join(&candidate))
-            }
-            Source::Local(..) => false,
-        };
-        if same_as_source {
+        if self.items[current_ix].worktree_source.as_ref() == Some(&candidate) {
             self.error = Some(t!("workspace.tree_same_file").into());
             cx.notify();
             return;
         }
-        let planned_conflict = self.items.iter().enumerate().any(|(ix, item)| {
-            ix != current_ix
-                && !item.skip
-                && item.conflict == ConflictKind::None
-                && item.destination == candidate
-        });
-        if planned_conflict {
+        if self.destination_reserved(current_ix, &candidate) {
             self.error = Some(t!("workspace.tree_conflict_name_exists", name = &name).into());
             cx.notify();
             return;
@@ -1264,6 +1285,15 @@ impl TransferConflictDialog {
         .detach();
     }
 
+    fn destination_reserved(&self, current_ix: usize, destination: &Path) -> bool {
+        self.items.iter().enumerate().any(|(ix, item)| {
+            ix != current_ix
+                && !item.skip
+                && item.conflict == ConflictKind::None
+                && item.destination == destination
+        })
+    }
+
     fn choose_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.checking || self.resolved || !self.can_overwrite() {
             return;
@@ -1311,15 +1341,20 @@ impl TransferConflictDialog {
     }
 
     fn advance_or_finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(next_cursor) =
-            ((self.cursor + 1)..self.conflict_indices.len()).find(|&cursor| {
-                let ix = self.conflict_indices[cursor];
-                self.items[ix].conflict != ConflictKind::None
-            })
-        {
-            self.cursor = next_cursor;
-            self.load_current(window, cx);
-            return;
+        for next_cursor in (self.cursor + 1)..self.conflict_indices.len() {
+            let ix = self.conflict_indices[next_cursor];
+            let item = &self.items[ix];
+            // An earlier item may have given up this name by choosing a different one or skipping.
+            if let ConflictKind::BatchDestination { existing } = item.conflict
+                && !self.destination_reserved(ix, &item.destination)
+            {
+                self.items[ix].conflict = ConflictKind::from_existing(existing);
+            }
+            if self.items[ix].conflict != ConflictKind::None {
+                self.cursor = next_cursor;
+                self.load_current(window, cx);
+                return;
+            }
         }
         self.resolved = true;
         let items = std::mem::take(&mut self.items);
@@ -1383,6 +1418,15 @@ impl Render for TransferConflictDialog {
         let prompt = if matches!(item.conflict, ConflictKind::SamePath) {
             t!(
                 "workspace.tree_conflict_same_dir_detail",
+                name = item.original_name.as_str()
+            )
+            .into_owned()
+        } else if matches!(
+            item.conflict,
+            ConflictKind::BatchSource | ConflictKind::BatchDestination { .. }
+        ) {
+            t!(
+                "workspace.tree_conflict_batch_detail",
                 name = item.original_name.as_str()
             )
             .into_owned()
@@ -1538,6 +1582,259 @@ impl Render for TransferConflictDialog {
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_tree_transfer(
+        test: impl FnOnce(&Path, &Entity<Workspace>, &mut VisualTestContext) -> Result<()>,
+    ) -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(gpui_component::init);
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(640.)));
+        visual.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, |_, cx| workspace.read(cx).repository_watch_active);
+        test(&root, &workspace, visual)
+    }
+
+    #[track_caller]
+    fn settle(visual: &mut VisualTestContext, ready: impl Fn(&mut Window, &mut App) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            visual.executor().advance_clock(Duration::from_millis(100));
+            visual.run_until_parked();
+            if visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                ready(window, cx)
+            }) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "transfer did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start_native_paste(
+        root: &Path,
+        workspace: &Entity<Workspace>,
+        visual: &mut VisualTestContext,
+        paths: &[&str],
+        directory: &str,
+        cut: bool,
+    ) {
+        let paths = ExternalPaths(paths.iter().map(|path| root.join(path)).collect());
+        let sources = paths
+            .paths()
+            .iter()
+            .cloned()
+            .map(|path| Source::Local(path, None))
+            .collect();
+        visual.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_file_list(paths.clone(), cut));
+            workspace.update(cx, |this, cx| {
+                this.run_tree_transfer(
+                    sources,
+                    directory.into(),
+                    cut,
+                    Some(Paste::Native { paths, cut }),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, |window, cx| window.has_active_dialog(cx));
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_file_paste_in_original_directory_accepts_a_free_name() -> Result<()> {
+        with_tree_transfer(|root, workspace, visual| {
+            fs::create_dir(root.join("folder"))?;
+            fs::write(root.join("folder/source.txt"), "source")?;
+            fs::write(root.join("folder/taken.txt"), "existing")?;
+            start_native_paste(
+                root,
+                workspace,
+                visual,
+                &["folder/source.txt"],
+                "folder",
+                false,
+            );
+
+            visual.simulate_keystrokes("enter");
+            visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            visual.simulate_input("taken");
+            visual.simulate_keystrokes("enter");
+            visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            assert_eq!(fs::read(root.join("folder/taken.txt"))?, b"existing");
+
+            visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            });
+            visual.simulate_input("copy.txt");
+            visual.simulate_keystrokes("enter");
+            settle(visual, |_, cx| !workspace.read(cx).tree_busy);
+            assert_eq!(fs::read(root.join("folder/copy.txt"))?, b"source");
+            assert_eq!(fs::read(root.join("folder/source.txt"))?, b"source");
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_file_move_replace_all_preserves_same_batch_destinations() -> Result<()> {
+        with_tree_transfer(|root, workspace, visual| {
+            for dir in ["left", "right", "target"] {
+                fs::create_dir(root.join(dir))?;
+            }
+            fs::write(root.join("left/dup.txt"), "first")?;
+            fs::write(root.join("right/dup.txt"), "second")?;
+            fs::write(root.join("left/other.txt"), "third")?;
+            fs::write(root.join("target/dup.txt"), "old dup")?;
+            fs::write(root.join("target/other.txt"), "old other")?;
+            start_native_paste(
+                root,
+                workspace,
+                visual,
+                &["left/dup.txt", "right/dup.txt", "left/other.txt"],
+                "target",
+                true,
+            );
+            let apply_all = visual
+                .debug_bounds("tree-conflict-apply-all")
+                .unwrap()
+                .center();
+            visual.simulate_click(apply_all, Modifiers::default());
+            let replace = visual
+                .debug_bounds("replace-tree-transfer")
+                .unwrap()
+                .center();
+            visual.simulate_click(replace, Modifiers::default());
+            settle(visual, |_, _| true);
+            assert!(visual.debug_bounds("replace-tree-transfer").is_none());
+            let input = visual.debug_bounds("tree-conflict-rename-input").unwrap();
+            assert!(input.size.width > px(0.));
+
+            visual.simulate_keystrokes("enter");
+            visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            visual.simulate_input("dup-second");
+            visual.simulate_keystrokes("enter");
+            settle(visual, |_, cx| !workspace.read(cx).tree_busy);
+            assert_eq!(fs::read(root.join("target/dup.txt"))?, b"first");
+            assert_eq!(fs::read(root.join("target/dup-second.txt"))?, b"second");
+            assert_eq!(fs::read(root.join("target/other.txt"))?, b"third");
+            for source in ["left/dup.txt", "right/dup.txt", "left/other.txt"] {
+                assert!(!root.join(source).exists());
+            }
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_file_paste_reuses_an_unclaimed_destination_after_skip() -> Result<()> {
+        with_tree_transfer(|root, workspace, visual| {
+            for dir in ["left", "right", "target"] {
+                fs::create_dir(root.join(dir))?;
+            }
+            fs::write(root.join("left/dup.txt"), "first")?;
+            fs::write(root.join("right/dup.txt"), "second")?;
+            fs::write(root.join("target/dup.txt"), "old")?;
+            start_native_paste(
+                root,
+                workspace,
+                visual,
+                &["left/dup.txt", "right/dup.txt"],
+                "target",
+                false,
+            );
+            let skip = visual.debug_bounds("skip-tree-transfer").unwrap().center();
+            visual.simulate_click(skip, Modifiers::default());
+            settle(visual, |_, _| true);
+            let replace = visual
+                .debug_bounds("replace-tree-transfer")
+                .unwrap()
+                .center();
+            visual.simulate_click(replace, Modifiers::default());
+            settle(visual, |_, cx| !workspace.read(cx).tree_busy);
+            assert_eq!(fs::read(root.join("target/dup.txt"))?, b"second");
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_file_batch_protects_original_sources_in_the_destination() -> Result<()> {
+        with_tree_transfer(|root, workspace, visual| {
+            fs::create_dir(root.join("incoming"))?;
+            fs::create_dir(root.join("target"))?;
+            fs::write(root.join("incoming/dup.txt"), "incoming")?;
+            fs::write(root.join("target/dup.txt"), "original")?;
+            start_native_paste(
+                root,
+                workspace,
+                visual,
+                &["incoming/dup.txt", "target/dup.txt"],
+                "target",
+                false,
+            );
+            assert!(visual.debug_bounds("replace-tree-transfer").is_none());
+            visual.simulate_input("dup-incoming");
+            visual.simulate_keystrokes("enter");
+            settle(visual, |_, _| true);
+            visual.simulate_input("dup-original-copy");
+            visual.simulate_keystrokes("enter");
+            settle(visual, |_, cx| !workspace.read(cx).tree_busy);
+            assert_eq!(fs::read(root.join("target/dup.txt"))?, b"original");
+            assert_eq!(
+                fs::read(root.join("target/dup-original-copy.txt"))?,
+                b"original"
+            );
+            assert_eq!(fs::read(root.join("target/dup-incoming.txt"))?, b"incoming");
+            Ok(())
+        })
     }
 }
 
