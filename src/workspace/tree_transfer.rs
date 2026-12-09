@@ -117,7 +117,11 @@ impl Workspace {
     pub(super) fn tree_paste_available(&self, cx: &App) -> bool {
         self.tree_clipboard_available(cx)
             && (self.tree_clipboard.is_some()
-                || (native_clipboard_available(cx) && self.can_import_external()))
+                || (self.can_import_external()
+                    && (native_clipboard_available(cx)
+                        || cx.read_from_clipboard().is_some_and(|item| {
+                            item.entries().iter().any(clipboard_images::is_image)
+                        }))))
     }
 
     fn can_import_external(&self) -> bool {
@@ -224,35 +228,53 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.tree_paste_available(cx) {
+        if !self.tree_clipboard_available(cx) {
             return;
         }
         let remote = self.repository.as_ref().unwrap().ssh.is_some();
-        if self.can_import_external() && native_clipboard_available(cx) {
-            let clipboard = read_native_clipboard(cx);
-            if let Some((paths, cut)) = clipboard.as_ref().and_then(ClipboardItem::file_list) {
-                if remote && (cut || force_move) {
-                    toast::error(window, cx, t!("workspace.tree_import_copy_only"));
-                    return;
-                }
-                self.run_tree_transfer(
-                    paths
-                        .paths()
-                        .iter()
-                        .cloned()
-                        .map(|path| Source::Local(path, None))
-                        .collect(),
-                    directory,
-                    cut || force_move,
-                    Some(Paste::Native {
-                        paths: paths.clone(),
-                        cut,
-                    }),
-                    window,
-                    cx,
-                );
+        let can_import = self.can_import_external();
+        let native_files = native_clipboard_available(cx);
+        let clipboard = if native_files && can_import {
+            read_native_clipboard(cx)
+        } else {
+            cx.read_from_clipboard()
+        };
+        if can_import
+            && native_files
+            && let Some((paths, cut)) = clipboard.as_ref().and_then(ClipboardItem::file_list)
+        {
+            if remote && (cut || force_move) {
+                toast::error(window, cx, t!("workspace.tree_import_copy_only"));
                 return;
             }
+            self.run_tree_transfer(
+                paths
+                    .paths()
+                    .iter()
+                    .cloned()
+                    .map(|path| Source::Local(path, None))
+                    .collect(),
+                directory,
+                cut || force_move,
+                Some(Paste::Native {
+                    paths: paths.clone(),
+                    cut,
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        if !force_move
+            && let Some(ClipboardEntry::Image(image)) =
+                clipboard.and_then(|item| item.entries.into_iter().find(clipboard_images::is_image))
+        {
+            if can_import {
+                self.prompt_clipboard_image(directory, image, window, cx);
+            } else {
+                toast::error(window, cx, t!("workspace.tree_import_requires_helper"));
+            }
+            return;
         }
         if let Some(item) = self.tree_clipboard.clone() {
             self.run_tree_transfer(
@@ -265,7 +287,9 @@ impl Workspace {
             );
             return;
         }
-        toast::info(window, cx, t!("workspace.tree_clipboard_empty"));
+        if can_import && native_files {
+            toast::info(window, cx, t!("workspace.tree_clipboard_empty"));
+        }
     }
 
     fn tree_drop(

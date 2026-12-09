@@ -18,7 +18,7 @@ use gpui_component::{
 };
 
 use super::{
-    super::{file_tabs::TabDrag, toast, tree_transfer::TreeDrag},
+    super::{clipboard_images, file_tabs::TabDrag, toast, tree_transfer::TreeDrag},
     CopyTerminal, FindInTerminal, PasteTerminal,
 };
 use crate::remote::{RepoPath, SshSession};
@@ -704,11 +704,11 @@ impl Session {
         self.emulator.is_some() && matches!(self.status, Status::Starting | Status::Running)
     }
 
-    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_paste()
-            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && let Some(item) = cx.read_from_clipboard()
         {
-            self.paste_text(&text, cx);
+            self.paste(item, window, cx);
         }
     }
 
@@ -1153,8 +1153,8 @@ impl Render for Session {
                     .on_action(cx.listener(|this, _: &CopyTerminal, _, cx| {
                         this.copy_selection(cx);
                     }))
-                    .on_action(cx.listener(|this, _: &PasteTerminal, _, cx| {
-                        this.paste_clipboard(cx);
+                    .on_action(cx.listener(|this, _: &PasteTerminal, window, cx| {
+                        this.paste_clipboard(window, cx);
                     }))
                     .on_key_down(cx.listener(Self::focused_key))
                     .on_any_mouse_down(cx.listener(Self::mouse_down))
@@ -1459,9 +1459,11 @@ impl EntityInputHandler for Session {
         cx.notify();
     }
 
-    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
             self.paste_text(&text, cx);
+        } else if self.can_paste() && item.entries().iter().any(clipboard_images::is_image) {
+            clipboard_images::show_paste_hint(window, cx);
         }
     }
 
@@ -3147,6 +3149,9 @@ IFS= read -r line || exit 130
 
     #[gpui::test]
     fn terminal_clipboard_shortcuts_preserve_shell_keys_and_copy_unicode(cx: &mut TestAppContext) {
+        use gpui::{Image, ImageFormat};
+        use gpui_component::WindowExt as _;
+
         let (terminal, input, cx) = terminal_fixture(cx, "中e\u{301}字\r\nnext");
         let geometry = cx.update(|_, cx| terminal.read(cx).geometry);
         let start = geometry.origin(0, 0) + point(px(1.), px(1.));
@@ -3210,6 +3215,14 @@ IFS= read -r line || exit 130
         cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
         cx.simulate_keystrokes("shift-insert");
         assert!(writes().is_empty());
+
+        cx.update(|_, cx| {
+            let image = Image::from_bytes(ImageFormat::Png, b"\x89PNG\r\n\x1a\n".to_vec());
+            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        });
+        cx.simulate_keystrokes(paste);
+        assert!(writes().is_empty());
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
     }
 
     #[gpui::test]

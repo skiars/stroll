@@ -4,6 +4,7 @@ pub mod app_coordinator;
 pub mod app_menu;
 mod audio_preview;
 mod caret_hints;
+mod clipboard_images;
 mod code_screenshot;
 mod code_theme;
 mod config_watch;

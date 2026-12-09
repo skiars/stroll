@@ -1107,7 +1107,7 @@ impl Source {
             self.insert_register_pending = false;
             if editable
                 && let Some(reg_name) = key
-                && let Some(reg) = self.read_register(Some(reg_name), cx)
+                && let Some(reg) = self.read_register(Some(reg_name), window, cx)
             {
                 let text = register_as_text(&reg);
                 state.update(cx, |editor, cx| {
@@ -1722,14 +1722,14 @@ impl Source {
             ("", 'p' | 'P') | ("g", 'p' | 'P') => {
                 self.pending_register = None;
                 let stay_after = rest == "g";
-                if editable && let Some(register) = self.read_register(reg, cx) {
+                if editable && let Some(register) = self.read_register(reg, window, cx) {
                     self.put(editor, register, key == 'p', count, stay_after, window, cx);
                 }
                 return handled;
             }
             ("[" | "]", 'p') => {
                 self.pending_register = None;
-                if editable && let Some(register) = self.read_register(reg, cx) {
+                if editable && let Some(register) = self.read_register(reg, window, cx) {
                     self.put_indented(editor, register, rest == "]", count, window, cx);
                 }
                 return handled;

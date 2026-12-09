@@ -1,6 +1,8 @@
 use gpui_component::input::{Enter, InputEditsEvent, RopeExt as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use crate::workspace::clipboard_images;
+
 use super::{
     App, BLOCKWISE, Block, CaseOp, CaseTarget, Change, ClipboardItem, Context, EditorState, Indent,
     IndentTarget, InsertRecording, InsertReplay, InsertSession, InsertStep, LINEWISE, MacroStep,
@@ -1948,7 +1950,12 @@ impl Source {
         self.leave_visual(editor, head, cx);
     }
 
-    pub(super) fn read_register(&self, reg: Option<char>, cx: &App) -> Option<Register> {
+    pub(super) fn read_register(
+        &self,
+        reg: Option<char>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Register> {
         match reg {
             Some('_') => None,
             Some('0') => self.registers.yank.clone(),
@@ -1956,9 +1963,21 @@ impl Source {
                 let idx = (c.to_ascii_lowercase() as u8 - b'a') as usize;
                 self.registers.named[idx].clone()
             }
-            Some('+' | '*') => read_clipboard_register(cx),
-            None | Some('"') => {
-                read_clipboard_register(cx).or_else(|| self.registers.unnamed.clone())
+            Some('+' | '*' | '"') | None => {
+                let item = cx.read_from_clipboard();
+                if let Some(item) = &item
+                    && item.entries().iter().any(clipboard_images::is_image)
+                    && item.text().is_none()
+                {
+                    clipboard_images::show_paste_hint(window, cx);
+                    return None;
+                }
+                let register = item.and_then(read_clipboard_register);
+                if matches!(reg, Some('+' | '*')) {
+                    register
+                } else {
+                    register.or_else(|| self.registers.unnamed.clone())
+                }
             }
             _ => None,
         }
@@ -2653,8 +2672,7 @@ fn linewise_value(value: &str, count: usize) -> String {
     }
 }
 
-pub(super) fn read_clipboard_register(cx: &App) -> Option<Register> {
-    let item = cx.read_from_clipboard()?;
+fn read_clipboard_register(item: ClipboardItem) -> Option<Register> {
     let value = item.text()?;
     Some(match item.metadata().map(String::as_str) {
         Some(LINEWISE) => Register::Lines(value),

@@ -5340,6 +5340,161 @@ mod tests {
         Ok(())
     }
 
+    #[::core::prelude::v1::test]
+    fn clipboard_image_paste_names_saves_and_reveals_the_file() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(root.join("images"))?;
+        fs::write(root.join("images/readme.txt"), "")?;
+        fs::write(root.join("images/clipboard.png"), b"existing")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-qb", "main"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            clipboard_images::init(cx);
+        });
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([24, 48, 72, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        let image = Image::from_bytes(ImageFormat::Png, png.into_inner());
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        visual.simulate_resize(size(px(1000.), px(640.)));
+        visual.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual, &workspace, |this| {
+            this.repository_watch_active && tree_row(this, "images").is_some()
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                assert!(this.tree_paste_available(cx));
+                this.focus_tree("images".into(), window, cx);
+            });
+        });
+        visual.simulate_keystrokes(paste);
+        settle(visual, &workspace, |_| true);
+        visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        visual.simulate_keystrokes("escape");
+        settle(visual, &workspace, |_| true);
+        visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert_eq!(fs::read_dir(root.join("images"))?.count(), 2);
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.tree_action(
+                    TreeAction::PasteEntry,
+                    Some(Entry {
+                        path: "images/readme.txt".into(),
+                        directory: false,
+                        symlink: false,
+                        ignored: false,
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string("replacement".into()));
+        });
+        settle(visual, &workspace, |_| true);
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |this| !this.tree_busy);
+        assert!(visual.debug_bounds("clipboard-image-error").is_some());
+        assert_eq!(fs::read(root.join("images/clipboard.png"))?, b"existing");
+
+        visual.simulate_keystrokes(select_all);
+        visual.simulate_input("../outside.png");
+        visual.simulate_keystrokes("enter");
+        settle(visual, &workspace, |_| true);
+        assert!(visual.debug_bounds("clipboard-image-error").is_some());
+        assert!(!root.join("outside.png").exists());
+        visual.simulate_keystrokes(select_all);
+        visual.simulate_input("截图");
+        let button = visual
+            .debug_bounds("clipboard-image-save")
+            .unwrap()
+            .center();
+        visual.simulate_click(button, Modifiers::default());
+        settle(visual, &workspace, |this| {
+            !this.tree_busy && this.tree_keyboard_path == Path::new("images/截图.png")
+        });
+        visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert_eq!(fs::read(root.join("images/截图.png"))?, image.bytes);
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file("images/readme.txt".into(), false, window, cx);
+            });
+        });
+        settle(visual, &workspace, |this| this.active_file().is_some());
+        let editor = visual.update(|window, cx| {
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            window.clear_notifications(cx);
+            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+            editor
+        });
+        draw_tree_frame(visual, Duration::from_millis(350));
+        visual.update(|window, cx| assert!(window.notifications(cx).is_empty()));
+        visual.simulate_keystrokes(paste);
+        visual.update(|window, cx| {
+            assert_eq!(editor.read(cx).text().to_string(), "");
+            assert_eq!(window.notifications(cx).len(), 1);
+            window.clear_notifications(cx);
+            let mut item = ClipboardItem::new_image(&image);
+            item.entries
+                .extend(ClipboardItem::new_string("text".into()).entries);
+            cx.write_to_clipboard(item);
+        });
+        draw_tree_frame(visual, Duration::from_millis(350));
+        visual.simulate_keystrokes(paste);
+        visual.update(|window, cx| {
+            assert_eq!(editor.read(cx).text().to_string(), "text");
+            assert!(window.notifications(cx).is_empty());
+        });
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[::core::prelude::v1::test]
     fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fallback()
