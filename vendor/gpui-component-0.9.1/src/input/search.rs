@@ -260,6 +260,13 @@ impl SearchField {
         }
     }
 
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Single(field) => field.update(cx, |field, cx| field.focus(window, cx)),
+            Self::Multi(field) => field.update(cx, |field, cx| field.focus(window, cx)),
+        }
+    }
+
     fn select_query(&self, query: &str, window: &mut Window, cx: &mut App) {
         fn select<M: InputModeKind>(
             field: &Entity<InputBaseState<M>>,
@@ -509,7 +516,8 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.session.open = true;
         self.session.replace_mode = replace_mode;
         if focus {
-            self.search_input.focus_handle(cx).focus(window, cx);
+            // A field created during this frame can receive focus before its listener is active.
+            self.search_input.focus(window, cx);
         }
 
         let selected_text = selected_text.to_string();

@@ -1439,8 +1439,26 @@ fn vim_find_keeps_match_count_visible_and_returns_focus() -> anyhow::Result<()> 
                 );
             });
         };
-        visual.simulate_keystrokes("/");
+        visual.update(|window, _| window.activate_window());
         draw(visual);
+        visual.update(|window, cx| {
+            assert!(window.is_window_active());
+            window.dispatch_keystroke(Keystroke::parse("/").unwrap(), cx);
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let field = visual.debug_bounds("find-query-field").unwrap();
+        visual.update(|window, cx| {
+            let field = field.scale(window.scale_factor());
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    field.contains(&quad.bounds.center())
+                        && quad.content_mask.bounds.contains(&quad.bounds.center())
+                        && quad.bounds.size.width == px(2.).scale(window.scale_factor())
+                        && quad.background.as_solid() == Some(cx.theme().caret)
+                }),
+                "the first frame of Vim Find paints the input caret"
+            );
+        });
         visual.simulate_input("hit");
         visual.simulate_keystrokes("enter");
         assert_match(visual, "1/3", 0);

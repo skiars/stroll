@@ -269,7 +269,9 @@ dialogs in a Wayland window after changes to paint order or focus handling.
   retained query without moving focus into the Find panel. Vim Find can update
   the active match and count independently of the caret's selection. In the
   Markdown reader, Vim Find returns focus to the body while the panel stays
-  visible. The workspace Vim tests cover both paths.
+  visible. The search field starts its input caret when focused on the first
+  frame. Run the `vim_find_keeps_match_count_visible_and_returns_focus`
+  headless test to verify the caret paint and focus return.
 - Editor Find fills every visible match with the theme's search color and adds
   a thin, contrasting outline to the active match. Text selections use their
   own background. Run `cargo test --release --locked --test vim_caret` for the
