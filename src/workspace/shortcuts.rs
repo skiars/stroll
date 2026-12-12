@@ -25,7 +25,7 @@ use super::{
 };
 use crate::config::ConfigFile;
 
-gpui::actions!(workspace, [SubmitHistoryEdit]);
+gpui::actions!(workspace, [SubmitHistoryEdit, SubmitCommit]);
 
 pub(super) type Overrides = BTreeMap<String, Vec<String>>;
 
@@ -479,6 +479,20 @@ fn rules() -> Vec<Rule> {
     }
     raw!("git.move_commit_up", "alt-up", "GitCommitOrder");
     raw!("git.move_commit_down", "alt-down", "GitCommitOrder");
+    bind!(
+        "git.submit_commit",
+        "ctrl-enter",
+        SubmitCommit,
+        Some("GitCommitMessage || (GitCommitMessage > Input)")
+    );
+    if mac {
+        bind!(
+            "git.submit_commit",
+            "cmd-enter",
+            SubmitCommit,
+            Some("GitCommitMessage || (GitCommitMessage > Input)")
+        );
+    }
     bind!(
         "git.submit_history_edit",
         "ctrl-enter",
@@ -1218,6 +1232,7 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
                 "Input mode=editor LineCommands VimSource",
             ],
         ),
+        ("git", &["Reader", "GitReview", "GitCommitMessage", "Input"]),
         ("git", &["Reader", "GitHistory"]),
         ("git", &["Reader", "GitHistoryEdit", "GitCommitOrder"]),
         ("git", &["Reader", "GitHistoryEdit", "Input"]),

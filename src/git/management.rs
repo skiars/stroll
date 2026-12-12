@@ -551,6 +551,13 @@ pub(crate) enum ManageGit {
         reference: String,
         oid: String,
     },
+    CreateBranch {
+        name: String,
+        reference: Option<String>,
+        oid: String,
+        checkout: bool,
+        track: bool,
+    },
     Fetch {
         remote: Option<String>,
     },
@@ -577,6 +584,9 @@ pub(crate) enum ManageGit {
         source: String,
         upstream: String,
     },
+    UnsetUpstream {
+        source: String,
+    },
     AddRemote {
         name: String,
         url: String,
@@ -595,7 +605,9 @@ impl ManageGit {
     pub(crate) fn switches_branch(&self) -> bool {
         matches!(
             self,
-            Self::CheckoutBranch { .. } | Self::CreateAndCheckoutBranch { .. }
+            Self::CheckoutBranch { .. }
+                | Self::CreateAndCheckoutBranch { .. }
+                | Self::CreateBranch { checkout: true, .. }
         )
     }
 }
@@ -1022,6 +1034,64 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
                 ],
             ))?;
         }
+        CreateBranch {
+            name,
+            reference,
+            oid,
+            checkout,
+            track,
+        } => {
+            let _lock = OperationLock::acquire(root)?;
+            if checkout {
+                checkout_ready(root)?;
+            }
+            branch_ref(root, &name)?;
+            ensure!(
+                object_id(&oid) && resolve_start(root, &oid)? == oid,
+                t!("git.management_changed")
+            );
+            if let Some(reference) = reference.as_deref() {
+                ensure!(
+                    (reference.starts_with("refs/heads/")
+                        || reference.starts_with("refs/remotes/")
+                        || reference.starts_with("refs/tags/"))
+                        && resolve_start(root, reference)? == oid,
+                    t!("git.management_changed")
+                );
+            }
+            if track {
+                ensure!(
+                    reference
+                        .as_deref()
+                        .is_some_and(|reference| reference.starts_with("refs/remotes/")),
+                    t!("git.management_changed")
+                );
+            }
+            let target = if track {
+                reference.as_deref().unwrap()
+            } else {
+                oid.as_str()
+            };
+            let tracking = if track { "--track" } else { "--no-track" };
+            if checkout {
+                capture_repository(command(
+                    root,
+                    [
+                        "checkout",
+                        "--no-guess",
+                        "--no-overwrite-ignore",
+                        "--no-recurse-submodules",
+                        tracking,
+                        "-b",
+                        &name,
+                        target,
+                        "--",
+                    ],
+                ))?;
+            } else {
+                capture_repository(command(root, ["branch", tracking, "--", &name, target]))?;
+            }
+        }
         Fetch {
             remote: Some(remote),
         } => {
@@ -1118,6 +1188,13 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
             );
             read(root, ["branch", "--set-upstream-to", &upstream, "--", name])?;
         }
+        UnsetUpstream { source } => {
+            let name = source
+                .strip_prefix("refs/heads/")
+                .ok_or_else(|| anyhow::anyhow!(t!("git.invalid_branch_name")))?;
+            branch_ref(root, name)?;
+            read(root, ["branch", "--unset-upstream", "--", name])?;
+        }
         AddRemote { name, url } => {
             ensure!(
                 !name.starts_with('-') && !url.is_empty(),
@@ -1156,4 +1233,121 @@ fn read_branch_tracking(root: &Path, reference: &str, status: &str) -> Result<Op
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = command(root, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn create_branch_handles_commits_tags_tracking_and_unset_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-qb", "main"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "First"]);
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["tag", "v1.0"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "Second"]);
+        let second = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["remote", "add", "origin", "."]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", &second]);
+
+        // Create from a historical commit without checking out.
+        manage_git(
+            &root,
+            ManageGit::CreateBranch {
+                name: "from-commit-stay".into(),
+                reference: None,
+                oid: first.clone(),
+                checkout: false,
+                track: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+        assert_eq!(
+            git(&root, &["rev-parse", "refs/heads/from-commit-stay"]),
+            first
+        );
+
+        // Create from a tag and check out.
+        manage_git(
+            &root,
+            ManageGit::CreateBranch {
+                name: "from-tag".into(),
+                reference: Some("refs/tags/v1.0".into()),
+                oid: first.clone(),
+                checkout: true,
+                track: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["branch", "--show-current"]), "from-tag");
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), first);
+
+        // Create from remote branch without tracking.
+        manage_git(
+            &root,
+            ManageGit::CreateBranch {
+                name: "feat-no-track".into(),
+                reference: Some("refs/remotes/origin/main".into()),
+                oid: second.clone(),
+                checkout: true,
+                track: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["branch", "--show-current"]), "feat-no-track");
+        assert!(
+            branch_tracking(&root, "refs/heads/feat-no-track")
+                .unwrap()
+                .is_none()
+        );
+
+        // Create from remote branch with tracking, without checking out.
+        manage_git(
+            &root,
+            ManageGit::CreateBranch {
+                name: "feat-tracked".into(),
+                reference: Some("refs/remotes/origin/main".into()),
+                oid: second.clone(),
+                checkout: false,
+                track: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["branch", "--show-current"]), "feat-no-track");
+        assert_eq!(
+            branch_tracking(&root, "refs/heads/feat-tracked")
+                .unwrap()
+                .map(|t| t.reference),
+            Some("refs/remotes/origin/main".into())
+        );
+
+        // Unset upstream tracking.
+        manage_git(
+            &root,
+            ManageGit::UnsetUpstream {
+                source: "refs/heads/feat-tracked".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            branch_tracking(&root, "refs/heads/feat-tracked")
+                .unwrap()
+                .is_none()
+        );
+    }
 }

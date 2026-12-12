@@ -356,14 +356,9 @@ impl ListDelegate for RefList {
                     expanded: None,
                     committed: name == self.selected,
                     keyboard: false,
-                    branch_menu: choice
-                        .oid
-                        .as_ref()
-                        .filter(|_| {
-                            name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")
-                        })
-                        .map(|oid| {
-                            super::management::BranchMenu::new(
+                    branch_menu: choice.oid.as_ref().and_then(|oid| {
+                        if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") {
+                            Some(RefMenu::Branch(super::management::BranchMenu::new(
                                 self.panel.clone(),
                                 git::Branch {
                                     label: choice.name.to_string(),
@@ -374,8 +369,31 @@ impl ListDelegate for RefList {
                                 },
                                 choice.current,
                                 worktree.cloned(),
-                            )
-                        }),
+                            )))
+                        } else if choice.group == Group::Tags {
+                            Some(RefMenu::Start {
+                                panel: self.panel.clone(),
+                                start: super::management::StartPoint::Tag {
+                                    reference: name.clone(),
+                                    label: choice.name.to_string(),
+                                    oid: oid.clone(),
+                                },
+                                copy_tag: Some(choice.name.clone()),
+                            })
+                        } else if name == "HEAD" {
+                            Some(RefMenu::Start {
+                                panel: self.panel.clone(),
+                                start: super::management::StartPoint::Commit {
+                                    oid: oid.clone(),
+                                    short: git::short(oid).to_owned(),
+                                    subject: String::new(),
+                                },
+                                copy_tag: None,
+                            })
+                        } else {
+                            None
+                        }
+                    }),
                     body: h_flex()
                         .size_full()
                         .gap(px(6.))
@@ -514,6 +532,76 @@ impl ListDelegate for RefList {
     }
 }
 
+#[derive(Clone)]
+enum RefMenu {
+    Branch(super::management::BranchMenu),
+    Start {
+        panel: WeakEntity<GitPanel>,
+        start: super::management::StartPoint,
+        copy_tag: Option<SharedString>,
+    },
+}
+
+impl RefMenu {
+    fn menu(&self, mut menu: PopupMenu, cx: &App) -> PopupMenu {
+        match self {
+            Self::Branch(branch) => branch.menu(menu, cx),
+            Self::Start {
+                panel,
+                start,
+                copy_tag,
+            } => {
+                let busy = panel
+                    .read_with(cx, |panel, cx| panel.writes_busy(cx))
+                    .unwrap_or(true);
+                let branch_panel = panel.clone();
+                let branch_start = start.clone();
+                let tree_panel = panel.clone();
+                let tree_start = start.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("git.branch_create_from"))
+                            .icon(IconName::Plus)
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                _ = branch_panel.update(cx, |panel, cx| {
+                                    panel.set_ref_picker_open(false, window, cx);
+                                    panel.open_branch_form(
+                                        branch_start.clone(),
+                                        false,
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("git.new_worktree_menu"))
+                            .icon(IconName::FolderGit2)
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                _ = tree_panel.update(cx, |panel, cx| {
+                                    panel.set_ref_picker_open(false, window, cx);
+                                    panel.open_worktree_form(tree_start.clone(), window, cx);
+                                });
+                            }),
+                    );
+                if let Some(tag) = copy_tag.clone() {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t!("git.copy_tag_name"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(tag.to_string()));
+                            }),
+                    );
+                }
+                menu
+            }
+        }
+    }
+}
+
 #[derive(IntoElement)]
 struct RefRow {
     id: ElementId,
@@ -524,7 +612,7 @@ struct RefRow {
     committed: bool,
     keyboard: bool,
     body: AnyElement,
-    branch_menu: Option<super::management::BranchMenu>,
+    branch_menu: Option<RefMenu>,
 }
 
 impl Selectable for RefRow {

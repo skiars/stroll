@@ -413,6 +413,11 @@ impl Backend {
         let result = if let Some(ssh) = &self.ssh {
             let version = if matches!(&operation, ManageGit::PushReviewed { .. }) {
                 crate::remote::PUSH_REVIEW_VERSION
+            } else if matches!(
+                &operation,
+                ManageGit::CreateBranch { .. } | ManageGit::UnsetUpstream { .. }
+            ) {
+                crate::remote::BRANCH_START_AND_UPSTREAM_VERSION
             } else if matches!(&operation, ManageGit::RemoveReviewedTree(_)) {
                 crate::remote::WORKTREE_REMOVAL_PREVIEW_VERSION
             } else if matches!(&operation, ManageGit::AddTrackedTree { .. }) {
@@ -437,6 +442,8 @@ impl Backend {
                 supported,
                 if version == crate::remote::WORKTREE_TRACKING_VERSION {
                     t!("git.upgrade_worktree_tracking")
+                } else if version == crate::remote::BRANCH_START_AND_UPSTREAM_VERSION {
+                    t!("git.upgrade_branch_operations")
                 } else {
                     t!("git.upgrade_management")
                 }

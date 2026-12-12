@@ -2071,7 +2071,16 @@ impl GitPanel {
                                 .icon(IconName::Copy)
                         };
                         if scoped {
-                            return menu.item(copy_item());
+                            let mut menu = menu.item(copy_item());
+                            if let Ok(branch_items) = menu_view.read_with(cx, |panel, cx| {
+                                panel.commit_branch_items(&commit, &menu_view, cx)
+                            }) && !branch_items.is_empty()
+                            {
+                                menu = branch_items
+                                    .into_iter()
+                                    .fold(menu.separator(), PopupMenu::item);
+                            }
+                            return menu;
                         }
                         let base = commit.oid.clone();
                         let subject = commit.subject.clone();
@@ -2080,6 +2089,7 @@ impl GitPanel {
                         let comparison_target = comparison_target.clone();
                         let cherry_pick_base = base.clone();
                         let cherry_pick_view = menu_view.clone();
+                        let menu_commit = commit.clone();
                         let build = move |mut menu: PopupMenu,
                                           cherry_pick: Option<PopupMenuItem>,
                                           cx: &App| {
@@ -2096,13 +2106,23 @@ impl GitPanel {
                                         }),
                                 );
                             }
-                            if let Ok((mark, items)) = menu_view.read_with(cx, |panel, cx| {
-                                (
-                                    panel.mark_commits_item(&base),
-                                    panel.history_commands(&base, &subject, merge, &menu_view, cx),
-                                )
-                            }) {
+                            if let Ok((mark, branch_items, items)) =
+                                menu_view.read_with(cx, |panel, cx| {
+                                    (
+                                        panel.mark_commits_item(&base),
+                                        panel.commit_branch_items(&menu_commit, &menu_view, cx),
+                                        panel.history_commands(
+                                            &base, &subject, merge, &menu_view, cx,
+                                        ),
+                                    )
+                                })
+                            {
                                 menu = menu.item(copy_item()).item(mark);
+                                if !branch_items.is_empty() {
+                                    menu = branch_items
+                                        .into_iter()
+                                        .fold(menu.separator(), PopupMenu::item);
+                                }
                                 if !items.is_empty() {
                                     menu =
                                         items.into_iter().fold(menu.separator(), PopupMenu::item);
@@ -2348,6 +2368,55 @@ impl GitPanel {
                     cx.theme().mode,
                 ))
             })
+    }
+
+    fn commit_branch_items(
+        &self,
+        commit: &CommitRow,
+        owner: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Vec<PopupMenuItem> {
+        if self
+            .history_pick
+            .rows
+            .as_ref()
+            .is_some_and(|rows| rows.len() > 1 && rows.contains(&commit.oid))
+        {
+            return Vec::new();
+        }
+        let busy = self.writes_busy(cx);
+        let start = management::StartPoint::Commit {
+            oid: commit.oid.to_string(),
+            short: commit.short.to_string(),
+            subject: commit.subject.to_string(),
+        };
+        let branch_owner = owner.clone();
+        let branch_start = start.clone();
+        let tree_owner = owner.clone();
+        vec![
+            PopupMenuItem::new(t!("git.branch_create_from"))
+                .icon(IconName::Plus)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    _ = branch_owner.update(cx, |panel, cx| {
+                        panel.open_branch_form(
+                            branch_start.clone(),
+                            false,
+                            String::new(),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            PopupMenuItem::new(t!("git.new_worktree_menu"))
+                .icon(IconName::FolderGit2)
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    _ = tree_owner.update(cx, |panel, cx| {
+                        panel.open_worktree_form(start.clone(), window, cx);
+                    });
+                }),
+        ]
     }
 
     fn select_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {

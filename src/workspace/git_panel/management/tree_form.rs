@@ -14,7 +14,8 @@ enum Mode {
 
 #[derive(Clone)]
 pub(super) struct TreeForm {
-    seed: Option<git::Branch>,
+    seed: Option<StartPoint>,
+    seeded_commit: Option<(String, String)>,
     ready: bool,
     mode: Mode,
     existing: String,
@@ -22,6 +23,7 @@ pub(super) struct TreeForm {
     start: String,
     selected_start: Option<git::Branch>,
     track: bool,
+    pub(super) open_after_create: bool,
     name_edited: bool,
     path_edited: bool,
     show_suggestions: bool,
@@ -35,9 +37,10 @@ struct Suggestion<'a> {
 }
 
 impl TreeForm {
-    pub(super) fn new(seed: Option<git::Branch>) -> Self {
+    pub(super) fn new(seed: Option<StartPoint>) -> Self {
         Self {
             seed,
+            seeded_commit: None,
             ready: false,
             mode: Mode::Existing,
             existing: String::new(),
@@ -45,6 +48,7 @@ impl TreeForm {
             start: "HEAD".into(),
             selected_start: None,
             track: false,
+            open_after_create: true,
             name_edited: false,
             path_edited: false,
             show_suggestions: false,
@@ -57,28 +61,45 @@ impl TreeForm {
         self.ready = true;
         let mut focus = 0;
         let mut name = String::new();
-        if let Some(branch) = self.seed.take() {
-            self.start = branch.label.clone();
-            if !branch.remote
-                && data.branches.iter().any(|item| {
-                    item.branch.reference == branch.reference && item.worktree.is_none()
-                })
-            {
-                self.existing = branch.label.clone();
-                self.selected_existing = Some(branch.reference.clone());
-                focus = 2;
-            } else {
-                self.mode = Mode::New;
-                focus = 1;
-                if branch.remote {
-                    self.track = true;
-                    name = remote_branch_name(&branch, data).into();
-                    if !name_conflicts(data, &name) {
+        if let Some(seed) = self.seed.take() {
+            match seed {
+                StartPoint::Branch(branch) => {
+                    self.start = branch.label.clone();
+                    if !branch.remote
+                        && data.branches.iter().any(|item| {
+                            item.branch.reference == branch.reference && item.worktree.is_none()
+                        })
+                    {
+                        self.existing = branch.label.clone();
+                        self.selected_existing = Some(branch.reference.clone());
                         focus = 2;
+                    } else {
+                        self.mode = Mode::New;
+                        focus = 1;
+                        if branch.remote {
+                            self.track = true;
+                            name = remote_branch_name(&branch, data).into();
+                            if !name_conflicts(data, &name) {
+                                focus = 2;
+                            }
+                        }
                     }
+                    self.selected_start = Some(branch);
+                }
+                StartPoint::Tag { reference, .. } => {
+                    self.mode = Mode::New;
+                    self.start = reference;
+                    focus = 1;
+                }
+                commit @ StartPoint::Commit { .. } => {
+                    let display = commit.display_label();
+                    let oid = commit.oid().to_owned();
+                    self.mode = Mode::New;
+                    self.start = oid.clone();
+                    self.seeded_commit = Some((oid, display));
+                    focus = 1;
                 }
             }
-            self.selected_start = Some(branch);
         } else if data.branches.iter().all(|item| item.worktree.is_some()) {
             self.mode = Mode::New;
             focus = 1;
@@ -254,20 +275,32 @@ impl TreeForm {
     }
 }
 
-fn name_conflicts(data: &Management, name: &str) -> bool {
+pub(super) fn branch_name_conflicts<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+    name: &str,
+) -> bool {
     let nested = |a: &str, b: &str| {
         a.strip_prefix(b)
             .is_some_and(|suffix| suffix.starts_with('/'))
     };
     !name.is_empty()
-        && data.branches.iter().any(|item| {
-            let branch = item.branch.label.as_str();
-            branch == name || nested(branch, name) || nested(name, branch)
-        })
+        && existing
+            .into_iter()
+            .any(|branch| branch == name || nested(branch, name) || nested(name, branch))
 }
 
-pub(super) fn remote_name<'a>(branch: &'a git::Branch, data: &'a Management) -> &'a str {
-    data.remotes
+fn name_conflicts(data: &Management, name: &str) -> bool {
+    branch_name_conflicts(
+        data.branches.iter().map(|item| item.branch.label.as_str()),
+        name,
+    )
+}
+
+pub(super) fn remote_name_from_remotes<'a>(
+    branch: &'a git::Branch,
+    remotes: &'a [git::GitRemote],
+) -> &'a str {
+    remotes
         .iter()
         .filter(|remote| {
             branch
@@ -281,11 +314,22 @@ pub(super) fn remote_name<'a>(branch: &'a git::Branch, data: &'a Management) -> 
         .unwrap_or(&branch.label)
 }
 
-fn remote_branch_name<'a>(branch: &'a git::Branch, data: &Management) -> &'a str {
+pub(super) fn remote_name<'a>(branch: &'a git::Branch, data: &'a Management) -> &'a str {
+    remote_name_from_remotes(branch, &data.remotes)
+}
+
+pub(super) fn remote_branch_name_from_remotes<'a>(
+    branch: &'a git::Branch,
+    remotes: &[git::GitRemote],
+) -> &'a str {
     branch
         .label
-        .get(remote_name(branch, data).len() + 1..)
+        .get(remote_name_from_remotes(branch, remotes).len() + 1..)
         .unwrap_or(&branch.label)
+}
+
+fn remote_branch_name<'a>(branch: &'a git::Branch, data: &Management) -> &'a str {
+    remote_branch_name_from_remotes(branch, &data.remotes)
 }
 
 fn suggested_path(data: &Management, branch: &str, ssh: bool) -> Option<String> {
@@ -692,6 +736,15 @@ impl ManagementDialog {
                                 ),
                                 colors.muted,
                             ))
+                        } else if let Some((_, label)) = tree
+                            .seeded_commit
+                            .as_ref()
+                            .filter(|(oid, _)| oid == tree.start.trim())
+                        {
+                            field.child(message(
+                                t!("git.branch_starting_from", branch = label),
+                                colors.muted,
+                            ))
                         } else {
                             field.child(message(t!("git.worktree_start_help"), colors.muted))
                         }
@@ -736,6 +789,23 @@ impl ManagementDialog {
                     .when_some(
                         data.and_then(|data| tree.path_error(data, path.trim(), self.ssh)),
                         |field, error| field.child(message(t!(error), colors.danger)),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "git-worktree-open-after".into())
+                    .child(
+                        Checkbox::new("git-worktree-open-after")
+                            .small()
+                            .label(t!("git.worktree_open_after_create").into_owned())
+                            .checked(tree.open_after_create)
+                            .disabled(disabled)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(Form::Tree(tree)) = &mut this.form {
+                                    tree.open_after_create = *checked;
+                                    cx.notify();
+                                }
+                            })),
                     ),
             )
     }

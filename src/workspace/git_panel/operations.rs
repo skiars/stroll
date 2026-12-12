@@ -454,6 +454,14 @@ impl GitPanel {
     pub(super) fn commit_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let amend = self.commit_amend.is_some();
         let reason = self.commit_disabled_reason(cx);
+        let label = if amend {
+            t!("git.amend_commit")
+        } else {
+            t!("git.commit_action")
+        };
+        let commit_tooltip = reason.clone().unwrap_or_else(|| {
+            super::super::shortcuts::hint(&label, "git.submit_commit", cx).into()
+        });
         let commit = action_button("git-create-commit")
             .debug_selector(|| "git-create-commit".into())
             .secondary()
@@ -465,13 +473,9 @@ impl GitPanel {
                 IconName::Check
             })
             .icon_size(if amend { px(12.) } else { COMMIT_ICON_SIZE })
-            .label(if amend {
-                t!("git.amend_commit")
-            } else {
-                t!("git.commit_action")
-            })
+            .label(label)
             .disabled(reason.is_some())
-            .when_some(reason.clone(), |button, reason| button.tooltip(reason))
+            .tooltip(commit_tooltip)
             .on_click(cx.listener(|this, _, window, cx| this.submit_commit(window, cx)));
         let commit = if self.backend.supports_history_edit() {
             let owner = cx.weak_entity();
@@ -510,6 +514,13 @@ impl GitPanel {
         div()
             .w_full()
             .debug_selector(|| "git-commit-message-entry".into())
+            .key_context("GitCommitMessage")
+            .capture_action(cx.listener(
+                |this, _: &super::super::shortcuts::SubmitCommit, window, cx| {
+                    cx.stop_propagation();
+                    this.submit_commit(window, cx);
+                },
+            ))
             .child(
                 InputGroup::new("git-commit-controls")
                     .small()

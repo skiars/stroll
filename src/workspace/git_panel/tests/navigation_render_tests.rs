@@ -3613,6 +3613,7 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
     settle(visual);
     click(visual, "git-worktree-new-branch");
     click(visual, "git-worktree-existing");
+    click(visual, "git-worktree-open-after");
     click(visual, "git-management-apply");
     assert!(visual.debug_bounds("dialog-1").is_none());
     assert_eq!(
@@ -3679,6 +3680,7 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
     visual.simulate_input("topic/review");
     settle(visual);
     assert!(visual.debug_bounds("git-worktree-duplicate-name").is_none());
+    click(visual, "git-worktree-open-after");
     click(visual, "git-management-apply");
     assert_eq!(
         checkout(
@@ -3701,7 +3703,17 @@ fn git_management_creates_worktrees_from_completion_and_branch_menus() {
         "from-main"
     );
     assert_eq!(checkout(&root, &["branch", "--show-current"]), "main");
-    assert!(visual.debug_bounds("git-worktree-created-row").is_some());
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .map(|repo| repo.root.as_path()),
+            Some(occupied_path.as_path())
+        );
+    });
 }
 
 #[::core::prelude::v1::test]
@@ -4374,4 +4386,474 @@ fn editor_git_submenu_opens_scoped_history_and_reveals_the_historical_path() -> 
         "Change selected line",
     );
     Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn git_creates_branches_and_worktrees_from_commits_tags_and_remote_branches() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "First commit"]);
+    let first = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let first = String::from_utf8(first.stdout).unwrap().trim().to_owned();
+    git(&root, &["tag", "v1.0"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "Second commit"]);
+    git(&root, &["remote", "add", "team/origin", "."]);
+    git(
+        &root,
+        &["update-ref", "refs/remotes/team/origin/feature/x", "HEAD"],
+    );
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut owner = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        owner = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = owner.unwrap();
+    visual.simulate_resize(size(px(1100.), px(640.)));
+    let open_repo = |visual: &mut VisualTestContext, path: &std::path::Path| {
+        let path = path.to_path_buf();
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    Location {
+                        root: path,
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual);
+    };
+    open_repo(visual, &root);
+
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_click(center, Modifiers::default());
+        settle(visual);
+    };
+    let menu = |visual: &mut VisualTestContext, selector: &'static str, keys: &str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    let right_click_history = |visual: &mut VisualTestContext, item: usize, keys: &str| {
+        let pos = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .git
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .history_scroll
+                .bounds_for_item(item)
+                .unwrap()
+                .center()
+        });
+        visual.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    let git_out = |dir: &std::path::Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{dir:?} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    // 1. Create a branch from an older commit without switching.
+    right_click_history(visual, 2, "down down down down enter");
+    assert!(visual.debug_bounds("git-branch-checkout").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    visual.simulate_input("main");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-duplicate-name").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("from-commit-stay");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-duplicate-name").is_none());
+    click(visual, "git-branch-checkout");
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        git_out(&root, &["rev-parse", "refs/heads/from-commit-stay"]),
+        first
+    );
+
+    // 2. Create and switch to a branch from an older commit (default checked).
+    right_click_history(visual, 2, "down down down down enter");
+    visual.simulate_input("from-commit-switch");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert_eq!(
+        git_out(&root, &["branch", "--show-current"]),
+        "from-commit-switch"
+    );
+    assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), first);
+    git(&root, &["checkout", "-q", "main"]);
+    open_repo(visual, &root);
+
+    // 3. Create and immediately open a worktree from an older commit.
+    let wt_path = fixture.path().join("repo-wt-commit");
+    right_click_history(visual, 2, "down down down down down enter");
+    assert!(visual.debug_bounds("git-worktree-open-after").is_some());
+    visual.simulate_input("wt-commit");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert_eq!(
+        git_out(&wt_path, &["branch", "--show-current"]),
+        "wt-commit"
+    );
+    assert_eq!(git_out(&wt_path, &["rev-parse", "HEAD"]), first);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .map(|repo| repo.root.as_path()),
+            Some(wt_path.as_path())
+        );
+    });
+    open_repo(visual, &root);
+
+    // 4. Tag menu in RefPicker: copy tag name and create branch from tag.
+    click(visual, "git-branch-picker");
+    click(visual, "git-ref-tags");
+    menu(visual, "git-ref:refs/tags/v1.0", "down down down enter");
+    visual.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("v1.0")
+        );
+    });
+    assert!(visual.debug_bounds("git-ref-picker-popup").is_some());
+    menu(visual, "git-ref:refs/tags/v1.0", "down enter");
+    visual.simulate_input("from-tag");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "from-tag");
+    assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), first);
+
+    // 5. Remote branch Create (no tracking by default) vs Track (strips remote name with '/').
+    click(visual, "git-management");
+    click(visual, "git-management-remote-branches");
+    let remote_row = "git-management-remote-branch:refs/remotes/team/origin/feature/x";
+    menu(visual, remote_row, "down down enter");
+    assert!(visual.debug_bounds("git-branch-track").is_some());
+    visual.simulate_input("no-track");
+    settle(visual);
+    click(visual, "git-management-apply");
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "no-track");
+    assert!(
+        !Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--abbrev-ref", "no-track@{upstream}"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    click(visual, "git-management-remote-branches");
+    menu(visual, remote_row, "down enter");
+    click(visual, "git-management-apply");
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "feature/x");
+    assert_eq!(
+        git_out(
+            &root,
+            &["rev-parse", "--symbolic-full-name", "feature/x@{upstream}"]
+        ),
+        "refs/remotes/team/origin/feature/x"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn git_management_worktree_icons_context_menu_branch_actions_and_upstream() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    let linked = fixture.path().join("linked");
+    let origin = fixture.path().join("origin");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&origin).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&origin, &["init", "--bare", "-qb", "main"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "Initial"]);
+    git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&root, &["push", "-q", "-u", "origin", "main"]);
+    git(&root, &["push", "-q", "origin", "main:dev"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    git(&root, &["branch", "feature"]);
+    git(
+        &root,
+        &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
+    );
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut owner = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        owner = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = owner.unwrap();
+    visual.simulate_resize(size(px(1100.), px(640.)));
+    let open_repo = |visual: &mut VisualTestContext, path: &std::path::Path| {
+        let path = path.to_path_buf();
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    Location {
+                        root: path,
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(visual);
+    };
+    open_repo(visual, &root);
+
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_click(center, Modifiers::default());
+        settle(visual);
+    };
+    let menu = |visual: &mut VisualTestContext, selector: &'static str, keys: &str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    let git_out = |dir: &std::path::Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{dir:?} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    // 1. Worktree open button uses LogIn icon and worktree row context menu copies path & opens.
+    let icons = Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+    visual.update(|_, cx| {
+        let icons = icons.clone();
+        gpui_component::set_icon_resolver(cx, move |path, _| {
+            icons.borrow_mut().insert(path.to_owned());
+            None
+        });
+    });
+    click(visual, "git-management");
+    assert!(
+        icons.borrow().contains("icons/log-in.svg"),
+        "expected LogIn icon for open worktree button: {:?}",
+        icons.borrow()
+    );
+    visual.update(|_, cx| gpui_component::set_icon_resolver(cx, |_, _| None));
+    let open_bounds = visual.debug_bounds("git-worktree-open:1").unwrap();
+    assert!((open_bounds.size.width - open_bounds.size.height).abs() <= px(1.));
+
+    menu(visual, "git-management-tree:1", "down down enter");
+    visual.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(crate::paths::display(&linked).as_str())
+        );
+    });
+    click(visual, "git-worktree-open:1");
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .map(|repo| repo.root.as_path()),
+            Some(linked.as_path())
+        );
+    });
+    open_repo(visual, &root);
+
+    // 2. Local branch quick checkout & open worktree buttons (and no New Branch header button).
+    click(visual, "git-management");
+    click(visual, "git-management-branches");
+    assert!(visual.debug_bounds("git-management-new").is_none());
+    // Sorted local branches: 0 = feature, 1 = main (current), 2 = topic (linked worktree).
+    click(visual, "git-branch-checkout:0");
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "feature");
+    click(visual, "git-branch-checkout:1");
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "main");
+    click(visual, "git-branch-open-worktree:2");
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .map(|repo| repo.root.as_path()),
+            Some(linked.as_path())
+        );
+    });
+    open_repo(visual, &root);
+
+    // 3. Set Upstream suggestions & Unset Upstream.
+    let remote_menu = if visual.debug_bounds("git-remote-menu").is_some() {
+        "git-remote-menu"
+    } else {
+        "git-remote-menu-center"
+    };
+    let open_set_upstream = |visual: &mut VisualTestContext| {
+        let split = visual.debug_bounds(remote_menu).unwrap();
+        visual.simulate_click(
+            point(split.right() - px(8.), split.center().y),
+            Modifiers::default(),
+        );
+        settle(visual);
+        visual.simulate_keystrokes("down down down down down enter");
+        settle(visual);
+    };
+    open_set_upstream(visual);
+    click(visual, "git-upstream-suggestions-toggle");
+    click(visual, "git-upstream-option:origin/dev");
+    click(visual, "git-management-apply");
+    assert_eq!(
+        git_out(
+            &root,
+            &["rev-parse", "--symbolic-full-name", "main@{upstream}"]
+        ),
+        "refs/remotes/origin/dev"
+    );
+    open_set_upstream(visual);
+    click(visual, "git-upstream-unset");
+    assert!(
+        !Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--abbrev-ref", "main@{upstream}"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 4. Ctrl+Enter / Cmd+Enter submits the main commit message box.
+    fs::write(root.join("note.txt"), "hello\n").unwrap();
+    git(&root, &["add", "note.txt"]);
+    visual.update(|window, cx| {
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.refresh_after_edit(window, cx);
+        });
+    });
+    settle(visual);
+    assert!(visual.debug_bounds("git-commit-message-entry").is_some());
+    visual.update(|window, cx| {
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel.update(cx, |panel, cx| {
+            panel
+                .commit_message
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+    });
+    settle(visual);
+    visual.simulate_input("feat: shortcut commit");
+    settle(visual);
+    #[cfg(target_os = "macos")]
+    visual.simulate_keystrokes("cmd-enter");
+    #[cfg(not(target_os = "macos"))]
+    visual.simulate_keystrokes("ctrl-enter");
+    settle(visual);
+    assert_eq!(
+        git_out(&root, &["log", "-1", "--format=%s"]),
+        "feat: shortcut commit"
+    );
+    visual.update(|_, cx| {
+        let panel = workspace.read(cx).git.as_ref().unwrap().read(cx);
+        assert!(panel.commit_message.read(cx).value().is_empty());
+    });
 }

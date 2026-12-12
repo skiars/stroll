@@ -92,7 +92,7 @@ impl BranchMenu {
             if let Some(tree) = self.worktree.as_ref().filter(|_| !self.current) {
                 menu = menu.item(item(
                     t!("git.branch_open_worktree"),
-                    IconName::FolderGit2,
+                    IconName::LogIn,
                     BranchAction::OpenWorktree,
                     busy || !tree.available,
                 ));
@@ -171,20 +171,37 @@ impl BranchMenu {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let remotes = dialog
+            .and_then(WeakEntity::upgrade)
+            .and_then(|dialog| {
+                dialog
+                    .read(cx)
+                    .data
+                    .as_ref()
+                    .map(|data| data.remotes.as_slice())
+            })
+            .unwrap_or(&[]);
         let form = match action {
-            BranchAction::Create => Some((Form::Branch(branch.clone()), Default::default())),
+            BranchAction::Create => Some((
+                Form::Branch {
+                    start: StartPoint::Branch(branch.clone()),
+                    checkout: true,
+                    track: false,
+                },
+                Default::default(),
+            )),
             BranchAction::CreateWorktree => Some((
-                Form::Tree(TreeForm::new(Some(branch.clone()))),
+                Form::Tree(TreeForm::new(Some(StartPoint::Branch(branch.clone())))),
                 Default::default(),
             )),
             BranchAction::Track => Some((
-                Form::Branch(branch.clone()),
+                Form::Branch {
+                    start: StartPoint::Branch(branch.clone()),
+                    checkout: true,
+                    track: true,
+                },
                 [
-                    branch
-                        .label
-                        .split_once('/')
-                        .map_or(branch.label.as_str(), |(_, name)| name)
-                        .to_owned(),
+                    tree_form::remote_branch_name_from_remotes(branch, remotes).to_owned(),
                     String::new(),
                     String::new(),
                 ],
@@ -312,14 +329,55 @@ impl ManagementDialog {
             }
             tree
         });
+        let worktree_open = worktree
+            .as_ref()
+            .filter(|_| !current)
+            .map(|tree| (tree.root.clone(), tree.available));
         let mut menu = BranchMenu::new(self.panel.clone(), branch.clone(), current, worktree);
         menu.dialog = Some(cx.weak_entity());
+        let checkout = ManageGit::CheckoutBranch {
+            name: branch.label.clone(),
+            oid: branch.oid.clone(),
+        };
         let delete = ManageGit::DeleteBranch {
             name: branch.label.clone(),
             oid: branch.oid.clone(),
         };
         row(index, &branch.label, status, None, colors)
             .debug_selector(move || format!("git-management-branch:{index}"))
+            .when_some(worktree_open, |row, (root, available)| {
+                let enabled = !self.pending && available;
+                row.child(
+                    icon_button(
+                        ("git-branch-open-worktree", index),
+                        action_icon(IconName::LogIn, colors.accent, enabled),
+                        t!("git.branch_open_worktree"),
+                    )
+                    .debug_selector(move || format!("git-branch-open-worktree:{index}"))
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        _ = this.panel.update(cx, |panel, cx| {
+                            window.close_all_dialogs(cx);
+                            panel.open_managed_worktree(root.clone(), window, cx);
+                        });
+                    })),
+                )
+            })
+            .when(!current && item.worktree.is_none(), |row| {
+                let enabled = !self.pending && !self.loading;
+                row.child(
+                    icon_button(
+                        ("git-branch-checkout", index),
+                        action_icon(IconName::GitBranch, colors.accent, enabled),
+                        t!("git.branch_checkout"),
+                    )
+                    .debug_selector(move || format!("git-branch-checkout:{index}"))
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run(checkout.clone(), window, cx);
+                    })),
+                )
+            })
             .children(branch_status(
                 &branch.reference,
                 current,
