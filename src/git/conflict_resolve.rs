@@ -374,6 +374,7 @@ pub fn parse_conflicts_in_text(text: &str) -> ConflictParseResult {
 }
 
 /// Returns `true` if `text` contains any valid conflict blocks or malformed conflict markers.
+#[cfg(test)]
 pub fn has_any_conflict_markers(text: &str) -> bool {
     let parsed = parse_conflicts_in_text(text);
     !parsed.conflicts.is_empty() || !parsed.malformed_marker_lines.is_empty()
@@ -381,6 +382,7 @@ pub fn has_any_conflict_markers(text: &str) -> bool {
 
 /// Analyzes all conflicts in `disk_text`, recovering Base text, computing inline token diffs,
 /// and synthesizing deterministic Magic Wand auto-resolutions where safe.
+#[cfg(test)]
 pub fn analyze_conflicts(
     disk_text: &str,
     base_blob: Option<&str>,

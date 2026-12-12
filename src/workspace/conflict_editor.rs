@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    FILE_TOOLBAR_HEIGHT, OpenFile, Palette, Workspace, WorkspaceView, action_button,
+    FILE_TOOLBAR_HEIGHT, Palette, Workspace, WorkspaceView, action_button,
     code_theme::{self, ConflictPalette},
     compact_icon_button, file_name, file_type_icon, icon,
     image_preview::{decode_preview, display_size, preview_image},
@@ -666,12 +666,6 @@ impl Workspace {
     pub(super) fn active_special_conflict(&self) -> Option<&Path> {
         let path = self.tabs.active()?;
         self.is_special_conflict(path).then_some(path)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn active_conflict_file(&self) -> Option<&OpenFile> {
-        let file = self.active_file()?;
-        file.conflict.active.then_some(file)
     }
 
     /// Fetches the current repository conflict session in the background and syncs open buffers.

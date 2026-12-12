@@ -1,5 +1,6 @@
 use rust_i18n::t;
 
+#[cfg(feature = "desktop")]
 mod edit_history;
 pub(crate) mod files;
 pub(crate) mod markdown_title;
@@ -8,7 +9,9 @@ mod selection;
 pub(crate) use selection::{Worktree, local_worktrees};
 #[cfg(feature = "desktop")]
 mod search_history;
+#[cfg(feature = "desktop")]
 mod session_state;
+#[cfg(feature = "desktop")]
 mod state;
 pub(crate) mod worktree_identity;
 #[cfg(feature = "desktop")]
@@ -25,22 +28,25 @@ pub(crate) use session_state::{AppSession, SavedWindow};
 pub(crate) use worktree_state::WorktreeState;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
 #[cfg(feature = "desktop")]
-use std::{io::BufWriter, sync::Arc};
+use std::{collections::BTreeSet, io::BufWriter, sync::Arc};
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "desktop")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 #[cfg(feature = "desktop")]
 use gpui_base::input::{InvalidUtf8, Rope, RopeBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+#[cfg(feature = "desktop")]
 use crate::{
     remote::{Bytes, RepoPath, Request, SshSession, SshTarget},
     session::WorktreeSession,
@@ -67,9 +73,24 @@ pub(crate) const LONG_LINE_THRESHOLD_BYTES: usize = 20_000;
 pub(crate) const MAX_EDITABLE_LOCAL_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
+#[cfg(not(feature = "desktop"))]
+#[derive(Clone)]
+pub(crate) enum NoSsh {}
+
+#[cfg(not(feature = "desktop"))]
+impl NoSsh {
+    pub(crate) fn call<T>(&self, _: crate::remote::Request) -> Result<T> {
+        match *self {}
+    }
+}
+
 #[derive(Clone)]
 pub struct Repository {
+    #[cfg(feature = "desktop")]
     pub(crate) ssh: Option<SshSession>,
+    #[cfg(not(feature = "desktop"))]
+    pub(crate) ssh: Option<NoSsh>,
+    #[cfg(feature = "desktop")]
     remote_identity: Option<String>,
     #[cfg(feature = "desktop")]
     remote_resource_read: bool,
@@ -88,6 +109,7 @@ pub struct Repository {
     pub branch: String,
     pub children: BTreeMap<PathBuf, Vec<Entry>>,
     pub(crate) common_dir: PathBuf,
+    #[cfg(feature = "desktop")]
     pub(crate) lazy_tree: bool,
     #[cfg(feature = "desktop")]
     document_batches: std::sync::Arc<std::sync::OnceLock<bool>>,
@@ -111,6 +133,7 @@ impl Repository {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(feature = "desktop")]
         if let Some(target) = SshTarget::parse(path)? {
             let path = target.path.clone();
             return Self::open_ssh(SshSession::connect(target)?, path);
@@ -118,6 +141,7 @@ impl Repository {
         Self::open_root(repository_root(path)?)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn open_ssh(ssh: SshSession, path: PathBuf) -> Result<Self> {
         let version = crate::remote::LAZY_TREE_VERSION;
         let lazy_tree = ssh
@@ -163,6 +187,7 @@ impl Repository {
         let children = files::scan_directories(&root, vec![PathBuf::new()])?;
         Ok(Self {
             ssh: None,
+            #[cfg(feature = "desktop")]
             remote_identity: None,
             #[cfg(feature = "desktop")]
             remote_resource_read: false,
@@ -179,6 +204,7 @@ impl Repository {
             branch,
             children,
             common_dir,
+            #[cfg(feature = "desktop")]
             lazy_tree: true,
             #[cfg(feature = "desktop")]
             document_batches: Default::default(),
@@ -323,8 +349,8 @@ impl Repository {
         Ok(target)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn storage_key(&self) -> &[u8] {
-        #[cfg(feature = "desktop")]
         if let Some(state) = &self.worktree_state {
             return state.storage_key();
         }
@@ -389,19 +415,24 @@ impl Repository {
     }
 
     pub(crate) fn exists(&self, path: &Path) -> bool {
-        match &self.ssh {
-            Some(ssh) => RepoPath::from_local(path)
+        #[cfg(feature = "desktop")]
+        if let Some(ssh) = &self.ssh {
+            return RepoPath::from_local(path)
                 .and_then(|path| ssh.call::<bool>(Request::Exists(path)))
-                .unwrap_or(false),
-            None => self.resolve(path).is_ok(),
+                .unwrap_or(false);
         }
+        self.resolve(path).is_ok()
     }
 
     pub(crate) fn bytes(&self, path: &Path, asset: bool) -> Result<Vec<u8>> {
-        match &self.ssh {
-            Some(ssh) => read_remote_bytes(ssh, path, asset),
-            None if asset => read_asset(&self.root, path),
-            None => read_bytes(&self.resolve(path)?),
+        #[cfg(feature = "desktop")]
+        if let Some(ssh) = &self.ssh {
+            return read_remote_bytes(ssh, path, asset);
+        }
+        if asset {
+            read_asset(&self.root, path)
+        } else {
+            read_bytes(&self.resolve(path)?)
         }
     }
 
@@ -432,17 +463,20 @@ impl Repository {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn read_markdown(&self, path: &Path) -> Result<String> {
         decode_markdown(self.bytes(path, false)?)
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn read_remote_bytes(ssh: &SshSession, path: &Path, asset: bool) -> Result<Vec<u8>> {
     Ok(ssh
         .call::<Bytes>(Request::Read(RepoPath::from_local(path)?, asset))?
         .0)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn decode_markdown(bytes: Vec<u8>) -> Result<String> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .context(t!("storage.text_only"))?;
@@ -715,6 +749,7 @@ pub(crate) fn resolve_file(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn canonical_local_file(path: &Path) -> Result<PathBuf> {
     let target = path.canonicalize()?;
     ensure!(
@@ -724,6 +759,7 @@ pub(crate) fn canonical_local_file(path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn resolve_local_file(path: &Path) -> Result<PathBuf> {
     let target = canonical_local_file(path)?;
     ensure!(target == path, t!("storage.local_regular_file"));
@@ -769,6 +805,7 @@ pub struct Document {
     pub conflict: bool,
     // Tracks the on-disk representation after the editor text has been normalized.
     pub mixed_newlines: bool,
+    #[cfg(feature = "desktop")]
     pub(crate) missing: bool,
     #[cfg(feature = "desktop")]
     pub(crate) disk_issue: Option<FileReadIssue>,
@@ -776,6 +813,7 @@ pub struct Document {
     pub(crate) saved_invalid_utf8: Arc<Vec<InvalidUtf8>>,
     #[cfg(feature = "desktop")]
     draft_invalid_utf8: Option<Arc<Vec<InvalidUtf8>>>,
+    #[cfg(feature = "desktop")]
     pub(crate) identity: Option<LocalFileIdentity>,
     #[cfg(feature = "desktop")]
     pub(crate) large_file: bool,
@@ -785,12 +823,17 @@ pub struct Document {
     pub(crate) longest_row: usize,
     #[cfg(feature = "desktop")]
     pub(crate) initial_rope: Option<Rope>,
+    #[cfg(any(feature = "desktop", test))]
     bom: bool,
+    #[cfg(any(feature = "desktop", test))]
     crlf: bool,
+    #[cfg(any(feature = "desktop", test))]
     baseline: [u8; 32],
+    #[cfg(any(feature = "desktop", test))]
     recovered_baseline: Option<[u8; 32]>,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) type LocalFileIdentity = (u64, u64, Option<std::time::SystemTime>);
 
 impl Document {
@@ -818,6 +861,7 @@ impl Document {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn open(repo: &Repository, path: &Path, store: &Store) -> Result<Self> {
         Self::open_with_mode(Some(repo), path, store, Utf8Mode::Strict)
     }
@@ -836,6 +880,7 @@ impl Document {
         Self::open_with_mode(repo, path, store, Utf8Mode::Preview)
     }
 
+    #[cfg(feature = "desktop")]
     fn open_with_mode(
         repo: Option<&Repository>,
         path: &Path,
@@ -843,16 +888,12 @@ impl Document {
         mode: Utf8Mode,
     ) -> Result<Self> {
         let disk = Self::read_for_sync_with_mode(repo, path, mode)?;
-        #[cfg(feature = "desktop")]
         let skip_draft = disk.as_ref().is_some_and(|doc| doc.large_file);
-        #[cfg(not(feature = "desktop"))]
-        let skip_draft = false;
         let draft = if skip_draft {
             None
         } else {
             store.editor_draft(repo, path)?
         };
-        #[cfg(feature = "desktop")]
         if mode == Utf8Mode::Strict
             && draft
                 .as_ref()
@@ -879,6 +920,7 @@ impl Document {
         Ok(Some(document))
     }
 
+    #[cfg(feature = "desktop")]
     fn open_with_draft(disk: Option<Self>, draft: Option<Draft>) -> Result<Self> {
         if let Some(mut document) = disk {
             document.apply_draft(draft);
@@ -892,20 +934,13 @@ impl Document {
             conflict: false,
             mixed_newlines: false,
             missing: true,
-            #[cfg(feature = "desktop")]
             disk_issue: None,
-            #[cfg(feature = "desktop")]
             saved_invalid_utf8: Arc::default(),
-            #[cfg(feature = "desktop")]
             draft_invalid_utf8: Some(Arc::new(draft.invalid_utf8)),
             identity: None,
-            #[cfg(feature = "desktop")]
             large_file: false,
-            #[cfg(feature = "desktop")]
             max_line_bytes: 0,
-            #[cfg(feature = "desktop")]
             longest_row: 0,
-            #[cfg(feature = "desktop")]
             initial_rope: None,
             bom: draft.format & 1 != 0,
             crlf: draft.format & 2 != 0,
@@ -914,13 +949,12 @@ impl Document {
         })
     }
 
+    #[cfg(feature = "desktop")]
     fn apply_draft(&mut self, draft: Option<Draft>) {
-        #[cfg(feature = "desktop")]
         if self.large_file {
             return;
         }
         if let Some(draft) = draft.filter(|draft| {
-            #[cfg(feature = "desktop")]
             if draft.invalid_utf8 != *self.saved_invalid_utf8 {
                 return true;
             }
@@ -933,15 +967,12 @@ impl Document {
                 self.crlf = draft.format & 2 != 0;
             }
             self.text = draft.text;
-            #[cfg(feature = "desktop")]
-            {
-                self.draft_invalid_utf8 = Some(Arc::new(draft.invalid_utf8));
-                self.initial_rope = None;
-            }
+            self.draft_invalid_utf8 = Some(Arc::new(draft.invalid_utf8));
+            self.initial_rope = None;
         }
     }
 
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn read(repo: &Repository, path: &Path) -> Result<Self> {
         if path.is_absolute() {
             return Self::read_local(path);
@@ -960,13 +991,13 @@ impl Document {
         Self::read_for_sync_with_mode(repo, path, Utf8Mode::Preview)
     }
 
+    #[cfg(feature = "desktop")]
     fn read_for_sync_with_mode(
         repo: Option<&Repository>,
         path: &Path,
         mode: Utf8Mode,
     ) -> Result<Option<Self>> {
         if let Some(repo) = repo.filter(|repo| !path.is_absolute() && repo.ssh.is_some()) {
-            #[cfg(feature = "desktop")]
             if let Some(ssh) = &repo.ssh
                 && ssh.supports_editor_read()
             {
@@ -983,7 +1014,6 @@ impl Document {
                     .map(|bytes| Self::decode_with_mode(bytes, mode))
                     .transpose(),
                 Err(error) => {
-                    #[cfg(feature = "desktop")]
                     if let Ok(details) = file_details(Some(repo), path)
                         && details.size > MAX_FILE_BYTES
                     {
@@ -1011,24 +1041,14 @@ impl Document {
         }
     }
 
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn read_local(path: &Path) -> Result<Self> {
         Self::read_resolved(&resolve_local_file(path)?, Utf8Mode::Strict)
     }
 
+    #[cfg(feature = "desktop")]
     fn read_resolved(path: &Path, mode: Utf8Mode) -> Result<Self> {
-        #[cfg(feature = "desktop")]
-        {
-            read_resolved_streaming(path, mode)
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            let file = open_document_file(path)?;
-            let identity = file_identity(&file.metadata()?);
-            let mut document = Self::decode_with_mode(read_document_bytes(file)?, mode)?;
-            document.identity = identity;
-            Ok(document)
-        }
+        read_resolved_streaming(path, mode)
     }
 
     pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self> {
@@ -1068,10 +1088,14 @@ impl Document {
         };
         #[cfg(not(feature = "desktop"))]
         debug_assert!(!malformed);
+        #[cfg(any(feature = "desktop", test))]
         let baseline = digest(&bytes);
         let mut endings = disk
             .match_indices('\n')
             .map(|(index, _)| index > 0 && disk.as_bytes()[index - 1] == b'\r');
+        #[cfg(any(feature = "desktop", test))]
+        let crlf = endings.next().unwrap_or(false);
+        #[cfg(not(any(feature = "desktop", test)))]
         let crlf = endings.next().unwrap_or(false);
         let mut normalized = disk.replace("\r\n", "\n");
         let has_crlf = normalized.len() != disk.len();
@@ -1104,6 +1128,7 @@ impl Document {
             restored: false,
             conflict: false,
             mixed_newlines,
+            #[cfg(feature = "desktop")]
             missing: false,
             #[cfg(feature = "desktop")]
             disk_issue: None,
@@ -1111,6 +1136,7 @@ impl Document {
             saved_invalid_utf8,
             #[cfg(feature = "desktop")]
             draft_invalid_utf8: None,
+            #[cfg(feature = "desktop")]
             identity: None,
             #[cfg(feature = "desktop")]
             large_file,
@@ -1120,14 +1146,18 @@ impl Document {
             longest_row,
             #[cfg(feature = "desktop")]
             initial_rope,
+            #[cfg(any(feature = "desktop", test))]
             bom,
+            #[cfg(any(feature = "desktop", test))]
             crlf,
+            #[cfg(any(feature = "desktop", test))]
             baseline,
+            #[cfg(any(feature = "desktop", test))]
             recovered_baseline: None,
         })
     }
 
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code, unused_mut))]
+    #[cfg_attr(not(feature = "desktop"), allow(unused_mut))]
     pub(crate) fn into_text(mut self) -> String {
         if !self.text.is_empty() {
             return self.text;
@@ -1172,6 +1202,7 @@ impl Document {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn persist_draft(
         &self,
         repo: &Repository,
@@ -1198,6 +1229,7 @@ impl Document {
         self.baseline
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn edit_baseline(&self) -> [u8; 32] {
         self.recovered_baseline.unwrap_or(self.baseline)
     }
@@ -1215,6 +1247,7 @@ impl Document {
             .any(|(bom, crlf)| EncodedRope::new(rope, bom, crlf, invalid_utf8).digest() == expected)
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn encode_text(&self, text: &str) -> Vec<u8> {
         let mut encoded = Vec::new();
         if self.bom {
@@ -1289,6 +1322,7 @@ impl Document {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn save(
         &mut self,
         repo: &Repository,
@@ -1300,17 +1334,18 @@ impl Document {
         store.discard_draft(repo, path)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn save_to(&mut self, repo: &Repository, path: &Path, text: &str) -> Result<()> {
         self.save_target(Some(repo), path, text)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn save_target(
         &mut self,
         repo: Option<&Repository>,
         path: &Path,
         text: &str,
     ) -> Result<()> {
-        #[cfg(feature = "desktop")]
         self.check_plain_text_save()?;
         ensure!(!self.conflict, t!("storage.draft_conflict"));
         let encoded = self.encode_text(text);
@@ -1486,6 +1521,7 @@ impl Document {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
     fn finish_save(
         &mut self,
         written: Result<bool>,
@@ -2230,10 +2266,12 @@ pub(crate) fn searchable_snapshot(
     Ok(Some(unsafe { memmap2::MmapOptions::new().map(&snapshot)? }))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn local_file_identity(path: &Path) -> Option<LocalFileIdentity> {
     file_identity(&path.symlink_metadata().ok()?)
 }
 
+#[cfg(feature = "desktop")]
 fn file_identity(metadata: &fs::Metadata) -> Option<LocalFileIdentity> {
     #[cfg(unix)]
     {
@@ -2273,35 +2311,35 @@ pub(crate) struct WindowGeometry {
     pub maximized: bool,
 }
 
+#[cfg(feature = "desktop")]
 pub struct Store {
     root: PathBuf,
-    #[cfg(feature = "desktop")]
     ai: std::sync::OnceLock<crate::ai::Service>,
     state: std::sync::Mutex<Option<rusqlite::Connection>>,
-    #[cfg(feature = "desktop")]
     search_histories: std::sync::Mutex<search_history::SearchHistories>,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) struct Draft {
     baseline: [u8; 32],
     text: String,
     format: u8,
-    #[cfg(feature = "desktop")]
     invalid_utf8: Vec<InvalidUtf8>,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize, Serialize)]
 pub struct Location {
     pub root: PathBuf,
     pub file: Option<PathBuf>,
 }
 
+#[cfg(feature = "desktop")]
 impl Store {
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn ai(&self, config: &crate::config::ConfigFile) -> crate::ai::Service {
         self.ai
             .get_or_init(|| {
@@ -2332,10 +2370,8 @@ impl Store {
         fs::create_dir_all(&root)?;
         Ok(Self {
             root,
-            #[cfg(feature = "desktop")]
             ai: Default::default(),
             state: Default::default(),
-            #[cfg(feature = "desktop")]
             search_histories: Default::default(),
         })
     }
@@ -2354,7 +2390,6 @@ impl Store {
         Ok(session)
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn session_for_open(
         &self,
         repo: &Repository,
@@ -2449,7 +2484,6 @@ impl Store {
         self.update_editor_draft(Some(repo), path, None, None)
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn discard_local_editor_draft(&self, path: &Path) -> Result<()> {
         self.update_editor_draft(None, path, None, None)
     }

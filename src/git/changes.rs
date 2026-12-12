@@ -87,7 +87,7 @@ pub(crate) enum ConflictKind {
 }
 
 impl ConflictKind {
-    #[allow(dead_code)]
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::BothModified => "UU",

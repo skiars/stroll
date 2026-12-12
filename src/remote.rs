@@ -1,13 +1,11 @@
 use rust_i18n::t;
 
+#[cfg(feature = "desktop")]
 mod client;
 mod server;
 
 #[cfg(feature = "desktop")]
-pub(crate) use client::PendingCall;
-pub(crate) use client::SshSession;
-#[cfg(feature = "desktop")]
-use client::helper_command;
+pub(crate) use client::{PendingCall, SshSession, helper_command};
 pub use server::{serve, serve_lsp, serve_lsp_setup};
 
 use std::{
@@ -78,6 +76,7 @@ pub(crate) const BRANCH_START_AND_UPSTREAM_VERSION: u32 = 53;
 pub(crate) const CONFLICT_EDITOR_VERSION: u32 = 54;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SshTarget {
     pub host: String,
@@ -85,6 +84,7 @@ pub(crate) struct SshTarget {
     pub path: PathBuf,
 }
 
+#[cfg(feature = "desktop")]
 impl SshTarget {
     pub fn parse(path: &Path) -> Result<Option<Self>> {
         let Some(value) = path.to_str().and_then(|path| path.strip_prefix("ssh://")) else {

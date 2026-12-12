@@ -10,9 +10,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "desktop")]
 use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 
-use super::{Location, Repository, Store, git};
+#[cfg(feature = "desktop")]
+use super::{Location, Store};
+use super::{Repository, git};
 use crate::paths;
 
 pub(crate) fn repository_root(path: &Path) -> Result<PathBuf> {
@@ -114,6 +117,7 @@ impl Worktree {
 
 impl Repository {
     pub(crate) fn worktrees(&self) -> Result<Vec<Worktree>> {
+        #[cfg(feature = "desktop")]
         if let Some(ssh) = &self.ssh {
             let mut trees: Vec<Worktree> = ssh.call(crate::remote::Request::Worktrees)?;
             for tree in &mut trees {
@@ -262,8 +266,10 @@ fn is_repository_root(path: &Path) -> bool {
             .is_ok_and(|root| path.canonicalize().is_ok_and(|path| root == path))
 }
 
+#[cfg(feature = "desktop")]
 const RECENT_REPOSITORY_LIMIT: usize = 30;
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct RecentRepository {
     pub(crate) root: PathBuf,
@@ -274,6 +280,7 @@ pub(crate) struct RecentRepository {
     previous_worktrees: Vec<RecentWorktree>,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Deserialize, Serialize)]
 struct RecentWorktree {
     root: PathBuf,
@@ -281,17 +288,14 @@ struct RecentWorktree {
     id: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 impl RecentRepository {
-    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn name(&self) -> String {
         project_name(&self.root, &self.common_dir)
     }
 
     pub(crate) fn record(recents: &mut Vec<Self>, repo: &Repository) {
-        #[cfg(feature = "desktop")]
         let worktree_id = repo.worktree_state.as_ref().map(|state| state.id.clone());
-        #[cfg(not(feature = "desktop"))]
-        let worktree_id: Option<String> = None;
 
         let mut previous_worktrees = Vec::new();
         if let Some(index) = recents
@@ -325,7 +329,6 @@ impl RecentRepository {
         recents.truncate(RECENT_REPOSITORY_LIMIT);
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn sort_worktrees(&self, trees: &mut [Worktree], remote: bool) {
         let history = std::iter::once((&self.root, self.worktree_id.as_ref()))
             .chain(
@@ -353,7 +356,7 @@ impl RecentRepository {
     }
 }
 
-#[cfg(any(feature = "desktop", test))]
+#[cfg(feature = "desktop")]
 pub(crate) fn project_name(root: &Path, common_dir: &Path) -> String {
     if let Ok(Some(target)) = crate::remote::SshTarget::parse(root) {
         let project = ssh_project_name(&target, common_dir);
@@ -367,7 +370,7 @@ pub(crate) fn project_name(root: &Path, common_dir: &Path) -> String {
     directory_name(project)
 }
 
-#[cfg(any(feature = "desktop", test))]
+#[cfg(feature = "desktop")]
 pub(crate) fn ssh_project_name(target: &crate::remote::SshTarget, common_dir: &Path) -> String {
     common_dir
         .to_str()
@@ -377,6 +380,7 @@ pub(crate) fn ssh_project_name(target: &crate::remote::SshTarget, common_dir: &P
         .map_or_else(|| t!("repository.unnamed").into_owned(), str::to_owned)
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize, Serialize)]
 struct StartupLocation {
     location: Location,
@@ -384,6 +388,7 @@ struct StartupLocation {
     common_dir: PathBuf,
 }
 
+#[cfg(feature = "desktop")]
 fn startup_location(db: &rusqlite::Connection) -> Result<Option<StartupLocation>> {
     let value: Option<Vec<u8>> = db
         .query_row(
@@ -395,12 +400,12 @@ fn startup_location(db: &rusqlite::Connection) -> Result<Option<StartupLocation>
     Ok(value.as_deref().map(serde_json::from_slice).transpose()?)
 }
 
+#[cfg(feature = "desktop")]
 impl Store {
     pub fn location(&self) -> Result<Option<Location>> {
         self.with_state(|db| Ok(startup_location(db)?.map(|state| state.location)))
     }
 
-    #[cfg(feature = "desktop")]
     pub(super) fn saved_repository(
         &self,
         root: &Path,
@@ -427,7 +432,6 @@ impl Store {
         })
     }
 
-    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn recent_repositories(&self) -> Result<Vec<RecentRepository>> {
         self.with_state(|db| {
             let mut query =
@@ -442,7 +446,6 @@ impl Store {
     pub fn remember_repository(&self, repo: &Repository) -> Result<()> {
         self.with_state(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            #[cfg(feature = "desktop")]
             if let Some(state) = &repo.worktree_state {
                 super::worktree_state::write_worktree(&tx, state)?;
             }
@@ -495,7 +498,6 @@ impl Store {
         })
     }
 
-    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn forget_recent(&self, common_dir: &Path) -> Result<()> {
         self.with_state(|db| {
             db.execute(
@@ -507,7 +509,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
 

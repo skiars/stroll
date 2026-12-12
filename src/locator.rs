@@ -1093,7 +1093,7 @@ pub(crate) fn search_visible_text(
 
 struct FileMatches<'a> {
     text: &'a str,
-    hits: Matches<'a, 'a>,
+    hits: Matches<'a, 'a, str>,
     lines: std::iter::Peekable<memchr::Memchr<'a>>,
     line: u32,
     line_start: usize,
@@ -1991,6 +1991,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn two_tier_path_cache_stale_while_revalidate_and_tier2_eviction() -> Result<()> {
         use std::fs;
@@ -2043,6 +2044,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn document_tree_to_locator_catalog_preserves_visibility_priority() {
         let mut fast = HashSet::new();

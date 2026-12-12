@@ -19,7 +19,7 @@ enum FrontmatterKind {
 }
 
 /// Extract a YAML or TOML frontmatter `title` field from the beginning of a Markdown document.
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn extract_frontmatter_title(text: &str) -> Option<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (title, _) = parse_frontmatter(text);

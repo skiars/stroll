@@ -29,9 +29,11 @@ pub mod remote;
 pub mod repository;
 #[cfg(feature = "desktop")]
 mod resource_cache;
+#[cfg(feature = "desktop")]
 mod session;
 #[cfg(feature = "desktop")]
 mod symbols;
+#[cfg(feature = "desktop")]
 pub mod tabs;
 #[cfg(feature = "desktop")]
 mod terminal;

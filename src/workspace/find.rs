@@ -114,7 +114,7 @@ pub(super) fn compile(
                 }
                 let slice = rope.slice(range.clone()).to_string();
                 let captures = pattern
-                    .captures_from_pos(&slice, 0)
+                    .captures_from_pos(slice.as_str(), 0)
                     .map_err(|_| t!("locator.search_timeout").to_string())?
                     .filter(|captures| {
                         captures
@@ -436,7 +436,7 @@ impl<'a> Replacement<'a> {
         Ok(Self(parts))
     }
 
-    fn expand(&self, captures: &Captures<'_>, remaining: usize) -> Result<String, String> {
+    fn expand(&self, captures: &Captures<'_, str>, remaining: usize) -> Result<String, String> {
         let mut result = String::new();
         for part in &self.0 {
             let text = match part {

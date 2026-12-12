@@ -16,9 +16,9 @@ use super::{
 use crate::repository::{Worktree, local_worktrees};
 
 mod worktree_removal;
-pub(crate) use worktree_removal::{
-    WorktreeRemovalAction, WorktreeRemovalPreview, preview_worktree_removal,
-};
+#[cfg(feature = "desktop")]
+pub(crate) use worktree_removal::WorktreeRemovalAction;
+pub(crate) use worktree_removal::{WorktreeRemovalPreview, preview_worktree_removal};
 use worktree_removal::{apply_worktree_removal, remove_worktree, worktree_file_status};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
