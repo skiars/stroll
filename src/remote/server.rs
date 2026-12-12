@@ -307,6 +307,7 @@ impl Server {
                             | super::TERMINAL_TITLE_VERSION
                             | super::WORKTREE_TRACKING_VERSION
                             | super::TERMINAL_EXIT_STATUS_VERSION
+                            | super::REMOTE_LANGUAGE_PACKS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -1057,6 +1058,7 @@ impl Server {
                 let config = worktree_lsp(root)?;
                 value(LspSnapshot::publish(&mut snapshot, root, config)?)
             }
+            Request::RemoteLanguagePacks => value(crate::language::packs::load_installed()),
             Request::WorktreeLspRoot(roots, file) => {
                 roots.validate()?;
                 crate::repository::resolve_file(root, file.as_path())?;

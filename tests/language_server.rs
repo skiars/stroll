@@ -249,3 +249,169 @@ exec /bin/sh -c "$2"
     }
     Ok(())
 }
+
+#[test]
+fn remote_helper_serves_language_packs_and_external_lsp_from_remote_home() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    ensure!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()?
+            .success()
+    );
+    fs::write(root.join("main.example"), "example\n")?;
+    let home = root.join("remote-home");
+    let pack = home.join("language-packs/example");
+    fs::create_dir_all(pack.join("syntaxes"))?;
+    let outside = root.join("outside.tmLanguage.json");
+    fs::write(&outside, r#"{"scopeName":"source.outside","patterns":[]}"#)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, pack.join("syntaxes/escaped.tmLanguage.json"))?;
+
+    let manifest = serde_json::json!({
+        "contributes": {
+            "languages": [{
+                "id": "example",
+                "extensions": [".example"],
+                "configuration": "./language-configuration.json"
+            }, {
+                "id": "traversal",
+                "extensions": [".trav"],
+                "configuration": "../outside.tmLanguage.json"
+            }],
+            "grammars": [{
+                "language": "example",
+                "scopeName": "source.example",
+                "path": "./syntaxes/example.tmLanguage.json"
+            }, {
+                "language": "ignored-plist",
+                "scopeName": "source.plist",
+                "path": "./syntaxes/ignored.tmLanguage"
+            }, {
+                "language": "escaped",
+                "scopeName": "source.escaped",
+                "path": "./syntaxes/escaped.tmLanguage.json"
+            }]
+        }
+    })
+    .to_string();
+    let config_bytes = br##"{"comments":{"lineComment":"#"}}"##;
+    let grammar_bytes = br#"{"scopeName":"source.example","patterns":[]}"#;
+    fs::write(pack.join("package.json"), &manifest)?;
+    fs::write(pack.join("language-configuration.json"), config_bytes)?;
+    fs::write(pack.join("syntaxes/example.tmLanguage.json"), grammar_bytes)?;
+    fs::write(pack.join("syntaxes/ignored.tmLanguage"), "<plist/>")?;
+    fs::write(
+        home.join("lsp.json"),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "example",
+            "languages": {".example": "example"},
+            "server": {
+                "command": "example-lsp",
+                "args": ["--stdio"],
+                "env": {"SECRET": "1"},
+                "initializationOptions": {"remote": true}
+            }
+        }]))?,
+    )?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stroll-remote"))
+        .env("STROLL_HOME", &home)
+        .env_remove("STROLL_LSP_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    let call = |id: u64,
+                request: Value,
+                stdin: &mut std::process::ChildStdin,
+                stdout: &mut std::process::ChildStdout|
+     -> Result<Value> {
+        let frame = serde_json::to_vec(&serde_json::json!({"id": id, "request": request}))?;
+        stdin.write_all(&(frame.len() as u32).to_be_bytes())?;
+        stdin.write_all(&frame)?;
+        stdin.flush()?;
+        let mut len = [0u8; 4];
+        stdout.read_exact(&mut len)?;
+        let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+        stdout.read_exact(&mut buf)?;
+        let reply: Value = serde_json::from_slice(&buf)?;
+        assert_eq!(reply["id"], id);
+        let ok = reply["result"]
+            .get("Ok")
+            .cloned()
+            .with_context(|| format!("RPC {id} failed: {reply}"))?;
+        Ok(ok)
+    };
+
+    assert_eq!(
+        call(1, serde_json::json!({"Hello": 1}), &mut stdin, &mut stdout)?,
+        1
+    );
+    assert_eq!(
+        call(2, serde_json::json!({"Hello": 52}), &mut stdin, &mut stdout)?,
+        52
+    );
+    let opened = call(
+        3,
+        serde_json::json!({"OpenWorkspace": root}),
+        &mut stdin,
+        &mut stdout,
+    )?;
+    assert!(opened.is_object());
+
+    let packs = call(
+        4,
+        serde_json::json!("RemoteLanguagePacks"),
+        &mut stdin,
+        &mut stdout,
+    )?;
+    let packs = packs.as_array().context("expected pack array")?;
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0]["name"], "example");
+    assert_eq!(
+        STANDARD.decode(packs[0]["manifest"].as_str().unwrap())?,
+        manifest.as_bytes()
+    );
+    let files = packs[0]["files"].as_object().unwrap();
+    assert_eq!(
+        STANDARD.decode(files["language-configuration.json"].as_str().unwrap())?,
+        config_bytes
+    );
+    assert_eq!(
+        STANDARD.decode(files["syntaxes/example.tmLanguage.json"].as_str().unwrap())?,
+        grammar_bytes
+    );
+    assert!(!files.contains_key("syntaxes/ignored.tmLanguage"));
+    assert!(!files.contains_key("syntaxes/escaped.tmLanguage.json"));
+    assert!(!files.contains_key("../outside.tmLanguage.json"));
+
+    let project = call(
+        5,
+        serde_json::json!({"RemoteLspProject": ["main.example", [], []]}),
+        &mut stdin,
+        &mut stdout,
+    )?;
+    let external = &project["External"];
+    assert_eq!(external["language_id"], "example");
+    assert_eq!(external["server"]["id"], "example");
+    assert_eq!(
+        external["server"]["server"]["initializationOptions"]["remote"],
+        true
+    );
+    assert_eq!(external["server"]["server"]["args"], serde_json::json!([]));
+    assert_eq!(external["server"]["server"]["env"], serde_json::json!({}));
+
+    drop(stdin);
+    let status = child.wait()?;
+    assert!(status.success());
+    Ok(())
+}

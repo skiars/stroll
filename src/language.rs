@@ -1,4 +1,5 @@
 pub(crate) mod external;
+pub(crate) mod packs;
 #[cfg(feature = "desktop")]
 pub(crate) mod resources;
 pub(crate) mod tools;

@@ -3,8 +3,6 @@ mod textmate_tokens;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::File,
-    io::Read as _,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -21,12 +19,14 @@ use gpui_component::{
         language_config::LanguageConfig,
     },
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::packs::{
+    JSON_LIMIT, MAX_CONTRIBUTIONS, MAX_EXTENSIONS, RemoteLanguagePack, decode_jsonc as decode,
+    normalize_relative, read_contained, read_local, relative,
+};
 use crate::repository::Repository;
-
-const JSON_LIMIT: usize = 256 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -118,26 +118,51 @@ impl LanguageResources {
     }
 
     pub(crate) fn load(repo: Option<&Repository>) -> Self {
+        Self::load_with_home(repo, crate::language::language_home().as_deref())
+    }
+
+    pub(crate) fn load_with_home(repo: Option<&Repository>, home: Option<&Path>) -> Self {
         builtin::register_grammars();
         let mut result = Self::default();
         let mut textmate = TextMate::default();
         let settings_path = Path::new(".stroll.json");
         if let Some(repo) = repo.filter(|repo| repo.exists(settings_path)) {
-            match read_repo(repo, settings_path, JSON_LIMIT).and_then(decode::<Settings>) {
+            match read_repo(repo, settings_path, JSON_LIMIT)
+                .and_then(|bytes| decode::<Settings>(&bytes))
+            {
                 Ok(settings) => {
-                    for path in settings.language_extension_paths.into_iter().take(32) {
+                    for path in settings
+                        .language_extension_paths
+                        .into_iter()
+                        .take(MAX_EXTENSIONS)
+                    {
                         result.load_extension(&path, Some(repo), &mut textmate);
                     }
                 }
                 Err(error) => eprintln!("Could not read {settings_path:?}: {error:#}"),
             }
         }
-        if let Some(home) = crate::language::language_home()
+        if let Some(ssh) = repo.and_then(|repo| repo.ssh.as_ref()) {
+            match ssh.remote_language_packs() {
+                Ok(Some(packs)) => {
+                    for pack in packs.into_iter().take(MAX_EXTENSIONS) {
+                        result.load_remote_pack(&pack, &mut textmate);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("Could not load remote language packs: {error:#}"),
+            }
+        }
+        if let Some(home) = home
             && let Ok(entries) = std::fs::read_dir(home.join("language-packs"))
         {
             let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
             paths.sort();
-            for path in paths.into_iter().filter(|path| path.is_dir()).take(32) {
+            for path in paths
+                .into_iter()
+                .filter(|path| path.is_dir())
+                .take(MAX_EXTENSIONS)
+            {
                 result.load_extension(&path, None, &mut textmate);
             }
         }
@@ -169,56 +194,75 @@ impl LanguageResources {
     }
 
     fn load_extension(&mut self, root: &Path, repo: Option<&Repository>, textmate: &mut TextMate) {
-        let read = |path: &Path, size| -> Result<Vec<u8>> {
-            ensure!(relative(path), "Invalid extension resource path");
-            match repo {
-                Some(repo) if repo.ssh.is_some() => {
-                    ensure!(
-                        relative(root),
-                        "Remote extensions must be inside the worktree"
-                    );
-                    let path = root
-                        .components()
-                        .chain(path.components())
-                        .filter_map(|part| match part {
-                            Component::Normal(name) => Some(name),
-                            _ => None,
-                        })
-                        .collect::<PathBuf>();
-                    read_repo(repo, &path, size)
-                }
-                _ => {
-                    let root = if let Some(repo) = repo {
-                        repo.root.join(root)
-                    } else {
-                        root.to_owned()
-                    };
-                    let root = root.canonicalize()?;
-                    let path = root.join(path).canonicalize()?;
-                    ensure!(
-                        path.starts_with(root),
-                        "Extension resource escapes its directory"
-                    );
-                    read_local(&path, size)
-                }
+        let label = format!("{root:?}");
+        self.load_extension_with(&label, textmate, |path, size| match repo {
+            Some(repo) if repo.ssh.is_some() => {
+                ensure!(relative(path), "Invalid extension resource path");
+                ensure!(
+                    relative(root),
+                    "Remote extensions must be inside the worktree"
+                );
+                let path = root
+                    .components()
+                    .chain(path.components())
+                    .filter_map(|part| match part {
+                        Component::Normal(name) => Some(name),
+                        _ => None,
+                    })
+                    .collect::<PathBuf>();
+                read_repo(repo, &path, size)
             }
-        };
+            _ => {
+                let root = if let Some(repo) = repo {
+                    repo.root.join(root)
+                } else {
+                    root.to_owned()
+                };
+                read_contained(&root, path, size)
+            }
+        });
+    }
 
-        let manifest = read(Path::new("package.json"), JSON_LIMIT).and_then(decode::<Manifest>);
+    fn load_remote_pack(&mut self, pack: &RemoteLanguagePack, textmate: &mut TextMate) {
+        let label = format!("remote pack {:?}", pack.name);
+        self.load_extension_with(&label, textmate, |path, size| {
+            let key = normalize_relative(path)?;
+            let bytes = if key == "package.json" {
+                &pack.manifest.0
+            } else {
+                pack.files
+                    .get(&key)
+                    .with_context(|| format!("Missing remote extension resource {key:?}"))?
+                    .0
+                    .as_slice()
+            };
+            ensure!(bytes.len() <= size, "Language resource exceeds size limit");
+            Ok(bytes.to_vec())
+        });
+    }
+
+    fn load_extension_with(
+        &mut self,
+        label: &str,
+        textmate: &mut TextMate,
+        read: impl Fn(&Path, usize) -> Result<Vec<u8>>,
+    ) {
+        let manifest = read(Path::new("package.json"), JSON_LIMIT)
+            .and_then(|bytes| decode::<Manifest>(&bytes));
         let contributions = match manifest {
             Ok(manifest) => manifest.contributes,
             Err(error) => {
-                eprintln!("Could not load language extension {root:?}: {error:#}");
+                eprintln!("Could not load language extension {label}: {error:#}");
                 return;
             }
         };
 
-        for entry in contributions.languages.into_iter().take(128) {
+        for entry in contributions.languages.into_iter().take(MAX_CONTRIBUTIONS) {
             let language = (|| -> Result<_> {
                 let mut language: Language = serde_json::from_value(entry)?;
                 if let Some(path) = &language.configuration {
-                    let configuration =
-                        read(path, JSON_LIMIT).and_then(decode::<EditorConfiguration>)?;
+                    let configuration = read(path, JSON_LIMIT)
+                        .and_then(|bytes| decode::<EditorConfiguration>(&bytes))?;
                     language.editing = Some(configuration.into_config());
                 }
                 Ok(language)
@@ -234,12 +278,12 @@ impl LanguageResources {
                 {
                     self.languages.push(language);
                 }
-                Ok(_) => eprintln!("Invalid language contribution in {root:?}"),
-                Err(error) => eprintln!("Could not load a language from {root:?}: {error:#}"),
+                Ok(_) => eprintln!("Invalid language contribution in {label}"),
+                Err(error) => eprintln!("Could not load a language from {label}: {error:#}"),
             }
         }
 
-        for entry in contributions.grammars.into_iter().take(128) {
+        for entry in contributions.grammars.into_iter().take(MAX_CONTRIBUTIONS) {
             let result = (|| {
                 let grammar: TextMateGrammar = serde_json::from_value(entry)?;
                 ensure!(
@@ -250,11 +294,11 @@ impl LanguageResources {
                     grammar.path.extension().is_some_and(|ext| ext == "json"),
                     "Expected a JSON TextMate grammar"
                 );
-                let value = decode::<Value>(read(&grammar.path, JSON_LIMIT)?)?;
+                let value = decode::<Value>(&read(&grammar.path, JSON_LIMIT)?)?;
                 textmate.add(grammar, value)
             })();
             if let Err(error) = result {
-                eprintln!("Could not load a TextMate grammar from {root:?}: {error:#}");
+                eprintln!("Could not load a TextMate grammar from {label}: {error:#}");
             }
         }
     }
@@ -499,8 +543,9 @@ impl LanguageResources {
                     aliases: Vec::new(),
                 });
         }
+        let mut seen_custom = HashSet::new();
         for language in &self.languages {
-            if !self.names.contains_key(&language.id) {
+            if !self.names.contains_key(&language.id) || !seen_custom.insert(language.id.as_str()) {
                 continue;
             }
             let label = language
@@ -683,14 +728,6 @@ const SCOPE_STYLES: &[(&str, &str)] = &[
     ("invalid", ""),
 ];
 
-fn decode<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<T> {
-    let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
-    Ok(jsonc_parser::parse_to_serde_value(
-        text,
-        &Default::default(),
-    )?)
-}
-
 fn read_repo(repo: &Repository, path: &Path, size: usize) -> Result<Vec<u8>> {
     if repo.ssh.is_none() {
         return read_local(&repo.resolve(path)?, size);
@@ -698,26 +735,6 @@ fn read_repo(repo: &Repository, path: &Path, size: usize) -> Result<Vec<u8>> {
     let bytes = repo.bytes(path, false)?;
     ensure!(bytes.len() <= size, "Language resource exceeds size limit");
     Ok(bytes)
-}
-
-fn read_local(path: &Path, size: usize) -> Result<Vec<u8>> {
-    ensure!(path.is_file(), "Expected a regular language resource file");
-    let file = File::open(path).with_context(|| format!("Could not open {path:?}"))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Expected a regular language resource file"
-    );
-    let mut bytes = Vec::new();
-    file.take(size as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= size, "Language resource exceeds size limit");
-    Ok(bytes)
-}
-
-fn relative(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 fn valid_name(value: &str) -> bool {
@@ -1214,6 +1231,324 @@ export const render = (visible: boolean) => <div>{visible}</div>
         assert!(resources.for_path(unregistered).is_none());
         assert!(resources.display_name_for_path(unregistered).is_none());
         assert!(!resources.is_source_file(unregistered));
+        Ok(())
+    }
+
+    fn write_test_pack(dir: &Path, id: &str, ext: &str, alias: &str, keyword: &str) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(
+            dir.join("package.json"),
+            json!({
+                "contributes": {
+                    "languages": [{
+                        "id": id,
+                        "extensions": [ext],
+                        "aliases": [alias],
+                        "configuration": "./language-configuration.json"
+                    }],
+                    "grammars": [{
+                        "language": id,
+                        "scopeName": format!("source.{id}"),
+                        "path": "./grammar.tmLanguage.json"
+                    }]
+                }
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            dir.join("language-configuration.json"),
+            r##"{"comments":{"lineComment":"#"},"autoClosingPairs":[["[","]"]]}"##,
+        )?;
+        std::fs::write(
+            dir.join("grammar.tmLanguage.json"),
+            json!({
+                "scopeName": format!("source.{id}"),
+                "patterns": [{
+                    "name": format!("keyword.control.{id}"),
+                    "match": format!("\\b{keyword}\\b")
+                }]
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    fn connect_ssh_fixture(
+        worktree: &Path,
+        remote_home: Option<&Path>,
+        supports_remote_packs: bool,
+    ) -> Result<Repository> {
+        use crate::remote::{SshSession, SshTarget};
+        let packs_file = worktree.join(".remote-packs.json");
+        let packs = super::super::packs::load_from_home(remote_home);
+        std::fs::write(&packs_file, serde_json::to_vec(&packs)?)?;
+        let mut helper =
+            std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+        helper
+            .arg("-u")
+            .arg("-c")
+            .arg(
+                r#"
+import base64
+import json
+from pathlib import Path
+import struct
+import sys
+
+root = Path(sys.argv[1])
+packs_file = Path(sys.argv[2])
+supports_packs = sys.argv[3] == "1"
+remote_packs_version = int(sys.argv[4])
+reader = sys.stdin.buffer
+writer = sys.stdout.buffer
+while header := reader.read(4):
+    call = json.loads(reader.read(struct.unpack(">I", header)[0]))
+    req = call["request"]
+    if "Hello" in req:
+        ver = req["Hello"]
+        if ver == remote_packs_version and not supports_packs:
+            reply = {"Err": "Unsupported"}
+        else:
+            reply = {"Ok": ver}
+    elif "OpenWorkspace" in req:
+        reply = {"Ok": {
+            "identity": "lang-pack-fixture", "root": str(root),
+            "common_dir": str(root / ".git"), "name": "fixture",
+            "branch": "main", "children": {},
+        }}
+    elif "Exists" in req:
+        reply = {"Ok": (root / req["Exists"]).exists()}
+    elif "Read" in req:
+        path, _ = req["Read"]
+        try:
+            reply = {"Ok": base64.b64encode((root / path).read_bytes()).decode()}
+        except OSError as error:
+            reply = {"Err": str(error)}
+    elif req == "RemoteLanguagePacks":
+        reply = {"Ok": json.loads(packs_file.read_bytes())}
+    else:
+        reply = {"Err": f"Unexpected request: {req}"}
+    data = json.dumps({"id": call["id"], "result": reply}).encode()
+    writer.write(struct.pack(">I", len(data)) + data)
+    writer.flush()
+"#,
+            )
+            .arg(worktree)
+            .arg(&packs_file)
+            .arg(if supports_remote_packs { "1" } else { "0" })
+            .arg(crate::remote::REMOTE_LANGUAGE_PACKS_VERSION.to_string());
+        let session = SshSession::connect_test_helper(
+            SshTarget {
+                host: "fixture".into(),
+                port: None,
+                path: worktree.to_owned(),
+            },
+            helper,
+        )?;
+        Repository::open_ssh(session, worktree.to_owned())
+    }
+
+    fn highlights_keyword(syntax_name: &str, text: &str, keyword: &str) -> bool {
+        let theme = HighlightTheme::default_dark();
+        let mut syntax = SyntaxHighlighter::new(syntax_name);
+        assert!(syntax.update(None, &Rope::from(text), None));
+        let start = text.find(keyword).unwrap();
+        let range = start..start + keyword.len();
+        syntax
+            .styles(&range, theme.as_ref())
+            .iter()
+            .any(|(span, style)| span == &range && Some(*style) == theme.style("keyword"))
+    }
+
+    #[test]
+    fn remote_language_packs_work_without_local_packs() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let worktree = fixture.path().join("repo");
+        let remote_home = fixture.path().join("remote-home");
+        let local_home = fixture.path().join("local-home");
+        std::fs::create_dir_all(worktree.join(".git"))?;
+        std::fs::create_dir_all(&local_home)?;
+        write_test_pack(
+            &remote_home.join("language-packs/remoteonly"),
+            "remoteonly",
+            ".ronly",
+            "Remote Only",
+            "when",
+        )?;
+
+        let repo = connect_ssh_fixture(&worktree, Some(&remote_home), true)?;
+        let resources = LanguageResources::load_with_home(Some(&repo), Some(&local_home));
+        let lang = resources
+            .for_path(Path::new("sample.ronly"))
+            .context("missing remote pack language")?;
+        assert_eq!(
+            resources
+                .display_name_for_path(Path::new("sample.ronly"))
+                .as_deref(),
+            Some("Remote Only")
+        );
+        assert!(
+            resources
+                .match_path(Path::new("sample.ronly"))
+                .and_then(|language| language.editing.as_ref())
+                .is_some()
+        );
+        assert!(
+            resources
+                .available_languages()
+                .iter()
+                .any(|option| option.id == "remoteonly" && option.label == "Remote Only")
+        );
+        let code_languages = resources.code_languages().context("code languages")?;
+        assert_eq!(code_languages.get("remoteonly"), Some(&lang));
+        assert!(highlights_keyword(&lang, "when ok\n", "when"));
+        assert!(highlights_keyword(
+            &resources.syntax_for_language("markdown"),
+            "```remoteonly\nwhen ok\n```\n",
+            "when"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_language_packs_respect_worktree_remote_local_precedence_and_fallback() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let worktree = fixture.path().join("repo");
+        let remote_home = fixture.path().join("remote-home");
+        let local_home = fixture.path().join("local-home");
+        std::fs::create_dir_all(worktree.join(".git"))?;
+
+        write_test_pack(
+            &worktree.join("editors/example"),
+            "example",
+            ".example",
+            "Worktree Example",
+            "wtkw",
+        )?;
+        std::fs::write(
+            worktree.join(".stroll.json"),
+            json!({"languageExtensionPaths": ["./editors/example"]}).to_string(),
+        )?;
+
+        write_test_pack(
+            &remote_home.join("language-packs/01-example"),
+            "example",
+            ".example",
+            "Remote Example",
+            "rmkw",
+        )?;
+        write_test_pack(
+            &remote_home.join("language-packs/02-remote"),
+            "remotelang",
+            ".rem",
+            "Remote Lang",
+            "rmonly",
+        )?;
+
+        write_test_pack(
+            &local_home.join("language-packs/01-example"),
+            "example",
+            ".example",
+            "Local Example",
+            "lckw",
+        )?;
+        write_test_pack(
+            &local_home.join("language-packs/02-remote"),
+            "remotelang",
+            ".rem",
+            "Local Override",
+            "lcover",
+        )?;
+        write_test_pack(
+            &local_home.join("language-packs/03-local"),
+            "locallang",
+            ".loc",
+            "Local Fallback",
+            "lconly",
+        )?;
+
+        let repo = connect_ssh_fixture(&worktree, Some(&remote_home), true)?;
+        let resources = LanguageResources::load_with_home(Some(&repo), Some(&local_home));
+
+        let example_lang = resources.for_path(Path::new("a.example")).unwrap();
+        assert_eq!(
+            resources
+                .display_name_for_path(Path::new("a.example"))
+                .as_deref(),
+            Some("Worktree Example")
+        );
+        assert!(highlights_keyword(&example_lang, "wtkw rmkw lckw", "wtkw"));
+        assert!(!highlights_keyword(&example_lang, "wtkw rmkw lckw", "rmkw"));
+        assert!(!highlights_keyword(&example_lang, "wtkw rmkw lckw", "lckw"));
+
+        let remote_lang = resources.for_path(Path::new("b.rem")).unwrap();
+        assert_eq!(
+            resources
+                .display_name_for_path(Path::new("b.rem"))
+                .as_deref(),
+            Some("Remote Lang")
+        );
+        assert!(highlights_keyword(&remote_lang, "rmonly lcover", "rmonly"));
+        assert!(!highlights_keyword(&remote_lang, "rmonly lcover", "lcover"));
+
+        let local_lang = resources.for_path(Path::new("c.loc")).unwrap();
+        assert_eq!(
+            resources
+                .display_name_for_path(Path::new("c.loc"))
+                .as_deref(),
+            Some("Local Fallback")
+        );
+        assert!(highlights_keyword(&local_lang, "lconly", "lconly"));
+
+        let options = resources.available_languages();
+        assert_eq!(
+            options
+                .iter()
+                .find(|option| option.id == "example")
+                .map(|option| option.label.as_ref()),
+            Some("Worktree Example")
+        );
+        assert_eq!(
+            options
+                .iter()
+                .find(|option| option.id == "remotelang")
+                .map(|option| option.label.as_ref()),
+            Some("Remote Lang")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_stroll_json_rejects_outside_worktree_paths_and_old_helper_falls_back_to_local()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let worktree = fixture.path().join("repo");
+        let outside = fixture.path().join("outside-ext");
+        let local_home = fixture.path().join("local-home");
+        std::fs::create_dir_all(worktree.join(".git"))?;
+        write_test_pack(&outside, "outside", ".out", "Outside", "outkw")?;
+        write_test_pack(
+            &local_home.join("language-packs/local"),
+            "locallang",
+            ".loc",
+            "Local Fallback",
+            "lconly",
+        )?;
+        std::fs::write(
+            worktree.join(".stroll.json"),
+            json!({
+                "languageExtensionPaths": [
+                    outside,
+                    "../outside-ext"
+                ]
+            })
+            .to_string(),
+        )?;
+
+        let repo = connect_ssh_fixture(&worktree, None, false)?;
+        let resources = LanguageResources::load_with_home(Some(&repo), Some(&local_home));
+        assert!(resources.for_path(Path::new("file.out")).is_none());
+        assert!(resources.for_path(Path::new("file.loc")).is_some());
         Ok(())
     }
 }

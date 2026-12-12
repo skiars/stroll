@@ -73,6 +73,7 @@ pub(crate) const LSP_LANGUAGE_OVERRIDE_VERSION: u32 = 48;
 pub(crate) const TERMINAL_TITLE_VERSION: u32 = 49;
 pub(crate) const WORKTREE_TRACKING_VERSION: u32 = 50;
 pub(crate) const TERMINAL_EXIT_STATUS_VERSION: u32 = 51;
+pub(crate) const REMOTE_LANGUAGE_PACKS_VERSION: u32 = 52;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -203,7 +204,7 @@ impl RepoPath {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Bytes(#[serde(with = "base64_bytes")] pub Vec<u8>);
 
 mod base64_bytes {
@@ -395,6 +396,7 @@ pub(crate) enum Request {
         Vec<String>,
         String,
     ),
+    RemoteLanguagePacks,
 }
 
 #[derive(Serialize, Deserialize)]

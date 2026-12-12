@@ -461,6 +461,21 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn remote_language_packs(
+        &self,
+    ) -> Result<Option<Vec<crate::language::packs::RemoteLanguagePack>>> {
+        let version = super::REMOTE_LANGUAGE_PACKS_VERSION;
+        if self
+            .call::<u32>(Request::Hello(version))
+            .is_ok_and(|reply| reply == version)
+        {
+            self.call(Request::RemoteLanguagePacks).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn supports_push_review(&self) -> bool {
         if self.0.push_review.load(Ordering::Relaxed) {
             return true;

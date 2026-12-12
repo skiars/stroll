@@ -335,38 +335,22 @@ impl ServerProject {
                 Vec::new()
             }
         };
+        Self::resolve_with_local(ssh, root, path, config, language, entries)
+    }
+
+    fn resolve_with_local(
+        ssh: Option<&crate::remote::SshSession>,
+        root: &Path,
+        path: &Path,
+        config: Option<&WorktreeLsp>,
+        language: Option<&str>,
+        entries: Vec<external::ExternalLsp>,
+    ) -> Option<Self> {
         let disabled: HashSet<_> = entries
             .iter()
             .filter(|entry| entry.disabled)
             .map(|entry| entry.id.clone())
             .collect();
-        if let Some((server, language_id)) = external::select(entries, path, language, |id| {
-            config.is_some_and(|config| config.entry(id).is_some())
-        }) {
-            let root = match ssh {
-                Some(ssh) => {
-                    let version = crate::remote::EXTERNAL_LSP_VERSION;
-                    if ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() != Some(version)
-                    {
-                        return None;
-                    }
-                    ssh.call(crate::remote::Request::ExternalLspRoot(
-                        server.id.clone(),
-                        crate::remote::RepoPath::from_local(path).ok()?,
-                    ))
-                    .ok()?
-                }
-                None => server.project_root(root, path),
-            };
-            return Some(Self {
-                key: ServerKey {
-                    server: ServiceServer::External(server.into()),
-                    root,
-                    remote: ssh.is_some(),
-                },
-                language_id: language_id.into(),
-            });
-        }
         let excluded = LanguageServer::ALL
             .into_iter()
             .filter(|server| {
@@ -374,60 +358,97 @@ impl ServerProject {
                     || config.is_some_and(|config| config.entry(server.id()).is_some())
             })
             .collect::<Vec<_>>();
-        let project = match ssh {
-            Some(ssh) => {
-                use crate::remote::{
-                    LSP_LANGUAGE_OVERRIDE_VERSION, RemoteLspProject, RepoPath, Request,
-                };
-                let worktree_ids = config
-                    .into_iter()
-                    .flat_map(WorktreeLsp::ids)
-                    .map(str::to_owned)
-                    .collect();
-                let file = RepoPath::from_local(path).ok()?;
-                let request = if let Some(language) = language {
-                    let version = LSP_LANGUAGE_OVERRIDE_VERSION;
-                    if ssh.call::<u32>(Request::Hello(version)).ok() != Some(version) {
-                        return None;
-                    }
-                    Request::RemoteLspProjectForLanguage(
-                        file,
-                        excluded,
-                        worktree_ids,
-                        language.into(),
-                    )
-                } else {
-                    Request::RemoteLspProject(file, excluded, worktree_ids)
-                };
-                let project = ssh.call(request).ok().flatten()?;
-                match project {
-                    RemoteLspProject::Builtin(project) => Some(project),
-                    RemoteLspProject::External {
-                        server,
+        let Some(ssh) = ssh else {
+            if let Some((server, language_id)) = external::select(entries, path, language, |id| {
+                config.is_some_and(|config| config.entry(id).is_some())
+            }) {
+                let root = server.project_root(root, path);
+                return Some(Self {
+                    key: ServerKey {
+                        server: ServiceServer::External(server.into()),
                         root,
-                        language_id,
-                    } => {
-                        return Some(Self {
-                            key: ServerKey {
-                                server: ServiceServer::External(Arc::from(server)),
-                                root,
-                                remote: true,
-                            },
-                            language_id: language_id.into(),
-                        });
-                    }
-                }
+                        remote: false,
+                    },
+                    language_id: language_id.into(),
+                });
             }
-            None => BuiltinProject::resolve(root, path, &excluded, language),
-        }?;
-        Some(Self {
-            key: ServerKey {
-                server: ServiceServer::Builtin(project.server),
-                root: project.root,
-                remote: ssh.is_some(),
-            },
-            language_id: project.language_id.into(),
-        })
+            let project = BuiltinProject::resolve(root, path, &excluded, language)?;
+            return Some(Self {
+                key: ServerKey {
+                    server: ServiceServer::Builtin(project.server),
+                    root: project.root,
+                    remote: false,
+                },
+                language_id: project.language_id.into(),
+            });
+        };
+
+        use crate::remote::{
+            EXTERNAL_LSP_VERSION, LSP_LANGUAGE_OVERRIDE_VERSION, RemoteLspProject, RepoPath,
+            Request,
+        };
+        let worktree_ids = config
+            .into_iter()
+            .flat_map(WorktreeLsp::ids)
+            .map(str::to_owned)
+            .collect();
+        let file = RepoPath::from_local(path).ok()?;
+        let request = if let Some(language) = language {
+            let version = LSP_LANGUAGE_OVERRIDE_VERSION;
+            if ssh.call::<u32>(Request::Hello(version)).ok() != Some(version) {
+                return None;
+            }
+            Request::RemoteLspProjectForLanguage(
+                file.clone(),
+                excluded,
+                worktree_ids,
+                language.into(),
+            )
+        } else {
+            Request::RemoteLspProject(file.clone(), excluded, worktree_ids)
+        };
+        let remote_project: Option<RemoteLspProject> = ssh.call(request).ok().flatten();
+        if let Some(RemoteLspProject::External {
+            server,
+            root,
+            language_id,
+        }) = remote_project
+        {
+            return Some(Self {
+                key: ServerKey {
+                    server: ServiceServer::External(Arc::from(server)),
+                    root,
+                    remote: true,
+                },
+                language_id: language_id.into(),
+            });
+        }
+        if let Some((server, language_id)) = external::select(entries, path, language, |id| {
+            config.is_some_and(|config| config.entry(id).is_some())
+        }) && ssh.call::<u32>(Request::Hello(EXTERNAL_LSP_VERSION)).ok()
+            == Some(EXTERNAL_LSP_VERSION)
+            && let Ok(root) = ssh.call(Request::ExternalLspRoot(server.id.clone(), file))
+        {
+            return Some(Self {
+                key: ServerKey {
+                    server: ServiceServer::External(server.into()),
+                    root,
+                    remote: true,
+                },
+                language_id: language_id.into(),
+            });
+        }
+        if let Some(RemoteLspProject::Builtin(project)) = remote_project {
+            return Some(Self {
+                key: ServerKey {
+                    server: ServiceServer::Builtin(project.server),
+                    root: project.root,
+                    remote: true,
+                },
+                language_id: project.language_id.into(),
+            });
+        }
+        None
     }
 }
 
@@ -2069,12 +2090,13 @@ mod memory_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, last_error};
+    use super::{LanguageServer, Palette, ServerProject, ServiceServer, external, last_error};
     use gpui::{
         Context, IntoElement, Modifiers, ParentElement as _, Render, Styled, TestAppContext,
         TestDispatcher, Window, div, point, px,
     };
     use gpui_component::ThemeMode;
+    use std::path::Path;
 
     #[cfg(unix)]
     #[test]
@@ -2261,6 +2283,336 @@ mod tests {
             visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some(ERROR.to_owned()),
         );
+    }
+
+    fn connect_lsp_resolve_helper(
+        worktree: &Path,
+        remote_lsp: Vec<external::ExternalLsp>,
+    ) -> anyhow::Result<crate::remote::SshSession> {
+        use crate::remote::{SshSession, SshTarget};
+        let lsp_file = worktree.join(".remote-lsp.json");
+        std::fs::write(&lsp_file, serde_json::to_vec(&remote_lsp)?)?;
+        let mut helper =
+            std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+        helper
+            .arg("-u")
+            .arg("-c")
+            .arg(
+                r#"
+import json
+from pathlib import Path
+import struct
+import sys
+
+root = Path(sys.argv[1])
+entries = json.loads(Path(sys.argv[2]).read_bytes())
+builtin_all = [
+    ("rust-analyzer", {".rs": "rust"}, "Rust"),
+    ("clangd", {".c": "c", ".cpp": "cpp"}, "Clangd"),
+    ("tsc", {".ts": "typescript", ".tsx": "typescriptreact", ".js": "javascript"}, "TypeScript"),
+    ("pylsp", {".py": "python"}, "Python"),
+    ("vue-language-server", {".vue": "vue"}, "Vue"),
+    ("vscode-html-language-server", {".html": "html"}, "Html"),
+    ("json", {".json": "json"}, "Json"),
+    ("tombi", {".toml": "toml"}, "Tombi"),
+    ("yaml", {".yaml": "yaml"}, "Yaml"),
+    ("marksman", {".md": "markdown"}, "Marksman"),
+]
+
+def match_entry(entry, file_name, lang):
+    langs = entry.get("languages", {})
+    best = None
+    for suffix, lang_id in langs.items():
+        if file_name.endswith(suffix) and (lang is None or lang == lang_id):
+            if best is None or len(suffix) > best[1]:
+                best = (lang_id, len(suffix))
+    if best is None and lang is not None:
+        for lang_id in langs.values():
+            if lang_id == lang:
+                return (lang_id, 0)
+    return best
+
+def select_external(file_name, lang, worktree_ids):
+    selected = None
+    for entry in entries:
+        if entry.get("disabled"):
+            continue
+        if entry["id"] in worktree_ids:
+            continue
+        matched = match_entry(entry, file_name, lang)
+        if matched is not None:
+            lang_id, length = matched
+            if selected is None or length > selected[2]:
+                selected = (entry, lang_id, length)
+    return (selected[0], selected[1]) if selected is not None else None
+
+reader = sys.stdin.buffer
+writer = sys.stdout.buffer
+while header := reader.read(4):
+    call = json.loads(reader.read(struct.unpack(">I", header)[0]))
+    req = call["request"]
+    if "Hello" in req:
+        reply = {"Ok": req["Hello"]}
+    elif "ExternalLspRoot" in req:
+        server_id, _ = req["ExternalLspRoot"]
+        found = next((e for e in entries if not e.get("disabled") and e["id"] == server_id), None)
+        reply = {"Ok": str(root)} if found is not None else {"Err": f"Unknown external language server {server_id}"}
+    elif "RemoteLspProject" in req or "RemoteLspProjectForLanguage" in req:
+        if "RemoteLspProject" in req:
+            file_path, excluded, worktree_ids = req["RemoteLspProject"]
+            lang = None
+        else:
+            file_path, excluded, worktree_ids, lang = req["RemoteLspProjectForLanguage"]
+        file_name = Path(file_path).name
+        ext = select_external(file_name, lang, worktree_ids)
+        if ext is not None:
+            server, lang_id = ext
+            sanitized = dict(server)
+            srv = dict(sanitized.get("server", {}))
+            srv["args"] = []
+            srv["env"] = {}
+            sanitized["server"] = srv
+            reply = {"Ok": {"External": {"server": sanitized, "root": str(root), "language_id": lang_id}}}
+        else:
+            disabled_ids = {e["id"] for e in entries if e.get("disabled")}
+            excluded_variants = set(excluded)
+            for bid, _, variant in builtin_all:
+                if bid in disabled_ids:
+                    excluded_variants.add(variant)
+            project = None
+            for _, suffixes, variant in builtin_all:
+                if variant in excluded_variants:
+                    continue
+                for suffix, lang_id in suffixes.items():
+                    if (lang is None and file_name.endswith(suffix)) or (lang is not None and lang == lang_id):
+                        project = {"Builtin": {"server": variant, "root": str(root), "language_id": lang_id}}
+                        break
+                if project is not None:
+                    break
+            reply = {"Ok": project}
+    else:
+        reply = {"Err": f"Unexpected request: {req}"}
+    data = json.dumps({"id": call["id"], "result": reply}).encode()
+    writer.write(struct.pack(">I", len(data)) + data)
+    writer.flush()
+"#,
+            )
+            .arg(worktree)
+            .arg(&lsp_file);
+        SshSession::connect_test_helper(
+            SshTarget {
+                host: "fixture".into(),
+                port: None,
+                path: worktree.to_owned(),
+            },
+            helper,
+        )
+    }
+
+    fn make_external_lsp(
+        id: &str,
+        suffix: &str,
+        lang: &str,
+        init_opt: Option<&str>,
+        disabled: bool,
+    ) -> external::ExternalLsp {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "languages": { suffix: lang },
+            "disabled": disabled,
+            "server": {
+                "command": if disabled { "" } else { id },
+                "initializationOptions": init_opt.map(|tag| serde_json::json!({"origin": tag})).unwrap_or(serde_json::Value::Null),
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ssh_lsp_resolution_prefers_remote_external_and_falls_back_to_local_or_builtin()
+    -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+
+        // 1. Remote external LSP resolves with empty local entries.
+        let remote_only = connect_lsp_resolve_helper(
+            &root,
+            vec![make_external_lsp(
+                "remote-ext",
+                ".ex",
+                "exlang",
+                Some("remote"),
+                false,
+            )],
+        )?;
+        let resolved = ServerProject::resolve_with_local(
+            Some(&remote_only),
+            &root,
+            Path::new("main.ex"),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(resolved.key.is_remote());
+        assert_eq!(resolved.key.server_id(), "remote-ext");
+        assert_eq!(resolved.language_id, "exlang");
+
+        // 2. Remote external LSP wins over conflicting local external LSP (different ID and same ID).
+        let remote_conflict = connect_lsp_resolve_helper(
+            &root,
+            vec![
+                make_external_lsp("remote-ext", ".ex", "exlang", Some("remote"), false),
+                make_external_lsp("shared-ext", ".shx", "shxlang", Some("remote"), false),
+            ],
+        )?;
+        let local_entries = vec![
+            make_external_lsp("local-ext", ".ex", "exlang", Some("local"), false),
+            make_external_lsp("shared-ext", ".shx", "shxlang", Some("local"), false),
+        ];
+        let diff_id = ServerProject::resolve_with_local(
+            Some(&remote_conflict),
+            &root,
+            Path::new("main.ex"),
+            None,
+            None,
+            local_entries.clone(),
+        )
+        .unwrap();
+        assert_eq!(diff_id.key.server_id(), "remote-ext");
+
+        let same_id = ServerProject::resolve_with_local(
+            Some(&remote_conflict),
+            &root,
+            Path::new("main.shx"),
+            None,
+            None,
+            local_entries,
+        )
+        .unwrap();
+        assert_eq!(same_id.key.server_id(), "shared-ext");
+        match &same_id.key.server {
+            ServiceServer::External(server) => {
+                assert_eq!(server.server.initialization_options["origin"], "remote");
+            }
+            _ => panic!("expected external server"),
+        }
+
+        // 3. Remote external LSP wins even when local has disabled: true for a built-in/same ID.
+        let remote_over_local_disabled = connect_lsp_resolve_helper(
+            &root,
+            vec![make_external_lsp(
+                "rust-analyzer",
+                ".rs",
+                "rust",
+                Some("remote"),
+                false,
+            )],
+        )?;
+        let local_disabled = vec![make_external_lsp(
+            "rust-analyzer",
+            ".rs",
+            "rust",
+            None,
+            true,
+        )];
+        let resolved = ServerProject::resolve_with_local(
+            Some(&remote_over_local_disabled),
+            &root,
+            Path::new("lib.rs"),
+            None,
+            None,
+            local_disabled,
+        )
+        .unwrap();
+        assert_eq!(resolved.key.server_id(), "rust-analyzer");
+        assert!(matches!(resolved.key.server, ServiceServer::External(_)));
+
+        // 4. Local external LSP fallback works when remote RemoteLspProject returns None
+        //    and remote ExternalLspRoot succeeds for that ID (e.g. remote registers ID on another suffix).
+        let remote_fallback_host = connect_lsp_resolve_helper(
+            &root,
+            vec![make_external_lsp(
+                "local-fallback",
+                ".other",
+                "other",
+                None,
+                false,
+            )],
+        )?;
+        let local_fallback = vec![make_external_lsp(
+            "local-fallback",
+            ".fb",
+            "fblang",
+            Some("local"),
+            false,
+        )];
+        let resolved = ServerProject::resolve_with_local(
+            Some(&remote_fallback_host),
+            &root,
+            Path::new("app.fb"),
+            None,
+            None,
+            local_fallback,
+        )
+        .unwrap();
+        assert_eq!(resolved.key.server_id(), "local-fallback");
+        assert_eq!(resolved.language_id, "fblang");
+
+        // 5. Local external LSP not registered on remote falls back to remote built-in LSP instead of None.
+        let remote_plain = connect_lsp_resolve_helper(&root, Vec::new())?;
+        let local_unregistered = vec![make_external_lsp(
+            "only-local-rs",
+            ".rs",
+            "rust",
+            None,
+            false,
+        )];
+        let resolved = ServerProject::resolve_with_local(
+            Some(&remote_plain),
+            &root,
+            Path::new("lib.rs"),
+            None,
+            None,
+            local_unregistered,
+        )
+        .unwrap();
+        assert_eq!(resolved.key.server_id(), "rust-analyzer");
+        assert!(matches!(
+            resolved.key.server,
+            ServiceServer::Builtin(LanguageServer::Rust)
+        ));
+
+        // 6. Remote disabled: true suppresses both built-in and local fallback.
+        let remote_disabled = connect_lsp_resolve_helper(
+            &root,
+            vec![make_external_lsp(
+                "rust-analyzer",
+                ".rs",
+                "rust",
+                None,
+                true,
+            )],
+        )?;
+        let local_enabled_rs = vec![make_external_lsp(
+            "rust-analyzer",
+            ".rs",
+            "rust",
+            None,
+            false,
+        )];
+        assert!(
+            ServerProject::resolve_with_local(
+                Some(&remote_disabled),
+                &root,
+                Path::new("lib.rs"),
+                None,
+                None,
+                local_enabled_rs,
+            )
+            .is_none()
+        );
+        Ok(())
     }
 }
 
