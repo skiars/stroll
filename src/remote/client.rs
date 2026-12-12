@@ -105,6 +105,8 @@ struct Connection {
     untracked_stats: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
     worktree_lsp: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
+    conflict_editor: std::sync::OnceLock<bool>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
     repository_watch: AtomicBool,
@@ -461,6 +463,14 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_conflict_editor(&self) -> bool {
+        *self.0.conflict_editor.get_or_init(|| {
+            let version = super::CONFLICT_EDITOR_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn remote_language_packs(
         &self,
     ) -> Result<Option<Vec<crate::language::packs::RemoteLanguagePack>>> {
@@ -589,6 +599,8 @@ impl Connection {
             untracked_stats: Default::default(),
             #[cfg(feature = "desktop")]
             worktree_lsp: Default::default(),
+            #[cfg(feature = "desktop")]
+            conflict_editor: Default::default(),
             repository_events: Default::default(),
             #[cfg(feature = "desktop")]
             repository_watch: AtomicBool::new(false),

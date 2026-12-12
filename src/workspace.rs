@@ -8,6 +8,8 @@ mod clipboard_images;
 mod code_screenshot;
 mod code_theme;
 mod config_watch;
+mod conflict_editor;
+mod conflict_status;
 mod document_translation;
 mod documents;
 mod edit_history;
@@ -936,6 +938,7 @@ struct OpenFile {
     sync_revision: u64,
     wrap: bool,
     git: editor_git::EditorGit,
+    conflict: conflict_editor::ConflictBufferState,
     restore_position: Option<FilePosition>,
     vim: vim::Source,
 }
@@ -1136,6 +1139,16 @@ pub struct Workspace {
     git_history: git_history::GitHistory,
     commit_markers: editor_git::commits::CommitMarkers,
     git_watch: Task<()>,
+    pub(in crate::workspace) conflict_session: Option<crate::git::ConflictSession>,
+    pub(in crate::workspace) conflict_data: HashMap<PathBuf, crate::git::ConflictFileData>,
+    conflict_data_loading: HashSet<PathBuf>,
+    conflict_session_gen: u64,
+    conflict_session_task: Task<()>,
+    pub(in crate::workspace) conflict_busy: bool,
+    pub(in crate::workspace) special_conflict_previews:
+        HashMap<PathBuf, conflict_editor::SpecialConflictImages>,
+    pub(in crate::workspace) conflict_status: conflict_status::ConflictStatusState,
+    pub(in crate::workspace) conflict_status_open: bool,
     docs_tree: Rc<DocumentTree>,
     docs_expanded: BTreeSet<PathBuf>,
     doc: Option<Entity<DocReader>>,
@@ -1393,6 +1406,15 @@ impl Workspace {
             git_history: Default::default(),
             commit_markers: Default::default(),
             git_watch: Task::ready(()),
+            conflict_session: None,
+            conflict_data: HashMap::new(),
+            conflict_data_loading: HashSet::new(),
+            conflict_session_gen: 0,
+            conflict_session_task: Task::ready(()),
+            conflict_busy: false,
+            special_conflict_previews: HashMap::new(),
+            conflict_status: Default::default(),
+            conflict_status_open: false,
             docs_tree: Rc::default(),
             docs_expanded: BTreeSet::new(),
             doc: None,
@@ -1441,6 +1463,7 @@ impl Workspace {
             if mode != next {
                 mode = next;
                 workspace.refresh_expanded_editor_hunks(cx);
+                workspace.sync_all_conflict_decorations(cx);
             }
         })
         .detach();
@@ -2190,6 +2213,15 @@ impl Workspace {
         self.git = None;
         self.git_edit.clear();
         self.git_watch = Task::ready(());
+        self.conflict_session = None;
+        self.conflict_data.clear();
+        self.conflict_data_loading.clear();
+        self.conflict_session_gen = self.conflict_session_gen.wrapping_add(1);
+        self.conflict_session_task = Task::ready(());
+        self.conflict_busy = false;
+        self.special_conflict_previews.clear();
+        self.conflict_status.clear();
+        self.conflict_status_open = false;
         self.doc = None;
         self.cancel_document_open(window, cx);
         self.doc_open_failed = false;
@@ -2236,6 +2268,7 @@ impl Workspace {
         }
         self.terminal_view_changed();
         self.repository = Some(Arc::new(repo));
+        self.refresh_conflict_session(window, cx);
         self.refresh_worktrees(cx);
         self.restore_terminals(window, cx);
         self.watch_connection(window, cx);
@@ -3404,6 +3437,9 @@ impl Workspace {
             _ => navigate.then(|| self.source_location(cx)).flatten(),
         };
         let same_file = self.tabs.active() == Some(path.as_path());
+        let should_jump_to_conflict = !same_file
+            && !matches!(request, FileOpen::Startup | FileOpen::Restore { .. })
+            && !explicit_jump;
         let animate = same_file
             && self.view == WorkspaceView::Editor
             && self
@@ -3447,6 +3483,8 @@ impl Workspace {
             FileOpen::Startup | FileOpen::Restore { .. } => (true, None, None, None),
             FileOpen::Background => unreachable!("Background opens do not select files"),
         };
+        let should_jump_to_conflict =
+            should_jump_to_conflict && position.is_none() && location.is_none() && replay.is_none();
         self.remember_editor_preview(&path);
         if let Some((_, _, Some(preview))) = &replay {
             self.set_editor_preview_mode(&path, preview.mode);
@@ -3554,6 +3592,20 @@ impl Workspace {
             self.record_source_jump(source, cx);
         } else if navigate {
             self.record_source_navigation(source, cx);
+        }
+        if should_jump_to_conflict
+            && let Some(line) = self.files.get(&path).and_then(|file| {
+                file.conflict.active.then(|| {
+                    file.conflict.parse.as_ref().and_then(|p| {
+                        p.conflicts
+                            .first()
+                            .map(|c| c.opening_line)
+                            .or_else(|| p.malformed_marker_lines.first().copied())
+                    })
+                })?
+            })
+        {
+            self.jump_to_conflict_line(&path, line, window, cx);
         }
         self.locator_visit(&path);
     }
@@ -3988,6 +4040,7 @@ impl Workspace {
         let caret_hints = editor.update(cx, |editor, cx| caret_hints::CaretHints::new(editor, cx));
         let selection_highlight = editor.update(cx, selection_highlight::SelectionHighlight::new);
         let git = editor_git::EditorGit::new(&editor, cx);
+        let conflict = conflict_editor::ConflictBufferState::new(&editor, cx);
         let inlay_hints = inlay_hints::InlayHints::new(&editor, cx);
         inlay_hints.set_enabled(!large_file && self.config.current().editor.inlay_hints, cx);
         let changes = cx.subscribe_in(
@@ -4063,11 +4116,22 @@ impl Workspace {
                 sync_revision: 0,
                 wrap,
                 git,
+                conflict,
                 restore_position,
                 vim: Default::default(),
             },
         );
         if !large_file {
+            if conflict_editor::session_entry(
+                self.conflict_session.as_ref(),
+                self.repository.as_deref(),
+                path,
+            )
+            .is_some()
+            {
+                self.ensure_conflict_file_data(path, window, cx);
+            }
+            self.sync_conflict_decorations(path, cx);
             self.refresh_file_language_service(path, cx);
             if stale_project {
                 self.resolve_file_language_service(path, cx);
@@ -4305,6 +4369,7 @@ impl Workspace {
             self.refresh_editor_git_marks(&path, window, cx);
             self.refresh_editor_commit_markers(&path, window, cx);
         }
+        self.sync_conflict_decorations(&path, cx);
         if let Some(path) = resync {
             self.sync_document_paths(vec![path], window, cx);
         }
@@ -5510,6 +5575,16 @@ impl Workspace {
                     .map(Path::to_owned);
             }
             self.watch_editor_git(window, cx);
+        }
+        if let Some(active_path) = self.tabs.active().map(Path::to_owned)
+            && conflict_editor::session_entry(
+                self.conflict_session.as_ref(),
+                self.repository.as_deref(),
+                &active_path,
+            )
+            .is_some()
+        {
+            self.ensure_conflict_file_data(&active_path, window, cx);
         }
         cx.notify();
     }
@@ -6804,7 +6879,21 @@ impl Workspace {
         let mut terminal = self.terminal_panel(maximum, colors, corner, cx);
         let maximized = self.terminal_maximized();
         let mut main = v_flex().relative().flex_1().min_w_0().min_h_0().h_full();
-        if let Some((path, image)) = self.active_image_tab()
+        if let Some(conflict_path) = self.active_special_conflict().map(Path::to_owned) {
+            main = main
+                .when(!self.standalone, |main| {
+                    main.child(self.tab_bar(cx, colors, corner))
+                })
+                .child(conflict_editor::render_special_conflict_view(
+                    self,
+                    &conflict_path,
+                    conflict_editor::ConflictToolbarHost::Workspace,
+                    Default::default(),
+                    colors,
+                    cx,
+                ))
+                .children(if maximized { None } else { terminal.take() });
+        } else if let Some((path, image)) = self.active_image_tab()
             && self.preview_kind_for(path) != Some(editor_preview::PreviewKind::Svg)
         {
             main = main
@@ -6835,9 +6924,16 @@ impl Workspace {
                 .filter(|_| !file.missing)
                 .map(|server| Arc::downgrade(&server.document));
             let locked = self.file_editor_locked(file);
+            let is_conflicted = file.conflict.active;
             let source =
                 editor_scroll_viewport(&file.editor, editor_background, !self.locator.open)
                     .debug_selector(|| "workspace-editor".into())
+                    .when(is_conflicted, |pane| {
+                        pane.key_context("ConflictEditor")
+                            .on_action(cx.listener(Self::next_conflict_action))
+                            .on_action(cx.listener(Self::previous_conflict_action))
+                            .on_action(cx.listener(Self::mark_active_conflict_resolved_action))
+                    })
                     .when(
                         !locked && !maximized && self.tree_drag_available(),
                         |pane| pane.on_drop(cx.listener(Self::drop_tree_path_in_editor)),
@@ -6985,7 +7081,28 @@ impl Workspace {
                             .child(file_details::reason(issue)),
                     )
                 })
-                .child(self.editor_tab_body(path, source, cx, colors))
+                .child({
+                    let body = self.editor_tab_body(path, source, cx, colors);
+                    if is_conflicted {
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .w_full()
+                            .child(conflict_editor::render_conflict_toolbar(
+                                self,
+                                path,
+                                conflict_editor::ConflictToolbarHost::Workspace,
+                                Default::default(),
+                                colors,
+                                cx,
+                            ))
+                            .child(body)
+                            .into_any_element()
+                    } else {
+                        body
+                    }
+                })
                 .children(if maximized { None } else { terminal.take() });
         } else if let Some(path) = self.tabs.active()
             && self.preview_kind_for(path) == Some(editor_preview::PreviewKind::Svg)
@@ -7107,12 +7224,9 @@ impl Workspace {
             .overflow_hidden()
             .justify_end()
             .gap_3()
-            .when_some(file, |bar, file| {
-                let path = &file.path;
-                let caret = file.editor.read(cx).cursor_position();
-                let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
-                let invalid_utf8 = !file.committed_invalid_utf8.is_empty();
-                bar.when(self.is_effective_markdown(path), |bar| {
+            .when_some(
+                file.filter(|file| self.is_effective_markdown(&file.path)),
+                |bar, file| {
                     bar.child(
                         h_flex()
                             .id("status-file-actions")
@@ -7123,60 +7237,71 @@ impl Workspace {
                             .child(self.document_translation_button(
                                 cx.entity(),
                                 TranslationView::Editor,
-                                path,
+                                &file.path,
                                 colors,
                             )),
                     )
-                })
-                .children(self.status_diagnostics(file, window, cx, colors))
-                .child(
-                    baseline_aligned(
-                        cx,
-                        status_size,
-                        status_size,
-                        div()
-                            .min_w(px(status_size * 5.5))
-                            .text_right()
-                            .child(position.clone()),
+                },
+            )
+            .when_some(
+                self.status_conflict_indicator(colors, cx),
+                |bar, indicator| bar.child(indicator),
+            )
+            .when_some(file, |bar, file| {
+                let caret = file.editor.read(cx).cursor_position();
+                let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
+                let invalid_utf8 = !file.committed_invalid_utf8.is_empty();
+                bar.children(self.status_diagnostics(file, window, cx, colors))
+                    .child(
+                        baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            div()
+                                .min_w(px(status_size * 5.5))
+                                .text_right()
+                                .child(position.clone()),
+                        )
+                        .debug_selector(|| format!("status-file-position: {position}")),
                     )
-                    .debug_selector(|| format!("status-file-position: {position}")),
-                )
-                .child(self.status_language_button(file, status_size, cx, colors))
-                .child(
-                    baseline_aligned(cx, status_size, status_size, "UTF-8")
-                        .id(if invalid_utf8 {
-                            "status-file-encoding-invalid"
-                        } else {
-                            "status-file-encoding"
-                        })
-                        .debug_selector(|| "status-file-encoding".into())
-                        .when(invalid_utf8, |encoding| {
-                            encoding.managed_tooltip(|window, cx| {
-                                Tooltip::element(|_, _| {
-                                    div()
-                                        .debug_selector(|| "status-file-encoding-tooltip".into())
-                                        .child(t!("file_details.invalid_utf8"))
-                                })
-                                .build(window, cx)
+                    .child(self.status_language_button(file, status_size, cx, colors))
+                    .child(
+                        baseline_aligned(cx, status_size, status_size, "UTF-8")
+                            .id(if invalid_utf8 {
+                                "status-file-encoding-invalid"
+                            } else {
+                                "status-file-encoding"
                             })
-                        }),
-                )
-                .when(file.large_file, |bar| {
-                    bar.child(baseline_aligned(
-                        cx,
-                        status_size,
-                        status_size,
-                        div()
-                            .id("status-file-large")
-                            .debug_selector(|| "status-file-large".into())
-                            .text_color(colors.warning)
-                            .managed_tooltip(|window, cx| {
-                                Tooltip::new(t!("workspace.large_file_hint").into_owned())
+                            .debug_selector(|| "status-file-encoding".into())
+                            .when(invalid_utf8, |encoding| {
+                                encoding.managed_tooltip(|window, cx| {
+                                    Tooltip::element(|_, _| {
+                                        div()
+                                            .debug_selector(|| {
+                                                "status-file-encoding-tooltip".into()
+                                            })
+                                            .child(t!("file_details.invalid_utf8"))
+                                    })
                                     .build(window, cx)
-                            })
-                            .child(t!("workspace.large_file")),
-                    ))
-                })
+                                })
+                            }),
+                    )
+                    .when(file.large_file, |bar| {
+                        bar.child(baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            div()
+                                .id("status-file-large")
+                                .debug_selector(|| "status-file-large".into())
+                                .text_color(colors.warning)
+                                .managed_tooltip(|window, cx| {
+                                    Tooltip::new(t!("workspace.large_file_hint").into_owned())
+                                        .build(window, cx)
+                                })
+                                .child(t!("workspace.large_file")),
+                        ))
+                    })
             })
             .when_some(large_view, |bar, (line, col, size, _, _)| {
                 let position = format!("Ln {line}:{col}");

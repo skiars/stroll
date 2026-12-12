@@ -363,7 +363,8 @@ fn compose_decorations(
 ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
     let mut clipped_decorations = Vec::new();
     for (range, style) in decorations {
-        let range = range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
+        let range =
+            range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
         if range.is_empty() {
             continue;
         }
@@ -1170,6 +1171,12 @@ struct HunkLayout {
     toolbar_hover: Option<Bounds<Pixels>>,
 }
 
+struct LaidOutLineOverlay {
+    element: AnyElement,
+    hover_bounds: Bounds<Pixels>,
+    was_hovered: bool,
+}
+
 /// Layout information for fold icons.
 struct FoldIconLayout {
     /// Hitbox for the line number area (used for hover detection)
@@ -1440,7 +1447,10 @@ impl<M: InputModeKind> TextElement<M> {
                 } else {
                     inset
                 };
-                point(scroll.x, scroll.y - ((new_top - old_top) + (new_inset - inset)))
+                point(
+                    scroll.x,
+                    scroll.y - ((new_top - old_top) + (new_inset - inset)),
+                )
             }
         };
         let target_anchor = deferred.map(|offset| capture(&state.display_map, offset));
@@ -1595,10 +1605,7 @@ impl<M: InputModeKind> TextElement<M> {
             }
             _ => target.y,
         };
-        let target = point(
-            target.x,
-            clamp_y(state, y, line_height, viewport_height),
-        );
+        let target = point(target.x, clamp_y(state, y, line_height, viewport_height));
         let scroll = state.scroll_handle.smooth_scroll();
         if current == target {
             scroll.cancel_navigation();
@@ -2448,33 +2455,23 @@ impl<M: InputModeKind> TextElement<M> {
         (visible_range, visible_buffer_lines, visible_top)
     }
 
-    fn project_hunk_sections(
-        &self,
+    fn wrap_virtual_section_lines<'a>(
+        sections: impl Iterator<Item = &'a [SharedString]>,
         wrap_width: Option<Pixels>,
         text_size: Pixels,
         window: &Window,
-        cx: &App,
     ) -> Vec<Vec<SharedString>> {
-        let state = self.state.read(cx);
-        let Some(hunk) = state.extras.gutter_hunk() else {
-            return Vec::new();
-        };
         let Some(width) = wrap_width else {
-            return hunk
-                .sections
-                .iter()
-                .map(|section| section.deleted.clone())
-                .collect();
+            return sections.map(|lines| lines.to_vec()).collect();
         };
         let width = width.max(px(1.));
         let mut wrapper = window
             .text_system()
             .line_wrapper(window.text_style().font(), text_size);
-        hunk.sections
-            .iter()
-            .map(|section| {
+        sections
+            .map(|lines| {
                 let mut rows = Vec::new();
-                for line in &section.deleted {
+                for line in lines {
                     let mut start = 0;
                     let fragments = [gpui::LineFragment::text(line.as_str())];
                     for boundary in
@@ -2494,19 +2491,134 @@ impl<M: InputModeKind> TextElement<M> {
             .collect()
     }
 
+    fn shape_virtual_line(
+        line: &SharedString,
+        text_size: Pixels,
+        font: &Font,
+        fg: Hsla,
+        tab_stop: Pixels,
+        window: &Window,
+    ) -> ShapedLine {
+        let mut shaped = window.text_system().shape_line(
+            line.clone(),
+            text_size,
+            &[TextRun {
+                len: line.len(),
+                font: font.clone(),
+                color: fg,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        expand_tabs(&mut shaped, tab_stop);
+        shaped
+    }
+
+    fn display_row_window_top(
+        display_map: &DisplayMap,
+        bounds_y: Pixels,
+        row: usize,
+        line_height: Pixels,
+        ghost_rows: Option<(usize, Pixels)>,
+    ) -> Pixels {
+        let ghost = ghost_rows
+            .filter(|(after, _)| row > *after)
+            .map_or(px(0.), |(_, height)| height);
+        bounds_y + display_map.display_row_top(row, line_height) + ghost
+    }
+
+    fn editor_row_viewport(
+        viewport: Bounds<Pixels>,
+        padding: Edges<Pixels>,
+        window: &Window,
+    ) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            point(viewport.left() - padding.left, viewport.top() - padding.top),
+            point(
+                viewport.right() + padding.right,
+                viewport.bottom() + padding.bottom,
+            ),
+        )
+        .intersect(&window.content_mask().bounds)
+    }
+
+    fn project_hunk_sections(
+        &self,
+        wrap_width: Option<Pixels>,
+        text_size: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<Vec<SharedString>> {
+        let state = self.state.read(cx);
+        let Some(hunk) = state.extras.gutter_hunk() else {
+            return Vec::new();
+        };
+        Self::wrap_virtual_section_lines(
+            hunk.sections
+                .iter()
+                .map(|section| section.deleted.as_slice()),
+            wrap_width,
+            text_size,
+            window,
+        )
+    }
+
+    fn project_virtual_sections(
+        &self,
+        wrap_width: Option<Pixels>,
+        text_size: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<Vec<SharedString>> {
+        let state = self.state.read(cx);
+        if state.virtual_lines.is_empty() {
+            return Vec::new();
+        }
+        Self::wrap_virtual_section_lines(
+            state
+                .virtual_lines
+                .iter()
+                .map(|section| section.lines.as_slice()),
+            wrap_width,
+            text_size,
+            window,
+        )
+    }
+
     fn update_block_projection(
         state: &mut InputBaseState<M>,
-        row_counts: &[usize],
+        hunk_rows: &[usize],
+        virtual_rows: &[usize],
         line_height: Pixels,
     ) -> bool {
-        let mut blocks = Vec::new();
+        let mut raw_blocks = Vec::new();
         if let Some(hunk) = state.extras.gutter_hunk() {
-            for (section, &rows) in hunk.sections.iter().zip(row_counts) {
+            for (section, &rows) in hunk.sections.iter().zip(hunk_rows) {
                 if rows > 0
                     && let Some(boundary) = state.display_map.block_boundary(section.line)
                 {
-                    blocks.push((boundary, rows));
+                    raw_blocks.push((boundary, rows));
                 }
+            }
+        }
+        for (section, &rows) in state.virtual_lines.iter().zip(virtual_rows) {
+            if rows > 0
+                && let Some(boundary) = state.display_map.block_boundary(section.line)
+            {
+                raw_blocks.push((boundary, rows));
+            }
+        }
+        raw_blocks.sort_by_key(|&(boundary, _)| boundary);
+        let mut blocks: Vec<(usize, usize)> = Vec::with_capacity(raw_blocks.len());
+        for (boundary, rows) in raw_blocks {
+            if let Some((last_boundary, last_rows)) = blocks.last_mut()
+                && *last_boundary == boundary
+            {
+                *last_rows += rows;
+            } else {
+                blocks.push((boundary, rows));
             }
         }
         if blocks.is_empty() && !state.projected_min_rows.is_empty() {
@@ -2576,28 +2688,18 @@ impl<M: InputModeKind> TextElement<M> {
         };
         let line_height = layout.line_height;
         let top = |row: usize| {
-            let ghost = ghost_rows
-                .filter(|(after, _)| row > *after)
-                .map_or(px(0.), |(_, height)| height);
-            bounds.origin.y
-                + self
-                    .state
-                    .read(cx)
-                    .display_map
-                    .display_row_top(row, line_height)
-                + ghost
+            Self::display_row_window_top(
+                &self.state.read(cx).display_map,
+                bounds.origin.y,
+                row,
+                line_height,
+                ghost_rows,
+            )
         };
         let left = viewport.left() + layout.line_number_width;
         let width = (viewport.right() - left).max(px(0.));
         let padding = self.state.read(cx).editor_paddings;
-        let row_viewport = Bounds::from_corners(
-            point(viewport.left() - padding.left, viewport.top() - padding.top),
-            point(
-                viewport.right() + padding.right,
-                viewport.bottom() + padding.bottom,
-            ),
-        )
-        .intersect(&window.content_mask().bounds);
+        let row_viewport = Self::editor_row_viewport(viewport, padding, window);
         let text_viewport =
             Bounds::from_corners(point(left, row_viewport.top()), row_viewport.bottom_right());
         let font = window.text_style().font();
@@ -2605,15 +2707,22 @@ impl<M: InputModeKind> TextElement<M> {
         let tab_stop = tab_stop_width(window.text_system(), &font, text_size, tab_size);
         let mut hunk = HunkLayout::default();
         let mut marks = Vec::new();
-        let mut inserted = 0;
+        let mut boundary_offsets: BTreeMap<usize, usize> = BTreeMap::new();
         let mut toolbar_top = None;
         let mut toolbar_bottom = None;
         for section in sections {
             let deleted_lines = &deleted_lines[section.index];
-            let start = section.boundary + inserted;
+            let block_start = self
+                .state
+                .read(cx)
+                .display_map
+                .block_start(section.line)
+                .unwrap_or(section.boundary);
+            let offset = boundary_offsets.entry(section.boundary).or_insert(0);
+            let start = block_start + *offset;
             let count = deleted_lines.len();
             let end = start + count;
-            inserted += count;
+            *offset += count;
             let virtual_bounds = Bounds::from_corners(
                 point(row_viewport.left(), top(start)),
                 point(row_viewport.right(), top(end)),
@@ -2634,7 +2743,7 @@ impl<M: InputModeKind> TextElement<M> {
                     section.deleted_background,
                 ));
                 let mark_width = gutter_width.min(GUTTER_ACTION_MARK_WIDTH);
-                if mark_width > px(0.) {
+                if mark_width > px(0.) && color.a > 0. {
                     // The strip starts at the editor's left edge, so the mark
                     // sits on the outer border and never leaves tint to its
                     // left when the hunk row background is painted.
@@ -2666,20 +2775,8 @@ impl<M: InputModeKind> TextElement<M> {
                     if !visible_rows(row) {
                         continue;
                     }
-                    let mut shaped = window.text_system().shape_line(
-                        line.clone(),
-                        text_size,
-                        &[TextRun {
-                            len: line.len(),
-                            font: font.clone(),
-                            color: fg,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    expand_tabs(&mut shaped, tab_stop);
+                    let shaped =
+                        Self::shape_virtual_line(line, text_size, &font, fg, tab_stop, window);
                     hunk.deleted_lines.push((
                         point(bounds.left() + layout.line_number_width, top(row)),
                         shaped,
@@ -2736,6 +2833,322 @@ impl<M: InputModeKind> TextElement<M> {
             hunk.toolbar = Some(toolbar);
         }
         (hunk, marks)
+    }
+
+    fn layout_virtual_lines(
+        &self,
+        virtual_lines: &[Vec<SharedString>],
+        layout: &LastLayout,
+        bounds: Bounds<Pixels>,
+        viewport: Bounds<Pixels>,
+        text_size: Pixels,
+        ghost_rows: Option<(usize, Pixels)>,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<PaintQuad>, Vec<(Point<Pixels>, ShapedLine)>) {
+        let state = self.state.read(cx);
+        if state.virtual_lines.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let line_height = layout.line_height;
+        if line_height <= px(0.) {
+            return (Vec::new(), Vec::new());
+        }
+        let row_viewport = Self::editor_row_viewport(viewport, state.editor_paddings, window);
+        if row_viewport.size.width <= px(0.) || row_viewport.size.height <= px(0.) {
+            return (Vec::new(), Vec::new());
+        }
+        let top = |row: usize| {
+            Self::display_row_window_top(
+                &state.display_map,
+                bounds.origin.y,
+                row,
+                line_height,
+                ghost_rows,
+            )
+        };
+        let mut boundary_offsets: BTreeMap<usize, usize> = BTreeMap::new();
+        if let Some(hunk) = state.extras.gutter_hunk() {
+            for section in &hunk.sections {
+                if !section.deleted.is_empty()
+                    && let Some(boundary) = state.display_map.block_boundary(section.line)
+                {
+                    let count = state
+                        .display_map
+                        .blocks()
+                        .iter()
+                        .find(|&&(b, _)| b == boundary)
+                        .map_or(0, |&(_, total)| total);
+                    // Only offset by hunk rows when both share the same boundary.
+                    let virtual_at_boundary: usize = state
+                        .virtual_lines
+                        .iter()
+                        .zip(virtual_lines)
+                        .filter(|(v, _)| state.display_map.block_boundary(v.line) == Some(boundary))
+                        .map(|(_, lines)| lines.len())
+                        .sum();
+                    let hunk_at_boundary = count.saturating_sub(virtual_at_boundary);
+                    *boundary_offsets.entry(boundary).or_insert(0) = hunk_at_boundary;
+                }
+            }
+        }
+        let font = window.text_style().font();
+        let fg = window.text_style().color;
+        let tab_stop = tab_stop_width(
+            window.text_system(),
+            &font,
+            text_size,
+            state.mode.tab_size().tab_size,
+        );
+        let mut backgrounds = Vec::new();
+        let mut shaped_lines = Vec::new();
+        for (section, lines) in state.virtual_lines.iter().zip(virtual_lines) {
+            if lines.is_empty() {
+                continue;
+            }
+            let Some(boundary) = state.display_map.block_boundary(section.line) else {
+                continue;
+            };
+            let block_start = state
+                .display_map
+                .block_start(section.line)
+                .unwrap_or(boundary);
+            let offset = boundary_offsets.entry(boundary).or_insert(0);
+            let start = block_start + *offset;
+            let count = lines.len();
+            let end = start + count;
+            *offset += count;
+            let virtual_bounds = Bounds::from_corners(
+                point(row_viewport.left(), top(start)),
+                point(row_viewport.right(), top(end)),
+            );
+            if virtual_bounds.bottom() <= row_viewport.top()
+                || virtual_bounds.top() >= row_viewport.bottom()
+            {
+                continue;
+            }
+            backgrounds.push(fill(
+                virtual_bounds.intersect(&row_viewport),
+                section.background,
+            ));
+            for (ix, line) in lines.iter().enumerate() {
+                let row = start + ix;
+                let row_top = top(row);
+                if row_top >= row_viewport.bottom() || row_top + line_height <= row_viewport.top() {
+                    continue;
+                }
+                let shaped = Self::shape_virtual_line(line, text_size, &font, fg, tab_stop, window);
+                shaped_lines.push((
+                    point(bounds.left() + layout.line_number_width, row_top),
+                    shaped,
+                ));
+            }
+        }
+        (backgrounds, shaped_lines)
+    }
+
+    fn layout_line_backgrounds(
+        &self,
+        layout: &LastLayout,
+        bounds: Bounds<Pixels>,
+        viewport: Bounds<Pixels>,
+        ghost_rows: Option<(usize, Pixels)>,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<PaintQuad> {
+        let state = self.state.read(cx);
+        if state.line_backgrounds.is_empty() || layout.visible_buffer_lines.is_empty() {
+            return Vec::new();
+        }
+        let line_height = layout.line_height;
+        if line_height <= px(0.) {
+            return Vec::new();
+        }
+        let row_viewport = Self::editor_row_viewport(viewport, state.editor_paddings, window);
+        if row_viewport.size.width <= px(0.) || row_viewport.size.height <= px(0.) {
+            return Vec::new();
+        }
+        let line_count = state.text.lines_len();
+        let first_visible = *layout.visible_buffer_lines.first().unwrap();
+        let last_visible = *layout.visible_buffer_lines.last().unwrap();
+        let top = |row: usize| {
+            Self::display_row_window_top(
+                &state.display_map,
+                bounds.origin.y,
+                row,
+                line_height,
+                ghost_rows,
+            )
+        };
+        let mut quads = Vec::new();
+        for bg in &state.line_backgrounds {
+            let start = bg.start_row.min(line_count).max(first_visible);
+            let end = bg.end_row.min(line_count).min(last_visible + 1);
+            if start >= end {
+                continue;
+            }
+            let mut span: Option<(usize, usize)> = None;
+            let mut push_span = |run_start: usize, run_end: usize| {
+                let last_row_height = state.display_map.display_row_top(run_end, line_height)
+                    - state.display_map.display_row_top(run_end - 1, line_height);
+                let rect = Bounds::from_corners(
+                    point(row_viewport.left(), top(run_start)),
+                    point(row_viewport.right(), top(run_end - 1) + last_row_height),
+                )
+                .intersect(&row_viewport);
+                if rect.size.height > px(0.) && rect.size.width > px(0.) {
+                    quads.push(fill(rect, bg.color));
+                }
+            };
+            for line in start..end {
+                let Some(rows) = state.display_map.buffer_line_to_display_row_range(line) else {
+                    continue;
+                };
+                match &mut span {
+                    Some((_, run_end)) if *run_end == rows.start => {
+                        *run_end = rows.end;
+                    }
+                    Some((run_start, run_end)) => {
+                        push_span(*run_start, *run_end);
+                        span = Some((rows.start, rows.end));
+                    }
+                    None => {
+                        span = Some((rows.start, rows.end));
+                    }
+                }
+            }
+            if let Some((run_start, run_end)) = span {
+                push_span(run_start, run_end);
+            }
+        }
+        quads
+    }
+
+    fn layout_line_overlays(
+        &self,
+        layout: &LastLayout,
+        bounds: Bounds<Pixels>,
+        viewport: Bounds<Pixels>,
+        ghost_rows: Option<(usize, Pixels)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<LaidOutLineOverlay> {
+        let (overlays, line_count, editor_paddings) = {
+            let state = self.state.read(cx);
+            if state.line_overlays.is_empty() {
+                return Vec::new();
+            }
+            (
+                state.line_overlays.clone(),
+                state.text.lines_len(),
+                state.editor_paddings,
+            )
+        };
+        let line_height = layout.line_height;
+        if line_height <= px(0.) || line_count == 0 {
+            return Vec::new();
+        }
+        let text_left = viewport.left() + layout.line_number_width;
+        let width = (viewport.right() - text_left).max(px(0.));
+        let content_mask = window.content_mask().bounds;
+        let row_viewport = Self::editor_row_viewport(viewport, editor_paddings, window);
+        let text_viewport = Bounds::from_corners(
+            point(text_left, row_viewport.top()),
+            point(row_viewport.right(), row_viewport.bottom()),
+        )
+        .intersect(&content_mask);
+        let sticky_top = row_viewport.top().max(content_mask.top());
+        let viewport_bottom = viewport.bottom().min(content_mask.bottom());
+        if width <= px(0.) || viewport_bottom <= sticky_top {
+            return Vec::new();
+        }
+        let mut laid_out = Vec::new();
+        for overlay in overlays {
+            let start = overlay.anchor_row.min(line_count);
+            let end = overlay.block_end_row.min(line_count);
+            if start >= end {
+                continue;
+            }
+            let (block_top, block_bottom) = {
+                let state = self.state.read(cx);
+                let first = (start..end)
+                    .find_map(|line| state.display_map.buffer_line_to_display_row_range(line));
+                let last = (start..end)
+                    .rev()
+                    .find_map(|line| state.display_map.buffer_line_to_display_row_range(line));
+                let (Some(first_rows), Some(last_rows)) = (first, last) else {
+                    continue;
+                };
+                let block_top = Self::display_row_window_top(
+                    &state.display_map,
+                    bounds.origin.y,
+                    first_rows.start,
+                    line_height,
+                    ghost_rows,
+                );
+                let last_row_height = state
+                    .display_map
+                    .display_row_top(last_rows.end, line_height)
+                    - state
+                        .display_map
+                        .display_row_top(last_rows.end - 1, line_height);
+                let block_bottom = Self::display_row_window_top(
+                    &state.display_map,
+                    bounds.origin.y,
+                    last_rows.end - 1,
+                    line_height,
+                    ghost_rows,
+                ) + last_row_height;
+                (block_top, block_bottom)
+            };
+            if block_top >= viewport_bottom {
+                continue;
+            }
+            let overlay_y = if block_top >= sticky_top {
+                block_top
+            } else if overlay.sticky {
+                if block_bottom <= sticky_top {
+                    continue;
+                }
+                sticky_top.min(block_bottom - line_height)
+            } else {
+                if block_top + line_height <= sticky_top {
+                    continue;
+                }
+                block_top
+            };
+            let hover_bounds = Bounds::from_corners(
+                point(row_viewport.left(), block_top),
+                point(row_viewport.right(), block_bottom),
+            )
+            .intersect(&row_viewport);
+            let was_hovered = hover_bounds.contains(&window.mouse_position());
+            let Some(mut element) = (overlay.render)(was_hovered, line_height, window, cx) else {
+                continue;
+            };
+            element.layout_as_root(
+                size(
+                    gpui::AvailableSpace::Definite(width),
+                    gpui::AvailableSpace::Definite(line_height),
+                ),
+                window,
+                cx,
+            );
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: text_viewport,
+                }),
+                |window| {
+                    element.prepaint_at(point(text_left, overlay_y), window, cx);
+                },
+            );
+            laid_out.push(LaidOutLineOverlay {
+                element,
+                hover_bounds,
+                was_hovered,
+            });
+        }
+        laid_out
     }
 
     /// Return (line_number_width, line_number_len)
@@ -4208,10 +4621,12 @@ impl<M: InputModeKind> TextElement<M> {
                     let line_runs = &styled_runs[0];
                     let aligned = align_runs_to_char_boundaries(&sub_text, line_runs);
                     let shaped_runs = aligned.as_deref().unwrap_or(line_runs);
-                    let mut shaped =
-                        window
-                            .text_system()
-                            .shape_line(sub_text.clone(), font_size, shaped_runs, None);
+                    let mut shaped = window.text_system().shape_line(
+                        sub_text.clone(),
+                        font_size,
+                        shaped_runs,
+                        None,
+                    );
                     expand_tabs(&mut shaped, tab_stop);
                     let line_has_background = has_background(shaped_runs);
 
@@ -4289,8 +4704,9 @@ impl<M: InputModeKind> TextElement<M> {
                     let slice_start = sub_wraps.first().map_or(*first_byte_offset, |r| r.start);
                     let slice_end = sub_wraps.last().map_or(slice_start, |r| r.end);
                     let sub_bytes = slice_end.saturating_sub(slice_start);
-                    let cache_row =
-                        whitespace_indicators.is_none() && inlays.is_none() && sub_bytes <= 64 * 1024;
+                    let cache_row = whitespace_indicators.is_none()
+                        && inlays.is_none()
+                        && sub_bytes <= 64 * 1024;
                     if cache_row
                         && let Some(row) = previous.remove(&buffer_line)
                         && row.window_start == 0
@@ -4311,9 +4727,11 @@ impl<M: InputModeKind> TextElement<M> {
                         continue;
                     }
 
-                    let mut wrapped_lines = SmallVec::<[ShapedLine; 1]>::with_capacity(sub_wraps.len());
+                    let mut wrapped_lines =
+                        SmallVec::<[ShapedLine; 1]>::with_capacity(sub_wraps.len());
                     let mut line_has_background = false;
-                    let mut cached_slice_text = String::with_capacity(if cache_row { sub_bytes } else { 0 });
+                    let mut cached_slice_text =
+                        String::with_capacity(if cache_row { sub_bytes } else { 0 });
                     for (range, line_runs) in sub_wraps.iter().zip(&styled_runs) {
                         let sub_str = match inlays {
                             Some(inlay) => inlay.text[range.clone()].to_string(),
@@ -4325,10 +4743,9 @@ impl<M: InputModeKind> TextElement<M> {
                         let sub_line: SharedString = sub_str.into();
                         let aligned = align_runs_to_char_boundaries(&sub_line, line_runs);
                         let line_runs = aligned.as_deref().unwrap_or(line_runs);
-                        let mut shaped =
-                            window
-                                .text_system()
-                                .shape_line(sub_line, font_size, line_runs, None);
+                        let mut shaped = window
+                            .text_system()
+                            .shape_line(sub_line, font_size, line_runs, None);
                         expand_tabs(&mut shaped, tab_stop);
                         line_has_background |= has_background(line_runs);
                         wrapped_lines.push(shaped);
@@ -4336,7 +4753,11 @@ impl<M: InputModeKind> TextElement<M> {
 
                     let wrap_indent = if line.indent > 0 && total_subrows > 1 {
                         let prefix = match inlays {
-                            Some(inlay) => inlay.text.chars().take(line.indent as usize).collect::<String>(),
+                            Some(inlay) => inlay
+                                .text
+                                .chars()
+                                .take(line.indent as usize)
+                                .collect::<String>(),
                             None => text.chars().take(line.indent as usize).collect::<String>(),
                         };
                         let prefix_len = prefix.len();
@@ -4357,12 +4778,7 @@ impl<M: InputModeKind> TextElement<M> {
                     let layout = Rc::new(
                         LineLayout::new()
                             .lines(wrapped_lines)
-                            .with_subrow_slice(
-                                first,
-                                slice_start,
-                                total_subrows,
-                                total_display_len,
-                            )
+                            .with_subrow_slice(first, slice_start, total_subrows, total_display_len)
                             .wrap_indent(wrap_indent)
                             .with_background(line_has_background)
                             .with_inlays(inlays.cloned())
@@ -4392,7 +4808,9 @@ impl<M: InputModeKind> TextElement<M> {
                         .map(|range| {
                             let source = inlays.map_or_else(
                                 || range.clone(),
-                                |line| line.source_offset(range.start)..line.source_offset(range.end),
+                                |line| {
+                                    line.source_offset(range.start)..line.source_offset(range.end)
+                                },
                             );
                             let line_runs =
                                 runs.take_range(run_offset + source.start..run_offset + source.end);
@@ -4690,10 +5108,9 @@ impl<M: InputModeKind> TextElement<M> {
             }
             if lo < hi {
                 if allow_highlight {
-                    styles.extend(highlighter.styles(
-                        &(lo..hi),
-                        state.editor_style.highlight_styles.as_ref(),
-                    ));
+                    styles.extend(
+                        highlighter.styles(&(lo..hi), state.editor_style.highlight_styles.as_ref()),
+                    );
                 } else {
                     styles.push((lo..hi, HighlightStyle::default()));
                 }
@@ -4767,15 +5184,13 @@ impl<M: InputModeKind> TextElement<M> {
             range_start.get_or_insert(line);
 
             // Check if next line is contiguous AND Full, if so keep accumulating
-            let next_is_contiguous_full = visible_buffer_lines
-                .get(vi + 1)
-                .is_some_and(|&next| {
-                    next == line + 1
-                        && matches!(
-                            line_slices.get(vi + 1).unwrap_or(&LineSliceSpec::Full),
-                            LineSliceSpec::Full
-                        )
-                });
+            let next_is_contiguous_full = visible_buffer_lines.get(vi + 1).is_some_and(|&next| {
+                next == line + 1
+                    && matches!(
+                        line_slices.get(vi + 1).unwrap_or(&LineSliceSpec::Full),
+                        LineSliceSpec::Full
+                    )
+            });
             if next_is_contiguous_full {
                 continue;
             }
@@ -4890,6 +5305,9 @@ pub(super) struct PrepaintState {
     gutter_decorations: Vec<GutterMark>,
     interactive_gutter_width: Option<Pixels>,
     gutter_hunk: HunkLayout,
+    line_backgrounds: Vec<PaintQuad>,
+    virtual_lines: Vec<(Point<Pixels>, ShapedLine)>,
+    line_overlays: Vec<LaidOutLineOverlay>,
     /// How far the gutter decoration strip pushes the line numbers right.
     line_number_offset: Pixels,
     hover_definition_hitbox: Option<Hitbox>,
@@ -5217,15 +5635,23 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         let line_height = window.line_height();
         let deleted_lines = self.project_hunk_sections(wrap_width, text_size, window, cx);
+        let virtual_section_lines =
+            self.project_virtual_sections(wrap_width, text_size, window, cx);
         let hunk_rows = deleted_lines.iter().map(Vec::len).collect::<Vec<_>>();
+        let virtual_rows = virtual_section_lines
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>();
         let state = self.state.read(cx);
         if !deleted_lines.is_empty()
+            || !virtual_section_lines.is_empty()
             || state.display_map.block_row_count() != 0
             || !state.projected_min_rows.is_empty()
             || !state.projected_block_heights.is_empty()
         {
             self.state.update(cx, |state, _| {
                 let closing_hunk = deleted_lines.is_empty()
+                    && virtual_section_lines.is_empty()
                     && state.display_map.block_row_count() != 0
                     && state.deferred_scroll_offset.is_none()
                     && state.projected_rows.is_none();
@@ -5233,10 +5659,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     // Anchor removal of inline deleted rows as well as padding
                     // updates from the other projected diff column.
                     Self::reflow_around_viewport(state, line_height, |state| {
-                        Self::update_block_projection(state, &hunk_rows, line_height)
+                        Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height)
                     });
                 } else {
-                    Self::update_block_projection(state, &hunk_rows, line_height);
+                    Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height);
                 }
             });
         }
@@ -5253,7 +5679,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     };
                     if row < state.text.lines_len() {
                         state.display_map.prepare_wrap_rows(row..row + 1, cx);
-                        Self::update_block_projection(state, &hunk_rows, line_height);
+                        Self::update_block_projection(
+                            state,
+                            &hunk_rows,
+                            &virtual_rows,
+                            line_height,
+                        );
                     }
                 }
                 Self::resolve_projected_scroll(state, request, line_height, bounds.size.height);
@@ -5284,7 +5715,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     if state.last_cursor != Some(state.cursor()) || state.pending_edit_reveal {
                         state.display_map.prepare_wrap_rows(caret..caret + 1, cx);
                     }
-                    Self::update_block_projection(state, &hunk_rows, line_height);
+                    Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height);
                     true
                 });
                 if let Some(request) = projected_scroll {
@@ -5292,6 +5723,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 }
                 if let Some((job, batch)) = state.display_map.wrap_batch(cx) {
                     let hunk_rows = hunk_rows.clone();
+                    let virtual_rows = virtual_rows.clone();
                     let hunk_render = state.extras.gutter_hunk().map(|hunk| hunk.render.clone());
                     cx.spawn(async move |editor, cx| {
                         let (rows, items) = batch.await;
@@ -5303,6 +5735,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                                 }
                                 if !state.projected_min_rows.is_empty()
                                     || !state.projected_block_heights.is_empty()
+                                    || !state.virtual_lines.is_empty()
                                     || state
                                         .extras
                                         .gutter_hunk()
@@ -5311,7 +5744,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
                                             Rc::ptr_eq(render, &hunk.render)
                                         })
                                 {
-                                    Self::update_block_projection(state, &hunk_rows, line_height);
+                                    let virtual_rows =
+                                        if state.virtual_lines.len() == virtual_rows.len() {
+                                            virtual_rows.as_slice()
+                                        } else {
+                                            &[]
+                                        };
+                                    Self::update_block_projection(
+                                        state,
+                                        &hunk_rows,
+                                        virtual_rows,
+                                        line_height,
+                                    );
                                 }
                                 true
                             }) {
@@ -5359,10 +5803,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         if multi_line && !state.soft_wrap && state.text_align == TextAlign::Left && !is_empty {
             let active_selection = Self::active_caret_selection(&state);
             let selection_changed = state.last_selected_range != Some(active_selection);
-            let jump = matches!(
-                projected_scroll,
-                Some(ProjectedScroll::Caret { .. })
-            );
+            let jump = matches!(projected_scroll, Some(ProjectedScroll::Caret { .. }));
             if let Some((mono_cell, avg_cell, cjk_cell)) = font_cells
                 && (selection_changed || state.pending_edit_reveal || jump)
             {
@@ -5397,8 +5838,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let scroll_top = state
                 .deferred_scroll_offset
                 .map_or(state.scroll_handle.offset().y, |offset| offset.y);
-            let top =
-                (-scroll_top - state.editor_paddings.top - px(state.overscroll.offset())).max(px(0.));
+            let top = (-scroll_top - state.editor_paddings.top - px(state.overscroll.offset()))
+                .max(px(0.));
             let bottom = (-scroll_top + bounds.size.height + state.editor_paddings.bottom
                 - px(state.overscroll.offset()))
             .max(top);
@@ -5447,18 +5888,19 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         line_height,
                     );
                     let total = line.wrapped_lines.len();
-                    let first_subrow = ((f32::from(viewport_top_y - line_top) / f32::from(line_height))
-                        .floor()
-                        .max(0.) as usize)
+                    let first_subrow = ((f32::from(viewport_top_y - line_top)
+                        / f32::from(line_height))
+                    .floor()
+                    .max(0.) as usize)
                         .saturating_sub(2)
                         .min(total.saturating_sub(1));
                     let subrow_end = (((f32::from(viewport_bottom_y - line_top)
                         / f32::from(line_height))
-                        .ceil()
-                        .max(0.) as usize)
+                    .ceil()
+                    .max(0.) as usize)
                         + 3)
-                        .min(total)
-                        .max(first_subrow + 1);
+                    .min(total)
+                    .max(first_subrow + 1);
                     let first_byte_offset = line.wrapped_lines[first_subrow].start;
                     let end_display = line.wrapped_lines[subrow_end - 1].end;
                     let source_byte_range = inlays.map_or_else(
@@ -5649,8 +6091,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
             longest_line_width = match cached {
                 Some((_, width)) => width.max(widest_laid_out_line),
                 None if longest_line.len() > HORIZONTAL_WINDOW_THRESHOLD => {
-                    let (mono_cell, avg_cell, cjk_cell) = font_cells
-                        .unwrap_or_else(|| measure_font_cells(window.text_system(), &key.font, text_size));
+                    let (mono_cell, avg_cell, cjk_cell) = font_cells.unwrap_or_else(|| {
+                        measure_font_cells(window.text_system(), &key.font, text_size)
+                    });
                     fast_unwrapped_line_width(
                         longest_line,
                         mono_cell,
@@ -5938,6 +6381,25 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window,
             cx,
         );
+        let (virtual_backgrounds, virtual_lines) = self.layout_virtual_lines(
+            &virtual_section_lines,
+            &last_layout,
+            bounds,
+            input_bounds,
+            text_size,
+            ghost_rows,
+            window,
+            cx,
+        );
+        let mut line_backgrounds = self.layout_line_backgrounds(
+            &last_layout,
+            bounds,
+            input_bounds,
+            ghost_rows,
+            window,
+            cx,
+        );
+        line_backgrounds.extend(virtual_backgrounds);
         let mut gutter_decorations =
             self.layout_gutter_decorations(&bounds, &input_bounds, &last_layout, ghost_rows, cx);
         gutter_decorations.extend(extra_marks);
@@ -6104,6 +6566,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.pending_scroll_navigation = false;
             state.pending_caret_reveal = None;
             M::validate_hover_anchor(state, cx);
+            #[cfg(test)]
+            {
+                state.last_line_background_bounds =
+                    line_backgrounds.iter().map(|quad| quad.bounds).collect();
+            }
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.
@@ -6111,6 +6578,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 cx.notify();
             }
         });
+
+        let line_overlays =
+            self.layout_line_overlays(&last_layout, bounds, input_bounds, ghost_rows, window, cx);
 
         PrepaintState {
             token_elements,
@@ -6133,6 +6603,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
             gutter_decorations,
             interactive_gutter_width,
             gutter_hunk,
+            line_backgrounds,
+            virtual_lines,
+            line_overlays,
             line_number_offset,
             indent_guides,
             fold_icon_layout,
@@ -6220,6 +6693,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
 
         for background in &prepaint.gutter_hunk.backgrounds {
+            window.paint_quad(background.clone());
+        }
+        for background in &prepaint.line_backgrounds {
             window.paint_quad(background.clone());
         }
         // Paint active line
@@ -6421,13 +6897,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 input_bounds.bottom() + editor_paddings.bottom,
             ),
         );
-        if !prepaint.gutter_hunk.deleted_lines.is_empty() {
+        if !prepaint.gutter_hunk.deleted_lines.is_empty() || !prepaint.virtual_lines.is_empty() {
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: gutter_hunk_clip,
                 }),
                 |window| {
-                    for (origin, line) in &prepaint.gutter_hunk.deleted_lines {
+                    for (origin, line) in prepaint
+                        .gutter_hunk
+                        .deleted_lines
+                        .iter()
+                        .chain(&prepaint.virtual_lines)
+                    {
                         _ = line.paint(*origin, line_height, TextAlign::Left, None, window, cx);
                     }
                 },
@@ -6493,13 +6974,20 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window.paint_quad(fill(gutter_bounds, gutter_bg));
             // The opaque gutter masks scrolled text. Restore the diff tint above it,
             // using the same editor background as the rest of the changed row.
-            for background in &prepaint.gutter_hunk.backgrounds {
+            for background in prepaint
+                .gutter_hunk
+                .backgrounds
+                .iter()
+                .chain(&prepaint.line_backgrounds)
+            {
                 let bounds = background.bounds.intersect(&gutter_bounds);
-                window.paint_quad(fill(bounds, editor_background));
-                window.paint_quad(PaintQuad {
-                    bounds,
-                    ..background.clone()
-                });
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    window.paint_quad(fill(bounds, editor_background));
+                    window.paint_quad(PaintQuad {
+                        bounds,
+                        ..background.clone()
+                    });
+                }
             }
 
             // Each item is `(shaped_line, total_subrows)`.
@@ -6603,6 +7091,43 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 }),
                 |window| {
                     toolbar.paint(window, cx);
+                },
+            );
+        }
+        if !prepaint.line_overlays.is_empty() {
+            let hover_states: SmallVec<[(Bounds<Pixels>, bool); 8]> = prepaint
+                .line_overlays
+                .iter()
+                .map(|overlay| (overlay.hover_bounds, overlay.was_hovered))
+                .collect();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                if phase.capture()
+                    && hover_states.iter().any(|&(bounds, was_hovered)| {
+                        bounds.contains(&event.position) != was_hovered
+                    })
+                {
+                    window.refresh();
+                }
+            });
+            let overlay_clip = Bounds::from_corners(
+                point(
+                    input_bounds.left() + prepaint.last_layout.line_number_width,
+                    input_bounds.top() - editor_paddings.top,
+                ),
+                point(
+                    input_bounds.right() + editor_paddings.right,
+                    input_bounds.bottom() + editor_paddings.bottom,
+                ),
+            )
+            .intersect(&window.content_mask().bounds);
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: overlay_clip,
+                }),
+                |window| {
+                    for overlay in &mut prepaint.line_overlays {
+                        overlay.element.paint(window, cx);
+                    }
                 },
             );
         }

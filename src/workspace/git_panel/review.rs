@@ -6,15 +6,20 @@ use rust_i18n::t;
 use super::{inline_arrow::ArrowLabel, *};
 use crate::session::SourceLocation;
 use crate::workspace::{
-    FindInDocument, SourcePosition, WorkspaceView, baseline_shift,
+    CopyPathAndLine, FindInDocument, SaveFile, SourcePosition, Workspace, WorkspaceView,
+    baseline_shift, code_font_features, code_theme,
+    conflict_editor::{
+        ConflictToolbarCallbacks, ConflictToolbarHost, MarkConflictResolved, NextConflict,
+        PreviousConflict, render_conflict_toolbar, render_special_conflict_view,
+    },
     editor_git::{HunkDirection, HunkNavigationAnchor, hunk_toolbar},
-    file_name_font_size,
+    editor_row_at_point, editor_scroll_viewport, file_name, file_name_font_size,
     image_preview::{ImageHoverSource, decode_preview, hover_image_source},
 };
 
 use gpui_component::{
     diff::DiffSide,
-    input::{Editor, Position, Rope},
+    input::{Editor, Position, Rope, RopeExt as _},
     menu::{DropdownMenu, PopupMenuItem},
 };
 
@@ -941,6 +946,7 @@ impl GitPanel {
             self.confirm_restore = None;
             self.snapshot_task = Task::ready(());
             self.snapshot = None;
+            self.clear_conflict_file();
         }
         if !keep {
             self.detail_error = None;
@@ -1231,6 +1237,7 @@ impl GitPanel {
                                     this.editor.restore_viewport();
                                 }
                                 if this.snapshot.is_none()
+                                    && this.conflict_file.is_none()
                                     && matches!(review.patches[ix], PatchState::Pending)
                                     && !review.collapsed.contains(&review.detail.files[ix].path)
                                 {
@@ -1242,6 +1249,7 @@ impl GitPanel {
                                     this.request_visible_patch(ix, window, cx);
                                 }
                             } else if this.snapshot.is_none()
+                                && this.conflict_file.is_none()
                                 && let Some(active) = anchor_neighbor.or(active).or_else(|| {
                                     this.review.as_ref().and_then(|review| {
                                         review.detail.files.iter().position(|file| {
@@ -1553,6 +1561,181 @@ impl GitPanel {
         }
     }
 
+    pub(super) fn is_path_conflicted(&self, path: &str, _cx: &App) -> bool {
+        let in_review = self.review.as_ref().is_some_and(|review| {
+            review.is_uncommitted()
+                && review
+                    .by_path
+                    .get(path)
+                    .is_some_and(|&ix| review.detail.files[ix].conflict())
+        });
+        if in_review {
+            return true;
+        }
+        self.last_conflict_session
+            .as_ref()
+            .is_some_and(|session| session.unresolved.iter().any(|entry| entry.path == path))
+    }
+
+    pub(super) fn open_conflict_file(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_conflict_file_with_focus(path, true, window, cx);
+    }
+
+    pub(super) fn open_conflict_file_with_focus(
+        &mut self,
+        path: &str,
+        focus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(review) = &mut self.review
+            && let Some(&ix) = review.by_path.get(path)
+        {
+            review.active = Some(ix);
+        }
+        self.snapshot = None;
+        self.snapshot_task = Task::ready(());
+        self.pending_file_reveal = None;
+        self.pending_hunk_navigation = None;
+        self.pending_position = None;
+        self.pending_review_anchor = None;
+        self.pending_editor_open = None;
+
+        if self.conflict_file.as_deref() != Some(path) {
+            self.conflict_editor = None;
+            self.conflict_vim_subscriptions = None;
+        }
+        self.conflict_file = Some(path.to_owned());
+        self.conflict_loading = true;
+        self.conflict_error = None;
+
+        let panel = cx.weak_entity();
+        let workspace = self.workspace.clone();
+        let path_owned = path.to_owned();
+        let path_buf = PathBuf::from(path);
+        window.defer(cx, move |window, cx| {
+            let valid = panel
+                .read_with(cx, |panel, _| {
+                    panel.conflict_file.as_deref() == Some(path_owned.as_str())
+                })
+                .unwrap_or(false);
+            if !valid {
+                return;
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.ensure_conflict_file_data(&path_buf, window, cx);
+                if workspace.is_special_conflict(&path_buf) {
+                    _ = panel.update(cx, |panel, cx| {
+                        if panel.conflict_file.as_deref() == Some(path_owned.as_str()) {
+                            panel.conflict_loading = false;
+                            panel.conflict_locked = false;
+                            panel.conflict_editor = None;
+                            panel.conflict_vim_subscriptions = None;
+                            App::notify(cx, panel.review_pane.entity_id());
+                            App::notify(cx, panel.tree_pane.entity_id());
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                workspace.ensure_review_buffer(
+                    path_buf.clone(),
+                    window,
+                    cx,
+                    move |workspace, result, window, cx| {
+                        let still_selected = panel
+                            .read_with(cx, |panel, _| {
+                                panel.conflict_file.as_deref() == Some(path_owned.as_str())
+                            })
+                            .unwrap_or(false);
+                        if !still_selected {
+                            return;
+                        }
+                        let is_special = workspace.is_special_conflict(&path_buf);
+                        workspace.sync_conflict_decorations(&path_buf, cx);
+                        let first_line = workspace.files.get(&path_buf).and_then(|file| {
+                            file.conflict.parse.as_ref().and_then(|p| {
+                                p.conflicts
+                                    .first()
+                                    .map(|c| c.opening_line)
+                                    .or_else(|| p.malformed_marker_lines.first().copied())
+                            })
+                        });
+                        if !is_special {
+                            if focus_editor {
+                                if let Some(line) = first_line {
+                                    workspace.jump_to_conflict_line(&path_buf, line, window, cx);
+                                } else if let Some(file) = workspace.files.get(&path_buf) {
+                                    file.editor
+                                        .update(cx, |editor, cx| editor.focus(window, cx));
+                                }
+                            } else if let Some(line) = first_line
+                                && let Some(file) = workspace.files.get(&path_buf)
+                            {
+                                file.editor.update(cx, |editor, cx| {
+                                    let text = editor.text();
+                                    let clamped = line.min(text.lines_len().saturating_sub(1));
+                                    let offset = text.line_start_offset(clamped);
+                                    editor.unfold_at(text.offset_to_position(offset), cx);
+                                    editor.set_selected_range(offset..offset, cx);
+                                    editor.scroll_to_caret_with_context(4, Some(clamped), cx);
+                                });
+                            }
+                        }
+                        let (editor, locked) = workspace
+                            .files
+                            .get(&path_buf)
+                            .map(|file| {
+                                (
+                                    Some(file.editor.clone()),
+                                    workspace.file_editor_locked(file),
+                                )
+                            })
+                            .unwrap_or((None, false));
+                        _ = panel.update(cx, |panel, cx| {
+                            if panel.conflict_file.as_deref() != Some(path_owned.as_str()) {
+                                return;
+                            }
+                            panel.conflict_loading = false;
+                            panel.conflict_locked = locked;
+                            match result {
+                                Ok(()) => {
+                                    panel.conflict_error = None;
+                                    if !is_special && let Some(editor) = editor {
+                                        panel.attach_conflict_editor(
+                                            &path_owned,
+                                            editor,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        panel.conflict_editor = None;
+                                        panel.conflict_vim_subscriptions = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    panel.conflict_error = Some(err.to_string());
+                                    panel.conflict_editor = None;
+                                    panel.conflict_vim_subscriptions = None;
+                                }
+                            }
+                            App::notify(cx, panel.review_pane.entity_id());
+                            App::notify(cx, panel.tree_pane.entity_id());
+                            cx.notify();
+                        });
+                    },
+                );
+            });
+        });
+        App::notify(cx, self.tree_pane.entity_id());
+        cx.notify();
+    }
+
     pub(super) fn reveal_file(
         &mut self,
         ix: usize,
@@ -1560,6 +1743,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_conflict_file();
         let Some(review) = &mut self.review else {
             return;
         };
@@ -1603,6 +1787,22 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_tree_file_with_focus(path, true, window, cx);
+    }
+
+    pub(super) fn reveal_tree_file_with_focus(
+        &mut self,
+        path: &str,
+        focus_conflict: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review.as_ref().is_some_and(Review::is_uncommitted)
+            && self.is_path_conflicted(path, cx)
+        {
+            self.open_conflict_file_with_focus(path, focus_conflict, window, cx);
+            return;
+        }
         let Some(review) = &self.review else {
             return;
         };
@@ -1884,7 +2084,7 @@ impl GitPanel {
         let Some(review) = &mut self.review else {
             return;
         };
-        if self.detail_loading || self.snapshot.is_some() {
+        if self.detail_loading || self.snapshot.is_some() || self.conflict_file.is_some() {
             return;
         }
         let visible = {
@@ -2491,6 +2691,9 @@ impl GitPanel {
                 .get(&snapshot.detail.files[snapshot.file].path)
                 .copied();
         }
+        if let Some(path) = &self.conflict_file {
+            return review.by_path.get(path.as_str()).copied();
+        }
         review.active.or_else(|| {
             self.diff
                 .read(cx)
@@ -2500,7 +2703,11 @@ impl GitPanel {
     }
 
     pub(super) fn follow_review_viewport(&mut self, cx: &mut Context<Self>) {
-        if self.single_file || self.snapshot.is_some() || self.pending_file_reveal.is_some() {
+        if self.single_file
+            || self.snapshot.is_some()
+            || self.conflict_file.is_some()
+            || self.pending_file_reveal.is_some()
+        {
             return;
         }
         let Some(review) = &mut self.review else {
@@ -3115,6 +3322,11 @@ impl GitPanel {
         self.snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.editor.clone())
+            .or_else(|| {
+                self.conflict_file
+                    .as_ref()
+                    .and_then(|_| self.conflict_editor.clone())
+            })
             .unwrap_or_else(|| self.editor.focused_column(window, cx).clone())
     }
 
@@ -3191,6 +3403,7 @@ impl GitPanel {
     ) -> impl IntoElement {
         let summary_height = if let Some(review) = &self.review
             && self.snapshot.is_none()
+            && self.conflict_file.is_none()
         {
             let layout = CommitSummaryLayout {
                 width,
@@ -3237,9 +3450,7 @@ impl GitPanel {
             .min_h_0()
             .overflow_hidden()
             .child(self.review_toolbar(layout, cx, colors))
-            .when_some(self.history_progress.as_ref(), |panel, progress| {
-                panel.child(self.history_progress_banner(progress, colors, cx))
-            })
+            .children(self.operation_banner(colors, cx))
             .when_some(self.detail_error.clone(), |panel, error| {
                 panel.child(
                     h_flex()
@@ -3276,7 +3487,9 @@ impl GitPanel {
                     .child(self.snapshot_view(snapshot, cx, colors))
             })
             .when(self.snapshot.is_none(), |panel| {
-                if let Some(review) = review {
+                if let Some(conflict_path) = self.conflict_file.clone() {
+                    panel.child(self.conflict_view(&conflict_path, colors, window, cx))
+                } else if let Some(review) = review {
                     if matches!(review.detail.comparison, Comparison::Commit { .. }) {
                         panel.child(self.diff_view(review, colors, window, cx))
                     } else if self.diff.read(cx).files().is_empty() {
@@ -3328,6 +3541,7 @@ impl GitPanel {
         let review = self.review.as_ref();
         let has_changes = review.is_some_and(|review| !review.detail.files.is_empty());
         let can_scroll_to_top = self.snapshot.is_none()
+            && self.conflict_file.is_none()
             && review.is_some_and(|review| {
                 matches!(review.detail.comparison, Comparison::Commit { .. })
                     || !self.diff.read(cx).files().is_empty()
@@ -3587,7 +3801,9 @@ impl GitPanel {
             .gap_2()
             .bg(colors.elevated)
             .when(
-                self.snapshot.is_some() || self.diff.read(cx).files().is_empty(),
+                self.snapshot.is_some()
+                    || self.conflict_file.is_some()
+                    || self.diff.read(cx).files().is_empty(),
                 |summary| summary.border_b_1().border_color(colors.border),
             )
             .child(
@@ -3662,6 +3878,7 @@ impl GitPanel {
             )
             .when(
                 self.snapshot.is_none()
+                    && self.conflict_file.is_none()
                     && matches!(
                         review.detail.comparison,
                         Comparison::Worktree { base: None, .. }
@@ -4199,6 +4416,26 @@ impl GitPanel {
                 .when_some(counts, |row, counts| {
                     row.child(diff_counts(counts, GIT_TEXT_SIZE, cx))
                 })
+                .when(file.conflict(), |row| {
+                    let resolve_view = view.clone();
+                    let resolve_path = path.clone();
+                    let selector = format!("git-resolve-conflict:{path}");
+                    row.child(
+                        action_button(("git-resolve-conflict", ix))
+                            .small()
+                            .h(px(24.))
+                            .secondary()
+                            .icon(IconName::GitMerge)
+                            .icon_size(px(12.))
+                            .label(t!("conflict.resolve_in_panel"))
+                            .debug_selector(move || selector)
+                            .on_click(move |_, window, cx| {
+                                _ = resolve_view.update(cx, |panel, cx| {
+                                    panel.open_conflict_file(&resolve_path, window, cx);
+                                });
+                            }),
+                    )
+                })
                 .child(
                     compact_icon_button(
                         ("git-open-file-in-editor", ix),
@@ -4459,6 +4696,273 @@ impl GitPanel {
                 )
             })
     }
+
+    fn conflict_view(
+        &self,
+        path: &str,
+        colors: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel_back = cx.weak_entity();
+        let panel_next = cx.weak_entity();
+        let panel_open = cx.weak_entity();
+        let ws_open = self.workspace.clone();
+        let path_buf = PathBuf::from(path);
+        let path_open = path_buf.clone();
+        let callbacks = ConflictToolbarCallbacks {
+            on_back: Some(Rc::new(move |window, cx| {
+                _ = panel_back.update(cx, |panel, cx| {
+                    panel.clear_conflict_file();
+                    panel.prefetch_patches(window, cx);
+                    cx.notify();
+                });
+            })),
+            on_open_in_editor: Some(Rc::new(move |window, cx| {
+                _ = panel_open.update(cx, |panel, cx| {
+                    panel.reset_diff_vim(cx);
+                });
+                _ = ws_open.update(cx, |workspace, cx| {
+                    workspace.open_conflict_in_workspace(&path_open, window, cx);
+                });
+            })),
+            on_next_file: Some(Rc::new(move |_, next_path, window, cx| {
+                _ = panel_next.update(cx, |panel, cx| {
+                    if let Some(next) = next_path {
+                        panel.open_conflict_file(&next, window, cx);
+                    } else {
+                        panel.clear_conflict_file();
+                        panel.refresh_after_edit(window, cx);
+                    }
+                });
+            })),
+        };
+
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div().into_any_element();
+        };
+
+        let loading = self.conflict_loading;
+        let error = self.conflict_error.clone();
+        let rel = path.to_owned();
+        let callbacks_fallback = callbacks.clone();
+
+        workspace.update(cx, |ws, ws_cx| {
+            if ws.is_special_conflict(&path_buf) {
+                return render_special_conflict_view(
+                    ws,
+                    &path_buf,
+                    ConflictToolbarHost::GitPanel,
+                    callbacks,
+                    colors,
+                    ws_cx,
+                );
+            }
+            if let Some(file) = ws.files.get(&path_buf)
+                && !file.large_file
+            {
+                let editor_background = code_theme::surface(
+                    ws.config.current().appearance.code_theme,
+                    ws_cx.theme().mode,
+                );
+                let locked = ws.file_editor_locked(file);
+                let name = file_name(&path_buf).to_owned();
+                let path_next = path_buf.clone();
+                let path_prev = path_buf.clone();
+                let path_resolve = path_buf.clone();
+                let path_save = path_buf.clone();
+                let on_next_cb = callbacks.on_next_file.clone();
+                let toolbar = render_conflict_toolbar(
+                    ws,
+                    &path_buf,
+                    ConflictToolbarHost::GitPanel,
+                    callbacks,
+                    colors,
+                    ws_cx,
+                );
+                let editor_pane =
+                    editor_scroll_viewport(&file.editor, editor_background, !ws.locator.open)
+                        .id("git-conflict-editor")
+                        .debug_selector(|| "git-conflict-editor".into())
+                        .key_context("ConflictEditor")
+                        .on_action(ws_cx.listener(move |this, _: &NextConflict, window, cx| {
+                            this.step_conflict(&path_next, true, window, cx);
+                        }))
+                        .on_action(
+                            ws_cx.listener(move |this, _: &PreviousConflict, window, cx| {
+                                this.step_conflict(&path_prev, false, window, cx);
+                            }),
+                        )
+                        .on_action(ws_cx.listener(
+                            move |this, _: &MarkConflictResolved, window, cx| {
+                                let cb = on_next_cb.as_ref().map(|rc| {
+                                    let rc = rc.clone();
+                                    Box::new(
+                                move |ws: &mut Workspace,
+                                      next: Option<String>,
+                                      window: &mut Window,
+                                      cx: &mut Context<Workspace>| {
+                                    rc(ws, next, window, cx);
+                                },
+                            )
+                                as Box<
+                                    dyn FnOnce(
+                                        &mut Workspace,
+                                        Option<String>,
+                                        &mut Window,
+                                        &mut Context<Workspace>,
+                                    ),
+                                >
+                                });
+                                this.mark_conflict_resolved(&path_resolve, cb, window, cx);
+                            },
+                        ))
+                        .on_action(ws_cx.listener(move |this, _: &SaveFile, window, cx| {
+                            this.start_save(path_save.clone(), false, window, cx);
+                        }))
+                        .on_action(CopyPathAndLine::copy)
+                        .on_action(ws_cx.listener(Workspace::copy_code_screenshot))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            Editor::new(&file.editor)
+                                .text_size(px(ws.config.current().editor.font_size as f32))
+                                .line_height(relative(
+                                    ws.config.current().editor.line_height as f32,
+                                ))
+                                .font_family(ws.editor_font_family(ws_cx))
+                                .font_features(code_font_features(
+                                    ws.config.current().editor.ligatures,
+                                ))
+                                .appearance(false)
+                                .bordered(false)
+                                .readonly(locked)
+                                .size_full()
+                                .aria_label(name)
+                                .map(|editor| {
+                                    let path = file.path.clone();
+                                    let editor_state = file.editor.clone();
+                                    editor.extend_context_menu(move |menu, window, app| {
+                                        let editor = editor_state.read(app);
+                                        let menu = match editor_row_at_point(
+                                            editor,
+                                            window.mouse_position(),
+                                        ) {
+                                            Some(row) => {
+                                                CopyPathAndLine::new(&path, row + 1).menu(menu)
+                                            }
+                                            None => menu,
+                                        };
+                                        super::super::code_screenshot::CopyCodeScreenshot(
+                                            editor_state.entity_id(),
+                                        )
+                                        .menu(menu, editor)
+                                    })
+                                }),
+                        )
+                        .children(file.caret_hints.popup(&file.editor, window, ws_cx))
+                        .when(file.missing, |pane| {
+                            pane.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .px_2()
+                                    .text_sm()
+                                    .text_color(colors.warning)
+                                    .child(t!("workspace.tree_file_missing")),
+                            )
+                        });
+
+                return v_flex()
+                    .id("git-conflict-view")
+                    .debug_selector(|| "git-conflict-view".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(toolbar)
+                    .when_some(file.document.disk_issue, |col, issue| {
+                        col.child(
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(colors.warning)
+                                .child(t!("file_details.disk_changed"))
+                                .child(super::super::file_details::reason(issue)),
+                        )
+                    })
+                    .child(editor_pane)
+                    .into_any_element();
+            }
+
+            let on_back = callbacks_fallback.on_back.clone();
+            let on_open = callbacks_fallback.on_open_in_editor.clone();
+            v_flex()
+                .id("git-conflict-view")
+                .debug_selector(|| "git-conflict-view".into())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    h_flex()
+                        .h(super::GIT_TOOLBAR_HEIGHT)
+                        .w_full()
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(colors.soft)
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when_some(on_back, |row, on_back| {
+                                    row.child(
+                                        compact_icon_button(
+                                            "conflict-toolbar-back",
+                                            IconName::ArrowLeft,
+                                            t!("conflict.back_to_changes"),
+                                        )
+                                        .on_click(move |_, window, cx| on_back(window, cx)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_medium()
+                                        .text_color(colors.ink)
+                                        .child(rel),
+                                ),
+                        )
+                        .when_some(on_open, |row, on_open| {
+                            row.child(
+                                quiet_button("conflict-open-in-editor")
+                                    .small()
+                                    .h(px(24.))
+                                    .icon(IconName::Pencil)
+                                    .icon_size(px(12.))
+                                    .label(t!("conflict.open_in_editor"))
+                                    .on_click(move |_, window, cx| on_open(window, cx)),
+                            )
+                        }),
+                )
+                .child(if loading {
+                    message(t!("workspace.opening_file"), colors.muted).into_any_element()
+                } else if let Some(error) = error {
+                    message(error, colors.warning).into_any_element()
+                } else {
+                    message(t!("git.file_conflict"), colors.muted).into_any_element()
+                })
+                .into_any_element()
+        })
+    }
 }
 
 const MESSAGE_PREVIEW_LINES: usize = 8;
@@ -4553,8 +5057,19 @@ pub(super) fn status_badge(
     cx: &App,
 ) -> Div {
     let color = super::status_color(file.code, colors, cx);
+    let text: SharedString = if file.conflict() {
+        file.worktree
+            .as_ref()
+            .and_then(|state| state.conflict_kind)
+            .map(|kind| SharedString::from(kind.code()))
+            .unwrap_or_else(|| SharedString::from("U"))
+    } else {
+        file.code.to_string().into()
+    };
+    let multi = text.len() > 1;
     div()
-        .w(px(18.))
+        .when(multi, |badge| badge.min_w(px(22.)).px_1())
+        .when(!multi, |badge| badge.w(px(18.)))
         .h(px(18.))
         .flex_shrink_0()
         .flex()
@@ -4570,7 +5085,7 @@ pub(super) fn status_badge(
             div()
                 .relative()
                 .top(baseline_shift(cx, GIT_BADGE_SIZE.as_f32(), reference))
-                .child(file.code.to_string()),
+                .child(text),
         )
 }
 

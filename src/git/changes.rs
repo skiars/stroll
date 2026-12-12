@@ -75,6 +75,32 @@ impl Comparison {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ConflictKind {
+    BothModified,
+    BothAdded,
+    BothDeleted,
+    DeletedByUs,
+    DeletedByThem,
+    AddedByUs,
+    AddedByThem,
+}
+
+impl ConflictKind {
+    #[allow(dead_code)]
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::BothModified => "UU",
+            Self::BothAdded => "AA",
+            Self::BothDeleted => "DD",
+            Self::DeletedByUs => "DU",
+            Self::DeletedByThem => "UD",
+            Self::AddedByUs => "AU",
+            Self::AddedByThem => "UA",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorktreeFile {
     pub old_path: Option<String>,
@@ -82,6 +108,8 @@ pub(crate) struct WorktreeFile {
     pub unstaged: bool,
     pub untracked: bool,
     pub conflict: bool,
+    #[serde(default)]
+    pub conflict_kind: Option<ConflictKind>,
     pub(super) staged_rename: bool,
     pub(super) unstaged_rename: bool,
     pub code: char,
@@ -177,7 +205,18 @@ pub(super) fn worktree_status(root: &Path) -> Result<WorktreeStatus> {
         if untracked && path.ends_with('/') {
             continue;
         }
-        let conflict = *index == b'U'
+        let conflict_kind = match (*index, *disk) {
+            (b'U', b'U') => Some(ConflictKind::BothModified),
+            (b'A', b'A') => Some(ConflictKind::BothAdded),
+            (b'D', b'D') => Some(ConflictKind::BothDeleted),
+            (b'D', b'U') => Some(ConflictKind::DeletedByUs),
+            (b'U', b'D') => Some(ConflictKind::DeletedByThem),
+            (b'A', b'U') => Some(ConflictKind::AddedByUs),
+            (b'U', b'A') => Some(ConflictKind::AddedByThem),
+            _ => None,
+        };
+        let conflict = conflict_kind.is_some()
+            || *index == b'U'
             || *disk == b'U'
             || matches!((*index, *disk), (b'A', b'A') | (b'D', b'D'));
         let code = match (*index, *disk) {
@@ -191,6 +230,9 @@ pub(super) fn worktree_status(root: &Path) -> Result<WorktreeStatus> {
         state.unstaged |= !untracked && *disk != b' ';
         state.untracked |= untracked;
         state.conflict |= conflict;
+        if let Some(kind) = conflict_kind {
+            state.conflict_kind = Some(kind);
+        }
         state.staged_rename |= *index == b'R';
         state.unstaged_rename |= *disk == b'R';
         if !untracked || state.code == '\0' {

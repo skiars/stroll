@@ -107,7 +107,9 @@ impl HistoryEdit {
             Self::Integrate(tip, _) => Some(tip),
             Self::Resume(
                 progress,
-                HistoryResolution::Continue | HistoryResolution::RestoreSaved,
+                HistoryResolution::Continue
+                | HistoryResolution::RestoreSaved
+                | HistoryResolution::Skip,
             ) if progress.owner.rewrite.is_some() => Some(&progress.owner.tip),
             _ => None,
         }
@@ -161,6 +163,15 @@ pub(crate) struct HistoryProgress {
     pub conflicts: Vec<String>,
     pub stopped_before_pick: bool,
     pub saved: Option<SavedChanges>,
+}
+
+impl HistoryProgress {
+    pub(super) fn cherry_pick_sequence_len(&self) -> Option<usize> {
+        match &self.owner.operation {
+            Operation::CherryPickSequence(oids) => Some(oids.len()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -227,6 +238,7 @@ pub(crate) enum HistoryResolution {
     Stage(String),
     RestoreSaved,
     KeepBackup,
+    Skip,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1176,76 +1188,114 @@ fn execute_history_edit(root: &Path, edit: HistoryEdit, confirmed: bool) -> Resu
             settle(root, &owner, capture_repository(git).map(|_| ()))
         }
         HistoryEdit::Resume(expected, action) => {
-            let current = history_edit_progress(root).context(t!("git.history_edit_stale"))?;
-            ensure!(
-                current.owner == expected.owner
-                    && current.commit == expected.commit
-                    && current.saved == expected.saved,
-                t!("git.history_edit_stale")
-            );
-            if let HistoryResolution::Stage(path) = action {
-                ensure!(
-                    current.conflicts.contains(&path),
-                    t!("git.worktree_changed")
-                );
-                read(root, ["add", "-A", "--", &path])?;
-                return Ok(());
-            }
-            if let Some(saved) = &current.saved {
-                match action {
-                    HistoryResolution::RestoreSaved if saved.can_restore => {
-                        return settle(root, &current.owner, Ok(()));
-                    }
-                    HistoryResolution::KeepBackup => {
-                        return clear_operation(root);
-                    }
-                    _ => anyhow::bail!(t!("git.history_edit_stale")),
-                }
-            }
-            ensure!(
-                matches!(
-                    action,
-                    HistoryResolution::Continue | HistoryResolution::Abort
-                ),
-                t!("git.history_edit_stale")
-            );
-            let subcommand = match current.owner.operation {
-                Operation::Rebase => "rebase",
-                Operation::Integrate(IntegrationOperation::Rebase, _) => "rebase",
-                Operation::Integrate(IntegrationOperation::Merge, _) => "merge",
-                Operation::CherryPick(_) | Operation::CherryPickSequence(_) => "cherry-pick",
-                Operation::Revert(_) => "revert",
-                Operation::UndoRewrite
-                | Operation::Integrate(IntegrationOperation::FastForward, _) => {
-                    anyhow::bail!(t!("git.history_edit_stale"))
-                }
-            };
-            let flag = if matches!(action, HistoryResolution::Abort) {
-                if current.stopped_before_pick {
-                    ensure!(
-                        !commit_state(root)?.ready,
-                        t!("git.history_edit_cherry_pick_abort_staged")
-                    );
-                }
-                "--abort"
-            } else {
-                ensure!(
-                    !current.stopped_before_pick,
-                    t!("git.history_edit_cherry_pick_retry")
-                );
-                // Include unmerged paths that cannot be represented as UI strings.
-                ensure!(
-                    read(root, ["ls-files", "--unmerged", "-z"])?.is_empty(),
-                    t!("git.history_edit_resolve_first")
-                );
-                "--continue"
-            };
-            let mut git = command(root, [subcommand, flag]);
-            git.env("GIT_EDITOR", ":");
-            let result = capture_repository(git).map(|_| ());
-            settle(root, &current.owner, result)
+            run_history_resolution_unlocked(root, &expected, action, None)
         }
     }
+}
+
+/// Resolve or advance a paused Stroll-owned history operation while the caller holds [`OperationLock`].
+pub(super) fn run_history_resolution_unlocked(
+    root: &Path,
+    expected: &HistoryProgress,
+    action: HistoryResolution,
+    merge_message: Option<&str>,
+) -> Result<()> {
+    let current = history_edit_progress(root).context(t!("git.history_edit_stale"))?;
+    ensure!(
+        current.owner == expected.owner
+            && current.commit == expected.commit
+            && current.saved == expected.saved,
+        t!("git.history_edit_stale")
+    );
+    if let HistoryResolution::Stage(path) = action {
+        ensure!(
+            current.conflicts.contains(&path),
+            t!("git.worktree_changed")
+        );
+        read(root, ["add", "-A", "--", &path])?;
+        return Ok(());
+    }
+    if let Some(saved) = &current.saved {
+        match action {
+            HistoryResolution::RestoreSaved if saved.can_restore => {
+                return settle(root, &current.owner, Ok(()));
+            }
+            HistoryResolution::KeepBackup => {
+                return clear_operation(root);
+            }
+            _ => anyhow::bail!(t!("git.history_edit_stale")),
+        }
+    }
+    ensure!(
+        matches!(
+            action,
+            HistoryResolution::Continue | HistoryResolution::Abort | HistoryResolution::Skip
+        ),
+        t!("git.history_edit_stale")
+    );
+    let subcommand = match current.owner.operation {
+        Operation::Rebase => "rebase",
+        Operation::Integrate(IntegrationOperation::Rebase, _) => "rebase",
+        Operation::Integrate(IntegrationOperation::Merge, _) => "merge",
+        Operation::CherryPick(_) | Operation::CherryPickSequence(_) => "cherry-pick",
+        Operation::Revert(_) => "revert",
+        Operation::UndoRewrite | Operation::Integrate(IntegrationOperation::FastForward, _) => {
+            anyhow::bail!(t!("git.history_edit_stale"))
+        }
+    };
+    if matches!(action, HistoryResolution::Continue)
+        && subcommand == "merge"
+        && let Some(message) = merge_message
+    {
+        ensure!(
+            !current.stopped_before_pick,
+            t!("git.history_edit_cherry_pick_retry")
+        );
+        ensure!(
+            read(root, ["ls-files", "--unmerged", "-z"])?.is_empty(),
+            t!("git.history_edit_resolve_first")
+        );
+        ensure!(valid_message(message), t!("git.commit_message_required"));
+        let mut input = tempfile::tempfile()?;
+        input.write_all(message.as_bytes())?;
+        input.rewind()?;
+        let mut git = command(root, ["commit", "--file=-"]);
+        git.env("GIT_EDITOR", ":").stdin(input);
+        let result = capture_repository(git).map(|_| ());
+        return settle(root, &current.owner, result);
+    }
+    let flag = match action {
+        HistoryResolution::Abort => {
+            if current.stopped_before_pick {
+                ensure!(
+                    !commit_state(root)?.ready,
+                    t!("git.history_edit_cherry_pick_abort_staged")
+                );
+            }
+            "--abort"
+        }
+        HistoryResolution::Continue => {
+            ensure!(
+                !current.stopped_before_pick,
+                t!("git.history_edit_cherry_pick_retry")
+            );
+            // Include unmerged paths that cannot be represented as UI strings.
+            ensure!(
+                read(root, ["ls-files", "--unmerged", "-z"])?.is_empty(),
+                t!("git.history_edit_resolve_first")
+            );
+            "--continue"
+        }
+        HistoryResolution::Skip => {
+            ensure!(subcommand != "merge", "Cannot skip a merge operation");
+            "--skip"
+        }
+        _ => unreachable!(),
+    };
+    let mut git = command(root, [subcommand, flag]);
+    git.env("GIT_EDITOR", ":").env("GIT_SEQUENCE_EDITOR", ":");
+    let result = capture_repository(git).map(|_| ());
+    settle(root, &current.owner, result)
 }
 
 #[cfg(all(test, feature = "desktop"))]

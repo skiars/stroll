@@ -168,7 +168,9 @@ fn fast_monospace_ascii_wrap(
                 break;
             }
         }
-        let end = chosen.filter(|&ix| ix > start && ix <= hard_end).unwrap_or(hard_end);
+        let end = chosen
+            .filter(|&ix| ix > start && ix <= hard_end)
+            .unwrap_or(hard_end);
         if end >= bytes.len() {
             break;
         }
@@ -2002,8 +2004,9 @@ impl LineLayout {
         let (i, offset, x) = self.wrapped_line_at(pos, last_layout)?;
         let line = &self.wrapped_lines[i];
         let ix = line.closest_index_for_x(x);
-        let line_end_affinity =
-            self.window_byte_range.is_none() && self.first_subrow + i + 1 < self.total_subrows && ix == line.len;
+        let line_end_affinity = self.window_byte_range.is_none()
+            && self.first_subrow + i + 1 < self.total_subrows
+            && ix == line.len;
 
         let display = offset + ix;
         let source = self.source_offset(display);
@@ -3158,8 +3161,13 @@ mod tests {
         cx.update(|cx| {
             let mut lw = gpui::WindowTextSystem::new(cx.text_system().clone())
                 .line_wrapper(font.clone(), font_size);
-            let fast = fast_monospace_ascii_wrap(line.as_str(), wrap_width, IndentAdjustment::NoIndent, &mut lw)
-                .expect("monospace font should trigger fast ASCII wrap");
+            let fast = fast_monospace_ascii_wrap(
+                line.as_str(),
+                wrap_width,
+                IndentAdjustment::NoIndent,
+                &mut lw,
+            )
+            .expect("monospace font should trigger fast ASCII wrap");
             assert!(!fast.is_empty());
             let mut prev = 0;
             for b in &fast {

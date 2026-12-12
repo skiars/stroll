@@ -140,7 +140,11 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current_worktree() && self.snapshot.is_none() && !self.writes_busy(cx) {
+        if self.current_worktree()
+            && self.snapshot.is_none()
+            && self.conflict_file.is_none()
+            && !self.writes_busy(cx)
+        {
             _ = self.workspace.update(cx, |workspace, cx| {
                 workspace.replay_git_history(None, None, undo, window, cx)
             });

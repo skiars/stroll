@@ -352,7 +352,7 @@ pub(super) fn history_message(
             cherry_pick_preview(targets),
         ),
         HistoryEdit::Resume(progress, resolution) => match resolution {
-            HistoryResolution::Continue => {
+            HistoryResolution::Continue | HistoryResolution::Skip => {
                 if let Some((operation, _)) = progress.integration() {
                     (integration_title(operation), String::new())
                 } else if progress.is_cherry_pick() {

@@ -125,6 +125,39 @@ pub struct GutterHunkSection {
     pub added_background: Hsla,
 }
 
+/// Full-width background tint over a 0-based half-open range of buffer lines (`start_row..end_row`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineBackground {
+    pub start_row: usize,
+    pub end_row: usize,
+    pub color: Hsla,
+}
+
+type RenderLineOverlay =
+    dyn Fn(bool, Pixels, &mut gpui::Window, &mut App) -> Option<gpui::AnyElement>;
+
+/// A line-anchored element overlay spanning the code viewport width, optionally pinned to the
+/// viewport top while scrolling within `anchor_row..block_end_row`.
+///
+/// Interactive controls rendered inside the overlay should use `Button` or
+/// `.block_mouse_except_scroll()` / `window.prevent_default()` on mouse down so clicking them
+/// does not place the editor caret or start text selection, while empty areas can pass through.
+#[derive(Clone)]
+pub struct LineOverlay {
+    pub anchor_row: usize,
+    pub block_end_row: usize,
+    pub sticky: bool,
+    pub render: std::rc::Rc<RenderLineOverlay>,
+}
+
+/// Read-only virtual lines inserted above a 0-based buffer line, outside the text buffer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualLineSection {
+    pub line: usize,
+    pub lines: Vec<gpui::SharedString>,
+    pub background: Hsla,
+}
+
 impl GutterDecoration {
     /// Create a mark with the editor foreground color.
     pub fn new(range: Range<usize>) -> Self {

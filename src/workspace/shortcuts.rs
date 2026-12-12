@@ -15,6 +15,7 @@ use super::{
     QuitApp, SaveFile, SaveFileAs, SelectLanguage, SwitchWorkspaceView, ToggleSettings,
     ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
+    conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
     file_tree,
     locator::NavigateLocator,
@@ -379,6 +380,24 @@ fn rules() -> Vec<Rule> {
         "secondary-shift-space",
         ShowSignatureHelp,
         Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "conflict.next",
+        "alt-f7",
+        NextConflict,
+        Some("ConflictEditor && !Locator")
+    );
+    bind!(
+        "conflict.previous",
+        "alt-shift-f7",
+        PreviousConflict,
+        Some("ConflictEditor && !Locator")
+    );
+    bind!(
+        "conflict.mark_resolved",
+        if mac { "cmd-enter" } else { "ctrl-enter" },
+        MarkConflictResolved,
+        Some("ConflictEditor || (ConflictEditor > Input)")
     );
 
     bind!(
@@ -1154,6 +1173,14 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         (
             "editor",
             &["WorkspaceEditor", "Input mode=editor LineCommands"],
+        ),
+        (
+            "editor",
+            &[
+                "WorkspaceEditor",
+                "ConflictEditor",
+                "Input mode=editor LineCommands",
+            ],
         ),
         (
             "editor",

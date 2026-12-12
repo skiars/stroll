@@ -309,6 +309,7 @@ impl Server {
                             | super::TERMINAL_EXIT_STATUS_VERSION
                             | super::REMOTE_LANGUAGE_PACKS_VERSION
                             | super::BRANCH_START_AND_UPSTREAM_VERSION
+                            | super::CONFLICT_EDITOR_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -949,6 +950,29 @@ impl Server {
             Request::EditHistory(edit, confirmed) => {
                 let _guard = self.mutations.lock().unwrap();
                 value(git::run_history_edit(root, edit, confirmed)?)
+            }
+            Request::ConflictSession => value(session.call(git::conflict_session)?),
+            Request::ConflictFileData(path) => {
+                value(session.call(|state| git::conflict_file_data(state, &path))?)
+            }
+            Request::ResolveConflictFile(path, expected, resolution) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::resolve_conflict_file(root, &path, &expected, resolution);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles
+                    .invalidate(|candidate| candidate == Path::new(&path));
+                session.invalidate();
+                value(result?)
+            }
+            Request::ConflictOperation(action) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::run_conflict_operation(root, action);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
             }
             Request::TerminalOpen(size)
             | Request::TerminalOpenAt(size, _)

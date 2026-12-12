@@ -23,11 +23,12 @@ pub(super) enum Column {
     Modified,
     Original,
     Snapshot,
+    Conflict,
 }
 
 pub(super) struct DiffVim {
     enabled: bool,
-    columns: [Source; 3],
+    columns: [Source; 4],
     active: Column,
     hunk_prefix: Option<char>,
     find: Option<Find>,
@@ -55,6 +56,10 @@ impl GitPanel {
             Column::Original => Some(self.editor.original_state()),
             Column::Modified => Some(self.editor.modified_state()),
             Column::Snapshot => self.snapshot.as_ref()?.editor.as_ref(),
+            Column::Conflict => self
+                .conflict_file
+                .as_ref()
+                .and_then(|_| self.conflict_editor.as_ref()),
         }
     }
 
@@ -66,12 +71,19 @@ impl GitPanel {
         if self.snapshot.is_some() {
             return self.diff_editor(Column::Snapshot).map(|_| Column::Snapshot);
         }
+        if self.conflict_file.is_some() {
+            return self.diff_editor(Column::Conflict).map(|_| Column::Conflict);
+        }
         self.review.as_ref()?;
         Some(if &editor == self.editor.original_state() {
             Column::Original
         } else {
             Column::Modified
         })
+    }
+
+    fn conflict_editor_locked(&self) -> bool {
+        self.conflict_file.is_none() || self.conflict_editor.is_none() || self.conflict_locked
     }
 
     pub(in crate::workspace) fn navigation_history_location(
@@ -84,6 +96,7 @@ impl GitPanel {
                 Column::Original => GitHistoryPane::Original,
                 Column::Modified => GitHistoryPane::Modified,
                 Column::Snapshot => GitHistoryPane::Snapshot,
+                Column::Conflict => GitHistoryPane::Review,
             }
         } else if self.history_focus.is_focused(window) {
             GitHistoryPane::History
@@ -212,7 +225,12 @@ impl GitPanel {
         self.diff_vim.find = None;
         self.diff_vim.hunk_prefix = None;
         let enabled = self.diff_vim.enabled;
-        for column in [Column::Original, Column::Modified, Column::Snapshot] {
+        for column in [
+            Column::Original,
+            Column::Modified,
+            Column::Snapshot,
+            Column::Conflict,
+        ] {
             if let Some(editor) = self.diff_editor(column).cloned() {
                 self.diff_vim.columns[column as usize].reset(&editor, cx);
                 editor.update(cx, |editor, cx| editor.set_modal_editing(enabled, cx));
@@ -257,6 +275,20 @@ impl GitPanel {
         Self::observe_vim_diff(editor, Column::Snapshot, window, cx)
     }
 
+    pub(super) fn install_conflict_vim(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 4] {
+        self.diff_vim.columns[Column::Conflict as usize] = Source::default();
+        self.diff_vim.find = None;
+        editor.update(cx, |editor, cx| {
+            editor.set_modal_editing(self.diff_vim.enabled, cx)
+        });
+        Self::observe_vim_diff(editor, Column::Conflict, window, cx)
+    }
+
     pub(in crate::workspace) fn clear_diff_vim_keys(&mut self) -> bool {
         let mut changed = self.diff_vim.hunk_prefix.take().is_some();
         for vim in &mut self.diff_vim.columns {
@@ -290,6 +322,10 @@ impl GitPanel {
         let editor = self.diff_editor(column)?.read(cx);
         let offset = self.diff_vim.columns[column as usize].caret_offset(editor);
         let row = editor.text().offset_to_point(offset).row;
+        if column == Column::Conflict {
+            let path = self.conflict_file.as_deref()?;
+            return Some(CopyPathAndLine::new(Path::new(path), row + 1));
+        }
         self.copy_diff_line_at_row(row, column == Column::Original)
     }
 
@@ -302,7 +338,10 @@ impl GitPanel {
         let editor = self.search_editor(window, cx);
         let editor = editor.read(cx);
         if join {
-            editor.is_editable() && self.editing_path(window, cx).is_some()
+            editor.is_editable()
+                && (self.editing_path(window, cx).is_some()
+                    || (self.focused_diff_column(window, cx) == Some(Column::Conflict)
+                        && !self.conflict_editor_locked()))
         } else {
             editor.context_menu_capabilities().has_definition()
         }
@@ -330,6 +369,10 @@ impl GitPanel {
         let review = self.review.as_ref()?;
         if let Some(snapshot) = &self.snapshot {
             let ix = self.openable_review_file(&snapshot.detail.files[snapshot.file].path)?;
+            return Some((ix, None));
+        }
+        if let Some(path) = &self.conflict_file {
+            let ix = self.openable_review_file(path)?;
             return Some((ix, None));
         }
         let (position, header) = self.editor.source_at_caret(self.diff_editor(column)?, cx);
@@ -469,11 +512,14 @@ impl GitPanel {
         if plain_key(key) == Some(' ') && self.vim_diff_accepts_leader(window, cx) {
             return false;
         }
-        let locked = column != Column::Modified
-            || self
+        let locked = match column {
+            Column::Modified => self
                 .review
                 .as_ref()
-                .is_none_or(|review| !has_live_target(&review.detail.comparison));
+                .is_none_or(|review| !has_live_target(&review.detail.comparison)),
+            Column::Conflict => self.conflict_editor_locked(),
+            Column::Original | Column::Snapshot => true,
+        };
         let handled = if is_escape {
             if input_mode {
                 editor.update(cx, |editor, cx| {
@@ -502,6 +548,20 @@ impl GitPanel {
                     if column != Column::Snapshot && vim.pending().is_empty() =>
                 {
                     self.diff_vim.hunk_prefix = Some(prefix);
+                    true
+                }
+                (Some(prefix), Some('c')) if column == Column::Conflict => {
+                    if prefix == '[' {
+                        window.dispatch_action(
+                            Box::new(super::super::conflict_editor::PreviousConflict),
+                            cx,
+                        );
+                    } else {
+                        window.dispatch_action(
+                            Box::new(super::super::conflict_editor::NextConflict),
+                            cx,
+                        );
+                    }
                     true
                 }
                 (Some(prefix), Some('c')) => {

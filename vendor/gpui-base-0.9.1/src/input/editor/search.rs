@@ -99,7 +99,9 @@ fn scan_unicode_regex_rope(
 ) -> Vec<Range<usize>> {
     let len = text.len();
     let base = scope.map_or(0, |r| text.floor_char_boundary(r.start.min(len)));
-    let end = scope.map_or(len, |r| text.ceil_char_boundary(r.end.min(len))).max(base);
+    let end = scope
+        .map_or(len, |r| text.ceil_char_boundary(r.end.min(len)))
+        .max(base);
     if base >= end {
         return Vec::new();
     }
@@ -136,13 +138,17 @@ fn scan_unicode_regex_rope(
                 if cancel.load(Ordering::Relaxed) {
                     return ranges;
                 }
-                let win_end = line.ceil_char_boundary((win_start + LONG_LINE_REGEX_CHUNK_BYTES).min(line_len));
+                let win_end = line
+                    .ceil_char_boundary((win_start + LONG_LINE_REGEX_CHUNK_BYTES).min(line_len));
                 let chunk_str = line.slice(win_start..win_end).to_string();
                 for m in regex.find_iter(&chunk_str) {
                     let abs_in_line_start = win_start + m.start();
                     let abs_in_line_end = win_start + m.end();
                     if abs_in_line_start >= next_min_match_start {
-                        ranges.push(base + line_offset + abs_in_line_start..base + line_offset + abs_in_line_end);
+                        ranges.push(
+                            base + line_offset + abs_in_line_start
+                                ..base + line_offset + abs_in_line_end,
+                        );
                         next_min_match_start = abs_in_line_end;
                         if ranges.len() >= MAX_SEARCH_MATCHES {
                             return ranges;
@@ -169,8 +175,9 @@ pub struct SearchOptions {
 }
 
 type Scan = dyn Fn(&str, Option<&Range<usize>>) -> Result<Vec<Range<usize>>, String> + Send + Sync;
-type ScanRope =
-    dyn Fn(&Rope, Option<&Range<usize>>, &AtomicBool) -> Result<Vec<Range<usize>>, String> + Send + Sync;
+type ScanRope = dyn Fn(&Rope, Option<&Range<usize>>, &AtomicBool) -> Result<Vec<Range<usize>>, String>
+    + Send
+    + Sync;
 type Expand = dyn Fn(&str, &[Range<usize>], &str) -> Result<Vec<String>, String> + Send + Sync;
 type ExpandRope = dyn Fn(&Rope, &[Range<usize>], &str) -> Result<Vec<String>, String> + Send + Sync;
 
@@ -204,7 +211,11 @@ impl CompiledSearch {
 
     pub fn with_rope_scanner(
         mut self,
-        scan_rope: impl Fn(&Rope, Option<&Range<usize>>, &AtomicBool) -> Result<Vec<Range<usize>>, String>
+        scan_rope: impl Fn(
+            &Rope,
+            Option<&Range<usize>>,
+            &AtomicBool,
+        ) -> Result<Vec<Range<usize>>, String>
         + Send
         + Sync
         + 'static,
@@ -341,11 +352,7 @@ impl SearchSession {
             .map(|(_, error)| error.as_str())
     }
 
-    pub(crate) fn set_query_pending(
-        &mut self,
-        query: impl Into<String>,
-        case_insensitive: bool,
-    ) {
+    pub(crate) fn set_query_pending(&mut self, query: impl Into<String>, case_insensitive: bool) {
         let query = query.into();
         if self.query == query && self.case_insensitive == case_insensitive {
             return;
@@ -353,7 +360,8 @@ impl SearchSession {
 
         self.query = query;
         self.case_insensitive = case_insensitive;
-        self.matcher.set_query_pending(&self.query, case_insensitive);
+        self.matcher
+            .set_query_pending(&self.query, case_insensitive);
     }
 }
 
@@ -1022,7 +1030,11 @@ impl SearchMatcher {
         self.update_matches();
     }
 
-    fn set_compiled_pending(&mut self, text: &Rope, compiled: Result<Option<CompiledSearch>, String>) {
+    fn set_compiled_pending(
+        &mut self,
+        text: &Rope,
+        compiled: Result<Option<CompiledSearch>, String>,
+    ) {
         self.text = text.clone();
         self.raw_query.clear();
         self.pattern = None;

@@ -57,7 +57,10 @@ pub use gpui_base::input::{
     highlight_contains, highlight_prefix,
 };
 pub use gpui_base::input::{EditorMode, InputMode, InputModeKind, TextareaMode};
-pub use gpui_base::input::{GutterHunkSection, HUNK_TOOLBAR_HEIGHT, hovered_hunk_top};
+pub use gpui_base::input::{
+    GutterHunkSection, HUNK_TOOLBAR_HEIGHT, LineBackground, LineOverlay, VirtualLineSection,
+    hovered_hunk_top,
+};
 #[doc(hidden)]
 mod editor;
 mod group;

@@ -868,6 +868,58 @@ impl HunkPalette {
     }
 }
 
+pub(super) struct ConflictPalette {
+    pub ours_row: Hsla,
+    pub ours_inline: Hsla,
+    pub ours_badge: Hsla,
+    pub theirs_row: Hsla,
+    pub theirs_inline: Hsla,
+    pub theirs_badge: Hsla,
+    pub base_row: Hsla,
+    pub marker_row: Hsla,
+    pub marker_dim: Hsla,
+    pub gutter_conflict: Hsla,
+}
+
+impl ConflictPalette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        let [
+            ours_row,
+            ours_inline,
+            ours_badge,
+            theirs_row,
+            theirs_inline,
+            theirs_badge,
+            base_row,
+            marker_row,
+            marker_dim,
+            gutter_conflict,
+        ] = match mode {
+            ThemeMode::Light => [
+                "#e7f4ee", "#c2e8d6", "#d2efe0", "#e8f1fc", "#c5ddf9", "#d6e6fb", "#f6f0e2",
+                "#eef1f6", "#98a2b3", "#d97706",
+            ],
+            ThemeMode::Dark => [
+                "#1e2e29", "#284a3e", "#243b33", "#1d2a3c", "#294366", "#23354c", "#2c281f",
+                "#222630", "#636b7a", "#e5a94c",
+            ],
+        }
+        .map(hsla);
+        Self {
+            ours_row,
+            ours_inline,
+            ours_badge,
+            theirs_row,
+            theirs_inline,
+            theirs_badge,
+            base_row,
+            marker_row,
+            marker_dim,
+            gutter_conflict,
+        }
+    }
+}
+
 /// Fit the syntax colors for the shared diff palettes.
 pub(crate) fn apply_diff_contrast(
     highlight: &mut HighlightTheme,

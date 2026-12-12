@@ -48,6 +48,8 @@ pub use token_presentation::{
     InlineTokenClickEvent, InlineTokenClickListener, InlineTokenContext, InlineTokenHoverEvent,
     InlineTokenHoverListener, InlineTokenRenderer,
 };
+#[path = "editor/code_selection.rs"]
+mod code_selection;
 #[path = "base/kind.rs"]
 mod kind;
 #[path = "editor/language.rs"]
@@ -73,8 +75,6 @@ mod rope_ext;
 mod scrollbar_presentation;
 #[path = "editor/search.rs"]
 mod search;
-#[path = "editor/code_selection.rs"]
-mod code_selection;
 #[doc(hidden)]
 pub use code_selection::CodeSelectionLayout;
 #[path = "base/selection.rs"]
@@ -101,9 +101,10 @@ pub use blink_cursor::CursorBlink;
 pub use cursor::Selection;
 pub use decorations::{
     GutterDecoration, GutterDecorationCollection, GutterHunk, GutterHunkSection,
-    HUNK_TOOLBAR_HEIGHT, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-    OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-    TextDecoration, TextDecorationCollection, hovered_hunk_top,
+    HUNK_TOOLBAR_HEIGHT, LineBackground, LineOverlay, OverviewRulerDecoration,
+    OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+    VirtualLineSection, hovered_hunk_top,
 };
 pub use diagnostics::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,

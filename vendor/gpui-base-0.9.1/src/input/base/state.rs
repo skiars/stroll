@@ -573,6 +573,11 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) navigation_y: Pixels,
     pub(super) projected_min_rows: std::rc::Rc<Vec<usize>>,
     pub(super) projected_rows: Option<std::rc::Rc<Vec<(Option<usize>, Option<gpui::Hsla>)>>>,
+    pub(super) line_backgrounds: Vec<super::LineBackground>,
+    pub(super) line_overlays: Vec<super::LineOverlay>,
+    pub(super) virtual_lines: Vec<super::VirtualLineSection>,
+    #[cfg(test)]
+    pub(super) last_line_background_bounds: Vec<Bounds<Pixels>>,
     pub(super) display_map: DisplayMap,
     pub(super) undo_manager: UndoManager,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
@@ -1227,6 +1232,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             navigation_y: px(0.),
             projected_min_rows: std::rc::Rc::default(),
             projected_rows: None,
+            line_backgrounds: Vec::new(),
+            line_overlays: Vec::new(),
+            virtual_lines: Vec::new(),
+            #[cfg(test)]
+            last_line_background_bounds: Vec::new(),
             last_input_edits: Vec::new(),
             column_select_start: None,
             last_cursor: None,
@@ -3295,7 +3305,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Show Mouse context menu
         if event.button == MouseButton::Right {
             if self.enable_context_menu {
-                if !self.selections.iter().any(|selection| selection.contains(offset)) {
+                if !self
+                    .selections
+                    .iter()
+                    .any(|selection| selection.contains(offset))
+                {
                     self.move_to(offset, None, cx);
                 }
                 self.pending_context_menu = Some((event.position, offset));
@@ -4534,6 +4548,60 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         if self.projected_block_heights != heights {
             self.projected_block_heights = heights;
+            cx.notify();
+        }
+    }
+
+    /// Install full-width line background tints over 0-based buffer line ranges.
+    pub fn set_line_backgrounds(
+        &mut self,
+        backgrounds: Vec<super::LineBackground>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.line_backgrounds != backgrounds {
+            self.line_backgrounds = backgrounds;
+            cx.notify();
+        }
+    }
+
+    /// Clear all full-width line background tints.
+    pub fn clear_line_backgrounds(&mut self, cx: &mut Context<Self>) {
+        if !self.line_backgrounds.is_empty() {
+            self.line_backgrounds.clear();
+            cx.notify();
+        }
+    }
+
+    /// Install line-anchored overlays (optionally sticky while scrolling within their block).
+    pub fn set_line_overlays(&mut self, overlays: Vec<super::LineOverlay>, cx: &mut Context<Self>) {
+        self.line_overlays = overlays;
+        cx.notify();
+    }
+
+    /// Clear all line-anchored overlays.
+    pub fn clear_line_overlays(&mut self, cx: &mut Context<Self>) {
+        if !self.line_overlays.is_empty() {
+            self.line_overlays.clear();
+            cx.notify();
+        }
+    }
+
+    /// Install read-only virtual line sections inserted above 0-based buffer lines.
+    pub fn set_virtual_lines(
+        &mut self,
+        sections: Vec<super::VirtualLineSection>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.virtual_lines != sections {
+            self.virtual_lines = sections;
+            cx.notify();
+        }
+    }
+
+    /// Clear all read-only virtual line sections.
+    pub fn clear_virtual_lines(&mut self, cx: &mut Context<Self>) {
+        if !self.virtual_lines.is_empty() {
+            self.virtual_lines.clear();
             cx.notify();
         }
     }
@@ -14201,6 +14269,422 @@ mod tests {
                 );
                 assert!(range_bounds.size.width >= px(0.0));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn test_line_backgrounds_soft_wrap_and_bounds_clamping(cx: &mut TestAppContext) {
+        use crate::input::{LineBackground, VirtualLineSection};
+
+        let view = InputView::build_editor(cx, |state| state.soft_wrap(true));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.simulate_window_resize(view.window_handle.into(), size(px(240.), px(180.)));
+
+        let input = view.input.clone();
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(
+                    "line 0\nthis is a long wrapped line that definitely spans more than one visual row in a narrow editor viewport\nline 2\nline 3",
+                    window,
+                    cx,
+                );
+                state.set_line_backgrounds(
+                    vec![
+                        LineBackground {
+                            start_row: 1,
+                            end_row: 2,
+                            color: gpui::red().opacity(0.2),
+                        },
+                        LineBackground {
+                            start_row: 2,
+                            end_row: 999,
+                            color: gpui::blue().opacity(0.2),
+                        },
+                        LineBackground {
+                            start_row: 100,
+                            end_row: 200,
+                            color: gpui::green(),
+                        },
+                        LineBackground {
+                            start_row: 1,
+                            end_row: 1,
+                            color: gpui::yellow(),
+                        },
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        input.read_with(&visual, |state, _| {
+            let line1_rows = state
+                .display_map
+                .buffer_line_to_display_row_range(1)
+                .unwrap();
+            assert!(
+                line1_rows.len() >= 2,
+                "expected line 1 to soft-wrap across multiple rows, got {:?}",
+                line1_rows
+            );
+            let line_height = state.line_height().unwrap();
+            assert_eq!(state.last_line_background_bounds.len(), 2);
+
+            let wrapped_bg = state.last_line_background_bounds[0];
+            assert_eq!(
+                wrapped_bg.origin.x,
+                state.input_bounds.left() - state.editor_paddings.left
+            );
+            assert_eq!(
+                wrapped_bg.size.width,
+                state.input_bounds.size.width
+                    + state.editor_paddings.left
+                    + state.editor_paddings.right
+            );
+            assert!(
+                (wrapped_bg.size.height - line_height * line1_rows.len() as f32).abs() < px(0.5),
+                "wrapped LineBackground height {:?} should match {} rows",
+                wrapped_bg.size.height,
+                line1_rows.len()
+            );
+
+            let clamped_bg = state.last_line_background_bounds[1];
+            assert!(
+                (clamped_bg.size.height - line_height * 2.0).abs() < px(0.5),
+                "clamped LineBackground height {:?} should cover lines 2..4",
+                clamped_bg.size.height
+            );
+        });
+
+        // Adding multi-section virtual lines shifts display rows and emits backgrounds for them.
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_virtual_lines(
+                    vec![
+                        VirtualLineSection {
+                            line: 1,
+                            lines: vec!["base a".into(), "base b".into()],
+                            background: gpui::yellow().opacity(0.2),
+                        },
+                        VirtualLineSection {
+                            line: 3,
+                            lines: vec!["base c".into()],
+                            background: gpui::yellow().opacity(0.2),
+                        },
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        });
+        input.read_with(&visual, |state, _| {
+            assert_eq!(state.display_map.block_row_count(), 3);
+            let line1_rows = state
+                .display_map
+                .buffer_line_to_display_row_range(1)
+                .unwrap();
+            assert_eq!(line1_rows.start, 3);
+            assert_eq!(state.last_line_background_bounds.len(), 4);
+        });
+
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.clear_virtual_lines(cx);
+                state.clear_line_backgrounds(cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        input.read_with(&visual, |state, _| {
+            assert_eq!(state.display_map.block_row_count(), 0);
+            assert!(state.last_line_background_bounds.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_line_overlay_anchor_and_sticky_clamping(cx: &mut TestAppContext) {
+        use crate::input::LineOverlay;
+        use gpui::{Bounds, Styled as _, canvas, div};
+        use std::cell::RefCell;
+
+        let view = InputView::build_editor(cx, |state| state.soft_wrap(false));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.simulate_window_resize(view.window_handle.into(), size(px(320.), px(120.)));
+
+        let input = view.input.clone();
+        let text = (0..30)
+            .map(|ix| format!("line {ix:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block1_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let block2_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let b1_ref = block1_bounds.clone();
+        let b2_ref = block2_bounds.clone();
+
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                state.set_line_overlays(
+                    vec![
+                        LineOverlay {
+                            anchor_row: 2,
+                            block_end_row: 7,
+                            sticky: true,
+                            render: Rc::new(move |_, line_height, _, _| {
+                                let out = b1_ref.clone();
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .h(line_height)
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    *out.borrow_mut() = Some(bounds);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .size_full(),
+                                        )
+                                        .into_any_element(),
+                                )
+                            }),
+                        },
+                        LineOverlay {
+                            anchor_row: 7,
+                            block_end_row: 12,
+                            sticky: true,
+                            render: Rc::new(move |_, line_height, _, _| {
+                                let out = b2_ref.clone();
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .h(line_height)
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    *out.borrow_mut() = Some(bounds);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .size_full(),
+                                        )
+                                        .into_any_element(),
+                                )
+                            }),
+                        },
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let (line_height, viewport_top, text_left, viewport_right) =
+            input.read_with(&visual, |state, _| {
+                let layout = state.last_layout.as_ref().unwrap();
+                (
+                    layout.line_height,
+                    state.input_bounds.top(),
+                    state.input_bounds.left() + layout.line_number_width,
+                    state.input_bounds.right(),
+                )
+            });
+
+        // At scroll 0, block 1 anchors at row 2 and spans text_left..viewport_right.
+        let b1 = block1_bounds.borrow().unwrap();
+        assert!((b1.top() - (viewport_top + line_height * 2.0)).abs() < px(0.5));
+        assert!((b1.left() - text_left).abs() < px(0.5));
+        assert!((b1.right() - viewport_right).abs() < px(0.5));
+        assert!((b1.size.height - line_height).abs() < px(0.5));
+
+        // Scroll mid-block (row 2 is above viewport_top, row 7 is well below): sticky pins at viewport_top.
+        *block1_bounds.borrow_mut() = None;
+        *block2_bounds.borrow_mut() = None;
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state
+                    .scroll_handle
+                    .set_offset(point(px(0.), -(line_height * 3.5)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        let b1 = block1_bounds.borrow().unwrap();
+        assert!((b1.top() - viewport_top).abs() < px(0.5));
+
+        // Scroll near block 1 bottom (only 0.4 * line_height remains): sticky clamps so it never overlaps block 2!
+        *block1_bounds.borrow_mut() = None;
+        *block2_bounds.borrow_mut() = None;
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state
+                    .scroll_handle
+                    .set_offset(point(px(0.), -(line_height * 6.6)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        let b1 = block1_bounds.borrow().unwrap();
+        let b2 = block2_bounds.borrow().unwrap();
+        assert!(
+            (b1.bottom() - b2.top()).abs() < px(0.5),
+            "clamped overlay 1 bottom {:?} must touch overlay 2 top {:?} without overlapping",
+            b1.bottom(),
+            b2.top()
+        );
+        assert!(b1.top() < viewport_top);
+
+        // Scroll past block 1: overlay 1 is not evaluated, overlay 2 is pinned sticky at viewport_top.
+        *block1_bounds.borrow_mut() = None;
+        *block2_bounds.borrow_mut() = None;
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state
+                    .scroll_handle
+                    .set_offset(point(px(0.), -(line_height * 8.0)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(block1_bounds.borrow().is_none());
+        let b2 = block2_bounds.borrow().unwrap();
+        assert!((b2.top() - viewport_top).abs() < px(0.5));
+    }
+
+    #[gpui::test]
+    fn test_line_overlay_button_click_does_not_move_caret_or_select(cx: &mut TestAppContext) {
+        use crate::input::LineOverlay;
+        use gpui::{
+            Bounds, InteractiveElement as _, Modifiers, StatefulInteractiveElement as _,
+            Styled as _, canvas, div,
+        };
+        use std::cell::{Cell, RefCell};
+
+        let view = InputView::build_editor(cx, |state| state.soft_wrap(false));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.simulate_window_resize(view.window_handle.into(), size(px(400.), px(200.)));
+
+        let input = view.input.clone();
+        let btn1_clicks = Rc::new(Cell::new(0usize));
+        let btn2_clicks = Rc::new(Cell::new(0usize));
+        let last_hovered = Rc::new(Cell::new(false));
+        let btn1_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let btn2_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+
+        let c1 = btn1_clicks.clone();
+        let c2 = btn2_clicks.clone();
+        let hov = last_hovered.clone();
+        let b1 = btn1_bounds.clone();
+        let b2 = btn2_bounds.clone();
+
+        visual.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(
+                    "first line\nsecond line\nthird line\nfourth line",
+                    window,
+                    cx,
+                );
+                state.set_selected_range(26..26, cx);
+                state.set_line_overlays(
+                    vec![LineOverlay {
+                        anchor_row: 0,
+                        block_end_row: 2,
+                        sticky: true,
+                        render: Rc::new(move |hovered, line_height, _, _| {
+                            hov.set(hovered);
+                            let c1 = c1.clone();
+                            let c2 = c2.clone();
+                            let b1 = b1.clone();
+                            let b2 = b2.clone();
+                            Some(
+                                div()
+                                    .id("overlay-row")
+                                    .w_full()
+                                    .h(line_height)
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-block-mouse")
+                                            .block_mouse_except_scroll()
+                                            .w(px(64.))
+                                            .h_full()
+                                            .on_click(move |_, _, _| {
+                                                c1.set(c1.get() + 1);
+                                            })
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        *b1.borrow_mut() = Some(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .size_full(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-prevent-default")
+                                            .w(px(64.))
+                                            .h_full()
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
+                                            .on_click(move |_, _, _| {
+                                                c2.set(c2.get() + 1);
+                                            })
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        *b2.borrow_mut() = Some(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .size_full(),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            )
+                        }),
+                    }],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let rect1 = btn1_bounds.borrow().unwrap();
+        let rect2 = btn2_bounds.borrow().unwrap();
+
+        // Hover over button 1 updates overlay hovered state.
+        visual.simulate_mouse_move(rect1.center(), None, Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(last_hovered.get());
+
+        // Press, drag slightly inside button 1, and release: fires on_click, does not move caret or select!
+        visual.simulate_mouse_down(rect1.center(), MouseButton::Left, Modifiers::none());
+        visual.simulate_mouse_move(
+            rect1.center() + point(px(8.), px(0.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            rect1.center() + point(px(8.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(btn1_clicks.get(), 1);
+        input.read_with(&visual, |state, _| {
+            assert_eq!(state.selected_range(), 26..26);
+            assert!(!state.selecting);
+        });
+
+        // Clicking button 2 (using window.prevent_default on mouse down) also fires on_click without moving caret.
+        visual.simulate_click(rect2.center(), Modifiers::none());
+        assert_eq!(btn2_clicks.get(), 1);
+        input.read_with(&visual, |state, _| {
+            assert_eq!(state.selected_range(), 26..26);
+            assert!(!state.selecting);
         });
     }
 }

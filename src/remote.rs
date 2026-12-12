@@ -75,6 +75,7 @@ pub(crate) const WORKTREE_TRACKING_VERSION: u32 = 50;
 pub(crate) const TERMINAL_EXIT_STATUS_VERSION: u32 = 51;
 pub(crate) const REMOTE_LANGUAGE_PACKS_VERSION: u32 = 52;
 pub(crate) const BRANCH_START_AND_UPSTREAM_VERSION: u32 = 53;
+pub(crate) const CONFLICT_EDITOR_VERSION: u32 = 54;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -398,6 +399,10 @@ pub(crate) enum Request {
         String,
     ),
     RemoteLanguagePacks,
+    ConflictSession,
+    ConflictFileData(String),
+    ResolveConflictFile(String, git::FileVersion, git::ConflictFileResolution),
+    ConflictOperation(git::ConflictOperationAction),
 }
 
 #[derive(Serialize, Deserialize)]

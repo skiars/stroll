@@ -487,6 +487,14 @@ pub(super) struct GitPanel {
     selection: Option<Selection>,
     review: Option<Review>,
     snapshot: Option<Snapshot>,
+    conflict_file: Option<String>,
+    conflict_editor: Option<Entity<EditorState>>,
+    conflict_vim_subscriptions: Option<[Subscription; 4]>,
+    conflict_loading: bool,
+    conflict_locked: bool,
+    conflict_error: Option<String>,
+    last_conflict_session: Option<git::ConflictSession>,
+    pending_conflict_auto_advance: bool,
     editor: editor::ReviewEditor,
     pending_file_reveal: Option<FileReveal>,
     pending_hunk_navigation: Option<review::HunkNavigation>,
@@ -691,7 +699,8 @@ impl GitPanel {
             }),
         ];
         if let Some(owner) = workspace.upgrade() {
-            subscriptions.push(cx.observe(&owner, |this, _, cx| {
+            subscriptions.push(cx.observe_in(&owner, window, |this, _, window, cx| {
+                this.sync_conflict_session(window, cx);
                 App::notify(cx, this.review_pane.entity_id());
                 App::notify(cx, this.tree_pane.entity_id());
             }));
@@ -778,6 +787,14 @@ impl GitPanel {
             selection: None,
             review: None,
             snapshot: None,
+            conflict_file: None,
+            conflict_editor: None,
+            conflict_vim_subscriptions: None,
+            conflict_loading: false,
+            conflict_locked: false,
+            conflict_error: None,
+            last_conflict_session: None,
+            pending_conflict_auto_advance: false,
             editor,
             pending_file_reveal: None,
             pending_hunk_navigation: None,
@@ -865,13 +882,102 @@ impl GitPanel {
         self.refresh(window, cx);
     }
 
+    pub(super) fn clear_conflict_file(&mut self) {
+        self.conflict_file = None;
+        self.conflict_editor = None;
+        self.conflict_vim_subscriptions = None;
+        self.conflict_loading = false;
+        self.conflict_locked = false;
+        self.conflict_error = None;
+    }
+
+    pub(super) fn attach_conflict_editor(
+        &mut self,
+        path: &str,
+        editor: Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_file.as_deref() != Some(path) {
+            return;
+        }
+        if self.conflict_editor.as_ref() == Some(&editor)
+            && self.conflict_vim_subscriptions.is_some()
+        {
+            return;
+        }
+        let subscriptions = self.install_conflict_vim(&editor, window, cx);
+        self.conflict_editor = Some(editor);
+        self.conflict_vim_subscriptions = Some(subscriptions);
+    }
+
+    fn sync_conflict_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok((session, busy, locked)) = self.workspace.read_with(cx, |ws, _| {
+            let locked = self
+                .conflict_file
+                .as_deref()
+                .and_then(|path| ws.files.get(std::path::Path::new(path)))
+                .is_some_and(|file| ws.file_editor_locked(file));
+            (ws.conflict_session.clone(), ws.conflict_busy, locked)
+        }) else {
+            return;
+        };
+        self.conflict_locked = locked;
+        if session == self.last_conflict_session {
+            if !busy && !self.staging {
+                self.pending_conflict_auto_advance = false;
+            }
+            return;
+        }
+        let prev = std::mem::replace(&mut self.last_conflict_session, session.clone());
+        match session {
+            None => {
+                if self.conflict_file.is_some() {
+                    self.clear_conflict_file();
+                    cx.notify();
+                }
+            }
+            Some(ref sess) => {
+                if let Some(current) = self.conflict_file.clone() {
+                    if !sess.unresolved.iter().any(|entry| entry.path == current) {
+                        if !sess.unresolved.is_empty()
+                            && (self.pending_conflict_auto_advance
+                                || prev.as_ref().is_some_and(|old| {
+                                    old.operation != sess.operation || !old.unresolved.is_empty()
+                                }))
+                        {
+                            let next = sess.unresolved[0].path.clone();
+                            self.open_conflict_file(&next, window, cx);
+                        } else {
+                            self.clear_conflict_file();
+                            cx.notify();
+                        }
+                    }
+                } else if self.pending_conflict_auto_advance && !sess.unresolved.is_empty() {
+                    let next = sess.unresolved[0].path.clone();
+                    self.open_conflict_file(&next, window, cx);
+                }
+            }
+        }
+        if !busy && !self.staging {
+            self.pending_conflict_auto_advance = false;
+        }
+    }
+
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut App) {
         self.pending_editor_open = None;
-        if self
+        if let Some(editor) = self
+            .conflict_editor
+            .as_ref()
+            .filter(|_| self.snapshot.is_none() && self.conflict_file.is_some())
+        {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+        } else if self
             .review
             .as_ref()
             .is_some_and(|review| !review.detail.files.is_empty())
             && self.snapshot.is_none()
+            && self.conflict_file.is_none()
         {
             self.editor.focus(window, cx);
         } else {
@@ -1022,6 +1128,7 @@ impl GitPanel {
                         if check_commit {
                             this.refresh_commit_state(window, cx);
                         }
+                        let progress_changed = this.history_progress != progress;
                         this.history_progress = progress;
                         this.history_rewrite = rewrite;
                         let checkout_changed = this.history.as_ref().is_some_and(|old| {
@@ -1035,6 +1142,11 @@ impl GitPanel {
                         }
                         if only_changed && !retry_history && this.history.as_ref() == Some(&history)
                         {
+                            if progress_changed || verify_loaded {
+                                _ = this.workspace.update(cx, |ws, cx| {
+                                    ws.refresh_conflict_session(window, cx);
+                                });
+                            }
                             if !paths.is_empty() {
                                 this.refresh_review_paths(paths, window, cx);
                             }
@@ -1047,8 +1159,13 @@ impl GitPanel {
                                 || old.head != history.head
                                 || old.checkout != history.checkout
                         });
-                        this.worktree_counts = counts;
                         let first_load = this.history.is_none();
+                        if progress_changed || (!first_load && worktree_changed) || verify_loaded {
+                            _ = this.workspace.update(cx, |ws, cx| {
+                                ws.refresh_conflict_session(window, cx);
+                            });
+                        }
+                        this.worktree_counts = counts;
                         let previous_oid = this.branch_oid().map(str::to_owned);
                         let followed_checkout = this.history.as_ref().is_some_and(|history| {
                             this.branch == history.checkout.as_deref().unwrap_or("HEAD")
@@ -1227,7 +1344,8 @@ impl GitPanel {
     }
 
     fn has_visible_patch_read(&self, cx: &App) -> bool {
-        if self.snapshot.is_some() || self.viewport_reads.is_empty() {
+        if self.snapshot.is_some() || self.conflict_file.is_some() || self.viewport_reads.is_empty()
+        {
             return false;
         }
         self.review.as_ref().is_some_and(|review| {
@@ -1512,13 +1630,20 @@ impl GitPanel {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.editor.as_ref())
+            .or_else(|| {
+                self.conflict_file
+                    .as_ref()
+                    .and_then(|_| self.conflict_editor.as_ref())
+            })
             .unwrap_or_else(|| self.editor.modified_state())
             .read(cx)
             .focus_handle(cx);
         let diff = self.diff.read(cx);
-        let left =
-            (self.snapshot.is_none() && diff.mode() == DiffMode::Split && !diff.files().is_empty())
-                .then(|| self.editor.original_state().read(cx).focus_handle(cx));
+        let left = (self.snapshot.is_none()
+            && self.conflict_file.is_none()
+            && diff.mode() == DiffMode::Split
+            && !diff.files().is_empty())
+        .then(|| self.editor.original_state().read(cx).focus_handle(cx));
         let in_left = left.as_ref().is_some_and(|focus| focus.is_focused(window));
         let in_right = right.is_focused(window);
         let in_panel = self.focus.is_focused(window);
@@ -2420,6 +2545,11 @@ impl GitPanel {
     }
 
     fn select_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conflict_file.is_some() {
+            self.clear_conflict_file();
+            self.prefetch_patches(window, cx);
+            cx.notify();
+        }
         self.select_history_target(None, window, cx);
     }
 
@@ -5381,6 +5511,501 @@ mod tests {
                     .count()
                     > 12
             );
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
+        fn draw(visual: &mut VisualTestContext) {
+            for _ in 0..8 {
+                visual.run_until_parked();
+                visual.executor().advance_clock(Duration::from_millis(32));
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        git(&root, &["init", "-qb", "main"]);
+        git(&root, &["config", "user.name", "Reviewer"]);
+        git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("dir/uu.txt"), "base\n").unwrap();
+        fs::write(root.join("du.txt"), "base\n").unwrap();
+        fs::write(root.join("clean.txt"), "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+
+        git(&root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("dir/uu.txt"), "theirs\n").unwrap();
+        fs::write(root.join("du.txt"), "modified on topic\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "topic"]);
+
+        git(&root, &["switch", "-q", "main"]);
+        fs::write(root.join("dir/uu.txt"), "ours\n").unwrap();
+        git(&root, &["add", "dir/uu.txt"]);
+        git(&root, &["rm", "-q", "du.txt"]);
+        git(&root, &["commit", "-qm", "main"]);
+
+        // External CLI-initiated merge with UU and DU conflicts + an unstaged edit.
+        let merge_out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["merge", "topic"])
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success());
+        fs::write(root.join("clean.txt"), "local edit\n").unwrap();
+
+        let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+        let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let platform = gpui_platform::current_platform(true);
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        cx.update(gpui_component::init);
+        let mut workspace_entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+            workspace_entity = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace_entity.unwrap();
+        visual.simulate_resize(size(px(1280.), px(820.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+
+        // Operation banner and grouped conflict sections appear.
+        assert!(visual.debug_bounds("git-history-edit-progress").is_some());
+        assert!(visual.debug_bounds("git-history-continue").is_some());
+        assert!(visual.debug_bounds("git-history-abort").is_some());
+        let conflicts_sec = visual
+            .debug_bounds("git-tree-section:__conflicts__")
+            .unwrap();
+        let changes_sec = visual.debug_bounds("git-tree-section:__changes__").unwrap();
+        let uu_row = visual.debug_bounds("git-tree-row:file:dir/uu.txt").unwrap();
+        let du_row = visual.debug_bounds("git-tree-row:file:du.txt").unwrap();
+        let clean_row = visual.debug_bounds("git-tree-row:file:clean.txt").unwrap();
+        assert!(conflicts_sec.top() < uu_row.top());
+        assert!(uu_row.top() < changes_sec.top());
+        assert!(du_row.top() < changes_sec.top());
+        assert!(changes_sec.top() < clean_row.top());
+
+        // Clicking conflicted file opens in-place conflict editor without leaving Git view.
+        visual.simulate_click(uu_row.center(), Modifiers::default());
+        draw(visual);
+        visual.update(|window, cx| {
+            assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
+            let panel = panel.read(cx);
+            assert_eq!(panel.conflict_file.as_deref(), Some("dir/uu.txt"));
+            let editor = panel.conflict_editor.as_ref().unwrap();
+            let ws_editor = &workspace.read(cx).files[Path::new("dir/uu.txt")].editor;
+            assert_eq!(editor, ws_editor);
+            assert!(editor.read(cx).focus_handle(cx).is_focused(window));
+        });
+        assert!(visual.debug_bounds("git-conflict-view").is_some());
+        assert!(visual.debug_bounds("conflict-toolbar").is_some());
+        assert!(visual.debug_bounds("git-conflict-editor").is_some());
+        for selector in [
+            "conflict-toolbar-back",
+            "conflict-prev",
+            "conflict-next",
+            "conflict-magic-wand-all",
+            "conflict-more-actions",
+            "conflict-open-in-editor",
+        ] {
+            let bounds = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing Git conflict toolbar button {selector}"));
+            assert_eq!(bounds.size.width, px(24.), "{selector} width");
+            assert_eq!(bounds.size.height, px(24.), "{selector} height");
+        }
+        for selector in ["conflict-toggle-base-all", "conflict-mark-resolved"] {
+            let bounds = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing Git conflict toolbar button {selector}"));
+            assert_eq!(bounds.size.height, px(24.), "{selector} height");
+        }
+
+        // Resolve text conflict markers directly in the shared buffer, then mark resolved via action.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.resolve_all_conflicts_with_choice(
+                    Path::new("dir/uu.txt"),
+                    git::ConflictChoice::Ours,
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|window, cx| {
+            window.dispatch_action(
+                Box::new(crate::workspace::conflict_editor::MarkConflictResolved),
+                cx,
+            );
+        });
+        draw(visual);
+
+        // Auto-advances to special conflict du.txt.
+        visual.update(|_, cx| {
+            assert_eq!(panel.read(cx).conflict_file.as_deref(), Some("du.txt"));
+        });
+        assert!(visual.debug_bounds("special-conflict-view").is_some());
+
+        // Returning to worktree diff clears conflict_file and shows diff stream with [Resolve] button.
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.select_worktree(window, cx);
+            });
+        });
+        draw(visual);
+        visual.update(|_, cx| {
+            assert!(panel.read(cx).conflict_file.is_none());
+        });
+        let resolve_bounds = visual.debug_bounds("git-resolve-conflict:du.txt").unwrap();
+        let open_bounds = visual
+            .debug_bounds("git-open-file-in-editor:du.txt")
+            .unwrap();
+        assert_eq!(
+            resolve_bounds.size.height, open_bounds.size.height,
+            "Resolve button height must match peer diff header buttons"
+        );
+        assert_eq!(resolve_bounds.size.height, px(24.));
+        let resolve_btn = resolve_bounds.center();
+        visual.simulate_click(resolve_btn, Modifiers::default());
+        draw(visual);
+        assert!(visual.debug_bounds("special-conflict-view").is_some());
+
+        // Resolve DU by deleting file; clears conflict_file when last conflict finishes.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.resolve_special_conflict(
+                    Path::new("du.txt"),
+                    git::ConflictFileResolution::DeleteAndStage,
+                    Some(Box::new({
+                        let panel = panel.downgrade();
+                        move |_, next, window, cx| {
+                            _ = panel.update(cx, |panel, cx| {
+                                if let Some(next) = next {
+                                    panel.open_conflict_file(&next, window, cx);
+                                } else {
+                                    panel.clear_conflict_file();
+                                    panel.refresh_after_edit(window, cx);
+                                }
+                            });
+                        }
+                    })),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|_, cx| {
+            assert!(panel.read(cx).conflict_file.is_none());
+            assert!(
+                workspace
+                    .read(cx)
+                    .conflict_session
+                    .as_ref()
+                    .is_some_and(|s| s.unresolved.is_empty())
+            );
+        });
+
+        // Complete merge via unified banner Continue button.
+        let complete_btn = visual
+            .debug_bounds("git-history-continue")
+            .unwrap()
+            .center();
+        visual.simulate_click(complete_btn, Modifiers::default());
+        draw(visual);
+        assert!(visual.debug_bounds("git-history-edit-progress").is_none());
+        assert_eq!(
+            git::commit(&root, &git::head(&root).unwrap().unwrap())
+                .unwrap()
+                .parents
+                .len(),
+            2
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn git_panel_multi_step_rebase_auto_advance_and_skip_dialog() {
+        fn draw(visual: &mut VisualTestContext) {
+            for _ in 0..8 {
+                visual.run_until_parked();
+                visual.executor().advance_clock(Duration::from_millis(32));
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-qb", "main"]);
+        git(&root, &["config", "user.name", "Reviewer"]);
+        git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("step1.txt"), "base\n").unwrap();
+        fs::write(root.join("step2.txt"), "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+
+        git(&root, &["switch", "-qc", "feature"]);
+        fs::write(root.join("step1.txt"), "feature1\n").unwrap();
+        git(&root, &["commit", "-qam", "Feature step 1"]);
+        fs::write(root.join("step2.txt"), "feature2\n").unwrap();
+        git(&root, &["commit", "-qam", "Feature step 2"]);
+
+        git(&root, &["switch", "-q", "main"]);
+        fs::write(root.join("step1.txt"), "main1\n").unwrap();
+        fs::write(root.join("step2.txt"), "main2\n").unwrap();
+        git(&root, &["commit", "-qam", "Main diverged"]);
+
+        git(&root, &["switch", "-q", "feature"]);
+        let rebase_out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rebase", "main"])
+            .output()
+            .unwrap();
+        assert!(!rebase_out.status.success());
+
+        let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+        let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let platform = gpui_platform::current_platform(true);
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        cx.update(gpui_component::init);
+        let mut workspace_entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+            workspace_entity = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace_entity.unwrap();
+        visual.simulate_resize(size(px(1280.), px(820.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+
+        assert!(visual.debug_bounds("git-history-edit-progress").is_some());
+        assert!(visual.debug_bounds("git-history-skip").is_some());
+
+        // Open step1.txt in panel, resolve it, mark resolved.
+        let row1 = visual
+            .debug_bounds("git-tree-row:file:step1.txt")
+            .unwrap()
+            .center();
+        visual.simulate_click(row1, Modifiers::default());
+        draw(visual);
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.resolve_all_conflicts_with_choice(
+                    Path::new("step1.txt"),
+                    git::ConflictChoice::Ours,
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        visual.update(|window, cx| {
+            window.dispatch_action(
+                Box::new(crate::workspace::conflict_editor::MarkConflictResolved),
+                cx,
+            );
+        });
+        draw(visual);
+
+        // Continue step 1 -> step 2 hits conflict on step2.txt and auto-advances conflict_file.
+        let continue_btn = visual
+            .debug_bounds("git-history-continue")
+            .unwrap()
+            .center();
+        visual.simulate_click(continue_btn, Modifiers::default());
+        draw(visual);
+        visual.update(|_, cx| {
+            assert_eq!(panel.read(cx).conflict_file.as_deref(), Some("step2.txt"));
+        });
+
+        // Skip step 2 with confirmation dialog -> rebase finishes and clears conflict_file.
+        let skip_btn = visual.debug_bounds("git-history-skip").unwrap().center();
+        visual.simulate_click(skip_btn, Modifiers::default());
+        draw(visual);
+        let apply = visual
+            .debug_bounds("git-history-edit-apply")
+            .unwrap()
+            .center();
+        visual.simulate_click(apply, Modifiers::default());
+        draw(visual);
+        visual.update(|_, cx| {
+            assert!(panel.read(cx).conflict_file.is_none());
+            assert!(workspace.read(cx).conflict_session.is_none());
+        });
+        assert!(visual.debug_bounds("git-history-edit-progress").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn git_panel_vim_conflict_editor_and_tree_navigation() {
+        fn draw(visual: &mut VisualTestContext) {
+            for _ in 0..8 {
+                visual.run_until_parked();
+                visual.executor().advance_clock(Duration::from_millis(32));
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-qb", "main"]);
+        git(&root, &["config", "user.name", "Reviewer"]);
+        git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("a.txt"), "base\n").unwrap();
+        fs::write(root.join("b.txt"), "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+
+        git(&root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("a.txt"), "theirs\n").unwrap();
+        git(&root, &["commit", "-qam", "topic"]);
+        git(&root, &["switch", "-q", "main"]);
+        fs::write(root.join("a.txt"), "ours\n").unwrap();
+        git(&root, &["commit", "-qam", "main"]);
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["merge", "topic"])
+            .output()
+            .unwrap();
+        fs::write(root.join("b.txt"), "unstaged\n").unwrap();
+
+        let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+        let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let platform = gpui_platform::current_platform(true);
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        cx.update(gpui_component::init);
+        let mut workspace_entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+            workspace_entity = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let workspace = workspace_entity.unwrap();
+        visual.simulate_resize(size(px(1280.), px(820.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_vim_mode(window, cx);
+                workspace.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw(visual);
+        let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+
+        // Focus Vim file tree and step across section headers without losing tree focus.
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.focus_vim_file_tree(window, cx));
+        });
+        draw(visual);
+        visual.simulate_keystrokes("g g");
+        draw(visual);
+        visual.update(|window, cx| {
+            let panel = panel.read(cx);
+            assert!(panel.vim_tree_focus.is_focused(window));
+            assert_eq!(panel.vim_tree_path.as_deref(), Some("a.txt"));
+            assert_eq!(panel.conflict_file.as_deref(), Some("a.txt"));
+        });
+        // Moving down skips the Changes section header directly to b.txt and exits conflict_file.
+        visual.simulate_keystrokes("j");
+        draw(visual);
+        visual.update(|window, cx| {
+            let panel = panel.read(cx);
+            assert!(panel.vim_tree_focus.is_focused(window));
+            assert_eq!(panel.vim_tree_path.as_deref(), Some("b.txt"));
+            assert!(panel.conflict_file.is_none());
+        });
+
+        // Clicking a.txt focuses conflict editor in Normal mode; `i` enters Insert mode & edits.
+        let row_a = visual
+            .debug_bounds("git-tree-row:file:a.txt")
+            .unwrap()
+            .center();
+        visual.simulate_click(row_a, Modifiers::default());
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(panel.read(cx).vim_diff_command_mode(window, cx));
+        });
+        visual.simulate_keystrokes("i X");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(!panel.read(cx).vim_diff_command_mode(window, cx));
+            let text = workspace.read(cx).files[Path::new("a.txt")]
+                .editor
+                .read(cx)
+                .text()
+                .to_string();
+            assert!(text.starts_with('X'));
+        });
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        visual.update(|window, cx| {
+            assert!(panel.read(cx).vim_diff_command_mode(window, cx));
         });
     }
 }

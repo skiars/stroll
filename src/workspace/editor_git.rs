@@ -14,7 +14,7 @@ const GIT_GUTTER_WIDTH: Pixels = px(16.);
 const COMMIT_ACTION_START: usize = usize::MAX / 2 + 1;
 
 pub(super) struct EditorGit {
-    marks: GutterDecorationCollection,
+    pub(super) marks: GutterDecorationCollection,
     changes: Option<FileChanges>,
     selected: Option<usize>,
     pending_hunk: Option<HunkLocation>,
@@ -318,6 +318,14 @@ impl Workspace {
         if file.large_file {
             return;
         }
+        if self.is_file_conflicted(path) {
+            let file = self.files.get_mut(path).unwrap();
+            file.git.clear_hunk(&file.editor, cx);
+            file.git.marks.clear(cx);
+            file.git.draft_marks = Task::ready(());
+            return;
+        }
+        let file = self.files.get_mut(path).unwrap();
         file.git.draft_marks = Task::ready(());
         let Some(changes) = file.git.changes.as_ref().filter(|_| !file.git.stale) else {
             return;
@@ -458,6 +466,9 @@ impl Workspace {
             return;
         };
         if active.large_file {
+            return;
+        }
+        if active.conflict.active {
             return;
         }
         self.refresh_active_commit_markers(window, cx);
@@ -822,12 +833,18 @@ impl Workspace {
     }
 
     pub(super) fn toggle_editor_git(&mut self, path: &Path, action: usize, cx: &mut Context<Self>) {
+        if self.handle_conflict_gutter_click(path, action, cx) {
+            return;
+        }
         if self.toggle_commit_hunk(path, action, cx) {
             return;
         }
         let Some(file) = self.files.get_mut(path) else {
             return;
         };
+        if file.conflict.active {
+            return;
+        }
         if file.git.selected == Some(action) {
             file.git.clear_hunk(&file.editor, cx);
             return;
@@ -1005,6 +1022,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         let file = self.files.get_mut(path)?;
+        if file.conflict.active {
+            return None;
+        }
         let changes = file.git.changes.as_ref().filter(|_| !file.git.stale)?;
         let (patch, block) = editor_hunks(changes).nth(action)?;
         let mut deleted = patch.deleted_lines(block)?.into_iter();

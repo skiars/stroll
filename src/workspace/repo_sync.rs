@@ -1466,6 +1466,14 @@ impl Workspace {
         if self.view == WorkspaceView::Editor && active_changed {
             self.watch_editor_git(window, cx);
         }
+        if changes.index
+            || changes.refs
+            || changes.rescan
+            || !changes.paths.is_empty()
+            || !changes.local_paths.is_empty()
+        {
+            self.refresh_conflict_session(window, cx);
+        }
         if let Some(panel) = self.git.as_ref() {
             changes.rescan =
                 git_rescan || (!changes.directories.is_empty() && changes.paths.is_empty());
@@ -1860,6 +1868,7 @@ impl Workspace {
                 }
                 if changed {
                     this.queue_drafts(window, cx);
+                    this.sync_all_conflict_decorations(cx);
                     if this.view == WorkspaceView::Editor {
                         if this.active_file().is_some_and(|file| {
                             file.document.conflict || this.file_editor_locked(file)

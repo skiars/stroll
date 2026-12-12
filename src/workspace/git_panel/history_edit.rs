@@ -848,50 +848,203 @@ impl GitPanel {
                     panel.history_scroll.scroll_to(ListOffset::default());
                 }
                 panel.refresh(window, cx);
+                _ = panel.workspace.update(cx, |ws, cx| {
+                    ws.refresh_conflict_session(window, cx);
+                });
                 cx.notify();
             });
         });
         cx.notify();
     }
 
-    pub(super) fn history_progress_banner(
+    pub(super) fn operation_banner(
         &self,
-        progress: &HistoryProgress,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let progress = self.history_progress.as_ref();
+        if let Some(progress) = progress
+            && let Some(saved) = &progress.saved
+        {
+            return Some(
+                self.saved_changes_banner(progress, saved, colors, cx)
+                    .into_any_element(),
+            );
+        }
+        let session = self
+            .workspace
+            .read_with(cx, |ws, _| ws.conflict_session.clone())
+            .ok()
+            .flatten();
+        if progress.is_none() && session.is_none() {
+            return None;
+        }
+        Some(self.unified_operation_banner(progress, session.as_ref(), colors, cx))
+    }
+
+    fn unified_operation_banner(
+        &self,
+        progress: Option<&HistoryProgress>,
+        session: Option<&git::ConflictSession>,
         colors: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if let Some(saved) = &progress.saved {
-            return self
-                .saved_changes_banner(progress, saved, colors, cx)
-                .into_any_element();
-        }
-        let busy = self.writes_busy(cx);
-        let blocked = !progress.conflicts.is_empty();
-        let title = progress.paused_label();
-        let location = progress.commit.as_deref().map(git::short);
-        let (abort_label, abort_detail) = if progress.is_cherry_pick() {
+        let ws_busy = self
+            .workspace
+            .read_with(cx, |ws, _| ws.conflict_busy)
+            .unwrap_or(false);
+        let busy = self.writes_busy(cx) || ws_busy;
+        let stopped_before_pick = progress.is_some_and(|p| p.stopped_before_pick);
+        let unresolved_paths: Vec<String> = session
+            .map(|s| s.unresolved.iter().map(|e| e.path.clone()).collect())
+            .or_else(|| progress.map(|p| p.conflicts.clone()))
+            .unwrap_or_default();
+        let blocked = !unresolved_paths.is_empty();
+
+        let format_commit = |commit: &git::ConflictCommitInfo| {
+            if commit.subject.is_empty() {
+                commit.short.clone()
+            } else {
+                format!("{} · {}", commit.short, commit.subject)
+            }
+        };
+
+        let op = session.and_then(|s| s.operation.as_ref());
+        let (title, location, can_skip, has_op_actions, continue_label): (
+            Cow<'static, str>,
+            Option<String>,
+            bool,
+            bool,
+            Cow<'static, str>,
+        ) = match op {
+            Some(git::ConflictOperationKind::Merge { incoming, .. }) => (
+                incoming
+                    .as_deref()
+                    .map(|branch| t!("conflict.op_merge", branch = branch))
+                    .unwrap_or_else(|| t!("conflict.op_merge_plain")),
+                progress
+                    .and_then(|p| p.commit.as_deref())
+                    .map(|oid| git::short(oid).to_owned()),
+                false,
+                true,
+                t!("conflict.complete_merge"),
+            ),
+            Some(git::ConflictOperationKind::Rebase {
+                onto, step, commit, ..
+            }) => (
+                match step {
+                    Some((cur, total)) => {
+                        t!("conflict.op_rebase_step", current = cur, total = total)
+                    }
+                    None => t!("conflict.op_rebase"),
+                },
+                commit
+                    .as_ref()
+                    .map(format_commit)
+                    .or_else(|| {
+                        progress
+                            .and_then(|p| p.commit.as_deref())
+                            .map(|oid| git::short(oid).to_owned())
+                    })
+                    .or_else(|| onto.clone()),
+                !stopped_before_pick,
+                true,
+                t!("git.history_edit_continue"),
+            ),
+            Some(git::ConflictOperationKind::CherryPick { step, commit }) => (
+                match step {
+                    Some((cur, total)) => {
+                        t!("conflict.op_cherry_pick_step", current = cur, total = total)
+                    }
+                    None => t!("conflict.op_cherry_pick"),
+                },
+                commit.as_ref().map(format_commit).or_else(|| {
+                    progress
+                        .and_then(|p| p.commit.as_deref())
+                        .map(|oid| git::short(oid).to_owned())
+                }),
+                !stopped_before_pick,
+                true,
+                t!("git.history_edit_continue"),
+            ),
+            Some(git::ConflictOperationKind::Revert { step, commit }) => (
+                match step {
+                    Some((cur, total)) => {
+                        t!("conflict.op_revert_step", current = cur, total = total)
+                    }
+                    None => t!("conflict.op_revert"),
+                },
+                commit.as_ref().map(format_commit).or_else(|| {
+                    progress
+                        .and_then(|p| p.commit.as_deref())
+                        .map(|oid| git::short(oid).to_owned())
+                }),
+                !stopped_before_pick,
+                true,
+                t!("git.history_edit_continue"),
+            ),
+            Some(git::ConflictOperationKind::Unmerged) | None => {
+                if let Some(progress) = progress {
+                    (
+                        progress.paused_label(),
+                        progress
+                            .commit
+                            .as_deref()
+                            .map(|oid| git::short(oid).to_owned()),
+                        false,
+                        true,
+                        t!("git.history_edit_continue"),
+                    )
+                } else {
+                    (
+                        t!("conflict.op_unmerged"),
+                        None,
+                        false,
+                        false,
+                        t!("git.history_edit_continue"),
+                    )
+                }
+            }
+        };
+
+        let (abort_label, abort_detail) = if progress.is_some_and(HistoryProgress::is_cherry_pick)
+            || matches!(op, Some(git::ConflictOperationKind::CherryPick { .. }))
+        {
             (
                 t!("git.history_edit_cherry_pick_abort"),
                 t!("git.history_edit_cherry_pick_abort_detail"),
             )
-        } else {
+        } else if progress.is_some() {
             (
                 t!("git.history_edit_abort"),
                 t!("git.history_edit_abort_detail"),
             )
+        } else {
+            (t!("conflict.abort_op"), t!("conflict.confirm_abort_detail"))
         };
+
         let detail = if blocked {
-            t!(
-                "git.history_edit_conflict_count",
-                count = progress.conflicts.len()
-            )
-        } else if progress.stopped_before_pick {
+            if unresolved_paths.len() == 1 {
+                t!("git.history_edit_conflict_count_one")
+            } else {
+                t!(
+                    "git.history_edit_conflict_count_other",
+                    count = unresolved_paths.len()
+                )
+            }
+        } else if stopped_before_pick {
             t!("git.history_edit_cherry_pick_retry")
+        } else if session.is_some() {
+            t!("conflict.all_files_resolved_hint")
         } else {
             t!("git.history_edit_resume_detail")
         };
-        let continue_from = progress.clone();
-        let abort_from = progress.clone();
+
+        let continue_from = progress.cloned();
+        let skip_from = progress.cloned();
+        let abort_from = progress.cloned();
+        let extra_conflicts = unresolved_paths.len().saturating_sub(3);
+
         v_flex()
             .debug_selector(|| "git-history-edit-progress".into())
             .flex_shrink_0()
@@ -904,77 +1057,154 @@ impl GitPanel {
             .child(
                 h_flex()
                     .gap_2()
+                    .min_w_0()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .font_semibold()
                             .text_color(colors.warning)
                             .child(title),
                     )
-                    .when_some(location, |row, oid| {
-                        row.child(div().text_xs().child(oid.to_owned()))
+                    .when_some(location, |row, info| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .child(info),
+                        )
                     }),
             )
             .child(div().text_xs().text_color(colors.muted).child(detail))
-            .when(blocked && progress.is_integration(), |banner| {
-                let paths = progress
-                    .conflicts
-                    .iter()
-                    .take(3)
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            .when(blocked, |banner| {
                 banner.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted)
-                        .truncate()
-                        .child(paths),
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .items_center()
+                        .children(
+                            unresolved_paths
+                                .iter()
+                                .take(3)
+                                .enumerate()
+                                .map(|(ix, path)| {
+                                    let open_path = path.clone();
+                                    quiet_button(("git-banner-conflict-file", ix))
+                                        .xsmall()
+                                        .label(open_path.clone())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_conflict_file(&open_path, window, cx);
+                                        }))
+                                }),
+                        )
+                        .when(extra_conflicts > 0, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .child(format!("+{extra_conflicts}")),
+                            )
+                        }),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        action_button("git-history-continue")
-                            .debug_selector(|| "git-history-continue".into())
-                            .small()
-                            .label(t!("git.history_edit_continue"))
-                            .disabled(busy || blocked || progress.stopped_before_pick)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_history_edit(
-                                    HistoryEdit::Resume(
-                                        continue_from.clone(),
-                                        HistoryResolution::Continue,
-                                    ),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        action_button("git-history-abort")
-                            .debug_selector(|| "git-history-abort".into())
-                            .secondary()
-                            .small()
-                            .label(abort_label.clone())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                HistoryDialog::open(
-                                    abort_label.clone(),
-                                    DialogBody::Confirm(
-                                        abort_detail.clone().into(),
-                                        HistoryEdit::Resume(
-                                            abort_from.clone(),
-                                            HistoryResolution::Abort,
-                                        ),
-                                    ),
-                                    panel,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
+            .when(has_op_actions, |banner| {
+                banner.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            action_button("git-history-continue")
+                                .debug_selector(|| "git-history-continue".into())
+                                .small()
+                                .label(continue_label)
+                                .disabled(busy || blocked || stopped_before_pick)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pending_conflict_auto_advance = true;
+                                    if let Some(progress) = continue_from.clone() {
+                                        this.start_history_edit(
+                                            HistoryEdit::Resume(
+                                                progress,
+                                                HistoryResolution::Continue,
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        _ = this.workspace.update(cx, |ws, cx| {
+                                            ws.run_conflict_operation(
+                                                git::ConflictOperationAction::Continue {
+                                                    message: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })),
+                        )
+                        .when(can_skip, |row| {
+                            row.child(
+                                action_button("git-history-skip")
+                                    .debug_selector(|| "git-history-skip".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t!("conflict.skip_op"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        let body = if let Some(progress) = skip_from.clone() {
+                                            DialogBody::Confirm(
+                                                t!("conflict.confirm_skip_detail").into(),
+                                                HistoryEdit::Resume(
+                                                    progress,
+                                                    HistoryResolution::Skip,
+                                                ),
+                                            )
+                                        } else {
+                                            DialogBody::ConflictOperation(
+                                                t!("conflict.confirm_skip_detail").into(),
+                                                git::ConflictOperationAction::Skip,
+                                            )
+                                        };
+                                        HistoryDialog::open(
+                                            t!("conflict.confirm_skip_title"),
+                                            body,
+                                            panel,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            action_button("git-history-abort")
+                                .debug_selector(|| "git-history-abort".into())
+                                .secondary()
+                                .small()
+                                .label(abort_label.clone())
+                                .disabled(busy)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    let body = if let Some(progress) = abort_from.clone() {
+                                        DialogBody::Confirm(
+                                            abort_detail.clone().into(),
+                                            HistoryEdit::Resume(progress, HistoryResolution::Abort),
+                                        )
+                                    } else {
+                                        DialogBody::ConflictOperation(
+                                            abort_detail.clone().into(),
+                                            git::ConflictOperationAction::Abort,
+                                        )
+                                    };
+                                    HistoryDialog::open(
+                                        abort_label.clone(),
+                                        body,
+                                        panel,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1018,10 +1248,16 @@ impl GitPanel {
                     }),
             )
             .when(!progress.conflicts.is_empty(), |banner| {
-                banner.child(div().text_xs().text_color(colors.muted).child(t!(
-                    "git.history_edit_conflict_count",
-                    count = progress.conflicts.len()
-                )))
+                banner.child(div().text_xs().text_color(colors.muted).child(
+                    if progress.conflicts.len() == 1 {
+                        t!("git.history_edit_conflict_count_one")
+                    } else {
+                        t!(
+                            "git.history_edit_conflict_count_other",
+                            count = progress.conflicts.len()
+                        )
+                    },
+                ))
             })
             .child(
                 h_flex()
@@ -1177,6 +1413,7 @@ fn prepare_dialog(
 enum DialogBody {
     Confirm(SharedString, HistoryEdit),
     ConfirmPublished(HistoryEdit),
+    ConflictOperation(SharedString, git::ConflictOperationAction),
     Message(HistoryPlan, String),
     Plan(HistoryPlan, Vec<String>),
     Reset(ResetPlan, SharedString),
@@ -1184,6 +1421,7 @@ enum DialogBody {
 
 enum DialogContent {
     Confirm(SharedString, Option<HistoryEdit>, bool),
+    ConflictOperation(SharedString, Option<git::ConflictOperationAction>),
     Reset(ResetPlan, SharedString, ResetMode),
     Message {
         plan: HistoryPlan,
@@ -1273,6 +1511,9 @@ impl HistoryDialog {
                     Some(edit),
                     true,
                 ),
+                DialogBody::ConflictOperation(label, action) => {
+                    DialogContent::ConflictOperation(label, Some(action))
+                }
                 DialogBody::Reset(plan, subject) => {
                     DialogContent::Reset(plan, subject, ResetMode::default())
                 }
@@ -1366,7 +1607,9 @@ impl HistoryDialog {
                     confirm.update(cx, |this, cx| {
                         if matches!(
                             this.content,
-                            DialogContent::Confirm(..) | DialogContent::Reset(..)
+                            DialogContent::Confirm(..)
+                                | DialogContent::ConflictOperation(..)
+                                | DialogContent::Reset(..)
                         ) && this.valid(cx)
                         {
                             this.submit(window, cx);
@@ -1512,6 +1755,7 @@ impl HistoryDialog {
     fn valid(&self, cx: &App) -> bool {
         match &self.content {
             DialogContent::Confirm(_, edit, _) => edit.is_some(),
+            DialogContent::ConflictOperation(_, action) => action.is_some(),
             DialogContent::Reset(..) => true,
             DialogContent::Message {
                 plan,
@@ -1551,9 +1795,22 @@ impl HistoryDialog {
         if !self.valid(cx) {
             return;
         }
+        if let DialogContent::ConflictOperation(_, action) = &mut self.content {
+            let action = action.take().unwrap();
+            window.close_dialog(cx);
+            _ = self.owner.update(cx, |panel, cx| {
+                panel.pending_conflict_auto_advance =
+                    matches!(action, git::ConflictOperationAction::Skip);
+                _ = panel.workspace.update(cx, |ws, cx| {
+                    ws.run_conflict_operation(action, window, cx);
+                });
+            });
+            return;
+        }
         let confirmed = matches!(self.content, DialogContent::Confirm(_, _, true));
         let edit = match &mut self.content {
             DialogContent::Confirm(_, edit, _) => edit.take().unwrap(),
+            DialogContent::ConflictOperation(..) => unreachable!(),
             DialogContent::Reset(plan, _, mode) => HistoryEdit::Reset(plan.clone(), *mode),
 
             DialogContent::Message { plan, input, .. } => {
@@ -1789,7 +2046,9 @@ impl Render for HistoryDialog {
         );
         let danger = matches!(
             self.content,
-            DialogContent::Reset(_, _, ResetMode::Hard) | DialogContent::Confirm(_, _, true)
+            DialogContent::Reset(_, _, ResetMode::Hard)
+                | DialogContent::Confirm(_, _, true)
+                | DialogContent::ConflictOperation(_, Some(git::ConflictOperationAction::Abort))
         );
         let body = match &self.content {
             DialogContent::Confirm(label, _, published) => div()
@@ -1798,6 +2057,9 @@ impl Render for HistoryDialog {
                 })
                 .child(label.clone())
                 .into_any_element(),
+            DialogContent::ConflictOperation(label, _) => {
+                div().child(label.clone()).into_any_element()
+            }
             DialogContent::Reset(plan, subject, mode) => {
                 Self::reset_controls(plan, subject, *mode, colors, cx).into_any_element()
             }

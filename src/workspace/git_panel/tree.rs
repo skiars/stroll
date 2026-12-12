@@ -40,8 +40,41 @@ struct Directory {
     matches_filter: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SectionKind {
+    Conflicts,
+    Changes,
+}
+
+impl SectionKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Conflicts => "__conflicts__",
+            Self::Changes => "__changes__",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RowKind {
+    Section,
+    Folder,
+    File,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum MotionKey {
+    Section(SectionKind),
+    Folder(String),
+    File(usize),
+}
+
 #[derive(Clone)]
 pub(super) enum Row {
+    Section {
+        kind: SectionKind,
+        count: usize,
+    },
     Folder {
         path: String,
         label: String,
@@ -144,7 +177,7 @@ impl Directory {
 }
 
 pub(super) struct TreeScrollAnchor {
-    directory: bool,
+    kind: RowKind,
     path: String,
     inset: Pixels,
 }
@@ -177,18 +210,49 @@ impl TreeRows {
                 Some(ix)
             })
             .collect::<Vec<_>>();
-        for (position, &ix) in matching.iter().enumerate() {
-            positions[ix] = Some(position + 1);
-        }
+
+        let (conflicted, regular): (Vec<usize>, Vec<usize>) = if review.is_uncommitted() {
+            matching
+                .iter()
+                .copied()
+                .partition(|&ix| review.detail.files[ix].conflict())
+        } else {
+            (Vec::new(), matching.clone())
+        };
+
         let mut rows = Vec::new();
-        Directory::from_files(&review.detail.files, &matching).rows(
-            "",
-            0,
-            &review.directories,
-            !filter.is_empty(),
-            &matching,
-            &mut rows,
-        );
+        if !conflicted.is_empty() {
+            rows.push(Row::Section {
+                kind: SectionKind::Conflicts,
+                count: conflicted.len(),
+            });
+            for &ix in &conflicted {
+                rows.push(Row::File { ix, depth: 0 });
+            }
+            if !regular.is_empty() {
+                rows.push(Row::Section {
+                    kind: SectionKind::Changes,
+                    count: regular.len(),
+                });
+            }
+        }
+        if !regular.is_empty() {
+            Directory::from_files(&review.detail.files, &regular).rows(
+                "",
+                0,
+                &review.directories,
+                !filter.is_empty(),
+                &regular,
+                &mut rows,
+            );
+        }
+
+        let mut position = 0usize;
+        for &ix in conflicted.iter().chain(regular.iter()) {
+            position += 1;
+            positions[ix] = Some(position);
+        }
+
         let mut follow_rows = vec![None; review.detail.files.len()];
         for (row, entry) in rows.iter().enumerate() {
             match entry {
@@ -203,7 +267,7 @@ impl TreeRows {
                         follow_rows[ix] = Some(row);
                     }
                 }
-                Row::Folder { .. } => {}
+                Row::Folder { .. } | Row::Section { .. } => {}
             }
         }
         Self {
@@ -215,17 +279,21 @@ impl TreeRows {
         }
     }
 
-    fn identity<'a>(row: &'a Row, files: &'a [git::ChangedFile]) -> (bool, &'a str) {
+    fn identity<'a>(row: &'a Row, files: &'a [git::ChangedFile]) -> (RowKind, &'a str) {
         match row {
-            Row::Folder { path, .. } => (true, path),
-            Row::File { ix, .. } => (false, &files[*ix].path),
+            Row::Section { kind, .. } => (RowKind::Section, kind.key()),
+            Row::Folder { path, .. } => (RowKind::Folder, path),
+            Row::File { ix, .. } => (RowKind::File, &files[*ix].path),
         }
     }
 
     fn follow_identity(&self, file: usize, review: &Review) -> Option<(bool, String)> {
         let row = self.follow_rows[file]?;
-        let (directory, path) = Self::identity(&self.rows[row], &review.detail.files);
-        Some((directory, path.to_owned()))
+        match Self::identity(&self.rows[row], &review.detail.files) {
+            (RowKind::Folder, path) => Some((true, path.to_owned())),
+            (RowKind::File, path) => Some((false, path.to_owned())),
+            (RowKind::Section, _) => None,
+        }
     }
 
     fn top_index(&self, y: Pixels, row_height: Pixels) -> usize {
@@ -239,9 +307,9 @@ impl TreeRows {
         row_height: Pixels,
     ) -> Option<TreeScrollAnchor> {
         let top = self.top_index(y, row_height);
-        let (directory, path) = Self::identity(self.rows.get(top)?, &review.detail.files);
+        let (kind, path) = Self::identity(self.rows.get(top)?, &review.detail.files);
         Some(TreeScrollAnchor {
-            directory,
+            kind,
             path: path.to_owned(),
             inset: y + row_height * top,
         })
@@ -313,7 +381,7 @@ impl GitPanel {
             .take(count)
             .filter_map(|row| match row {
                 Row::File { ix, .. } => Some(*ix),
-                Row::Folder { .. } => None,
+                Row::Folder { .. } | Row::Section { .. } => None,
             })
             .collect()
     }
@@ -340,7 +408,7 @@ impl GitPanel {
                 self.tree_before_filter.take().and_then(|anchor| {
                     let index = rows.rows.iter().position(|row| {
                         TreeRows::identity(row, &review.detail.files)
-                            == (anchor.directory, anchor.path.as_str())
+                            == (anchor.kind, anchor.path.as_str())
                     })?;
                     Some(anchor.inset - row_height * index)
                 })
@@ -426,10 +494,11 @@ impl GitPanel {
             return true;
         };
         let rows = TreeRows::build(review, &self.filter).rows;
-        let path = |row: &Row| -> String {
+        let path = |row: &Row| -> Option<String> {
             match row {
-                Row::Folder { path, .. } => path.clone(),
-                Row::File { ix, .. } => review.detail.files[*ix].path.clone(),
+                Row::Section { .. } => None,
+                Row::Folder { path, .. } => Some(path.clone()),
+                Row::File { ix, .. } => Some(review.detail.files[*ix].path.clone()),
             }
         };
         let current = self.vim_tree_path.as_ref().map(String::as_str).or_else(|| {
@@ -438,16 +507,24 @@ impl GitPanel {
         });
         let Some(index) = rows
             .iter()
-            .position(|row| Some(path(row).as_str()) == current)
-            .or_else(|| (!rows.is_empty()).then_some(0))
+            .position(|row| path(row).as_deref() == current)
+            .or_else(|| {
+                rows.iter()
+                    .position(|row| !matches!(row, Row::Section { .. }))
+            })
         else {
             return true;
         };
         let depth = |row: &Row| match row {
+            Row::Section { .. } => 0,
             Row::Folder { depth, .. } | Row::File { depth, .. } => *depth,
         };
         let row = &rows[index];
-        let parent = || (0..index).rev().find(|&i| depth(&rows[i]) < depth(row));
+        let parent = || {
+            (0..index)
+                .rev()
+                .find(|&i| !matches!(rows[i], Row::Section { .. }) && depth(&rows[i]) < depth(row))
+        };
         let directory = match key {
             // Filtering keeps matching paths expanded.
             'h' if self.filter.is_empty() => {
@@ -461,29 +538,34 @@ impl GitPanel {
             _ => None,
         };
         if let Some(index) = directory {
-            let path = path(&rows[index]);
-            let directories = Arc::make_mut(&mut self.review.as_mut().unwrap().directories);
-            if key == 'h' {
-                directories.insert(path.clone());
-            } else {
-                directories.remove(&path);
+            if let Some(path) = path(&rows[index]) {
+                let directories = Arc::make_mut(&mut self.review.as_mut().unwrap().directories);
+                if key == 'h' {
+                    directories.insert(path.clone());
+                } else {
+                    directories.remove(&path);
+                }
+                self.directories_changed(cx);
+                self.select_vim_tree_index(path, false, index, window, cx);
             }
-            self.directories_changed(cx);
-            self.select_vim_tree_index(path, false, index, window, cx);
             return true;
         }
 
         let target = match (key, row) {
-            ('j', _) => Some((index + 1).min(rows.len() - 1)),
-            ('k', _) => Some(index.saturating_sub(1)),
+            ('j', _) => (index + 1..rows.len()).find(|&i| !matches!(rows[i], Row::Section { .. })),
+            ('k', _) => (0..index)
+                .rev()
+                .find(|&i| !matches!(rows[i], Row::Section { .. })),
             ('-', _) => parent(),
             ('l', Row::Folder { .. }) => (index + 1 < rows.len()
+                && !matches!(rows[index + 1], Row::Section { .. })
                 && depth(&rows[index + 1]) > depth(row))
             .then_some(index + 1),
             _ => None,
         };
-        if let Some(index) = target {
-            let entry_path = path(&rows[index]);
+        if let Some(index) = target
+            && let Some(entry_path) = path(&rows[index])
+        {
             let is_file = matches!(rows[index], Row::File { .. });
             self.select_vim_tree_index(entry_path, is_file, index, window, cx);
         }
@@ -505,8 +587,16 @@ impl GitPanel {
             return true;
         };
         let rows = TreeRows::build(review, &self.filter).rows;
-        if let Some(index) = (!rows.is_empty()).then(|| if end { rows.len() - 1 } else { 0 }) {
+        let index = if end {
+            rows.iter()
+                .rposition(|row| !matches!(row, Row::Section { .. }))
+        } else {
+            rows.iter()
+                .position(|row| !matches!(row, Row::Section { .. }))
+        };
+        if let Some(index) = index {
             let (entry_path, is_file) = match &rows[index] {
+                Row::Section { .. } => return true,
                 Row::Folder { path, .. } => (path.clone(), false),
                 Row::File { ix, .. } => (review.detail.files[*ix].path.clone(), true),
             };
@@ -536,16 +626,39 @@ impl GitPanel {
             .iter()
             .position(|row| {
                 let row_path = match row {
+                    Row::Section { .. } => return false,
                     Row::Folder { path, .. } => path.as_str(),
                     Row::File { ix, .. } => review.detail.files[*ix].path.as_str(),
                 };
                 Some(row_path) == current
             })
             .unwrap_or(0);
-        let next = index
+        let candidate = index
             .saturating_add_signed(delta)
             .min(rows.len().saturating_sub(1));
+        let next = if !matches!(rows[candidate], Row::Section { .. }) {
+            Some(candidate)
+        } else if delta >= 0 {
+            (candidate + 1..rows.len())
+                .find(|&i| !matches!(rows[i], Row::Section { .. }))
+                .or_else(|| {
+                    (0..candidate)
+                        .rev()
+                        .find(|&i| !matches!(rows[i], Row::Section { .. }))
+                })
+        } else {
+            (0..candidate)
+                .rev()
+                .find(|&i| !matches!(rows[i], Row::Section { .. }))
+                .or_else(|| {
+                    (candidate + 1..rows.len()).find(|&i| !matches!(rows[i], Row::Section { .. }))
+                })
+        };
+        let Some(next) = next else {
+            return true;
+        };
         let (entry_path, is_file) = match &rows[next] {
+            Row::Section { .. } => return true,
             Row::Folder { path, .. } => (path.clone(), false),
             Row::File { ix, .. } => (review.detail.files[*ix].path.clone(), true),
         };
@@ -574,7 +687,7 @@ impl GitPanel {
                 .reveal_row(index, &self.tree_scroll);
         }
         if is_file {
-            self.reveal_tree_file(&path, window, cx);
+            self.reveal_tree_file_with_focus(&path, false, window, cx);
         }
         App::notify(cx, self.tree_pane.entity_id());
         cx.notify();
@@ -617,17 +730,22 @@ impl GitPanel {
                 active.and_then(|ix| cached.follow_rows[ix]),
             )
         };
-        let selected_identity = target.map(|row| {
-            let (directory, path) = TreeRows::identity(&rows[row], &review.detail.files);
-            (directory, path.to_owned())
-        });
+        let selected_identity =
+            target.and_then(
+                |row| match TreeRows::identity(&rows[row], &review.detail.files) {
+                    (RowKind::Folder, path) => Some((true, path.to_owned())),
+                    (RowKind::File, path) => Some((false, path.to_owned())),
+                    (RowKind::Section, _) => None,
+                },
+            );
         let (frame, mut reveal_row) = {
             let mut motion = review.tree_motion.borrow_mut();
             let frame = motion.frame(
                 &rows,
                 |row| match row {
-                    Row::Folder { path, .. } => Ok(path.clone()),
-                    Row::File { ix, .. } => Err(*ix),
+                    Row::Section { kind, .. } => MotionKey::Section(*kind),
+                    Row::Folder { path, .. } => MotionKey::Folder(path.clone()),
+                    Row::File { ix, .. } => MotionKey::File(*ix),
                 },
                 self.filter.is_empty(),
                 window,
@@ -661,10 +779,16 @@ impl GitPanel {
             .as_ref()
             .filter(|_| self.vim_tree_keyboard_focused(window))
             .and_then(|path| {
-                rows.iter().find_map(|row| {
-                    let (directory, row_path) = TreeRows::identity(row, &review.detail.files);
-                    (row_path == path).then(|| (directory, path.clone()))
-                })
+                rows.iter()
+                    .find_map(|row| match TreeRows::identity(row, &review.detail.files) {
+                        (RowKind::Folder, row_path) if row_path == path => {
+                            Some((true, path.clone()))
+                        }
+                        (RowKind::File, row_path) if row_path == path => {
+                            Some((false, path.clone()))
+                        }
+                        _ => None,
+                    })
             })
             .or(selected_identity);
         let total = review.detail.files.len();
@@ -778,9 +902,43 @@ impl GitPanel {
                 let entry = &rows[index];
                 let selected = !visual.exiting
                     && highlighted.as_ref().is_some_and(|(directory, path)| {
-                        (*directory, path.as_str()) == TreeRows::identity(entry, &detail.files)
+                        let expected = if *directory {
+                            RowKind::Folder
+                        } else {
+                            RowKind::File
+                        };
+                        (expected, path.as_str()) == TreeRows::identity(entry, &detail.files)
                     });
                 Some(match entry {
+                    Row::Section { kind, count } => {
+                        let (label, color, glyph) = match kind {
+                            SectionKind::Conflicts => (
+                                t!("conflict.unresolved_section", count = *count),
+                                colors.warning,
+                                Some(IconName::GitMergeConflict),
+                            ),
+                            SectionKind::Changes => (
+                                t!("conflict.changes_section", count = *count),
+                                colors.muted,
+                                None,
+                            ),
+                        };
+                        let id = format!("git-tree-section:{}", kind.key());
+                        h_flex()
+                            .id(SharedString::from(id.clone()))
+                            .debug_selector(move || id)
+                            .h(TREE_ROW_HEIGHT)
+                            .w_full()
+                            .px(px(9.))
+                            .gap_1p5()
+                            .items_center()
+                            .text_size(GIT_BADGE_SIZE)
+                            .font_semibold()
+                            .text_color(color)
+                            .when_some(glyph, |row, glyph| row.child(icon(glyph, color, 13.)))
+                            .child(div().truncate().child(label))
+                            .into_any_element()
+                    }
                     Row::Folder {
                         path,
                         label,
@@ -906,6 +1064,7 @@ impl GitPanel {
                                 }
                                 menu
                             })
+                            .into_any_element()
                     }
                     Row::File { ix, depth } => {
                         let ix = *ix;
@@ -913,6 +1072,37 @@ impl GitPanel {
                         let stat = change_stat(&stats, file);
                         let path = file.path.clone();
                         let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                        let conflict_dir = file
+                            .conflict()
+                            .then(|| path.rsplit_once('/').map(|(dir, _)| dir.to_owned()))
+                            .flatten();
+                        let conflict_hunks = file
+                            .conflict()
+                            .then(|| {
+                                workspace
+                                    .read_with(cx, |ws, _| {
+                                        let rel = Path::new(&path);
+                                        if let Some(open) =
+                                            ws.files.get(rel).filter(|f| f.conflict.active)
+                                        {
+                                            return Some(open.conflict.unresolved_marker_count());
+                                        }
+                                        if let Some(data) = ws.conflict_data.get(rel)
+                                            && let Some(text) = data.disk_text.as_deref()
+                                            && text.len() <= 512 * 1024
+                                        {
+                                            let parse = git::parse_conflicts_in_text(text);
+                                            return Some(
+                                                parse.conflicts.len()
+                                                    + parse.malformed_marker_lines.len(),
+                                            );
+                                        }
+                                        None
+                                    })
+                                    .ok()
+                                    .flatten()
+                            })
+                            .flatten();
                         let select_view = view.clone();
                         let select_path = path.clone();
                         let menu_view = view.clone();
@@ -923,13 +1113,53 @@ impl GitPanel {
                         tree_row("file", &path, *depth, colors, stage_slot, selected)
                             .child(status_badge(file, colors, file_name_size, cx))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(file_name_size))
-                                    .child(name),
+                                    .gap_1()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(file_name_size))
+                                            .child(name),
+                                    )
+                                    .when_some(conflict_dir, |row, dir| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(GIT_BADGE_SIZE)
+                                                .text_color(colors.muted)
+                                                .child(dir),
+                                        )
+                                    }),
                             )
+                            .when_some(conflict_hunks, |row, hunks| {
+                                if hunks == 0 {
+                                    row.child(icon(IconName::CircleCheck, cx.theme().success, 12.))
+                                } else {
+                                    row.child(
+                                        baseline_aligned(
+                                            cx,
+                                            GIT_BADGE_SIZE.as_f32(),
+                                            file_name_size,
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(colors.warning.opacity(0.14))
+                                                .text_size(GIT_BADGE_SIZE)
+                                                .font_medium()
+                                                .text_color(colors.warning)
+                                                .child(hunks.to_string()),
+                                        )
+                                        .debug_selector(
+                                            || format!("git-tree-conflict-hunks:{path}"),
+                                        ),
+                                    )
+                                }
+                            })
                             .when_some(counts.get(&ix).copied().or(stat.counts), |row, counts| {
                                 row.child(
                                     baseline_aligned(
@@ -1060,6 +1290,7 @@ impl GitPanel {
                                 }
                                 menu
                             })
+                            .into_any_element()
                     }
                 })
             },
@@ -1356,7 +1587,7 @@ impl GitPanel {
             root.rows("", 0, &BTreeSet::new(), true, &matching, &mut rows);
             directories.extend(rows.into_iter().filter_map(|row| match row {
                 Row::Folder { path, .. } => Some(path),
-                Row::File { .. } => None,
+                Row::File { .. } | Row::Section { .. } => None,
             }));
         } else {
             directories.clear();

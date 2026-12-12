@@ -2,6 +2,9 @@ use rust_i18n::t;
 
 mod blame;
 mod changes;
+#[cfg(feature = "desktop")]
+mod conflict_resolve;
+mod conflicts;
 mod history;
 mod history_edit;
 mod management;
@@ -12,6 +15,9 @@ mod worktree_edit;
 
 pub(crate) use blame::*;
 pub(crate) use changes::*;
+#[cfg(feature = "desktop")]
+pub(crate) use conflict_resolve::*;
+pub(crate) use conflicts::*;
 pub(crate) use history::*;
 pub(crate) use history_edit::*;
 pub(crate) use management::*;
@@ -164,7 +170,6 @@ fn object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) fn short(oid: &str) -> &str {
     oid.get(..7).unwrap_or(oid)
 }
@@ -910,6 +915,76 @@ impl Backend {
                 |root| edit_operation(root, &edit).map(drop),
             )
             .map(|()| None)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn supports_conflict_editor(&self) -> bool {
+        self.ssh
+            .as_ref()
+            .is_none_or(|ssh| ssh.supports_conflict_editor())
+    }
+
+    pub fn conflict_session(&self) -> Result<Option<ConflictSession>> {
+        if let Some(ssh) = &self.ssh {
+            if !ssh.supports_conflict_editor() {
+                return Ok(None);
+            }
+            return ssh.call(crate::remote::Request::ConflictSession);
+        }
+        match &self.session {
+            Some(session) => session.call(conflict_session),
+            None => conflict_session(&RepoState::oneshot(&self.root)),
+        }
+    }
+
+    pub fn conflict_file_data(&self, path: &str) -> Result<ConflictFileData> {
+        if let Some(ssh) = &self.ssh {
+            anyhow::ensure!(
+                ssh.supports_conflict_editor(),
+                "SSH workspace protocol version mismatch. Update the remote helper."
+            );
+            return ssh.call(crate::remote::Request::ConflictFileData(path.to_owned()));
+        }
+        match &self.session {
+            Some(session) => session.call(|state| conflict_file_data(state, path)),
+            None => conflict_file_data(&RepoState::oneshot(&self.root), path),
+        }
+    }
+
+    pub fn resolve_conflict_file(
+        &self,
+        path: &str,
+        expected: &FileVersion,
+        resolution: ConflictFileResolution,
+    ) -> Result<()> {
+        let result = if let Some(ssh) = &self.ssh {
+            anyhow::ensure!(
+                ssh.supports_conflict_editor(),
+                "SSH workspace protocol version mismatch. Update the remote helper."
+            );
+            ssh.call(crate::remote::Request::ResolveConflictFile(
+                path.to_owned(),
+                expected.clone(),
+                resolution,
+            ))
+        } else {
+            resolve_conflict_file(&self.root, path, expected, resolution)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn run_conflict_operation(&self, action: ConflictOperationAction) -> Result<()> {
+        let result = if let Some(ssh) = &self.ssh {
+            anyhow::ensure!(
+                ssh.supports_conflict_editor(),
+                "SSH workspace protocol version mismatch. Update the remote helper."
+            );
+            ssh.call(crate::remote::Request::ConflictOperation(action))
+        } else {
+            run_conflict_operation(&self.root, action)
         };
         self.invalidate();
         result
