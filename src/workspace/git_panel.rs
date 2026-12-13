@@ -225,7 +225,7 @@ impl CommitRow {
                         .icon(icon)
                         .on_click(move |_, _, cx| {
                             _ = panel.update(cx, |panel, _| {
-                                panel.copy_message_task = Task::ready(());
+                                panel.commit.copy_message_task = Task::ready(());
                             });
                             cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
                         }),
@@ -240,7 +240,7 @@ impl CommitRow {
                             let backend = panel.backend.clone();
                             let oid = oid.clone();
                             let task = cx.background_spawn(async move { backend.commit(&oid) });
-                            panel.copy_message_task = window.spawn(cx, async move |cx| {
+                            panel.commit.copy_message_task = window.spawn(cx, async move |cx| {
                                 let result = task.await;
                                 _ = cx.update(|window, cx| match result {
                                     Ok(commit) => {
@@ -428,6 +428,96 @@ impl HistoryRestore {
     }
 }
 
+struct CommitComposeState {
+    input: Entity<InputState>,
+    message: Entity<TextareaState>,
+    caret: Rc<Cell<Option<(u64, usize)>>>,
+    amend: Option<operations::CommitAmend>,
+    state: Option<Result<git::CommitState, String>>,
+    state_task: Task<()>,
+    copy_message_task: Task<()>,
+    ai_pending: bool,
+    ai_task: Task<()>,
+}
+
+#[derive(Default)]
+struct ConflictPanelState {
+    file: Option<String>,
+    editor: Option<Entity<EditorState>>,
+    vim_subscriptions: Option<[Subscription; 4]>,
+    loading: bool,
+    locked: bool,
+    error: Option<String>,
+    last_session: Option<git::ConflictSession>,
+    pending_auto_advance: bool,
+}
+
+struct TreeVimState {
+    focus: FocusHandle,
+    blur: Option<Subscription>,
+    path: Option<String>,
+    return_focus: Option<FocusHandle>,
+    g_prefix: bool,
+    diff_vim: vim::DiffVim,
+}
+
+struct ReviewLoaderState {
+    patch_requests: VecDeque<usize>,
+    viewport_queue: VecDeque<usize>,
+    image_queue: VecDeque<usize>,
+    prefetch_first: Option<usize>,
+    prefetch_forward: bool,
+    patch_tasks: [Task<()>; 2],
+    image_task: Option<(usize, Task<()>)>,
+    assets_task: Task<()>,
+    assets_loading: bool,
+    metadata_tasks: [Task<()>; 2],
+    untracked_stats_task: Task<()>,
+    live_tasks: HashMap<PathBuf, Task<()>>,
+    patch_loading: [bool; 2],
+    viewport_reads: Vec<usize>,
+    stats_loading: bool,
+    #[cfg(test)]
+    review_read_delay: Duration,
+}
+
+impl Default for ReviewLoaderState {
+    fn default() -> Self {
+        Self {
+            patch_requests: VecDeque::new(),
+            viewport_queue: VecDeque::new(),
+            image_queue: VecDeque::new(),
+            prefetch_first: None,
+            prefetch_forward: true,
+            patch_tasks: std::array::from_fn(|_| Task::ready(())),
+            image_task: None,
+            assets_task: Task::ready(()),
+            assets_loading: false,
+            metadata_tasks: std::array::from_fn(|_| Task::ready(())),
+            untracked_stats_task: Task::ready(()),
+            live_tasks: HashMap::new(),
+            patch_loading: [false; 2],
+            viewport_reads: Vec::new(),
+            stats_loading: false,
+            #[cfg(test)]
+            review_read_delay: Duration::ZERO,
+        }
+    }
+}
+
+struct PanelLayoutState {
+    whitespace: bool,
+    split: bool,
+    wrap: bool,
+    show_history: bool,
+    show_tree: bool,
+    compact_pane: CompactPane,
+    history_width: Pixels,
+    tree_width: Pixels,
+    show_details: bool,
+    show_hunks: bool,
+}
+
 pub(super) struct GitPanel {
     root: PathBuf,
     repository: Arc<Repository>,
@@ -437,16 +527,8 @@ pub(super) struct GitPanel {
     focus: FocusHandle,
     ref_picker: ref_picker::RefPicker,
     management_filters: [SharedString; 3],
-    commit_input: Entity<InputState>,
-    commit_message: Entity<TextareaState>,
-    commit_caret: Rc<Cell<Option<(u64, usize)>>>,
+    commit: CommitComposeState,
     empty_review_scroll: ScrollHandle,
-    commit_amend: Option<operations::CommitAmend>,
-    commit_state: Option<Result<git::CommitState, String>>,
-    commit_state_task: Task<()>,
-    copy_message_task: Task<()>,
-    ai_commit_pending: bool,
-    ai_commit_task: Task<()>,
     filter_input: Entity<InputState>,
     diff: Entity<DiffState>,
     history: Option<History>,
@@ -469,12 +551,7 @@ pub(super) struct GitPanel {
     history_pane: Entity<GitPane>,
     review_pane: Entity<GitPane>,
     tree_pane: Entity<GitPane>,
-    vim_tree_focus: FocusHandle,
-    vim_tree_blur: Option<Subscription>,
-    vim_tree_path: Option<String>,
-    vim_tree_return: Option<FocusHandle>,
-    vim_g_prefix: bool,
-    diff_vim: vim::DiffVim,
+    vim: TreeVimState,
     tree_scroll: UniformListScrollHandle,
     tree_before_filter: Option<tree::TreeScrollAnchor>,
     tree_followed_row: Option<(bool, String)>,
@@ -487,14 +564,7 @@ pub(super) struct GitPanel {
     selection: Option<Selection>,
     review: Option<Review>,
     snapshot: Option<Snapshot>,
-    conflict_file: Option<String>,
-    conflict_editor: Option<Entity<EditorState>>,
-    conflict_vim_subscriptions: Option<[Subscription; 4]>,
-    conflict_loading: bool,
-    conflict_locked: bool,
-    conflict_error: Option<String>,
-    last_conflict_session: Option<git::ConflictSession>,
-    pending_conflict_auto_advance: bool,
+    conflict: ConflictPanelState,
     editor: editor::ReviewEditor,
     pending_file_reveal: Option<FileReveal>,
     pending_hunk_navigation: Option<review::HunkNavigation>,
@@ -502,11 +572,7 @@ pub(super) struct GitPanel {
     pending_position: Option<DiffLinePosition>,
     pending_review_anchor: Option<DiffViewportAnchor>,
     loading_session_diff: Option<DiffPosition>,
-    patch_requests: VecDeque<usize>,
-    viewport_queue: VecDeque<usize>,
-    image_queue: VecDeque<usize>,
-    prefetch_first: Option<usize>,
-    prefetch_forward: bool,
+    loader: ReviewLoaderState,
     history_error: Option<String>,
     history_page_error: Option<String>,
     detail_error: Option<String>,
@@ -522,32 +588,11 @@ pub(super) struct GitPanel {
     follow_next_checkout: bool,
     worktree_save: Option<Subscription>,
     confirm_restore: Option<(String, usize)>,
-    whitespace: bool,
-    split: bool,
-    wrap: bool,
-    show_history: bool,
-    show_tree: bool,
-    compact_pane: CompactPane,
-    history_width: Pixels,
-    tree_width: Pixels,
-    show_details: bool,
-    show_hunks: bool,
+    layout: PanelLayoutState,
     history_task: Task<()>,
     repo_changes: git::watch::RepoChanges,
     commits_task: Task<()>,
     detail_task: Task<()>,
-    patch_tasks: [Task<()>; 2],
-    image_task: Option<(usize, Task<()>)>,
-    assets_task: Task<()>,
-    assets_loading: bool,
-    metadata_tasks: [Task<()>; 2],
-    untracked_stats_task: Task<()>,
-    live_tasks: HashMap<PathBuf, Task<()>>,
-    patch_loading: [bool; 2],
-    viewport_reads: Vec<usize>,
-    stats_loading: bool,
-    #[cfg(test)]
-    review_read_delay: Duration,
     snapshot_task: Task<()>,
     stage_task: Task<()>,
     query_task: Task<()>,
@@ -615,7 +660,7 @@ impl GitPanel {
         let mut subscriptions = vec![
             cx.subscribe(&commit_message, |this: &mut Self, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if this.ai_commit_pending {
+                    if this.commit.ai_pending {
                         this.cancel_ai_commit();
                     }
                     App::notify(cx, this.review_pane.entity_id());
@@ -729,16 +774,18 @@ impl GitPanel {
             focus: cx.focus_handle(),
             ref_picker,
             management_filters: Default::default(),
-            commit_input,
-            commit_message,
-            commit_caret: Rc::new(Cell::new(None)),
+            commit: CommitComposeState {
+                input: commit_input,
+                message: commit_message,
+                caret: Rc::new(Cell::new(None)),
+                amend: None,
+                state: None,
+                state_task: Task::ready(()),
+                copy_message_task: Task::ready(()),
+                ai_pending: false,
+                ai_task: Task::ready(()),
+            },
             empty_review_scroll: ScrollHandle::new(),
-            commit_amend: None,
-            ai_commit_pending: false,
-            ai_commit_task: Task::ready(()),
-            commit_state: None,
-            commit_state_task: Task::ready(()),
-            copy_message_task: Task::ready(()),
             filter_input,
             diff,
             history: None,
@@ -761,12 +808,14 @@ impl GitPanel {
             history_pane,
             review_pane,
             tree_pane,
-            vim_tree_focus: cx.focus_handle(),
-            vim_tree_blur: None,
-            vim_tree_path: None,
-            vim_tree_return: None,
-            vim_g_prefix: false,
-            diff_vim: vim::DiffVim::new(editor.vim_edit_guard(workspace.clone())),
+            vim: TreeVimState {
+                focus: cx.focus_handle(),
+                blur: None,
+                path: None,
+                return_focus: None,
+                g_prefix: false,
+                diff_vim: vim::DiffVim::new(editor.vim_edit_guard(workspace.clone())),
+            },
             tree_scroll: UniformListScrollHandle::new(),
             tree_before_filter: None,
             tree_followed_row: None,
@@ -787,14 +836,7 @@ impl GitPanel {
             selection: None,
             review: None,
             snapshot: None,
-            conflict_file: None,
-            conflict_editor: None,
-            conflict_vim_subscriptions: None,
-            conflict_loading: false,
-            conflict_locked: false,
-            conflict_error: None,
-            last_conflict_session: None,
-            pending_conflict_auto_advance: false,
+            conflict: ConflictPanelState::default(),
             editor,
             pending_file_reveal: None,
             pending_hunk_navigation: None,
@@ -802,11 +844,7 @@ impl GitPanel {
             pending_position: None,
             pending_review_anchor: None,
             loading_session_diff: None,
-            patch_requests: VecDeque::new(),
-            viewport_queue: VecDeque::new(),
-            image_queue: VecDeque::new(),
-            prefetch_first: None,
-            prefetch_forward: true,
+            loader: ReviewLoaderState::default(),
             history_error: None,
             history_page_error: None,
             detail_error: None,
@@ -822,32 +860,22 @@ impl GitPanel {
             follow_next_checkout: false,
             worktree_save: None,
             confirm_restore: None,
-            whitespace: config.ignore_whitespace,
-            split: config.diff_layout == DiffLayout::Split,
-            wrap: config.soft_wrap,
-            show_history: session.panels.git_history,
-            show_tree: session.panels.git_tree,
-            compact_pane: CompactPane::default(),
-            history_width: px(session.panels.git_history_width),
-            tree_width: px(session.panels.git_tree_width),
-            show_details: false,
-            show_hunks: false,
+            layout: PanelLayoutState {
+                whitespace: config.ignore_whitespace,
+                split: config.diff_layout == DiffLayout::Split,
+                wrap: config.soft_wrap,
+                show_history: session.panels.git_history,
+                show_tree: session.panels.git_tree,
+                compact_pane: CompactPane::default(),
+                history_width: px(session.panels.git_history_width),
+                tree_width: px(session.panels.git_tree_width),
+                show_details: false,
+                show_hunks: false,
+            },
             history_task: Task::ready(()),
             repo_changes: Default::default(),
             commits_task: Task::ready(()),
             detail_task: Task::ready(()),
-            patch_tasks: std::array::from_fn(|_| Task::ready(())),
-            image_task: None,
-            assets_task: Task::ready(()),
-            assets_loading: false,
-            metadata_tasks: std::array::from_fn(|_| Task::ready(())),
-            untracked_stats_task: Task::ready(()),
-            live_tasks: HashMap::new(),
-            patch_loading: [false; 2],
-            viewport_reads: Vec::new(),
-            stats_loading: false,
-            #[cfg(test)]
-            review_read_delay: Duration::ZERO,
             snapshot_task: Task::ready(()),
             stage_task: Task::ready(()),
             query_task: Task::ready(()),
@@ -865,13 +893,13 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         if previous.diff_layout != config.diff_layout {
-            self.split = config.diff_layout == DiffLayout::Split;
+            self.layout.split = config.diff_layout == DiffLayout::Split;
         }
-        if previous.soft_wrap != config.soft_wrap && self.wrap != config.soft_wrap {
+        if previous.soft_wrap != config.soft_wrap && self.layout.wrap != config.soft_wrap {
             self.toggle_wrap(window, cx);
         }
         if previous.ignore_whitespace != config.ignore_whitespace
-            && self.whitespace != config.ignore_whitespace
+            && self.layout.whitespace != config.ignore_whitespace
         {
             self.toggle_whitespace(window, cx);
         }
@@ -883,12 +911,12 @@ impl GitPanel {
     }
 
     pub(super) fn clear_conflict_file(&mut self) {
-        self.conflict_file = None;
-        self.conflict_editor = None;
-        self.conflict_vim_subscriptions = None;
-        self.conflict_loading = false;
-        self.conflict_locked = false;
-        self.conflict_error = None;
+        self.conflict.file = None;
+        self.conflict.editor = None;
+        self.conflict.vim_subscriptions = None;
+        self.conflict.loading = false;
+        self.conflict.locked = false;
+        self.conflict.error = None;
     }
 
     pub(super) fn attach_conflict_editor(
@@ -898,23 +926,24 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.conflict_file.as_deref() != Some(path) {
+        if self.conflict.file.as_deref() != Some(path) {
             return;
         }
-        if self.conflict_editor.as_ref() == Some(&editor)
-            && self.conflict_vim_subscriptions.is_some()
+        if self.conflict.editor.as_ref() == Some(&editor)
+            && self.conflict.vim_subscriptions.is_some()
         {
             return;
         }
         let subscriptions = self.install_conflict_vim(&editor, window, cx);
-        self.conflict_editor = Some(editor);
-        self.conflict_vim_subscriptions = Some(subscriptions);
+        self.conflict.editor = Some(editor);
+        self.conflict.vim_subscriptions = Some(subscriptions);
     }
 
     fn sync_conflict_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok((session, busy, locked)) = self.workspace.read_with(cx, |ws, _| {
             let locked = self
-                .conflict_file
+                .conflict
+                .file
                 .as_deref()
                 .and_then(|path| ws.files.get(std::path::Path::new(path)))
                 .is_some_and(|file| ws.file_editor_locked(file));
@@ -922,26 +951,26 @@ impl GitPanel {
         }) else {
             return;
         };
-        self.conflict_locked = locked;
-        if session == self.last_conflict_session {
+        self.conflict.locked = locked;
+        if session == self.conflict.last_session {
             if !busy && !self.staging {
-                self.pending_conflict_auto_advance = false;
+                self.conflict.pending_auto_advance = false;
             }
             return;
         }
-        let prev = std::mem::replace(&mut self.last_conflict_session, session.clone());
+        let prev = std::mem::replace(&mut self.conflict.last_session, session.clone());
         match session {
             None => {
-                if self.conflict_file.is_some() {
+                if self.conflict.file.is_some() {
                     self.clear_conflict_file();
                     cx.notify();
                 }
             }
             Some(ref sess) => {
-                if let Some(current) = self.conflict_file.clone() {
+                if let Some(current) = self.conflict.file.clone() {
                     if !sess.unresolved.iter().any(|entry| entry.path == current) {
                         if !sess.unresolved.is_empty()
-                            && (self.pending_conflict_auto_advance
+                            && (self.conflict.pending_auto_advance
                                 || prev.as_ref().is_some_and(|old| {
                                     old.operation != sess.operation || !old.unresolved.is_empty()
                                 }))
@@ -953,23 +982,24 @@ impl GitPanel {
                             cx.notify();
                         }
                     }
-                } else if self.pending_conflict_auto_advance && !sess.unresolved.is_empty() {
+                } else if self.conflict.pending_auto_advance && !sess.unresolved.is_empty() {
                     let next = sess.unresolved[0].path.clone();
                     self.open_conflict_file(&next, window, cx);
                 }
             }
         }
         if !busy && !self.staging {
-            self.pending_conflict_auto_advance = false;
+            self.conflict.pending_auto_advance = false;
         }
     }
 
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut App) {
         self.pending_editor_open = None;
         if let Some(editor) = self
-            .conflict_editor
+            .conflict
+            .editor
             .as_ref()
-            .filter(|_| self.snapshot.is_none() && self.conflict_file.is_some())
+            .filter(|_| self.snapshot.is_none() && self.conflict.file.is_some())
         {
             editor.read(cx).focus_handle(cx).focus(window, cx);
         } else if self
@@ -977,7 +1007,7 @@ impl GitPanel {
             .as_ref()
             .is_some_and(|review| !review.detail.files.is_empty())
             && self.snapshot.is_none()
-            && self.conflict_file.is_none()
+            && self.conflict.file.is_none()
         {
             self.editor.focus(window, cx);
         } else {
@@ -987,14 +1017,14 @@ impl GitPanel {
 
     pub(super) fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (input, key) in [
-            (&self.commit_input, "git.commit_search"),
+            (&self.commit.input, "git.commit_search"),
             (&self.filter_input, "git.path_filter"),
         ] {
             input.update(cx, |input, cx| {
                 input.set_placeholder(crate::locale::text(key), window, cx);
             });
         }
-        self.commit_message.update(cx, |input, cx| {
+        self.commit.message.update(cx, |input, cx| {
             input.set_placeholder(t!("git.commit_message"), window, cx);
         });
         self.refresh_placeholders(cx);
@@ -1318,8 +1348,8 @@ impl GitPanel {
             || self.history_loading
             || self.detail_loading
             || self.repo_changes.is_empty()
-            || self.stats_loading
-            || self.patch_loading[1]
+            || self.loader.stats_loading
+            || self.loader.patch_loading[1]
             || self.has_visible_patch_read(cx)
         {
             return;
@@ -1344,19 +1374,21 @@ impl GitPanel {
     }
 
     fn has_visible_patch_read(&self, cx: &App) -> bool {
-        if self.snapshot.is_some() || self.conflict_file.is_some() || self.viewport_reads.is_empty()
+        if self.snapshot.is_some()
+            || self.conflict.file.is_some()
+            || self.loader.viewport_reads.is_empty()
         {
             return false;
         }
         self.review.as_ref().is_some_and(|review| {
             review
                 .active
-                .is_some_and(|ix| self.viewport_reads.contains(&ix))
+                .is_some_and(|ix| self.loader.viewport_reads.contains(&ix))
                 || self.diff.read(cx).visible_paths().any(|path| {
                     review
                         .by_path
                         .get(path.as_str())
-                        .is_some_and(|ix| self.viewport_reads.contains(ix))
+                        .is_some_and(|ix| self.loader.viewport_reads.contains(ix))
                 })
         })
     }
@@ -1569,17 +1601,17 @@ impl GitPanel {
     }
 
     pub(super) fn commit_draft(&self, cx: &App) -> SharedString {
-        self.commit_amend.as_ref().map_or_else(
-            || self.commit_message.read(cx).value(),
+        self.commit.amend.as_ref().map_or_else(
+            || self.commit.message.read(cx).value(),
             |amend| amend.draft.clone(),
         )
     }
 
     pub(super) fn capture_panel_preferences(&self, panels: &mut crate::session::PanelPreferences) {
-        panels.git_history = self.show_history;
-        panels.git_tree = self.show_tree;
-        panels.git_history_width = self.history_width.into();
-        panels.git_tree_width = self.tree_width.into();
+        panels.git_history = self.layout.show_history;
+        panels.git_tree = self.layout.show_tree;
+        panels.git_history_width = self.layout.history_width.into();
+        panels.git_tree_width = self.layout.tree_width.into();
     }
 
     pub(super) fn set_project_gradient(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1592,9 +1624,9 @@ impl GitPanel {
     }
 
     fn set_history_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.show_history = visible;
+        self.layout.show_history = visible;
         if visible {
-            self.compact_pane = CompactPane::History;
+            self.layout.compact_pane = CompactPane::History;
         }
         cx.notify();
     }
@@ -1602,13 +1634,13 @@ impl GitPanel {
     pub(super) fn vim_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || self.history_focus.is_focused(window)
-            || self.vim_tree_focus.is_focused(window)
+            || self.vim.focus.is_focused(window)
             || self.vim_diff_accepts_leader(window, cx)
     }
 
     pub(super) fn vim_toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vim_tree_focus.is_focused(window) {
-            if let Some(focus) = self.vim_tree_return.take() {
+        if self.vim.focus.is_focused(window) {
+            if let Some(focus) = self.vim.return_focus.take() {
                 focus.focus(window, cx);
             } else {
                 self.focus(window, cx);
@@ -1625,22 +1657,23 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         let history = self.history_focus.is_focused(window);
-        let tree = self.vim_tree_focus.is_focused(window);
+        let tree = self.vim.focus.is_focused(window);
         let right = self
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.editor.as_ref())
             .or_else(|| {
-                self.conflict_file
+                self.conflict
+                    .file
                     .as_ref()
-                    .and_then(|_| self.conflict_editor.as_ref())
+                    .and_then(|_| self.conflict.editor.as_ref())
             })
             .unwrap_or_else(|| self.editor.modified_state())
             .read(cx)
             .focus_handle(cx);
         let diff = self.diff.read(cx);
         let left = (self.snapshot.is_none()
-            && self.conflict_file.is_none()
+            && self.conflict.file.is_none()
             && diff.mode() == DiffMode::Split
             && !diff.files().is_empty())
         .then(|| self.editor.original_state().read(cx).focus_handle(cx));
@@ -1674,7 +1707,7 @@ impl GitPanel {
         let layout = self.layout(width);
         let edge = if self.history_focus.is_focused(window) {
             HandleEdge::Trailing
-        } else if self.vim_tree_focus.is_focused(window) {
+        } else if self.vim.focus.is_focused(window) {
             HandleEdge::Leading
         } else if !layout.show_tree || (layout.show_history && delta < px(0.)) {
             HandleEdge::Trailing
@@ -1735,7 +1768,7 @@ impl GitPanel {
             self.editor.focus(window, cx);
         } else {
             self.set_tree_visible(true, cx);
-            self.vim_tree_focus.focus(window, cx);
+            self.vim.focus.focus(window, cx);
         }
     }
 
@@ -1756,9 +1789,9 @@ impl GitPanel {
                 control: true,
                 ..Default::default()
             });
-        if self.vim_tree_focus.is_focused(window) {
+        if self.vim.focus.is_focused(window) {
             if control && matches!(event.keystroke.key.as_str(), "d" | "u") {
-                self.vim_g_prefix = false;
+                self.vim.g_prefix = false;
                 let step = self.vim_tree_half_page();
                 return self.vim_move_tree_rows(
                     if event.keystroke.key == "d" {
@@ -1771,13 +1804,13 @@ impl GitPanel {
                 );
             }
             if key == Some('g') {
-                if std::mem::take(&mut self.vim_g_prefix) {
+                if std::mem::take(&mut self.vim.g_prefix) {
                     return self.vim_move_tree_edge(false, window, cx);
                 }
-                self.vim_g_prefix = true;
+                self.vim.g_prefix = true;
                 return true;
             }
-            self.vim_g_prefix = false;
+            self.vim.g_prefix = false;
             if key == Some('G') {
                 return self.vim_move_tree_edge(true, window, cx);
             }
@@ -1785,7 +1818,7 @@ impl GitPanel {
         }
         if self.history_focus.is_focused(window) {
             if control && matches!(event.keystroke.key.as_str(), "d" | "u") {
-                self.vim_g_prefix = false;
+                self.vim.g_prefix = false;
                 let down = event.keystroke.key == "d";
                 let target = if down {
                     self.commits.last().map(|row| row.oid.clone())
@@ -1816,7 +1849,7 @@ impl GitPanel {
                 return true;
             }
             if key == Some('g') {
-                if std::mem::take(&mut self.vim_g_prefix) {
+                if std::mem::take(&mut self.vim.g_prefix) {
                     if self.show_worktree_history_row() {
                         self.select_worktree(window, cx);
                     } else if let Some(oid) = self.commits.first().map(|row| row.oid.clone()) {
@@ -1824,11 +1857,11 @@ impl GitPanel {
                     }
                     self.vim_history(window, cx);
                 } else {
-                    self.vim_g_prefix = true;
+                    self.vim.g_prefix = true;
                 }
                 return true;
             }
-            self.vim_g_prefix = false;
+            self.vim.g_prefix = false;
             match key {
                 Some('G') => {
                     if let Some(oid) = self.commits.last().map(|row| row.oid.clone()) {
@@ -1858,9 +1891,9 @@ impl GitPanel {
     }
 
     fn set_tree_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.show_tree = visible;
+        self.layout.show_tree = visible;
         if visible {
-            self.compact_pane = CompactPane::Tree;
+            self.layout.compact_pane = CompactPane::Tree;
         }
         cx.notify();
     }
@@ -2351,7 +2384,7 @@ impl GitPanel {
                     .when(!scoped, |pane| {
                         pane.child(self.render_ref_picker(window, cx, colors))
                             .child(div().debug_selector(|| "git-commit-search".into()).child(
-                                search_input(&self.commit_input, "git-commit-search", window, cx),
+                                search_input(&self.commit.input, "git-commit-search", window, cx),
                             ))
                     }),
             )
@@ -2545,7 +2578,7 @@ impl GitPanel {
     }
 
     fn select_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.conflict_file.is_some() {
+        if self.conflict.file.is_some() {
             self.clear_conflict_file();
             self.prefetch_patches(window, cx);
             cx.notify();
@@ -2582,7 +2615,7 @@ impl GitPanel {
             .and_then(|oid| self.source_history_position(oid));
         self.load_review_at(selection, position.is_some(), position, false, window, cx);
         if window.viewport_size().width < px(850.) {
-            self.compact_pane = CompactPane::HistoryDismissed;
+            self.layout.compact_pane = CompactPane::HistoryDismissed;
             cx.notify();
         }
     }
@@ -2606,20 +2639,22 @@ impl GitPanel {
     ) {
         match edge {
             HandleEdge::Trailing => {
-                self.history_width = Self::clamp_history_width(pane_width, available)
+                self.layout.history_width = Self::clamp_history_width(pane_width, available)
             }
-            HandleEdge::Leading => self.tree_width = Self::clamp_tree_width(pane_width, available),
+            HandleEdge::Leading => {
+                self.layout.tree_width = Self::clamp_tree_width(pane_width, available)
+            }
         }
         cx.notify();
     }
 
     fn layout(&self, width: Pixels) -> PaneLayout {
-        let history = Self::clamp_history_width(self.history_width, width);
-        let tree = Self::clamp_tree_width(self.tree_width, width);
-        let has_tree = self.show_tree && self.review.is_some();
-        let show_history = self.show_history
-            && !(width < px(1000.) && self.compact_pane == CompactPane::Tree && has_tree)
-            && !(width < px(850.) && self.compact_pane == CompactPane::HistoryDismissed);
+        let history = Self::clamp_history_width(self.layout.history_width, width);
+        let tree = Self::clamp_tree_width(self.layout.tree_width, width);
+        let has_tree = self.layout.show_tree && self.review.is_some();
+        let show_history = self.layout.show_history
+            && !(width < px(1000.) && self.layout.compact_pane == CompactPane::Tree && has_tree)
+            && !(width < px(850.) && self.layout.compact_pane == CompactPane::HistoryDismissed);
         let show_tree = has_tree && (width >= px(1000.) || !show_history);
         let center = width
             - if show_history { history } else { px(0.) }
@@ -2646,7 +2681,7 @@ impl Render for GitPanel {
         if !layout.show_tree && self.tree_followed_row.take().is_some() {
             App::notify(cx, self.tree_pane.entity_id());
         }
-        let mode = if self.split && layout.center >= px(580.) {
+        let mode = if self.layout.split && layout.center >= px(580.) {
             DiffMode::Split
         } else {
             DiffMode::Unified

@@ -161,9 +161,9 @@ fn open<'a>(
     let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.split = false;
-            panel.wrap = false;
+            panel.layout.show_history = false;
+            panel.layout.split = false;
+            panel.layout.wrap = false;
             cx.notify();
         })
     });
@@ -608,7 +608,7 @@ fn check_hunk_toggles(split: bool) {
     let (panel, visual) = open(&mut cx, temp.path(), &root);
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.split = split;
+            panel.layout.split = split;
             let ix = panel.review.as_ref().unwrap().by_path[path];
             panel.reveal_file(ix, true, window, cx);
         })
@@ -866,7 +866,7 @@ fn slow_worktree_reads_publish_during_continuous_writes_and_keep_open_snapshots(
             workspace.repository_watch = Task::ready(())
         });
         panel.update(cx, |panel, cx| {
-            panel.review_read_delay = delay;
+            panel.loader.review_read_delay = delay;
             panel.reveal_tree_file(path, window, cx);
         });
     });
@@ -1088,7 +1088,7 @@ fn local_diff_edits_stay_visible_and_editable_across_layout_and_filter_changes()
         let set_split = |visual: &mut VisualTestContext, split| {
             visual.update(|_, cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.split = split;
+                    panel.layout.split = split;
                     cx.notify();
                 });
             });
@@ -1202,7 +1202,7 @@ fn typing_after_pending_diff_undo_or_redo_uses_the_visible_caret() {
         let (panel, visual) = open(&mut cx, temp.path(), &root);
         visual.update(|_, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 cx.notify();
             })
         });
@@ -1312,7 +1312,7 @@ fn pending_diff_replays_history_across_collapsed_context() {
         let (panel, visual) = open(&mut cx, temp.path(), &root);
         let editor = visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 cx.notify();
             });
             panel.read(cx).editor.focused_column(window, cx).clone()
@@ -1396,7 +1396,7 @@ fn pending_diff_undo_preserves_multiple_carets_for_typing() {
         let (panel, visual) = open(&mut cx, temp.path(), &root);
         let editor = visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 cx.notify();
             });
             panel.read(cx).editor.focused_column(window, cx).clone()
@@ -1663,8 +1663,8 @@ fn cold_bottom_probe() {
     }
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.split = true;
-            panel.wrap = false;
+            panel.layout.split = true;
+            panel.layout.wrap = false;
             cx.notify();
         })
     });
@@ -1782,7 +1782,8 @@ fn historical_binary_thumbnails_skip_automatic_patches_and_keep_text_diffs() {
                 let Some(review) = panel.review.as_ref() else {
                     return false;
                 };
-                if panel.stats_loading || review.detail.comparison.commit_target().is_none() {
+                if panel.loader.stats_loading || review.detail.comparison.commit_target().is_none()
+                {
                     return false;
                 }
                 let ix = |path| review.by_path[path];
@@ -1881,7 +1882,7 @@ fn pinned_diff_file_header_blocks_hover_and_keeps_popups_below_it() {
         let (panel, visual) = open(&mut cx, &state_dir, &root);
         visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
                 cx.notify();
             });

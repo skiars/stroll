@@ -434,9 +434,9 @@ fn diff_file_headers_render_theme_lighting_before_and_after_pinning() -> Result<
             crate::workspace::apply_theme(mode, cx);
             window.set_scale_factor(1.);
             panel.update(cx, |panel, cx| {
-                panel.show_history = false;
-                panel.show_tree = false;
-                panel.split = split;
+                panel.layout.show_history = false;
+                panel.layout.show_tree = false;
+                panel.layout.split = split;
                 panel.select_worktree(window, cx);
                 cx.notify();
             });
@@ -1298,7 +1298,8 @@ fn clearing_commit_search_restores_history_and_preserves_explicit_picks() -> Res
         assert!(panel.query.is_empty());
         assert!(
             panel
-                .commit_input
+                .commit
+                .input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1623,7 +1624,7 @@ fn render_history_style(
         crate::workspace::apply_theme(mode, cx);
         window.set_scale_factor(1.);
         panel.update(cx, |panel, cx| {
-            panel.history_width = width;
+            panel.layout.history_width = width;
             panel.selection = Some(if select_commit {
                 Selection::Commit(panel.commits[0].oid.to_string(), None)
             } else {
@@ -1776,7 +1777,7 @@ fn commit_history_wraps_titles_and_opens_hidden_refs_without_selecting() -> Resu
         window.draw(cx).clear(cx);
         let before = history.logical_scroll_top();
         panel.update(cx, |panel, cx| {
-            panel.history_width = px(300.);
+            panel.layout.history_width = px(300.);
             cx.notify();
         });
         window.refresh();
@@ -2246,7 +2247,7 @@ fn commit_message_is_previewed_to_the_right_and_visible_in_the_diff() -> Result<
     }
     cx.update_window(handle.into(), |_, window, cx| {
         let panel = panel.read(cx);
-        assert!(!panel.show_details);
+        assert!(!panel.layout.show_details);
         let review = panel.review.as_ref().unwrap();
         assert!(!review.detail.files.is_empty());
         let body = panel
@@ -2509,9 +2510,9 @@ fn partial_stage_keeps_surviving_line_in_place_offscreen() -> Result<()> {
     cx.update_window(window, |_, window, cx| {
         window.set_scale_factor(1.);
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.split = true;
-            panel.wrap = false;
+            panel.layout.show_history = false;
+            panel.layout.split = true;
+            panel.layout.wrap = false;
             cx.notify();
             panel.request_patch(0, window, cx);
         });
@@ -3727,7 +3728,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     draw(visual);
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.commit_message.update(cx, |input, cx| {
+            panel.commit.message.update(cx, |input, cx| {
                 input.set_value("Ordinary commit draft", window, cx);
             });
         });
@@ -3752,8 +3753,8 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
         visual.update(|_, cx| {
             let panel = panel.read(cx);
             (
-                panel.commit_amend.is_some(),
-                panel.commit_message.read(cx).value(),
+                panel.commit.amend.is_some(),
+                panel.commit.message.read(cx).value(),
             )
         })
     };
@@ -3775,7 +3776,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     toggle_amend(visual);
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.commit_message.update(cx, |input, cx| {
+            panel.commit.message.update(cx, |input, cx| {
                 input.set_value("Amended from the worktree", window, cx);
             });
         });
@@ -3913,7 +3914,7 @@ fn ssh_amend_uses_the_published_history_confirmation() -> Result<()> {
         visual.update(|_, cx| {
             workspace.read(cx).git.as_ref().is_some_and(|panel| {
                 let panel = panel.read(cx);
-                panel.editable_tip().is_some() && matches!(panel.commit_state, Some(Ok(_)))
+                panel.editable_tip().is_some() && matches!(panel.commit.state, Some(Ok(_)))
             })
         })
     })?;
@@ -3921,7 +3922,7 @@ fn ssh_amend_uses_the_published_history_confirmation() -> Result<()> {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
             let tip = panel.editable_tip().unwrap();
-            let state = panel.commit_state.clone().unwrap().unwrap();
+            let state = panel.commit.state.clone().unwrap().unwrap();
             panel.start_history_edit(
                 git::HistoryEdit::Amend(tip, state, "Updated title".into()),
                 window,
@@ -3972,9 +3973,9 @@ fn builtin_syntax_is_painted_on_both_sides_of_git_diff() -> Result<()> {
         crate::workspace::apply_theme(ThemeMode::Light, cx);
         window.set_scale_factor(1.);
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.show_tree = false;
-            panel.split = true;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
+            panel.layout.split = true;
             panel.select_worktree(window, cx);
             cx.notify();
         });

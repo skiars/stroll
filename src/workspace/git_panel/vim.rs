@@ -57,9 +57,10 @@ impl GitPanel {
             Column::Modified => Some(self.editor.modified_state()),
             Column::Snapshot => self.snapshot.as_ref()?.editor.as_ref(),
             Column::Conflict => self
-                .conflict_file
+                .conflict
+                .file
                 .as_ref()
-                .and_then(|_| self.conflict_editor.as_ref()),
+                .and_then(|_| self.conflict.editor.as_ref()),
         }
     }
 
@@ -71,7 +72,7 @@ impl GitPanel {
         if self.snapshot.is_some() {
             return self.diff_editor(Column::Snapshot).map(|_| Column::Snapshot);
         }
-        if self.conflict_file.is_some() {
+        if self.conflict.file.is_some() {
             return self.diff_editor(Column::Conflict).map(|_| Column::Conflict);
         }
         self.review.as_ref()?;
@@ -83,7 +84,7 @@ impl GitPanel {
     }
 
     fn conflict_editor_locked(&self) -> bool {
-        self.conflict_file.is_none() || self.conflict_editor.is_none() || self.conflict_locked
+        self.conflict.file.is_none() || self.conflict.editor.is_none() || self.conflict.locked
     }
 
     pub(in crate::workspace) fn navigation_history_location(
@@ -100,7 +101,7 @@ impl GitPanel {
             }
         } else if self.history_focus.is_focused(window) {
             GitHistoryPane::History
-        } else if self.vim_tree_focus.is_focused(window) {
+        } else if self.vim.focus.is_focused(window) {
             GitHistoryPane::ChangedFiles
         } else {
             GitHistoryPane::Review
@@ -110,7 +111,7 @@ impl GitPanel {
             .map(|editor| source_file_position(editor.read(cx), None));
         SourceLocation {
             path: if pane == GitHistoryPane::ChangedFiles {
-                self.vim_tree_path.as_deref().map(PathBuf::from)
+                self.vim.path.as_deref().map(PathBuf::from)
             } else {
                 None
             },
@@ -174,8 +175,8 @@ impl GitPanel {
         let focus = editor.read(cx).focus_handle(cx);
         [
             cx.on_focus(&focus, window, move |panel, _, cx| {
-                if panel.diff_vim.enabled && panel.diff_vim.active != column {
-                    panel.diff_vim.active = column;
+                if panel.vim.diff_vim.enabled && panel.vim.diff_vim.active != column {
+                    panel.vim.diff_vim.active = column;
                     App::notify(cx, panel.workspace.entity_id());
                 }
             }),
@@ -186,10 +187,12 @@ impl GitPanel {
                 }
             }),
             cx.observe_in(editor, window, move |panel, editor, window, cx| {
-                if !panel.diff_vim.enabled || !editor.read(cx).focus_handle(cx).is_focused(window) {
+                if !panel.vim.diff_vim.enabled
+                    || !editor.read(cx).focus_handle(cx).is_focused(window)
+                {
                     return;
                 }
-                let vim = &mut panel.diff_vim.columns[column as usize];
+                let vim = &mut panel.vim.diff_vim.columns[column as usize];
                 if vim.sync_selection(editor.read(cx)) {
                     editor.update(cx, |editor, cx| vim.adopt_selection(editor, cx));
                     App::notify(cx, panel.workspace.entity_id());
@@ -198,7 +201,7 @@ impl GitPanel {
             cx.subscribe(
                 editor,
                 move |panel, editor, event: &gpui_component::input::InputEditsEvent, cx| {
-                    panel.diff_vim.columns[column as usize]
+                    panel.vim.diff_vim.columns[column as usize]
                         .track_input_edits(event, editor.read(cx));
                 },
             ),
@@ -206,14 +209,14 @@ impl GitPanel {
     }
 
     pub(super) fn vim_tree_keyboard_focused(&self, window: &Window) -> bool {
-        self.diff_vim.enabled && self.vim_tree_focus.is_focused(window)
+        self.vim.diff_vim.enabled && self.vim.focus.is_focused(window)
     }
 
     pub(in crate::workspace) fn set_diff_vim(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.diff_vim.enabled = enabled;
+        self.vim.diff_vim.enabled = enabled;
         if !enabled {
-            self.vim_tree_blur = None;
-            if self.vim_tree_path.take().is_some() {
+            self.vim.blur = None;
+            if self.vim.path.take().is_some() {
                 App::notify(cx, self.tree_pane.entity_id());
             }
         }
@@ -222,9 +225,9 @@ impl GitPanel {
 
     pub(super) fn reset_diff_vim(&mut self, cx: &mut Context<Self>) {
         self.finish_diff_insert_history(cx);
-        self.diff_vim.find = None;
-        self.diff_vim.hunk_prefix = None;
-        let enabled = self.diff_vim.enabled;
+        self.vim.diff_vim.find = None;
+        self.vim.diff_vim.hunk_prefix = None;
+        let enabled = self.vim.diff_vim.enabled;
         for column in [
             Column::Original,
             Column::Modified,
@@ -232,7 +235,7 @@ impl GitPanel {
             Column::Conflict,
         ] {
             if let Some(editor) = self.diff_editor(column).cloned() {
-                self.diff_vim.columns[column as usize].reset(&editor, cx);
+                self.vim.diff_vim.columns[column as usize].reset(&editor, cx);
                 editor.update(cx, |editor, cx| editor.set_modal_editing(enabled, cx));
             }
         }
@@ -240,23 +243,23 @@ impl GitPanel {
     }
 
     pub(super) fn focus_loaded_vim_diff(&self, window: &mut Window, cx: &mut App) {
-        if self.diff_vim.enabled && self.focus.is_focused(window) {
+        if self.vim.diff_vim.enabled && self.focus.is_focused(window) {
             self.editor.focus(window, cx);
         }
     }
 
     pub(super) fn group_diff_insert_history(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
-        if self.diff_vim.columns[Column::Modified as usize].mode() == Mode::Insert
-            && self.diff_vim.insert_source.as_ref() != Some(editor)
+        if self.vim.diff_vim.columns[Column::Modified as usize].mode() == Mode::Insert
+            && self.vim.diff_vim.insert_source.as_ref() != Some(editor)
         {
             self.finish_diff_insert_history(cx);
             editor.update(cx, |editor, _| editor.begin_edit_transaction());
-            self.diff_vim.insert_source = Some(editor.clone());
+            self.vim.diff_vim.insert_source = Some(editor.clone());
         }
     }
 
     fn finish_diff_insert_history(&mut self, cx: &mut App) {
-        if let Some(editor) = self.diff_vim.insert_source.take() {
+        if let Some(editor) = self.vim.diff_vim.insert_source.take() {
             editor.update(cx, |editor, _| editor.end_edit_transaction());
         }
     }
@@ -267,10 +270,10 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [Subscription; 4] {
-        self.diff_vim.columns[Column::Snapshot as usize] = Source::default();
-        self.diff_vim.find = None;
+        self.vim.diff_vim.columns[Column::Snapshot as usize] = Source::default();
+        self.vim.diff_vim.find = None;
         editor.update(cx, |editor, cx| {
-            editor.set_modal_editing(self.diff_vim.enabled, cx)
+            editor.set_modal_editing(self.vim.diff_vim.enabled, cx)
         });
         Self::observe_vim_diff(editor, Column::Snapshot, window, cx)
     }
@@ -281,17 +284,17 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [Subscription; 4] {
-        self.diff_vim.columns[Column::Conflict as usize] = Source::default();
-        self.diff_vim.find = None;
+        self.vim.diff_vim.columns[Column::Conflict as usize] = Source::default();
+        self.vim.diff_vim.find = None;
         editor.update(cx, |editor, cx| {
-            editor.set_modal_editing(self.diff_vim.enabled, cx)
+            editor.set_modal_editing(self.vim.diff_vim.enabled, cx)
         });
         Self::observe_vim_diff(editor, Column::Conflict, window, cx)
     }
 
     pub(in crate::workspace) fn clear_diff_vim_keys(&mut self) -> bool {
-        let mut changed = self.diff_vim.hunk_prefix.take().is_some();
-        for vim in &mut self.diff_vim.columns {
+        let mut changed = self.vim.diff_vim.hunk_prefix.take().is_some();
+        for vim in &mut self.vim.diff_vim.columns {
             changed |= vim.clear_pending();
         }
         changed
@@ -299,8 +302,8 @@ impl GitPanel {
 
     pub(in crate::workspace) fn vim_diff_accepts_leader(&self, window: &Window, cx: &App) -> bool {
         self.focused_diff_column(window, cx).is_some_and(|column| {
-            self.diff_vim.hunk_prefix.is_none()
-                && self.diff_vim.columns[column as usize].accepts_leader()
+            self.vim.diff_vim.hunk_prefix.is_none()
+                && self.vim.diff_vim.columns[column as usize].accepts_leader()
                 && self.diff_editor(column).is_some_and(|editor| {
                     let editor = editor.read(cx);
                     !editor.is_composing()
@@ -320,10 +323,10 @@ impl GitPanel {
             return None;
         }
         let editor = self.diff_editor(column)?.read(cx);
-        let offset = self.diff_vim.columns[column as usize].caret_offset(editor);
+        let offset = self.vim.diff_vim.columns[column as usize].caret_offset(editor);
         let row = editor.text().offset_to_point(offset).row;
         if column == Column::Conflict {
-            let path = self.conflict_file.as_deref()?;
+            let path = self.conflict.file.as_deref()?;
             return Some(CopyPathAndLine::new(Path::new(path), row + 1));
         }
         self.copy_diff_line_at_row(row, column == Column::Original)
@@ -348,11 +351,11 @@ impl GitPanel {
     }
 
     pub(in crate::workspace) fn vim_changed_file(&self, window: &Window, cx: &App) -> Option<&str> {
-        if !self.vim_tree_focus.is_focused(window) {
+        if !self.vim.focus.is_focused(window) {
             return None;
         }
         let review = self.review.as_ref()?;
-        let path = match self.vim_tree_path.as_deref() {
+        let path = match self.vim.path.as_deref() {
             Some(path) => path,
             None => &review.detail.files[self.active_file(cx)?].path,
         };
@@ -371,7 +374,7 @@ impl GitPanel {
             let ix = self.openable_review_file(&snapshot.detail.files[snapshot.file].path)?;
             return Some((ix, None));
         }
-        if let Some(path) = &self.conflict_file {
+        if let Some(path) = &self.conflict.file {
             let ix = self.openable_review_file(path)?;
             return Some((ix, None));
         }
@@ -453,7 +456,7 @@ impl GitPanel {
 
     pub(in crate::workspace) fn vim_diff_command_mode(&self, window: &Window, cx: &App) -> bool {
         self.focused_diff_column(window, cx)
-            .is_some_and(|column| self.diff_vim.columns[column as usize].mode() != Mode::Insert)
+            .is_some_and(|column| self.vim.diff_vim.columns[column as usize].mode() != Mode::Insert)
     }
 
     pub(in crate::workspace) fn vim_diff_composing(&self, window: &Window, cx: &App) -> bool {
@@ -471,13 +474,14 @@ impl GitPanel {
         if !key.modifiers.modified()
             && matches!(key.key.as_str(), "enter" | "escape")
             && self
+                .vim
                 .diff_vim
                 .find
                 .as_ref()
                 .is_some_and(|find| find.is_active(&editor, window, cx))
         {
-            let find = self.diff_vim.find.take().unwrap();
-            let vim = &mut self.diff_vim.columns[self.diff_vim.active as usize];
+            let find = self.vim.diff_vim.find.take().unwrap();
+            let vim = &mut self.vim.diff_vim.columns[self.vim.diff_vim.active as usize];
             find.finish(vim, key.key == "enter", window, cx);
             App::notify(cx, self.workspace.entity_id());
             return true;
@@ -485,7 +489,7 @@ impl GitPanel {
         let Some(column) = self.focused_diff_column(window, cx) else {
             return false;
         };
-        let mode = self.diff_vim.columns[column as usize].mode();
+        let mode = self.vim.diff_vim.columns[column as usize].mode();
         let input_mode = matches!(mode, Mode::Insert | Mode::Replace);
         let is_escape = crate::workspace::vim::is_escape_key(key);
         let dismiss_completion_ctrl_e = mode == Mode::Insert
@@ -508,7 +512,7 @@ impl GitPanel {
         {
             return false;
         }
-        self.diff_vim.active = column;
+        self.vim.diff_vim.active = column;
         if plain_key(key) == Some(' ') && self.vim_diff_accepts_leader(window, cx) {
             return false;
         }
@@ -526,28 +530,28 @@ impl GitPanel {
                     crate::workspace::vim::dismiss_insert_overlays(editor, window, cx);
                 });
             }
-            let vim = &mut self.diff_vim.columns[column as usize];
+            let vim = &mut self.vim.diff_vim.columns[column as usize];
             let insert = vim.mode() == Mode::Insert;
             let escaped =
-                self.diff_vim.hunk_prefix.take().is_some() || vim.escape(&editor, window, cx);
+                self.vim.diff_vim.hunk_prefix.take().is_some() || vim.escape(&editor, window, cx);
             if escaped
                 && insert
-                && let Some(source) = self.diff_vim.insert_source.take()
+                && let Some(source) = self.vim.diff_vim.insert_source.take()
             {
                 // Escape can generate a final edit. Commit after it reaches the source.
                 cx.defer(move |cx| source.update(cx, |editor, _| editor.end_edit_transaction()));
             }
             escaped
-        } else if self.diff_vim.columns[column as usize].mode() == Mode::Insert {
+        } else if self.vim.diff_vim.columns[column as usize].mode() == Mode::Insert {
             false
         } else {
-            let vim = &mut self.diff_vim.columns[column as usize];
-            let previous = self.diff_vim.hunk_prefix.take();
+            let vim = &mut self.vim.diff_vim.columns[column as usize];
+            let previous = self.vim.diff_vim.hunk_prefix.take();
             match (previous, plain_key(key)) {
                 (None, Some(prefix @ ('[' | ']')))
                     if column != Column::Snapshot && vim.pending().is_empty() =>
                 {
-                    self.diff_vim.hunk_prefix = Some(prefix);
+                    self.vim.diff_vim.hunk_prefix = Some(prefix);
                     true
                 }
                 (Some(prefix), Some('c')) if column == Column::Conflict => {
@@ -585,11 +589,11 @@ impl GitPanel {
                     true
                 }
                 (Some(_), _) => true,
-                _ => match vim.key_down(&editor, locked, key, self.wrap, window, cx) {
+                _ => match vim.key_down(&editor, locked, key, self.layout.wrap, window, cx) {
                     Some(action) => {
                         match action {
                             Action::Find(backward) => {
-                                self.diff_vim.find = Some(Find::capture(&editor, backward, cx));
+                                self.vim.diff_vim.find = Some(Find::capture(&editor, backward, cx));
                                 self.find(window, cx);
                             }
                             Action::Definition => {

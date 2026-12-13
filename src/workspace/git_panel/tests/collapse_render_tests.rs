@@ -358,7 +358,7 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
             workspace.git.clone().unwrap()
         })
     })?;
-    panel.update(&mut cx, |panel, _| panel.show_history = false);
+    panel.update(&mut cx, |panel, _| panel.layout.show_history = false);
     cx.update_window(handle, |_, window, cx| {
         panel.update(cx, |panel, cx| {
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
@@ -427,7 +427,7 @@ fn workspace_disclosures_animate_offscreen() -> Result<()> {
     assert!(opening != open, "the opening frame matches the open frame");
     cx.update_window(handle, |_, _, cx| {
         let panel = panel.read(cx);
-        assert!(panel.show_hunks);
+        assert!(panel.layout.show_hunks);
         assert!(panel.tree_scroll.0.borrow().base_handle.bounds().bottom() < tree_bottom);
     })?;
 
@@ -578,8 +578,8 @@ fn hunk_colors_match_in_the_editor_and_git_diff_offscreen() -> Result<()> {
         });
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.split = false;
-            panel.show_history = false;
+            panel.layout.split = false;
+            panel.layout.show_history = false;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
         });
     })?;

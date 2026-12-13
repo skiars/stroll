@@ -1011,7 +1011,7 @@ impl ReviewHunk {
 
 impl ReviewEditor {
     pub(super) fn has_pending_projection(&self, panel: &GitPanel) -> bool {
-        self.modified.projection.borrow().edited && !panel.live_tasks.is_empty()
+        self.modified.projection.borrow().edited && !panel.loader.live_tasks.is_empty()
     }
 
     pub(super) fn new(window: &mut Window, cx: &mut Context<GitPanel>) -> Self {
@@ -1797,7 +1797,7 @@ impl ReviewEditor {
             }
             panel.editor.highlight_revision = highlight_revision;
         }
-        if (!split || !panel.wrap) && !panel.editor.wrap_rows.borrow().is_empty() {
+        if (!split || !panel.layout.wrap) && !panel.editor.wrap_rows.borrow().is_empty() {
             let heights = Rc::new(Vec::new());
             panel.editor.wrap_rows.replace(heights.clone());
             panel.editor.wrap_revision.set(None);
@@ -1809,7 +1809,7 @@ impl ReviewEditor {
         }
         for column in [&panel.editor.original, &panel.editor.modified] {
             column.editor.update(cx, |editor, cx| {
-                editor.set_soft_wrap(panel.wrap, window, cx)
+                editor.set_soft_wrap(panel.layout.wrap, window, cx)
             });
         }
         if std::mem::take(&mut panel.editor.scroll_to_top) {
@@ -2000,7 +2000,7 @@ impl ReviewEditor {
         let tail_rows = self.tail_rows.clone();
         let wrap_rows = self.wrap_rows.clone();
         let wrap_revision = self.wrap_revision.clone();
-        let wraps = panel.wrap;
+        let wraps = panel.layout.wrap;
         let notices = self.notices.clone();
         let hover = weak.clone();
         let wheel_view = weak.clone();

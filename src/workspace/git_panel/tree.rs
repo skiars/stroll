@@ -364,7 +364,7 @@ impl TreeRows {
 
 impl GitPanel {
     pub(super) fn visible_tree_files(&self, review: &Review, window: &Window) -> Vec<usize> {
-        if !self.show_tree {
+        if !self.layout.show_tree {
             return Vec::new();
         }
         let cache = review.tree_rows.borrow();
@@ -446,7 +446,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.vim_tree_return = window.focused(cx);
+        self.vim.return_focus = window.focused(cx);
         let active = self.active_file(cx);
         let Some(review) = &mut self.review else {
             return;
@@ -454,8 +454,8 @@ impl GitPanel {
         let selected = path
             .and_then(|path| review.by_path.get(path).copied())
             .or(active);
-        self.vim_tree_path = selected.map(|ix| review.detail.files[ix].path.clone());
-        if let Some(path) = &self.vim_tree_path {
+        self.vim.path = selected.map(|ix| review.detail.files[ix].path.clone());
+        if let Some(path) = &self.vim.path {
             let directories = Arc::make_mut(&mut review.directories);
             let count = directories.len();
             directories.retain(|directory| !std::path::Path::new(path).starts_with(directory));
@@ -477,7 +477,7 @@ impl GitPanel {
             }
         }
         self.set_tree_visible(true, cx);
-        self.vim_tree_focus.focus(window, cx);
+        self.vim.focus.focus(window, cx);
         App::notify(cx, self.tree_pane.entity_id());
     }
 
@@ -501,7 +501,7 @@ impl GitPanel {
                 Row::File { ix, .. } => Some(review.detail.files[*ix].path.clone()),
             }
         };
-        let current = self.vim_tree_path.as_ref().map(String::as_str).or_else(|| {
+        let current = self.vim.path.as_ref().map(String::as_str).or_else(|| {
             self.active_file(cx)
                 .map(|ix| review.detail.files[ix].path.as_str())
         });
@@ -618,7 +618,7 @@ impl GitPanel {
         if rows.is_empty() {
             return true;
         }
-        let current = self.vim_tree_path.as_deref().or_else(|| {
+        let current = self.vim.path.as_deref().or_else(|| {
             self.active_file(cx)
                 .map(|ix| review.detail.files[ix].path.as_str())
         });
@@ -674,12 +674,12 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.vim_tree_blur.is_none() {
-            self.vim_tree_blur = Some(cx.on_blur(&self.vim_tree_focus, window, |this, _, cx| {
+        if self.vim.blur.is_none() {
+            self.vim.blur = Some(cx.on_blur(&self.vim.focus, window, |this, _, cx| {
                 App::notify(cx, this.tree_pane.entity_id());
             }));
         }
-        self.vim_tree_path = Some(path.clone());
+        self.vim.path = Some(path.clone());
         if let Some(review) = &self.review {
             review
                 .tree_motion
@@ -775,7 +775,8 @@ impl GitPanel {
             Some((row, top))
         });
         let highlighted = self
-            .vim_tree_path
+            .vim
+            .path
             .as_ref()
             .filter(|_| self.vim_tree_keyboard_focused(window))
             .and_then(|path| {
@@ -988,7 +989,7 @@ impl GitPanel {
                             .on_click(move |_, window, cx| {
                                 _ = view.update(cx, |this, cx| {
                                     if this.vim_tree_keyboard_focused(window) {
-                                        this.vim_tree_path = Some(path.clone());
+                                        this.vim.path = Some(path.clone());
                                     }
                                     if let Some(review) = &mut this.review {
                                         let directories = Arc::make_mut(&mut review.directories);
@@ -1180,7 +1181,7 @@ impl GitPanel {
                             .on_click(move |_, window, cx| {
                                 _ = select_view.update(cx, |this, cx| {
                                     if this.vim_tree_keyboard_focused(window) {
-                                        this.vim_tree_path = Some(select_path.clone());
+                                        this.vim.path = Some(select_path.clone());
                                     }
                                     if let Some(review) = &this.review {
                                         review.tree_motion.borrow_mut().clear_row_reveal();
@@ -1298,7 +1299,7 @@ impl GitPanel {
 
         v_flex()
             .id("git-file-index")
-            .track_focus(&self.vim_tree_focus)
+            .track_focus(&self.vim.focus)
             .relative()
             .w(width)
             .h_full()
@@ -1498,8 +1499,10 @@ impl GitPanel {
                 panel.child(
                     Collapsible::new()
                         .motion_id("git-hunk-list-reveal")
-                        .open(self.show_hunks)
-                        .when(!has_hunks && !self.show_hunks, |footer| footer.invisible())
+                        .open(self.layout.show_hunks)
+                        .when(!has_hunks && !self.layout.show_hunks, |footer| {
+                            footer.invisible()
+                        })
                         .w_full()
                         .max_h(HUNK_PANEL_MAX_HEIGHT)
                         .min_h_0()
@@ -1511,8 +1514,8 @@ impl GitPanel {
                             quiet_button("git-toggle-hunks")
                                 .small()
                                 .w_full()
-                                .disabled(!has_hunks && !self.show_hunks)
-                                .icon(if self.show_hunks {
+                                .disabled(!has_hunks && !self.layout.show_hunks)
+                                .icon(if self.layout.show_hunks {
                                     IconName::ChevronDown
                                 } else {
                                     IconName::ChevronRight
@@ -1522,7 +1525,7 @@ impl GitPanel {
                                         .into_owned(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_hunks = !this.show_hunks;
+                                    this.layout.show_hunks = !this.layout.show_hunks;
                                     cx.notify();
                                 })),
                         )
@@ -1535,7 +1538,9 @@ impl GitPanel {
                                 .h((HUNK_PANEL_MAX_HEIGHT - window.rem_size() * 2. - px(1.))
                                     .max(px(0.)))
                                 .overflow_y_scroll()
-                                .when(!self.show_hunks, |list| list.block_mouse_except_scroll())
+                                .when(!self.layout.show_hunks, |list| {
+                                    list.block_mouse_except_scroll()
+                                })
                                 .children(hunks.into_iter().enumerate().map(
                                     |(ix, (label, position))| {
                                         h_flex()
@@ -1554,7 +1559,7 @@ impl GitPanel {
                                                     .child(label),
                                             )
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                if this.show_hunks {
+                                                if this.layout.show_hunks {
                                                     this.jump_to_line(position.clone(), window, cx);
                                                 }
                                             }))

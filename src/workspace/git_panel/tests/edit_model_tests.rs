@@ -197,7 +197,7 @@ impl<'a> Review<'a> {
             });
             window.set_scale_factor(1.);
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 cx.notify();
             });
             panel.read(cx).editor.focused_column(window, cx).clone()

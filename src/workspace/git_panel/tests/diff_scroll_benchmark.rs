@@ -85,9 +85,9 @@ impl Benchmark {
 
 fn select_commit(panel: &Entity<GitPanel>, commit: &str, window: &mut Window, cx: &mut App) {
     panel.update(cx, |panel, cx| {
-        panel.split = false;
-        panel.show_history = true;
-        panel.show_tree = true;
+        panel.layout.split = false;
+        panel.layout.show_history = true;
+        panel.layout.show_tree = true;
         panel.select_history_target(Some(commit), window, cx);
         cx.notify();
     });
@@ -222,7 +222,7 @@ fn git_image_diff_scroll_budget() -> Result<()> {
         if matches!(label, "split" | "text") {
             app.update(|cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.split = label == "split";
+                    panel.layout.split = label == "split";
                     cx.notify();
                 })
             });
@@ -384,7 +384,7 @@ fn git_image_diff_wayland_presentation() -> Result<()> {
                         if label == "split" {
                             cx.update(|cx| {
                                 panel.update(cx, |panel, cx| {
-                                    panel.split = true;
+                                    panel.layout.split = true;
                                     cx.notify();
                                 })
                             });

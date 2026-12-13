@@ -708,7 +708,7 @@ impl GitPanel {
         self.cancel_ai_commit();
         self.staging = true;
         self.stage_error = None;
-        self.commit_state_task = Task::ready(());
+        self.commit.state_task = Task::ready(());
         let task = cx.background_spawn(async move {
             let result = if confirmed {
                 backend.edit_history_with_confirmation(edit.clone(), true)
@@ -1119,7 +1119,7 @@ impl GitPanel {
                                 .label(continue_label)
                                 .disabled(busy || blocked || stopped_before_pick)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pending_conflict_auto_advance = true;
+                                    this.conflict.pending_auto_advance = true;
                                     if let Some(progress) = continue_from.clone() {
                                         this.start_history_edit(
                                             HistoryEdit::Resume(
@@ -1799,7 +1799,7 @@ impl HistoryDialog {
             let action = action.take().unwrap();
             window.close_dialog(cx);
             _ = self.owner.update(cx, |panel, cx| {
-                panel.pending_conflict_auto_advance =
+                panel.conflict.pending_auto_advance =
                     matches!(action, git::ConflictOperationAction::Skip);
                 _ = panel.workspace.update(cx, |ws, cx| {
                     ws.run_conflict_operation(action, window, cx);

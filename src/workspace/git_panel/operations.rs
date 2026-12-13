@@ -125,10 +125,10 @@ impl GitPanel {
         let work = cx.background_spawn(async move {
             backend.commit_state().map_err(|error| error.to_string())
         });
-        self.commit_state_task = cx.spawn_in(window, async move |this, cx| {
+        self.commit.state_task = cx.spawn_in(window, async move |this, cx| {
             let state = work.await;
             _ = this.update_in(cx, |this, _, cx| {
-                this.commit_state = Some(state);
+                this.commit.state = Some(state);
                 App::notify(cx, this.review_pane.entity_id());
             });
         });
@@ -142,7 +142,7 @@ impl GitPanel {
     ) {
         if self.current_worktree()
             && self.snapshot.is_none()
-            && self.conflict_file.is_none()
+            && self.conflict.file.is_none()
             && !self.writes_busy(cx)
         {
             _ = self.workspace.update(cx, |workspace, cx| {
@@ -158,7 +158,7 @@ impl GitPanel {
         if self.writes_busy(cx) {
             return Some(t!("git.git_busy"));
         }
-        match &self.commit_state {
+        match &self.commit.state {
             None => return Some(t!("git.loading_changes")),
             Some(Err(error)) => return Some(error.clone().into()),
             Some(Ok(state)) if state.blocked => return Some(t!("git.commit_blocked")),
@@ -174,19 +174,20 @@ impl GitPanel {
         if self.history_preparing {
             return Some(t!("git.loading_changes"));
         }
-        let amend = self.commit_amend.as_ref();
+        let amend = self.commit.amend.as_ref();
         if amend.is_some_and(|amend| self.editable_tip().as_ref() != Some(&amend.tip)) {
             return Some(t!("git.history_edit_stale"));
         }
         self.commit_unavailable(cx, amend.is_some()).or_else(|| {
-            (!git::valid_message(&self.commit_message.read(cx).value()))
+            (!git::valid_message(&self.commit.message.read(cx).value()))
                 .then(|| t!("git.commit_message_required"))
         })
     }
 
     pub(super) fn clear_commit_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(amend) = self.commit_amend.take() {
-            self.commit_message
+        if let Some(amend) = self.commit.amend.take() {
+            self.commit
+                .message
                 .update(cx, |input, cx| input.set_value(amend.draft, window, cx));
             cx.notify();
         }
@@ -196,11 +197,11 @@ impl GitPanel {
         if !self.current_worktree() || self.writes_busy(cx) || self.history_preparing {
             return;
         }
-        if self.commit_amend.is_some() {
+        if self.commit.amend.is_some() {
             self.clear_commit_amend(window, cx);
             return;
         }
-        let (Some(tip), Some(Ok(expected))) = (self.editable_tip(), self.commit_state.clone())
+        let (Some(tip), Some(Ok(expected))) = (self.editable_tip(), self.commit.state.clone())
         else {
             return;
         };
@@ -224,9 +225,9 @@ impl GitPanel {
                 }
                 match message {
                     Ok(message) => {
-                        let draft = panel.commit_message.read(cx).value();
-                        panel.commit_amend = Some(CommitAmend { tip, draft });
-                        panel.commit_message.update(cx, |input, cx| {
+                        let draft = panel.commit.message.read(cx).value();
+                        panel.commit.amend = Some(CommitAmend { tip, draft });
+                        panel.commit.message.update(cx, |input, cx| {
                             input.set_value(message, window, cx);
                             input.focus_handle(cx).focus(window, cx);
                         });
@@ -251,7 +252,8 @@ impl GitPanel {
             if !self.backend.supports_ai_context() {
                 Some(t!("ai.upgrade_helper"))
             } else if !self
-                .commit_message
+                .commit
+                .message
                 .read(cx)
                 .text()
                 .chars()
@@ -271,48 +273,50 @@ impl GitPanel {
     }
 
     pub(super) fn cancel_ai_commit(&mut self) {
-        self.ai_commit_pending = false;
-        self.ai_commit_task = Task::ready(());
+        self.commit.ai_pending = false;
+        self.commit.ai_task = Task::ready(());
     }
 
     fn generate_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current_worktree()
-            || self.ai_commit_pending
+            || self.commit.ai_pending
             || self.ai_disabled_reason(cx).is_some()
         {
             return;
         }
-        let (Some(Ok(expected)), Some(snapshot)) = (self.commit_state.clone(), self.commit_ai(cx))
+        let (Some(Ok(expected)), Some(snapshot)) = (self.commit.state.clone(), self.commit_ai(cx))
         else {
             return;
         };
-        let revision = self.commit_message.read(cx).document_revision();
+        let revision = self.commit.message.read(cx).document_revision();
         let backend = self.backend.clone();
         let work = cx.background_spawn({
             let expected = expected.clone();
             let snapshot = snapshot.clone();
             async move { snapshot.commit_message(backend, expected).await }
         });
-        self.ai_commit_pending = true;
-        self.ai_commit_task = cx.spawn_in(window, async move |panel, cx| {
+        self.commit.ai_pending = true;
+        self.commit.ai_task = cx.spawn_in(window, async move |panel, cx| {
             let result = work.await;
             _ = panel.update_in(cx, |panel, window, cx| {
-                panel.ai_commit_pending = false;
+                panel.commit.ai_pending = false;
                 if panel.current_worktree()
                     && snapshot.is_current()
-                    && panel.commit_message.read(cx).document_revision() == revision
+                    && panel.commit.message.read(cx).document_revision() == revision
                 {
                     match result {
                         Ok(message)
                             if panel
-                                .commit_state
+                                .commit
+                                .state
                                 .as_ref()
                                 .and_then(|state| state.as_ref().ok())
                                 == Some(&expected)
                                 && !panel.writes_busy(cx) =>
                         {
                             panel
-                                .commit_message
+                                .commit
+                                .message
                                 .update(cx, |input, cx| input.set_value(message, window, cx));
                         }
                         Ok(_) => {}
@@ -326,8 +330,8 @@ impl GitPanel {
     }
 
     fn reveal_commit_caret(&self, cx: &Context<Self>) -> impl IntoElement {
-        let input = self.commit_message.clone();
-        let last_caret = self.commit_caret.clone();
+        let input = self.commit.message.clone();
+        let last_caret = self.commit.caret.clone();
         let panel = cx.weak_entity();
         canvas(
             move |_, window, cx| {
@@ -356,7 +360,7 @@ impl GitPanel {
                 let panel = panel.clone();
                 window.defer(cx, move |window, cx| {
                     _ = panel.update(cx, |panel, cx| {
-                        let state = panel.commit_message.read(cx);
+                        let state = panel.commit.message.read(cx);
                         if !state.focus_handle(cx).is_focused(window)
                             || (state.document_revision(), state.cursor()) != caret
                         {
@@ -374,7 +378,8 @@ impl GitPanel {
                             let right = panel.editor.modified_state().clone();
                             let y = (right.read(cx).scroll_offset().y + delta).min(px(0.));
                             let columns = [panel.editor.original_state().clone(), right];
-                            for column in columns.into_iter().skip(usize::from(!panel.split)) {
+                            for column in columns.into_iter().skip(usize::from(!panel.layout.split))
+                            {
                                 column.update(cx, |editor, cx| {
                                     let offset = editor.scroll_offset();
                                     if offset.y != y {
@@ -393,7 +398,7 @@ impl GitPanel {
     }
 
     fn generate_commit_button(&self, cx: &Context<Self>) -> Button {
-        let pending = self.ai_commit_pending;
+        let pending = self.commit.ai_pending;
         let reason = if pending {
             Some(t!("ai.generating_commit"))
         } else {
@@ -456,7 +461,7 @@ impl GitPanel {
     }
 
     pub(super) fn commit_controls(&self, cx: &Context<Self>) -> impl IntoElement {
-        let amend = self.commit_amend.is_some();
+        let amend = self.commit.amend.is_some();
         let reason = self.commit_disabled_reason(cx);
         let label = if amend {
             t!("git.amend_commit")
@@ -530,7 +535,7 @@ impl GitPanel {
                     .small()
                     .w_full()
                     .readonly(self.staging || !self.backend.supports_git_operations())
-                    .input(commit_message_editor(&self.commit_message, cx).min_h(px(32.)))
+                    .input(commit_message_editor(&self.commit.message, cx).min_h(px(32.)))
                     .addon(
                         InputGroupAddon::new("git-commit-submit")
                             .align(InputGroupAddonAlignment::BlockEnd)
@@ -562,11 +567,11 @@ impl GitPanel {
         if !self.current_worktree() || self.commit_disabled_reason(cx).is_some() {
             return;
         }
-        let Some(Ok(expected)) = self.commit_state.clone() else {
+        let Some(Ok(expected)) = self.commit.state.clone() else {
             return;
         };
-        let message = self.commit_message.read(cx).value().to_string();
-        if let Some(amend) = &self.commit_amend {
+        let message = self.commit.message.read(cx).value().to_string();
+        if let Some(amend) = &self.commit.amend {
             self.start_history_edit(
                 HistoryEdit::Amend(amend.tip.clone(), expected, message),
                 window,
@@ -578,7 +583,7 @@ impl GitPanel {
         self.cancel_ai_commit();
         self.staging = true;
         self.stage_error = None;
-        self.commit_state_task = Task::ready(());
+        self.commit.state_task = Task::ready(());
         let branch = expected.branch().map(str::to_owned);
         let work = cx.background_spawn(async move {
             let result = backend.create_commit(expected, message);
@@ -598,7 +603,7 @@ impl GitPanel {
                     cx,
                 );
                 match result {
-                    Ok(_) => panel.commit_message.update(cx, |input, cx| {
+                    Ok(_) => panel.commit.message.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     }),
                     Err(error) => panel.stage_error = Some(error.to_string()),

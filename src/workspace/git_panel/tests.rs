@@ -116,7 +116,7 @@ fn git_tree_follows_the_review_and_respects_manual_browsing() {
     let show_tree = |visual: &mut VisualTestContext, show| {
         visual.update(|_, cx| {
             panel.update(cx, |panel, cx| {
-                panel.show_tree = show;
+                panel.layout.show_tree = show;
                 cx.notify();
             });
         });
@@ -125,8 +125,8 @@ fn git_tree_follows_the_review_and_respects_manual_browsing() {
     let target = "folder/28.txt";
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.split = false;
+            panel.layout.show_history = false;
+            panel.layout.split = false;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
             cx.notify();
         });
@@ -243,9 +243,8 @@ fn git_tree_follows_the_review_and_respects_manual_browsing() {
         panel.update(cx, |panel, cx| panel.focus_vim_file_tree(window, cx));
     });
     draw(visual);
-    let keyboard_path = |visual: &mut VisualTestContext| {
-        visual.update(|_, cx| panel.read(cx).vim_tree_path.clone())
-    };
+    let keyboard_path =
+        |visual: &mut VisualTestContext| visual.update(|_, cx| panel.read(cx).vim.path.clone());
     visual.simulate_keystrokes(&["j"; 27].join(" "));
     draw(visual);
     assert_eq!(keyboard_path(visual).as_deref(), Some("folder/27.txt"));
@@ -305,7 +304,7 @@ fn git_tree_follows_the_review_and_respects_manual_browsing() {
             .debug_bounds("git-tree-row:file:folder/00.txt")
             .is_some()
     );
-    visual.update(|window, cx| assert!(panel.read(cx).vim_tree_focus.is_focused(window)));
+    visual.update(|window, cx| assert!(panel.read(cx).vim.focus.is_focused(window)));
 
     visual.simulate_keystrokes("shift-g");
     draw(visual);
@@ -371,7 +370,7 @@ fn stage_slot_covers_the_cell_and_hands_clicks_to_staging() {
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
-            panel.show_history = false;
+            panel.layout.show_history = false;
             cx.notify();
         });
     });
@@ -900,7 +899,7 @@ fn git_tree_checkbox_stages_all_descendants_even_when_filtered() {
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
-            panel.show_history = false;
+            panel.layout.show_history = false;
             panel.filter = "visible".into();
             cx.notify();
         });
@@ -998,9 +997,9 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.show_tree = false;
-            panel.split = true;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
+            panel.layout.split = true;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
         });
         panel
@@ -1025,7 +1024,7 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
             panel.history_focus.clone(),
             panel.editor.original_state().read(cx).focus_handle(cx),
             panel.editor.modified_state().read(cx).focus_handle(cx),
-            panel.vim_tree_focus.clone(),
+            panel.vim.focus.clone(),
         )
     });
     let move_focus = |visual: &mut VisualTestContext, key, target: &FocusHandle| {
@@ -1046,7 +1045,7 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
     let widths = |visual: &VisualTestContext| {
         visual.read(|cx| {
             let panel = panel.read(cx);
-            (panel.history_width, panel.tree_width)
+            (panel.layout.history_width, panel.layout.tree_width)
         })
     };
     let (history, tree) = widths(visual);
@@ -1059,7 +1058,7 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
     draw(visual);
     visual.update(|_, cx| {
         let panel = panel.read(cx);
-        assert!(panel.split);
+        assert!(panel.layout.split);
         assert_eq!(panel.diff.read(cx).mode(), DiffMode::Unified);
     });
     for (key, target) in [
@@ -1073,8 +1072,8 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
     visual.simulate_resize(size(px(1280.), px(560.)));
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.show_tree = false;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
             cx.notify();
         });
     });
@@ -1288,7 +1287,7 @@ fn vim_diff_uses_modal_carets_and_edits_only_live_source() {
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
             let commit = panel.commits.first().unwrap().oid.to_string();
-            panel.split = false;
+            panel.layout.split = false;
             panel.load_review(Selection::Commit(commit, None), false, window, cx);
         });
     });
@@ -1363,15 +1362,15 @@ fn diff_hunk_toolbar_stages_and_unstages_in_both_layouts() {
     let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.wrap = false;
+            panel.layout.show_history = false;
+            panel.layout.wrap = false;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
         });
     });
     visual.run_until_parked();
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.split = false;
+            panel.layout.split = false;
             cx.notify();
         });
         window.draw(cx).clear(cx);
@@ -1477,7 +1476,7 @@ fn diff_hunk_toolbar_stages_and_unstages_in_both_layouts() {
     ] {
         visual.update(|_, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = mode == DiffMode::Split;
+                panel.layout.split = mode == DiffMode::Split;
                 cx.notify();
             });
         });
@@ -1543,7 +1542,7 @@ fn diff_hunk_toolbar_stages_and_unstages_in_both_layouts() {
             for _ in 0..5 {
                 visual.update(|window, cx| {
                     panel.update(cx, |panel, cx| {
-                        panel.wrap = true;
+                        panel.layout.wrap = true;
                         cx.notify();
                     });
                     window.draw(cx).clear(cx);
@@ -1568,7 +1567,7 @@ fn diff_hunk_toolbar_stages_and_unstages_in_both_layouts() {
             });
             visual.update(|_, cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.wrap = false;
+                    panel.layout.wrap = false;
                     cx.notify();
                 });
             });
@@ -2176,9 +2175,9 @@ fn review_image_hover_preserves_diff_layout() {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.split = true;
-            panel.show_history = false;
-            panel.show_tree = false;
+            panel.layout.split = true;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
             panel.select_worktree(window, cx);
             cx.notify();
         });
@@ -2365,10 +2364,10 @@ fn review_block_heights_follow_content_and_keep_split_code_aligned() {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.split = true;
-            panel.wrap = true;
-            panel.show_history = false;
-            panel.show_tree = false;
+            panel.layout.split = true;
+            panel.layout.wrap = true;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
             panel.select_worktree(window, cx);
             cx.notify();
         });
@@ -2729,8 +2728,8 @@ fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
     visual.update(|window, cx| {
         assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
         let panel = panel.read(cx);
-        assert_eq!(panel.conflict_file.as_deref(), Some("dir/uu.txt"));
-        let editor = panel.conflict_editor.as_ref().unwrap();
+        assert_eq!(panel.conflict.file.as_deref(), Some("dir/uu.txt"));
+        let editor = panel.conflict.editor.as_ref().unwrap();
         let ws_editor = &workspace.read(cx).files[Path::new("dir/uu.txt")].editor;
         assert_eq!(editor, ws_editor);
         assert!(editor.read(cx).focus_handle(cx).is_focused(window));
@@ -2781,7 +2780,7 @@ fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
 
     // Auto-advances to special conflict du.txt.
     visual.update(|_, cx| {
-        assert_eq!(panel.read(cx).conflict_file.as_deref(), Some("du.txt"));
+        assert_eq!(panel.read(cx).conflict.file.as_deref(), Some("du.txt"));
     });
     assert!(visual.debug_bounds("special-conflict-view").is_some());
 
@@ -2793,7 +2792,7 @@ fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
     });
     draw(visual);
     visual.update(|_, cx| {
-        assert!(panel.read(cx).conflict_file.is_none());
+        assert!(panel.read(cx).conflict.file.is_none());
     });
     let resolve_bounds = visual.debug_bounds("git-resolve-conflict:du.txt").unwrap();
     let open_bounds = visual
@@ -2835,7 +2834,7 @@ fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
     });
     draw(visual);
     visual.update(|_, cx| {
-        assert!(panel.read(cx).conflict_file.is_none());
+        assert!(panel.read(cx).conflict.file.is_none());
         assert!(
             workspace
                 .read(cx)
@@ -2977,7 +2976,7 @@ fn git_panel_multi_step_rebase_auto_advance_and_skip_dialog() {
     visual.simulate_click(continue_btn, Modifiers::default());
     draw(visual);
     visual.update(|_, cx| {
-        assert_eq!(panel.read(cx).conflict_file.as_deref(), Some("step2.txt"));
+        assert_eq!(panel.read(cx).conflict.file.as_deref(), Some("step2.txt"));
     });
 
     // Skip step 2 with confirmation dialog -> rebase finishes and clears conflict_file.
@@ -2991,7 +2990,7 @@ fn git_panel_multi_step_rebase_auto_advance_and_skip_dialog() {
     visual.simulate_click(apply, Modifiers::default());
     draw(visual);
     visual.update(|_, cx| {
-        assert!(panel.read(cx).conflict_file.is_none());
+        assert!(panel.read(cx).conflict.file.is_none());
         assert!(workspace.read(cx).conflict_session.is_none());
     });
     assert!(visual.debug_bounds("git-history-edit-progress").is_none());
@@ -3079,18 +3078,18 @@ fn git_panel_vim_conflict_editor_and_tree_navigation() {
     draw(visual);
     visual.update(|window, cx| {
         let panel = panel.read(cx);
-        assert!(panel.vim_tree_focus.is_focused(window));
-        assert_eq!(panel.vim_tree_path.as_deref(), Some("a.txt"));
-        assert_eq!(panel.conflict_file.as_deref(), Some("a.txt"));
+        assert!(panel.vim.focus.is_focused(window));
+        assert_eq!(panel.vim.path.as_deref(), Some("a.txt"));
+        assert_eq!(panel.conflict.file.as_deref(), Some("a.txt"));
     });
     // Moving down skips the Changes section header directly to b.txt and exits conflict_file.
     visual.simulate_keystrokes("j");
     draw(visual);
     visual.update(|window, cx| {
         let panel = panel.read(cx);
-        assert!(panel.vim_tree_focus.is_focused(window));
-        assert_eq!(panel.vim_tree_path.as_deref(), Some("b.txt"));
-        assert!(panel.conflict_file.is_none());
+        assert!(panel.vim.focus.is_focused(window));
+        assert_eq!(panel.vim.path.as_deref(), Some("b.txt"));
+        assert!(panel.conflict.file.is_none());
     });
 
     // Clicking a.txt focuses conflict editor in Normal mode; `i` enters Insert mode & edits.

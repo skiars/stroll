@@ -60,7 +60,7 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
-            panel.show_history = false;
+            panel.layout.show_history = false;
             cx.notify();
         })
     });
@@ -102,7 +102,7 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         visual.run_until_parked();
-        let pending = visual.update(|_, cx| panel.read(cx).ai_commit_pending);
+        let pending = visual.update(|_, cx| panel.read(cx).commit.ai_pending);
         if !pending || Instant::now() >= deadline {
             break;
         }
@@ -110,7 +110,7 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
     }
     visual.update(|window, cx| {
         assert!(panel.read(cx).detail_loading);
-        let input = panel.read(cx).commit_message.clone();
+        let input = panel.read(cx).commit.message.clone();
         assert_eq!(input.read(cx).value(), MESSAGE);
         input.update(cx, |input, cx| {
             input.set_value("An edited message", window, cx)
@@ -123,9 +123,9 @@ fn git_ai_button_fills_an_editable_draft_from_the_staged_snapshot() -> anyhow::R
     assert!(hover_has_tooltip(visual, button.center()));
     visual.simulate_click(button.center(), Modifiers::default());
     visual.update(|_, cx| {
-        assert!(!panel.read(cx).ai_commit_pending);
+        assert!(!panel.read(cx).commit.ai_pending);
         assert_eq!(
-            panel.read(cx).commit_message.read(cx).value(),
+            panel.read(cx).commit.message.read(cx).value(),
             "An edited message"
         );
     });

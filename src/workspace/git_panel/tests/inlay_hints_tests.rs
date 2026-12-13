@@ -100,7 +100,7 @@ fn check_worktree_diff_inlay_hints(arbitrary: bool) {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
+            panel.layout.show_history = false;
             let selection = Selection::Worktree(Mode::All);
             let selection = if arbitrary {
                 Selection::Compare {
@@ -172,7 +172,7 @@ fn check_worktree_diff_inlay_hints(arbitrary: bool) {
     );
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.split = true;
+            panel.layout.split = true;
             // Keep the projected modified editor as the focused column.
             panel.editor.focus(window, cx);
             cx.notify();
@@ -426,8 +426,8 @@ fn check_historical_diff_lsp(arbitrary: bool) {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.split = false;
+            panel.layout.show_history = false;
+            panel.layout.split = false;
             let selection = if arbitrary {
                 let commit = panel.backend.commit(&oid).unwrap();
                 Selection::Compare {
@@ -454,7 +454,7 @@ fn check_historical_diff_lsp(arbitrary: bool) {
         };
         visual.update(|_, cx| {
             panel.update(cx, |panel, cx| {
-                panel.split = split;
+                panel.layout.split = split;
                 cx.notify();
             });
         });

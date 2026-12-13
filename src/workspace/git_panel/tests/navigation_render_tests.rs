@@ -60,7 +60,7 @@ fn diff_toolbar_navigates_in_unified_split_and_single_file_modes() {
         panel.update(cx, |panel, cx| {
             panel.set_history_visible(false, cx);
             panel.set_tree_visible(true, cx);
-            panel.split = false;
+            panel.layout.split = false;
             panel.select_worktree(window, cx);
         });
         panel
@@ -167,12 +167,12 @@ fn diff_toolbar_navigates_in_unified_split_and_single_file_modes() {
     click(visual, "git-tree-row:file:first.txt");
     assert_eq!(paths(visual), ["first.txt"]);
 
-    let wrap = visual.update(|_, cx| panel.read(cx).wrap);
+    let wrap = visual.update(|_, cx| panel.read(cx).layout.wrap);
     click(visual, "git-reading-options");
     assert!(visual.debug_bounds("popup-menu-surface").is_some());
     visual.simulate_keystrokes("down down down enter");
     settle(visual);
-    assert_eq!(visual.update(|_, cx| panel.read(cx).wrap), !wrap);
+    assert_eq!(visual.update(|_, cx| panel.read(cx).layout.wrap), !wrap);
     assert_eq!(paths(visual), ["first.txt"]);
 
     click(visual, "git-diff-single-file");
@@ -181,7 +181,7 @@ fn diff_toolbar_navigates_in_unified_split_and_single_file_modes() {
     click(visual, "git-reading-options");
     visual.simulate_keystrokes("down down enter");
     settle(visual);
-    assert!(visual.update(|_, cx| panel.read(cx).split));
+    assert!(visual.update(|_, cx| panel.read(cx).layout.split));
     back_to_top(visual, true, true, false);
 
     let left = visual.update(|window, cx| {
@@ -282,8 +282,8 @@ fn git_menus_confirm_restore_and_discard_for_files_and_filtered_directories() {
     let panel = visual.update(|window, cx| {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.show_tree = true;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = true;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
         });
         panel
@@ -672,8 +672,8 @@ fn worktree_panel_preferences_survive_compact_layout_switching_and_reopen() {
             workspace.outline_width = px(250.);
             workspace.outline_visibility = Some(false);
             workspace.git.as_ref().unwrap().update(cx, |git, _| {
-                git.history_width = px(340.);
-                git.tree_width = px(330.);
+                git.layout.history_width = px(340.);
+                git.layout.tree_width = px(330.);
             });
         });
     });
@@ -718,8 +718,8 @@ fn worktree_panel_preferences_survive_compact_layout_switching_and_reopen() {
         assert_eq!(workspace.outline_width, px(250.));
         assert_eq!(workspace.outline_visibility, Some(false));
         let git = workspace.git.as_ref().unwrap().read(cx);
-        assert_eq!(git.history_width, px(340.));
-        assert_eq!(git.tree_width, px(330.));
+        assert_eq!(git.layout.history_width, px(340.));
+        assert_eq!(git.layout.tree_width, px(330.));
     });
     for view in [WorkspaceView::Editor, WorkspaceView::Docs] {
         switch(&reopened, visual, view);
@@ -813,10 +813,10 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
                 workspace.switch_view(WorkspaceView::Git, window, cx);
             });
             panel.update(cx, |panel, cx| {
-                panel.show_history = false;
-                panel.show_tree = true;
-                panel.split = split;
-                panel.wrap = true;
+                panel.layout.show_history = false;
+                panel.layout.show_tree = true;
+                panel.layout.split = split;
+                panel.layout.wrap = true;
                 let selection = if history {
                     commit.clone()
                 } else {
@@ -989,7 +989,7 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
             review.patches[ix] = PatchState::Pending;
             review.documents[ix] = git::placeholder(&review.detail.files[ix], "").unwrap();
             review.patch_display[ix].content = None;
-            panel.patch_loading[1] = true;
+            panel.loader.patch_loading[1] = true;
             ix
         })
     });
@@ -1014,7 +1014,7 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
                     .next()
                     .is_none()
             );
-            panel.patch_loading[1] = false;
+            panel.loader.patch_loading[1] = false;
             panel.prefetch_patches(window, cx);
         });
     });
@@ -1121,8 +1121,8 @@ fn diff_file_and_row_menus_reveal_worktree_lines() {
         visual.update(|window, cx| {
             assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
             let panel = panel.read(cx);
-            assert!(panel.vim_tree_focus.is_focused(window));
-            assert_eq!(panel.vim_tree_path.as_deref(), Some(guide));
+            assert!(panel.vim.focus.is_focused(window));
+            assert_eq!(panel.vim.path.as_deref(), Some(guide));
         });
     };
     assert_guide_in_tree(visual);
@@ -1200,7 +1200,8 @@ fn commit_drafts_survive_worktree_switch_and_restart_until_committed() {
             .as_ref()
             .unwrap()
             .read(cx)
-            .commit_message
+            .commit
+            .message
             .clone()
     };
     let edit = |visual: &mut VisualTestContext, workspace: &Entity<Workspace>, draft: &str| {
@@ -1423,9 +1424,9 @@ fn check_file_tree_navigation(split: bool) {
     let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.split = split;
-            panel.wrap = split;
+            panel.layout.show_history = false;
+            panel.layout.split = split;
+            panel.layout.wrap = split;
             panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
             cx.notify();
         });
@@ -1486,7 +1487,7 @@ fn check_file_tree_navigation(split: bool) {
         if path != "last.txt" {
             visual.update(|_, cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.show_hunks = true;
+                    panel.layout.show_hunks = true;
                     App::notify(cx, panel.tree_pane.entity_id());
                 });
             });
@@ -1505,7 +1506,7 @@ fn check_file_tree_navigation(split: bool) {
                     .file_row(ix)
                     .unwrap();
                 // Hold both patch lanes to check layout before and after publication.
-                panel.patch_loading = [true; 2];
+                panel.loader.patch_loading = [true; 2];
                 panel
                     .tree_scroll
                     .scroll_to_item(row, ScrollStrategy::Nearest);
@@ -1535,7 +1536,7 @@ fn check_file_tree_navigation(split: bool) {
 
         visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.patch_loading = [false; 2];
+                panel.loader.patch_loading = [false; 2];
                 panel.prefetch_patches(window, cx);
             });
         });
@@ -1583,8 +1584,8 @@ fn check_file_tree_navigation(split: bool) {
     };
     visual.update(|_, cx| {
         panel.update(cx, |panel, _| {
-            panel.patch_loading[0] = true;
-            panel.review_read_delay = patch_delay;
+            panel.loader.patch_loading[0] = true;
+            panel.loader.review_read_delay = patch_delay;
         });
     });
 
@@ -1814,9 +1815,9 @@ fn hunk_arrows_align_under_the_pointer_across_files_in_both_layouts() {
         let read_only = split;
         visual.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.show_history = false;
-                panel.show_tree = false;
-                panel.split = split;
+                panel.layout.show_history = false;
+                panel.layout.show_tree = false;
+                panel.layout.split = split;
                 panel.only_matching = true;
                 panel.filter = path.to_owned();
                 panel.load_review(selection, true, window, cx);
@@ -1962,7 +1963,7 @@ fn check_folded_directory_highlight(split: bool) {
         panel.update(cx, |panel, cx| {
             panel.set_history_visible(false, cx);
             panel.set_tree_visible(true, cx);
-            panel.split = split;
+            panel.layout.split = split;
             panel.select_worktree(window, cx);
         });
         panel
@@ -2185,8 +2186,8 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.show_history = false;
-            panel.show_tree = false;
+            panel.layout.show_history = false;
+            panel.layout.show_tree = false;
             cx.notify();
         });
     });
@@ -2203,7 +2204,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     let commit_state = visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
             let error = "Check the staged changes before committing.\n".repeat(30);
-            let previous = panel.commit_state.replace(Err(error));
+            let previous = panel.commit.state.replace(Err(error));
             App::notify(cx, panel.review_pane.entity_id());
             previous
         })
@@ -2217,7 +2218,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     assert_eq!(visual.debug_bounds("git-create-commit"), Some(commit));
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.commit_state = commit_state;
+            panel.commit.state = commit_state;
             App::notify(cx, panel.review_pane.entity_id());
         })
     });
@@ -2235,7 +2236,8 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     visual.update(|window, cx| {
         panel
             .read(cx)
-            .commit_message
+            .commit
+            .message
             .clone()
             .update(cx, |input, cx| {
                 input.set_value(format!("Initial commit\n\n{body}"), window, cx);
@@ -2254,11 +2256,11 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     );
     let button = visual.debug_bounds("git-create-commit").unwrap();
     assert!(summary.contains(&button.center()));
-    let message = visual.update(|_, cx| panel.read(cx).commit_message.read(cx).input_bounds());
+    let message = visual.update(|_, cx| panel.read(cx).commit.message.read(cx).input_bounds());
     assert!(button.top() >= message.bottom());
     assert!(field.bottom() - button.bottom() <= px(16.));
     visual.update(|window, cx| {
-        let input = panel.read(cx).commit_message.clone();
+        let input = panel.read(cx).commit.message.clone();
         input.update(cx, |input, cx| {
             input.set_cursor_position(lsp_types::Position::new(44, 0), window, cx);
         });
@@ -2267,7 +2269,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     visual.simulate_keystrokes("enter");
     settle(visual);
     visual.update(|_, cx| {
-        let input = panel.read(cx).commit_message.read(cx);
+        let input = panel.read(cx).commit.message.read(cx);
         assert_eq!(input.cursor_position().line, 45);
         let caret = input.prepaint_caret_geometry().unwrap();
         let bottom = caret.cursor_bounds().bottom() + caret.scroll_offset().y;
@@ -2304,7 +2306,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     let oid = visual.update(|_, cx| {
         let panel = panel.read(cx);
         assert!(panel.stage_error.is_none(), "{:?}", panel.stage_error);
-        assert!(panel.commit_message.read(cx).value().is_empty());
+        assert!(panel.commit.message.read(cx).value().is_empty());
         let commit = &panel.commits[0];
         assert_eq!(commit.subject.as_str(), "Initial commit");
         commit.oid.to_string()
@@ -2585,8 +2587,8 @@ fn restored_commit_draft_keeps_the_first_file_aligned_after_wrapping() {
     let input = visual.update(|_, cx| {
         let panel = workspace.read(cx).git.as_ref().unwrap().read(cx);
         assert!(panel.current_worktree());
-        assert_eq!(panel.commit_message.read(cx).value().as_str(), draft);
-        panel.commit_message.clone()
+        assert_eq!(panel.commit.message.read(cx).value().as_str(), draft);
+        panel.commit.message.clone()
     });
     let assert_alignment = |visual: &mut VisualTestContext| {
         let summary = visual.debug_bounds("git-review-summary").unwrap();
@@ -2682,8 +2684,8 @@ fn commit_summary_and_first_file_share_the_actual_diff_width() {
         cx.set_smooth_scrolling(false);
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
-            panel.show_history = true;
-            panel.show_tree = true;
+            panel.layout.show_history = true;
+            panel.layout.show_tree = true;
             let oid = panel.commits[0].oid.clone();
             panel.select_history_target(Some(&oid), window, cx);
         });
@@ -2796,7 +2798,7 @@ fn commit_summary_and_first_file_share_the_actual_diff_width() {
     visual.simulate_scale_factor_change(1.5);
     visual.update(|_, cx| {
         panel.update(cx, |panel, cx| {
-            panel.split = true;
+            panel.layout.split = true;
             super::editor::ReviewEditor::scroll_to_top(panel, cx);
         });
     });
@@ -4834,7 +4836,8 @@ fn git_management_worktree_icons_context_menu_branch_actions_and_upstream() {
         let panel = workspace.read(cx).git.clone().unwrap();
         panel.update(cx, |panel, cx| {
             panel
-                .commit_message
+                .commit
+                .message
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
@@ -4854,6 +4857,6 @@ fn git_management_worktree_icons_context_menu_branch_actions_and_upstream() {
     );
     visual.update(|_, cx| {
         let panel = workspace.read(cx).git.as_ref().unwrap().read(cx);
-        assert!(panel.commit_message.read(cx).value().is_empty());
+        assert!(panel.commit.message.read(cx).value().is_empty());
     });
 }
