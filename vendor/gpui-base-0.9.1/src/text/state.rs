@@ -228,7 +228,13 @@ impl TextViewState {
         extensions: MarkdownExtensions,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new(TextViewFormat::Markdown, text, Arc::new(extensions), None, cx)
+        Self::new(
+            TextViewFormat::Markdown,
+            text,
+            Arc::new(extensions),
+            None,
+            cx,
+        )
     }
 
     /// Create a view and seed its Markdown update worker from prepared content.
@@ -289,8 +295,12 @@ impl TextViewState {
 
         let initial_revision = usize::from(initial_content.is_some());
         let parsed_content = initial_content.unwrap_or_default();
-        let _parse_task =
-            cx.background_spawn(UpdateFuture::new(format, parsed_content.clone(), rx, tx_result));
+        let _parse_task = cx.background_spawn(UpdateFuture::new(
+            format,
+            parsed_content.clone(),
+            rx,
+            tx_result,
+        ));
 
         let mut this = Self {
             entity_id: cx.entity_id(),

@@ -621,6 +621,7 @@ impl Workspace {
             fallbacks,
             appearance.code_theme,
             appearance.code_contrast,
+            config.editor.rainbow_brackets,
             cx,
         );
         cx.set_smooth_scrolling(appearance.smooth_scroll);
@@ -704,8 +705,10 @@ impl Workspace {
         {
             self.tree_horizontal = Default::default();
         }
+        let mut appearance_applied = false;
         if previous_appearance != config.appearance {
             self.apply_appearance(window, cx);
+            appearance_applied = true;
         } else if previous.appearance.ui_font_size != config.appearance.ui_font_size {
             let size = px(config.appearance.ui_font_size as f32);
             gpui_component::Theme::update(cx, |theme| {
@@ -723,7 +726,10 @@ impl Workspace {
             self.editor_font = Self::configured_editor_font(config, cx);
             // Documents and the LSP popovers take their code font from the
             // same setting, so the theme has to be re-applied with it.
-            self.apply_appearance(window, cx);
+            if !appearance_applied {
+                self.apply_appearance(window, cx);
+                appearance_applied = true;
+            }
         }
         if previous.editor.font_family != config.editor.font_family
             || previous.editor.ligatures != config.editor.ligatures
@@ -792,8 +798,16 @@ impl Workspace {
             }
             cx.refresh_windows();
         }
+        let rainbow_brackets_changed =
+            previous.editor.rainbow_brackets != config.editor.rainbow_brackets;
         if previous.editor.selection_highlight != config.editor.selection_highlight {
             self.refresh_active_selection_highlight(window, cx);
+        }
+        if rainbow_brackets_changed {
+            if !appearance_applied {
+                self.apply_appearance(window, cx);
+            }
+            cx.refresh_windows();
         }
         cx.notify();
     }
@@ -1531,6 +1545,13 @@ impl SettingsPage {
                 }),
             )
             .description(t!("settings.selection_highlight_description").into_owned()),
+            setting_item(
+                t!("settings.rainbow_brackets"),
+                self.switch(default.editor.rainbow_brackets, |c| {
+                    &mut c.editor.rainbow_brackets
+                }),
+            )
+            .description(t!("settings.rainbow_brackets_description").into_owned()),
         ]);
         let git = SettingGroup::new().items([
             setting_item(
@@ -1955,6 +1976,7 @@ impl SettingsPage {
                 appearance.code_contrast,
                 mode,
                 &[colors.bg, colors.elevated, colors.soft],
+                config.editor.rainbow_brackets,
             );
             Accordion::new("settings-code-preview")
                 .bordered(false)

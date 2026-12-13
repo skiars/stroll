@@ -126,7 +126,8 @@ impl TreeSitterInputHighlighter {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut highlighter = SyntaxHighlighter::new(&language);
+                    let mut highlighter =
+                        SyntaxHighlighter::new(&language).with_bracket_colorization(true);
                     highlighter.parse_background(
                         text,
                         previous.as_ref(),
@@ -239,6 +240,30 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         // The next completed parse provides a fresh full list; the editor
         // already shifts unaffected ranges in response to the edit.
         Vec::new()
+    }
+
+    fn bracket_styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |highlighter| {
+                highlighter.bracket_styles(range, resolver)
+            })
+    }
+
+    fn matching_bracket_pair(
+        &self,
+        offset: usize,
+        check_before: bool,
+    ) -> Option<(Range<usize>, Range<usize>, &'static str)> {
+        self.inner
+            .borrow()
+            .as_ref()?
+            .matching_bracket_pair(offset, check_before)
     }
 }
 

@@ -32,17 +32,10 @@ pub type MarkdownBlockParserFn =
 pub type MarkdownBlockRenderFn =
     dyn Fn(&MarkdownNode, &mut Window, &mut App) -> AnyElement + Send + Sync;
 
-type ProseDecorationFn =
-    dyn Fn(usize, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
+type ProseDecorationFn = dyn Fn(usize, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
 
-pub(crate) type HeadingContextMenuFn = dyn Fn(
-        usize,
-        Option<&SharedString>,
-        Option<&SharedString>,
-        Point<Pixels>,
-        &mut Window,
-        &mut App,
-    ) + Send
+pub(crate) type HeadingContextMenuFn = dyn Fn(usize, Option<&SharedString>, Option<&SharedString>, Point<Pixels>, &mut Window, &mut App)
+    + Send
     + Sync;
 
 /// Builds the container of a [block surface](MarkdownExtensions::block_surface).

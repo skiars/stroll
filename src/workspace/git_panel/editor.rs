@@ -1085,6 +1085,46 @@ impl ReviewEditor {
                         .borrow()
                         .language_source(offset, &source.workspace, cx)
                 });
+                let bracket_projection = projection.clone();
+                let bracket_workspace = workspace.clone();
+                editor.set_projected_bracket_matcher(move |cursor, check_before, cx| {
+                    let projection = bracket_projection.borrow();
+                    let Some((position, _)) = projection.position(cursor) else {
+                        return Vec::new();
+                    };
+                    let Some((source_editor, source_offset)) =
+                        projection.language_source(cursor, &bracket_workspace, cx)
+                    else {
+                        return Vec::new();
+                    };
+                    let source = source_editor.read(cx);
+                    let Some((a_src, b_src, capture)) =
+                        source.matching_bracket_pair_at(source_offset, check_before)
+                    else {
+                        return Vec::new();
+                    };
+                    let source_text = source.text();
+                    let map_range = |range: Range<usize>| -> Option<(Range<usize>, &'static str)> {
+                        if range.end > source_text.len() || range.len() != 1 {
+                            return None;
+                        }
+                        let point = source_text.offset_to_point(range.start);
+                        let target = DiffLinePosition::new(
+                            position.path().clone(),
+                            position.side(),
+                            point.row + 1,
+                        );
+                        let proj_start = projection.offset(&target, point.column)?;
+                        if proj_start < projection.text.len()
+                            && projection.text.byte(proj_start) == source_text.byte(range.start)
+                        {
+                            Some((proj_start..proj_start + 1, capture))
+                        } else {
+                            None
+                        }
+                    };
+                    [a_src, b_src].into_iter().filter_map(map_range).collect()
+                });
                 editor.set_projected_syntax_fallback(move |offset, visible, resolver, cx| {
                     let projection = projection.borrow();
                     if projection.edited {

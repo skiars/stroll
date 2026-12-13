@@ -3128,3 +3128,108 @@ fn git_panel_vim_conflict_editor_and_tree_navigation() {
         assert!(panel.read(cx).vim_diff_command_mode(window, cx));
     });
 }
+
+#[::core::prelude::v1::test]
+fn git_review_projects_rainbow_brackets_and_cursor_matching() {
+    use gpui_component::RopeExt as _;
+
+    fn draw(visual: &mut VisualTestContext) {
+        for _ in 0..10 {
+            visual.run_until_parked();
+            visual.executor().advance_clock(Duration::from_millis(32));
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&root, &["config", "user.name", "Reviewer"]);
+    git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    fs::write(root.join("lib.rs"), "fn f() {\n}\n").unwrap();
+    fs::write(root.join("notes.md"), "plain\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "initial"]);
+    fs::write(root.join("lib.rs"), "fn f() {\n    let v = [a(b)];\n}\n").unwrap();
+    fs::write(root.join("notes.md"), "plain (prose)\n").unwrap();
+
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, "[editor]\nrainbow_brackets = true\n").unwrap();
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(config_path));
+    assert!(config.current().editor.rainbow_brackets);
+
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        platform.text_system(),
+    );
+    cx.update(gpui_component::init);
+    let (workspace, visual) = cx.add_window_view(|window, cx| {
+        Workspace::with_config(store, config, WorkspaceView::Git, window, cx)
+    });
+    visual.simulate_resize(size(px(1200.), px(720.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(Location { root, file: None }, window, cx);
+        });
+    });
+    draw(visual);
+
+    let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+    visual.update(|window, cx| {
+        let theme = &cx.theme().highlight_theme;
+        assert!(theme.style("bracket.depth0").is_some());
+        assert!(theme.style("bracket.depth1").is_some());
+        assert!(theme.style("bracket.depth2").is_some());
+
+        let editor = panel.read(cx).editor.modified_state().clone();
+        let text = editor.read(cx).text().to_string();
+        let rs_open = text.find("[a(b)]").unwrap() + 2; // `(` in `[a(b)]`
+        let rs_close = rs_open + 2; // `)` in `[a(b)]`
+        let md_open = text.find("(prose)").unwrap();
+
+        // Check projected rainbow bracket styles via file_highlight_styles on snapshot/projected editor:
+        // Move cursor onto `(` in `lib.rs` diff hunk -> matches both `(` and `)`.
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_cursor_position(
+                gpui_component::input::Position::new(
+                    state.text().offset_to_point(rs_open).row as u32,
+                    state.text().offset_to_point(rs_open).column as u32,
+                ),
+                window,
+                cx,
+            );
+        });
+        let matched = editor.read(cx).matching_bracket_ranges(cx);
+        assert_eq!(matched, vec![rs_open..rs_open + 1, rs_close..rs_close + 1]);
+
+        // Move cursor onto `(` in `notes.md` diff hunk -> Markdown is excluded, must return empty.
+        editor.update(cx, |state, cx| {
+            let point = state.text().offset_to_point(md_open);
+            state.set_cursor_position(
+                gpui_component::input::Position::new(point.row as u32, point.column as u32),
+                window,
+                cx,
+            );
+        });
+        assert!(editor.read(cx).matching_bracket_ranges(cx).is_empty());
+
+        // Toggling rainbow_brackets off clears bracket theme captures live.
+        workspace.update(cx, |this, cx| {
+            let previous = this.config.clone();
+            let mut updated = previous.current().clone();
+            updated.editor.rainbow_brackets = false;
+            this.config.save(updated).unwrap();
+            this.apply_config(&previous, window, cx);
+        });
+        assert!(cx.theme().highlight_theme.style("bracket.depth0").is_none());
+    });
+}

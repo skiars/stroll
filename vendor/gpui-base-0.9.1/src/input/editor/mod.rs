@@ -31,6 +31,13 @@ impl InputModeKind for EditorMode {
         state.hover_definition_hitbox(window)
     }
 
+    fn matching_bracket_highlights(
+        state: &InputBaseState<Self>,
+        cx: &App,
+    ) -> Vec<(std::ops::Range<usize>, &'static str)> {
+        state.matching_bracket_highlights(cx)
+    }
+
     fn reset_language_features(state: &mut InputBaseState<Self>) {
         state.extras.lsp.reset();
     }
@@ -295,9 +302,8 @@ impl EditorState {
         range: &std::ops::Range<usize>,
         resolver: &dyn super::HighlightStyleResolver,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
-        let syntax = self
-            .mode
-            .highlighter()
+        let highlighter = self.mode.highlighter();
+        let syntax = highlighter
             .and_then(|highlighter| Some(highlighter.borrow().as_ref()?.styles(range, resolver)))
             .unwrap_or_default();
         let semantics = self.lsp().semantic_tokens_for_range(
@@ -306,7 +312,72 @@ impl EditorState {
             range,
             resolver,
         );
-        super::element::combine_highlights(syntax, semantics)
+        let brackets = highlighter
+            .and_then(|highlighter| {
+                Some(
+                    highlighter
+                        .borrow()
+                        .as_ref()?
+                        .bracket_styles(range, resolver),
+                )
+            })
+            .unwrap_or_default();
+        super::element::combine_highlights(syntax, semantics.into_iter().chain(brackets))
+    }
+
+    /// Return the matched UTF-8 byte ranges and capture name of the bracket pair adjacent to `offset`.
+    pub fn matching_bracket_pair_at(
+        &self,
+        offset: usize,
+        check_before: bool,
+    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, &'static str)> {
+        self.mode
+            .highlighter()?
+            .borrow()
+            .as_ref()?
+            .matching_bracket_pair(offset, check_before)
+    }
+
+    /// Return the matched bracket byte ranges and capture names at the active cursor, if any.
+    pub fn matching_bracket_highlights(
+        &self,
+        cx: &App,
+    ) -> Vec<(std::ops::Range<usize>, &'static str)> {
+        if !self.selected_range().is_empty() || self.is_composing() || self.masked {
+            return Vec::new();
+        }
+        let cursor = self.cursor();
+        let check_before = !self.modal_editing;
+        if self.has_projected_source() {
+            return self
+                .projected_bracket_matcher
+                .as_ref()
+                .map_or_else(Vec::new, |matcher| matcher(cursor, check_before, cx));
+        }
+        let Some((a, b, capture)) = self.matching_bracket_pair_at(cursor, check_before) else {
+            return Vec::new();
+        };
+        let is_valid_bracket = |range: &std::ops::Range<usize>| {
+            range.len() == 1
+                && range.end <= self.text.len()
+                && matches!(
+                    self.text.byte(range.start),
+                    b'(' | b')' | b'[' | b']' | b'{' | b'}'
+                )
+        };
+        if is_valid_bracket(&a) && is_valid_bracket(&b) {
+            vec![(a, capture), (b, capture)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Return the matched bracket byte ranges at the active cursor, if any.
+    pub fn matching_bracket_ranges(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.matching_bracket_highlights(cx)
+            .into_iter()
+            .map(|(range, _)| range)
+            .collect()
     }
 
     /// Syntax context at `offset`, or `Code` when the language has no provider.

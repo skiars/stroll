@@ -443,7 +443,9 @@ impl Element for ScrollBounce {
                 // swipe cannot wobble out of the stretch from one packet to
                 // the next. Both dispatch phases see the same packet, and the
                 // lock gives both the same answer.
-                state.ongoing_scroll.lock_axis(&mut delta, event.touch_phase);
+                state
+                    .ongoing_scroll
+                    .lock_axis(&mut delta, event.touch_phase);
                 if delta.x.abs() > delta.y.abs() {
                     return;
                 }
@@ -587,7 +589,9 @@ impl Element for ScrollBounce {
                 };
                 let mut state = state.borrow_mut();
                 if !event.is_wheel() {
-                    state.ongoing_scroll.lock_axis(&mut delta, event.touch_phase);
+                    state
+                        .ongoing_scroll
+                        .lock_axis(&mut delta, event.touch_phase);
                 }
                 let max = max_scroll_extent(handle.as_ref());
                 if max <= px(0.) {

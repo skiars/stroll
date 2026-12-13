@@ -238,6 +238,14 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
         None
     }
 
+    /// Matched bracket byte ranges and capture names at the active cursor.
+    fn matching_bracket_highlights(
+        _state: &InputBaseState<Self>,
+        _cx: &App,
+    ) -> Vec<(std::ops::Range<usize>, &'static str)> {
+        Vec::new()
+    }
+
     /// Drops cached language-server results, e.g. after the text is replaced.
     fn reset_language_features(_state: &mut InputBaseState<Self>) {}
 

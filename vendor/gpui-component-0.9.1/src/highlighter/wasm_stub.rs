@@ -23,6 +23,26 @@ impl SyntaxHighlighter {
         }
     }
 
+    pub fn with_bracket_colorization(self, _enabled: bool) -> Self {
+        self
+    }
+
+    pub fn bracket_styles(
+        &self,
+        _range: &Range<usize>,
+        _theme: &dyn gpui_base::input::HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        Vec::new()
+    }
+
+    pub fn matching_bracket_pair(
+        &self,
+        _offset: usize,
+        _check_before: bool,
+    ) -> Option<(Range<usize>, Range<usize>, &'static str)> {
+        None
+    }
+
     pub fn highlight(&self, _text: &ropey::Rope) -> Vec<(Range<usize>, HighlightStyle)> {
         Vec::new()
     }

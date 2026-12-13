@@ -1026,6 +1026,8 @@
   "settings.line_numbers": "Show line numbers",
   "settings.selection_highlight": "Highlight selected text occurrences",
   "settings.selection_highlight_description": "Highlight other occurrences of the selected text in the active editor.",
+  "settings.rainbow_brackets": "Colorize bracket pairs",
+  "settings.rainbow_brackets_description": "Color matching (), [], and {} brackets by nesting level and highlight the pair around the cursor in source editors and Git diffs.",
   "editor.copy_path_and_line": "Copy Path and Line",
   "editor.path_and_line_copied": "Copied path and line",
   "editor.copy_code_screenshot": "Copy Code Screenshot",

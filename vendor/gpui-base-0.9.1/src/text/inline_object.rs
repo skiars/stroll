@@ -105,7 +105,9 @@ impl MeasuredInlineObject {
     }
 
     pub(super) fn fixed_width(&self) -> Pixels {
-        self.content.as_ref().map_or(px(0.), |_| self.metrics.size.width)
+        self.content
+            .as_ref()
+            .map_or(px(0.), |_| self.metrics.size.width)
     }
 
     pub fn fit_text(mut self, width: Option<Pixels>) -> Self {

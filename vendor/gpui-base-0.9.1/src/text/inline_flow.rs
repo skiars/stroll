@@ -1936,10 +1936,8 @@ fn push_text_wrap_fragments<'a>(
                     // Fragments within the same code span share one pair of
                     // insets per visual line. The shaped line check adds it.
                     for grapheme in word.graphemes(true) {
-                        fragments.push(WrapLineFragment::element(
-                            measure(grapheme),
-                            grapheme.len(),
-                        ));
+                        fragments
+                            .push(WrapLineFragment::element(measure(grapheme), grapheme.len()));
                     }
                 }
             }

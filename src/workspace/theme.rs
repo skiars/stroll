@@ -107,6 +107,7 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
         None,
         CodeTheme::default(),
         CodeContrast::Enhanced,
+        false,
         cx,
     );
 }
@@ -141,6 +142,7 @@ pub(super) fn apply_theme_with_fonts(
     fallbacks: Option<FontFallbacks>,
     code_theme: CodeTheme,
     code_contrast: CodeContrast,
+    rainbow_brackets: bool,
     cx: &mut App,
 ) {
     Theme::change(mode, None, cx);
@@ -153,12 +155,14 @@ pub(super) fn apply_theme_with_fonts(
             code_contrast,
             mode,
             &[palette.bg, palette.elevated, palette.soft],
+            rainbow_brackets,
         );
         code_theme::apply_diff_contrast(
             std::sync::Arc::make_mut(&mut highlight),
             code_theme,
             code_contrast,
             mode,
+            rainbow_brackets,
         );
         theme.highlight_theme = highlight;
         theme.window_radius = px(10.);

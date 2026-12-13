@@ -2130,6 +2130,25 @@ impl<M: InputModeKind> TextElement<M> {
                 visible_spans.push(offset..end);
             }
         }
+        let push_frame = |range: &Range<usize>,
+                          color: Hsla,
+                          frames: &mut Vec<(Path<Pixels>, Hsla)>| {
+            let Some(corners) = Self::layout_range_corners(range, last_layout) else {
+                return;
+            };
+            let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+            let corners = pad_frame_corners(&corners, px(1.));
+            let points = frame_outline_points(&corners)
+                .into_iter()
+                .map(|point| origin + point)
+                .collect::<Vec<_>>();
+            let (stroke_width, points) = snap_frame_outline(&points, px(1.), window.scale_factor());
+            let points = clamp_frame_to_content_mask(points, stroke_width, content_mask);
+            if let Some(path) = closed_outline_path(gpui::PathBuilder::stroke(stroke_width), points)
+            {
+                frames.push((path, color));
+            }
+        };
         for decoration in state.extras.range_decorations(&visible_spans) {
             match decoration.style() {
                 RangeDecorationStyle::Fill => {
@@ -2144,28 +2163,92 @@ impl<M: InputModeKind> TextElement<M> {
                 }
                 RangeDecorationStyle::Frame => {
                     let color = decoration.color().unwrap_or(state.editor_style.foreground);
-                    let Some(corners) = Self::layout_range_corners(decoration.range(), last_layout)
-                    else {
-                        continue;
-                    };
-                    let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
-                    let corners = pad_frame_corners(&corners, px(1.));
-                    let points = frame_outline_points(&corners)
-                        .into_iter()
-                        .map(|point| origin + point)
-                        .collect::<Vec<_>>();
-                    let (stroke_width, points) =
-                        snap_frame_outline(&points, px(1.), window.scale_factor());
-                    let points = clamp_frame_to_content_mask(points, stroke_width, content_mask);
-                    if let Some(path) =
-                        closed_outline_path(gpui::PathBuilder::stroke(stroke_width), points)
-                    {
-                        frames.push((path, color));
-                    }
+                    push_frame(decoration.range(), color, &mut frames);
                 }
             }
         }
         (fills, frames)
+    }
+
+    fn layout_matching_bracket_highlights(
+        &self,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        content_mask: Bounds<Pixels>,
+        cx: &App,
+        window: &Window,
+    ) -> Vec<gpui::PaintQuad> {
+        let state = self.state.read(cx);
+        if state
+            .editor_style
+            .highlight_styles
+            .style("bracket.depth0")
+            .is_none()
+            || !window.is_window_active()
+            || !state.focus_handle.is_focused(window)
+        {
+            return Vec::new();
+        }
+        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        let is_dark = state.editor_style.background.l < 0.5;
+        let bg_alpha = if is_dark { 0.20 } else { 0.16 };
+        let thickness = px(2.);
+        let mut quads = Vec::new();
+        for (range, capture) in M::matching_bracket_highlights(state, cx) {
+            let color = state
+                .editor_style
+                .highlight_styles
+                .style(capture)
+                .and_then(|style| style.color)
+                .unwrap_or(state.editor_style.foreground);
+            let Some(corners) = Self::layout_range_corners(&range, last_layout) else {
+                continue;
+            };
+            for corner in corners {
+                let raw_left = origin.x + corner.bottom_left.x;
+                let raw_right = origin.x + corner.bottom_right.x;
+                let cell_width = raw_right - raw_left;
+
+                let bg_inset = (cell_width * 0.05).min(px(0.5));
+                let bg_left = raw_left + bg_inset;
+                let bg_right = (raw_right - bg_inset).max(bg_left + px(2.).min(cell_width));
+                let bg_top = origin.y + corner.top_left.y + px(1.5);
+                let bg_bottom = origin.y + corner.bottom_left.y - px(1.);
+                let bg_bounds = Bounds::from_corners(
+                    point(
+                        bg_left.max(content_mask.left()),
+                        bg_top.max(content_mask.top()),
+                    ),
+                    point(
+                        bg_right.min(content_mask.right()),
+                        bg_bottom.min(content_mask.bottom()),
+                    ),
+                );
+                if bg_bounds.size.width > px(0.) && bg_bounds.size.height > px(0.) {
+                    quads.push(fill(bg_bounds, color.opacity(bg_alpha)).corner_radii(px(1.)));
+                }
+
+                let bar_inset = (cell_width * 0.1).min(px(0.75));
+                let bar_left = raw_left + bar_inset;
+                let bar_right = (raw_right - bar_inset).max(bar_left + px(2.).min(cell_width));
+                let bar_top = bg_bottom - thickness;
+                let bar_bottom = bg_bottom;
+                let bar_bounds = Bounds::from_corners(
+                    point(
+                        bar_left.max(content_mask.left()),
+                        bar_top.max(content_mask.top()),
+                    ),
+                    point(
+                        bar_right.min(content_mask.right()),
+                        bar_bottom.min(content_mask.bottom()),
+                    ),
+                );
+                if bar_bounds.size.width > px(0.) && bar_bounds.size.height > px(0.) {
+                    quads.push(fill(bar_bounds, color).corner_radii(px(1.)));
+                }
+            }
+        }
+        quads
     }
 
     fn layout_search_matches(
@@ -5247,9 +5330,24 @@ impl<M: InputModeKind> TextElement<M> {
             )
         };
 
-        // Compose tree-sitter, semantic, active links, application, then diagnostic styles.
+        // Compose tree-sitter, semantic, rainbow brackets, active links, application, then diagnostic styles.
+        let resolver = state.editor_style.highlight_styles.as_ref();
+        let bracket_styles: Vec<_> = if let Some(windows) = active_ranges.as_deref() {
+            windows
+                .iter()
+                .flat_map(|w| highlighter.bracket_styles(w, resolver))
+                .collect()
+        } else {
+            group_ranges
+                .iter()
+                .flat_map(|g| highlighter.bracket_styles(g, resolver))
+                .collect()
+        };
         let hover = M::hover_definition_style(self.state.read(cx), cx);
-        styles = combine_highlights(styles, custom_styles.into_iter().chain(hover));
+        styles = combine_highlights(
+            styles,
+            custom_styles.into_iter().chain(bracket_styles).chain(hover),
+        );
         if !state.masked {
             styles = compose_decoration_collections(
                 styles,
@@ -5302,6 +5400,7 @@ pub(super) struct PrepaintState {
     document_color_paths: Vec<(Path<Pixels>, Hsla)>,
     range_decoration_fills: Vec<(Path<Pixels>, Hsla)>,
     range_decoration_frames: Vec<(Path<Pixels>, Hsla)>,
+    matching_bracket_quads: Vec<PaintQuad>,
     gutter_decorations: Vec<GutterMark>,
     interactive_gutter_width: Option<Pixels>,
     gutter_hunk: HunkLayout,
@@ -6283,6 +6382,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window.content_mask().bounds,
             cx,
         );
+        let matching_bracket_quads = self.layout_matching_bracket_highlights(
+            &last_layout,
+            &bounds,
+            window.content_mask().bounds,
+            cx,
+            window,
+        );
 
         let state = self.state.read(cx);
         let line_numbers = if state.mode.line_number() {
@@ -6600,6 +6706,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             document_color_paths,
             range_decoration_fills,
             range_decoration_frames,
+            matching_bracket_quads,
             gutter_decorations,
             interactive_gutter_width,
             gutter_hunk,
@@ -6778,6 +6885,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
         for (path, color) in &prepaint.range_decoration_frames {
             window.paint_path(path.clone(), *color);
         }
+        for quad in prepaint.matching_bracket_quads.drain(..) {
+            window.paint_quad(quad);
+        }
 
         // Paint selections
         if window.is_window_active() {
@@ -6950,7 +7060,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         });
                     }
                 } else {
-                    window.paint_quad(fill(rect, editor_style.caret));
+                    window.paint_quad(
+                        fill(rect, editor_style.caret)
+                            .corner_radii(px(1.).min(rect.size.width / 2.)),
+                    );
                 }
             }
         }

@@ -29,6 +29,8 @@ pub fn input_highlighter_factory() -> gpui_base::input::InputHighlighterFactory 
 
 // Native implementation with full tree-sitter support
 #[cfg(feature = "tree-sitter")]
+mod brackets;
+#[cfg(feature = "tree-sitter")]
 mod highlighter;
 #[cfg(feature = "tree-sitter")]
 mod languages;

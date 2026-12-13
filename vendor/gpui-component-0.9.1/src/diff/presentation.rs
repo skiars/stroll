@@ -124,7 +124,9 @@ impl FilePresentation {
                         .collect(),
                     None => highlighters
                         .entry(language.clone())
-                        .or_insert_with(|| SyntaxHighlighter::new(language))
+                        .or_insert_with(|| {
+                            SyntaxHighlighter::new(language).with_bracket_colorization(true)
+                        })
                         .capture_names(&Rope::from_str(text))
                         .into_iter()
                         .map(|(range, name)| {

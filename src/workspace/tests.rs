@@ -249,6 +249,7 @@ fn appearance_fonts_follow_theme_changes_and_reset(cx: &mut gpui::TestAppContext
                 Some(fallbacks.clone()),
                 CodeTheme::default(),
                 CodeContrast::Enhanced,
+                false,
                 cx,
             );
             let theme = Theme::global(cx);
@@ -296,6 +297,7 @@ fn code_themes_follow_the_appearance_and_reset(cx: &mut gpui::TestAppContext) {
             None,
             CodeTheme::Paper,
             CodeContrast::High,
+            false,
             cx,
         );
         let theme = Theme::global(cx);

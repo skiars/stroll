@@ -275,6 +275,7 @@ pub(crate) struct Editor {
     pub soft_wrap: bool,
     pub inlay_hints: bool,
     pub selection_highlight: bool,
+    pub rainbow_brackets: bool,
 }
 
 impl Default for Editor {
@@ -288,6 +289,7 @@ impl Default for Editor {
             soft_wrap: true,
             inlay_hints: false,
             selection_highlight: true,
+            rainbow_brackets: false,
         }
     }
 }
@@ -1121,6 +1123,24 @@ mod tests {
             config.terminal.shell = value.into();
             assert!(config.validate().is_err(), "{value}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rainbow_brackets_defaults_off_and_round_trips() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let mut file = ConfigFile::load(Some(path.clone()));
+        assert!(!file.current().editor.rainbow_brackets);
+
+        let mut updated = file.current().clone();
+        updated.editor.rainbow_brackets = true;
+        file.save(updated)?;
+
+        let written = fs::read_to_string(&path)?;
+        assert!(written.contains("rainbow_brackets = true"));
+        let reloaded = ConfigFile::load(Some(path));
+        assert!(reloaded.current().editor.rainbow_brackets);
         Ok(())
     }
 }

@@ -540,6 +540,8 @@ type ProjectedSyntax = std::rc::Rc<
         &App,
     ) -> Vec<(Range<usize>, HighlightStyle)>,
 >;
+type ProjectedBracketMatcher =
+    std::rc::Rc<dyn Fn(usize, bool, &App) -> Vec<(Range<usize>, &'static str)>>;
 
 type EditGuard = std::rc::Rc<dyn Fn(&[Range<usize>], &App) -> bool>;
 type NewlineEditHandler = Box<dyn Fn(&Rope, usize) -> Option<NewlineEdit>>;
@@ -563,6 +565,7 @@ pub struct InputBaseState<M: InputModeKind> {
     newline_edit_handler: Option<NewlineEditHandler>,
     source_editor: Option<SourceEditor>,
     pub(super) projected_syntax: Option<ProjectedSyntax>,
+    pub(super) projected_bracket_matcher: Option<ProjectedBracketMatcher>,
     history_handler: Option<HistoryHandler>,
     grouped_history_handler: Option<GroupedHistoryHandler>,
     pub(super) projected_block_heights: std::rc::Rc<Vec<(usize, Pixels)>>,
@@ -1223,6 +1226,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             newline_edit_handler: None,
             source_editor: None,
             projected_syntax: None,
+            projected_bracket_matcher: None,
             history_handler: None,
             grouped_history_handler: None,
             projected_block_heights: std::rc::Rc::default(),
@@ -4473,6 +4477,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         + 'static,
     ) {
         self.projected_syntax = Some(std::rc::Rc::new(syntax));
+    }
+
+    /// Resolves matched bracket ranges and capture names around a projected cursor offset.
+    pub fn set_projected_bracket_matcher(
+        &mut self,
+        matcher: impl Fn(usize, bool, &App) -> Vec<(Range<usize>, &'static str)> + 'static,
+    ) {
+        self.projected_bracket_matcher = Some(std::rc::Rc::new(matcher));
     }
 
     pub(super) fn projected_source_editor(

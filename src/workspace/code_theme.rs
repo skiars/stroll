@@ -539,6 +539,7 @@ pub(crate) fn highlight_theme(
     contrast: CodeContrast,
     mode: ThemeMode,
     app_backgrounds: &[Hsla],
+    rainbow_brackets: bool,
 ) -> Arc<HighlightTheme> {
     let palette = palette(theme, mode);
     let mut backgrounds = vec![
@@ -581,7 +582,7 @@ pub(crate) fn highlight_theme(
             },
         );
     }
-    build_highlight_theme(theme, mode, &colors)
+    build_highlight_theme(theme, mode, &colors, rainbow_brackets)
 }
 
 /// All contrast-adjusted colors, used directly by settings previews and tests.
@@ -611,6 +612,10 @@ struct Colors {
     macro_fg: String,
     preprocessor: String,
     comment: String,
+    bracket_0: String,
+    bracket_1: String,
+    bracket_2: String,
+    bracket_3: String,
 }
 
 fn colors(
@@ -653,6 +658,11 @@ fn colors(
         memo.insert(value.to_string(), color.clone());
         color
     };
+    let (bracket_0, bracket_1, bracket_2, bracket_3) = if dark {
+        ("#ebc362", "#78b7ff", "#6fd8a8", "#df94ea")
+    } else {
+        ("#b06d00", "#1565c0", "#0d7d5f", "#9c2790")
+    };
     Colors {
         text: color(palette.text),
         dim: color(palette.dim),
@@ -677,6 +687,10 @@ fn colors(
         macro_fg: color(palette.macro_fg),
         preprocessor: color(palette.preprocessor.unwrap_or(palette.macro_fg)),
         comment: comment_color(dark, targets),
+        bracket_0: color(bracket_0),
+        bracket_1: color(bracket_1),
+        bracket_2: color(bracket_2),
+        bracket_3: color(bracket_3),
         surface,
         block_surface,
     }
@@ -686,6 +700,7 @@ fn build_highlight_theme(
     theme: CodeTheme,
     mode: ThemeMode,
     colors: &Colors,
+    rainbow_brackets: bool,
 ) -> Arc<HighlightTheme> {
     let mut base = (*match mode {
         ThemeMode::Light => HighlightTheme::default_light(),
@@ -701,12 +716,18 @@ fn build_highlight_theme(
         }
     );
     base.appearance = mode;
-    base.style = serde_json::from_value::<HighlightThemeStyle>(style(colors, mode))
-        .expect("code theme style");
+    base.style =
+        serde_json::from_value::<HighlightThemeStyle>(style(colors, mode, rainbow_brackets))
+            .expect("code theme style");
     Arc::new(base)
 }
 
-fn syntax_style(colors: &Colors, background: Hsla, semantics: bool) -> Value {
+fn syntax_style(
+    colors: &Colors,
+    background: Hsla,
+    semantics: bool,
+    rainbow_brackets: bool,
+) -> Value {
     let color = |value: &str| json!({ "color": value });
     // Text highlights blend translucent colors over the text foreground.
     let comment = hsla_hex(background.blend(hsla(&colors.comment).opacity(COMMENT_OPACITY)));
@@ -841,6 +862,17 @@ fn syntax_style(colors: &Colors, background: Hsla, semantics: bool) -> Value {
             }
         }
     }
+    if rainbow_brackets {
+        for (name, value) in [
+            ("bracket.depth0", &colors.bracket_0),
+            ("bracket.depth1", &colors.bracket_1),
+            ("bracket.depth2", &colors.bracket_2),
+            ("bracket.depth3", &colors.bracket_3),
+            ("bracket.unmatched", &colors.error),
+        ] {
+            additional.insert(name.into(), color(value));
+        }
+    }
     syntax.insert("additional".into(), Value::Object(additional));
     Value::Object(syntax)
 }
@@ -926,6 +958,7 @@ pub(crate) fn apply_diff_contrast(
     theme: CodeTheme,
     contrast: CodeContrast,
     mode: ThemeMode,
+    rainbow_brackets: bool,
 ) {
     use gpui_component::highlighter::TintedSyntax;
 
@@ -935,8 +968,13 @@ pub(crate) fn apply_diff_contrast(
             let colors = colors(theme, contrast, mode, &[hsla_hex(background)], None);
             TintedSyntax {
                 background,
-                syntax: serde_json::from_value(syntax_style(&colors, background, false))
-                    .expect("diff syntax"),
+                syntax: serde_json::from_value(syntax_style(
+                    &colors,
+                    background,
+                    false,
+                    rainbow_brackets,
+                ))
+                .expect("diff syntax"),
             }
         });
         (row, inline)
@@ -945,7 +983,7 @@ pub(crate) fn apply_diff_contrast(
     highlight.style.diff_added = Some(styles([hunk.added_row, hunk.added_inline]));
 }
 
-fn style(colors: &Colors, mode: ThemeMode) -> Value {
+fn style(colors: &Colors, mode: ThemeMode, rainbow_brackets: bool) -> Value {
     let mut style = Map::new();
     style.insert("code_block.background".into(), json!(colors.block_surface));
     style.insert("editor.background".into(), json!(colors.surface.clone()));
@@ -982,7 +1020,7 @@ fn style(colors: &Colors, mode: ThemeMode) -> Value {
     style.insert("hint".into(), json!(hint));
     style.insert(
         "syntax".into(),
-        syntax_style(colors, hsla(&colors.surface), true),
+        syntax_style(colors, hsla(&colors.surface), true, rainbow_brackets),
     );
     Value::Object(style)
 }
@@ -1267,6 +1305,10 @@ mod tests {
             &colors.macro_fg,
             &colors.preprocessor,
             &colors.comment,
+            &colors.bracket_0,
+            &colors.bracket_1,
+            &colors.bracket_2,
+            &colors.bracket_3,
         ]
     }
 
@@ -1365,7 +1407,7 @@ mod tests {
                     ] {
                         let colors = colors(theme, contrast, mode, &[hsla_hex(background)], None);
                         let syntax: gpui_component::highlighter::SyntaxColors =
-                            serde_json::from_value(syntax_style(&colors, background, false))
+                            serde_json::from_value(syntax_style(&colors, background, false, false))
                                 .unwrap();
                         let background = channels(&hsla_hex(background));
                         let original = channels(&colors.comment);
@@ -1402,7 +1444,7 @@ mod tests {
                     CodeContrast::Enhanced,
                     CodeContrast::High,
                 ] {
-                    let highlight = highlight_theme(theme, contrast, mode, &backgrounds);
+                    let highlight = highlight_theme(theme, contrast, mode, &backgrounds, false);
                     assert_eq!(highlight.appearance, mode);
                     assert!(highlight.style.editor_background.is_some());
                     for capture in ["keyword", "string", "function", "type"] {
@@ -1450,7 +1492,7 @@ mod tests {
                 .collect::<Vec<_>>();
             for theme in CodeTheme::ALL {
                 for contrast in CodeContrast::ALL {
-                    let highlight = highlight_theme(theme, contrast, mode, &app);
+                    let highlight = highlight_theme(theme, contrast, mode, &app, false);
                     for capture in [
                         "primary",
                         "keyword",
@@ -1482,6 +1524,99 @@ mod tests {
         assert_eq!(surface(CodeTheme::Prism, ThemeMode::Light), hsla("#ffffff"));
         assert_eq!(surface(CodeTheme::Neon, ThemeMode::Dark), hsla("#081629"));
         assert_eq!(surface(CodeTheme::Paper, ThemeMode::Light), hsla("#fbf7ef"));
+    }
+
+    #[test]
+    fn rainbow_brackets_captures_respect_toggle_and_contrast() {
+        let captures = [
+            "bracket.depth0",
+            "bracket.depth1",
+            "bracket.depth2",
+            "bracket.depth3",
+            "bracket.unmatched",
+        ];
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let hunk = HunkPalette::for_mode(mode);
+            let added_fills = [hunk.added_row, hunk.added_inline].map(hsla_hex);
+            let app = app_backgrounds(mode)
+                .iter()
+                .map(|background| hsla(background))
+                .collect::<Vec<_>>();
+            for theme in CodeTheme::ALL {
+                for contrast in CodeContrast::ALL {
+                    let mut disabled = highlight_theme(theme, contrast, mode, &app, false);
+                    apply_diff_contrast(
+                        std::sync::Arc::make_mut(&mut disabled),
+                        theme,
+                        contrast,
+                        mode,
+                        false,
+                    );
+                    for capture in captures {
+                        assert!(
+                            disabled.style(capture).is_none(),
+                            "disabled theme should omit {capture}"
+                        );
+                        for diff in [
+                            disabled.style.diff_added.as_ref().unwrap(),
+                            disabled.style.diff_removed.as_ref().unwrap(),
+                        ] {
+                            assert!(diff.0.syntax.style(capture).is_none());
+                            assert!(diff.1.syntax.style(capture).is_none());
+                        }
+                    }
+
+                    let mut enabled = highlight_theme(theme, contrast, mode, &app, true);
+                    apply_diff_contrast(
+                        std::sync::Arc::make_mut(&mut enabled),
+                        theme,
+                        contrast,
+                        mode,
+                        true,
+                    );
+                    let colors_seen: Vec<_> = captures
+                        .iter()
+                        .map(|capture| {
+                            enabled
+                                .style(capture)
+                                .unwrap_or_else(|| {
+                                    panic!("{theme:?} {mode:?} {contrast:?} missing {capture}")
+                                })
+                                .color
+                                .unwrap()
+                        })
+                        .collect();
+                    for i in 0..4 {
+                        for j in i + 1..4 {
+                            assert_ne!(
+                                colors_seen[i], colors_seen[j],
+                                "{theme:?} {mode:?} {contrast:?} depths {i} and {j} must differ"
+                            );
+                        }
+                    }
+                    for (capture, color) in captures.iter().zip(&colors_seen) {
+                        let foreground = hsla_hex(*color);
+                        for background in &added_fills {
+                            let ratio =
+                                contrast_ratio(luminance(&foreground), luminance(background));
+                            assert!(
+                                ratio >= MIN_ADDED_CODE_CONTRAST,
+                                "{theme:?} {mode:?} {contrast:?} {capture}: {foreground} on {background} is {ratio:.2}:1"
+                            );
+                        }
+                    }
+                    for diff in [
+                        enabled.style.diff_added.as_ref().unwrap(),
+                        enabled.style.diff_removed.as_ref().unwrap(),
+                    ] {
+                        for capture in captures {
+                            assert!(diff.0.syntax.style(capture).is_some());
+                            assert!(diff.1.syntax.style(capture).is_some());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2255,6 +2390,152 @@ fn editor_renders_web_theme_decorations_in_light_and_dark() -> anyhow::Result<()
         if let Some(output) = &output {
             std::fs::create_dir_all(output)?;
             screenshot.save(output.join(format!("code-theme-{label}.png")))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rainbow_brackets_render_four_depths_and_underline_offscreen() -> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Focusable as _, HeadlessAppContext, ParentElement as _,
+        PlatformHeadlessRenderer, Render, Styled as _, div, px, size,
+    };
+    use gpui_component::{
+        ActiveTheme as _, Root,
+        input::{Editor, EditorState, Position, Rope, RopeExt as _},
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    const SAMPLE: &str = concat!(
+        "fn compute_score(items: &[Item]) -> usize {\n",
+        "    let nested = vec![map_fn((a + b), { let k = [1, 2]; k[0] })];\n",
+        "    let adjacent = foo()(bar()[0]{});\n",
+        "    let literal = \"({[]}) /* not colored */\"; // (comment)\n",
+        "    let _err = (unclosed;\n",
+        "    nested.len() + adjacent.len()\n",
+        "}\n",
+    );
+
+    struct Probe(gpui::Entity<EditorState>);
+
+    impl Render for Probe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let theme = cx.theme();
+            let background = theme
+                .highlight_theme
+                .style
+                .editor_background
+                .unwrap_or(theme.background);
+            div().size_full().bg(background).child(
+                Editor::new(&self.0)
+                    .appearance(false)
+                    .text_size(px(15.))
+                    .size_full(),
+            )
+        }
+    }
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit_assets::Assets),
+        || {
+            Ok(Some(
+                Box::new(WgpuHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
+            ))
+        },
+    );
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        super::theme::apply_theme_with_fonts(
+            ThemeMode::Light,
+            px(13.),
+            None,
+            None,
+            None,
+            CodeTheme::Prism,
+            CodeContrast::Enhanced,
+            true,
+            cx,
+        );
+    });
+
+    let mut opened = None;
+    let window = cx.open_window(size(px(640.), px(230.)), |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("rust")
+                .line_number(true)
+                .default_file_text(Rope::from(SAMPLE));
+            state.ensure_highlighter_factory(
+                gpui_component::highlighter::input_highlighter_factory(),
+            );
+            state.prepare_language(window, cx);
+            state.focus(window, cx);
+            state
+        });
+        opened = Some(editor.clone());
+        let probe = cx.new(|_| Probe(editor));
+        cx.new(|cx| Root::new(probe, window, cx))
+    })?;
+    let editor = opened.unwrap();
+    cx.update_window(window.into(), |_, window, _| window.activate_window())?;
+    for _ in 0..8 {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    }
+
+    let target = SAMPLE.find("(a + b)").unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            assert!(state.focus_handle(cx).is_focused(window));
+            let pt = state.text().offset_to_point(target);
+            state.set_cursor_position(Position::new(pt.row as u32, pt.column as u32), window, cx);
+        });
+        window.draw(cx).clear(cx);
+    })?;
+    cx.run_until_parked();
+
+    let output = std::env::var_os("STROLL_BRACKET_SCREENSHOTS").map(std::path::PathBuf::from);
+    for (mode, code_theme, label) in [
+        (ThemeMode::Light, CodeTheme::Prism, "prism-light"),
+        (ThemeMode::Light, CodeTheme::Paper, "paper-light"),
+        (ThemeMode::Dark, CodeTheme::Prism, "prism-dark"),
+        (ThemeMode::Dark, CodeTheme::Neon, "neon-dark"),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            super::theme::apply_theme_with_fonts(
+                mode,
+                px(13.),
+                None,
+                None,
+                None,
+                code_theme,
+                CodeContrast::Enhanced,
+                true,
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            let theme = &cx.theme().highlight_theme;
+            for capture in [
+                "bracket.depth0",
+                "bracket.depth1",
+                "bracket.depth2",
+                "bracket.depth3",
+                "bracket.unmatched",
+            ] {
+                assert!(theme.style(capture).is_some(), "{label}: missing {capture}");
+            }
+        })?;
+        let screenshot = cx.capture_screenshot(window.into())?;
+        if let Some(output) = &output {
+            std::fs::create_dir_all(output)?;
+            screenshot.save(output.join(format!("rainbow-brackets-{label}.png")))?;
         }
     }
     Ok(())

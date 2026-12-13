@@ -262,7 +262,10 @@ impl Element for TableCellElement {
         if let Some(scroll) = &self.1 {
             let viewport = scroll.bounds();
             let width = bounds.size.width.min(viewport.size.width);
-            let delta = bounds.left().clamp(viewport.left(), viewport.right() - width) - bounds.left();
+            let delta = bounds
+                .left()
+                .clamp(viewport.left(), viewport.right() - width)
+                - bounds.left();
             let mut offset = scroll.offset();
             let x = (offset.x + delta).clamp(-scroll.max_offset().x, px(0.));
             if (offset.x - x).abs() >= px(0.5) {
@@ -3058,77 +3061,72 @@ impl CodeBlock {
         // The id scopes the caller's action ids per code block, so plain ids
         // like `"copy"` don't collide across blocks.
         let id = block_element_id("codeblock", self.span, options.ix);
-        let block = if matches!(style.code_block().overflow.y, Some(Overflow::Scroll)) {
-            let scroll_handle = window
-                .use_keyed_state(
-                    block_element_id("codeblock-scroll", self.span, options.ix),
-                    cx,
-                    |_, _| ScrollHandle::default(),
-                )
-                .read(cx)
-                .clone();
-            // Scroll mode is opted in by setting `style.code_block`'s
-            // `overflow.y` to `Overflow::Scroll`.
-            // The mask consumes the wheel in the capture phase, so an ancestor
-            // `gpui::list` doesn't scroll on the same event. Mask, scrollbar
-            // and actions are siblings of the scrolled block, so they stay
-            // pinned to the viewport instead of moving with the code.
-            div()
-                .id(id.clone())
-                .w_full()
-                .min_w_0()
-                .relative()
-                .child(block.id("scroll").track_scroll(&scroll_handle))
-                .child(ScrollableMask::new(Axis::Vertical, &scroll_handle).id(id))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(
-                            Scrollbar::vertical(&scroll_handle)
-                                .mode(crate::ScrollbarMode::Always),
-                        ),
-                )
-                .children(actions)
-                .children(lang_label)
-                .into_any_element()
-        } else if matches!(style.code_block().overflow.x, Some(Overflow::Scroll)) {
-            let scroll_id = block_element_id("codeblock-scroll", self.span, options.ix);
-            let scroll_handle = window
-                .use_keyed_state(scroll_id.clone(), cx, |_, _| ScrollHandle::default())
-                .read(cx)
-                .clone();
-            let frame = StyleRefinement {
-                corner_radii: block.style().corner_radii.clone(),
-                ..Default::default()
+        let block =
+            if matches!(style.code_block().overflow.y, Some(Overflow::Scroll)) {
+                let scroll_handle = window
+                    .use_keyed_state(
+                        block_element_id("codeblock-scroll", self.span, options.ix),
+                        cx,
+                        |_, _| ScrollHandle::default(),
+                    )
+                    .read(cx)
+                    .clone();
+                // Scroll mode is opted in by setting `style.code_block`'s
+                // `overflow.y` to `Overflow::Scroll`.
+                // The mask consumes the wheel in the capture phase, so an ancestor
+                // `gpui::list` doesn't scroll on the same event. Mask, scrollbar
+                // and actions are siblings of the scrolled block, so they stay
+                // pinned to the viewport instead of moving with the code.
+                div()
+                    .id(id.clone())
+                    .w_full()
+                    .min_w_0()
+                    .relative()
+                    .child(block.id("scroll").track_scroll(&scroll_handle))
+                    .child(ScrollableMask::new(Axis::Vertical, &scroll_handle).id(id))
+                    .child(div().absolute().inset_0().child(
+                        Scrollbar::vertical(&scroll_handle).mode(crate::ScrollbarMode::Always),
+                    ))
+                    .children(actions)
+                    .children(lang_label)
+                    .into_any_element()
+            } else if matches!(style.code_block().overflow.x, Some(Overflow::Scroll)) {
+                let scroll_id = block_element_id("codeblock-scroll", self.span, options.ix);
+                let scroll_handle = window
+                    .use_keyed_state(scroll_id.clone(), cx, |_, _| ScrollHandle::default())
+                    .read(cx)
+                    .clone();
+                let frame = StyleRefinement {
+                    corner_radii: block.style().corner_radii.clone(),
+                    ..Default::default()
+                };
+                block.style().overflow.x = None;
+                div()
+                    .id(id)
+                    .w_full()
+                    .min_w_0()
+                    .relative()
+                    .child(horizontal_scroll_area(
+                        scroll_id,
+                        &scroll_handle,
+                        &frame,
+                        block
+                            .w_auto()
+                            .min_w_full()
+                            .flex()
+                            .flex_col()
+                            .whitespace_nowrap(),
+                    ))
+                    .children(actions)
+                    .children(lang_label)
+                    .into_any_element()
+            } else {
+                // Without actions nothing under the block needs element state.
+                match actions {
+                    Some(actions) => block.id(id).child(actions).into_any_element(),
+                    None => block.children(lang_label).into_any_element(),
+                }
             };
-            block.style().overflow.x = None;
-            div()
-                .id(id)
-                .w_full()
-                .min_w_0()
-                .relative()
-                .child(horizontal_scroll_area(
-                    scroll_id,
-                    &scroll_handle,
-                    &frame,
-                    block
-                        .w_auto()
-                        .min_w_full()
-                        .flex()
-                        .flex_col()
-                        .whitespace_nowrap(),
-                ))
-                .children(actions)
-                .children(lang_label)
-                .into_any_element()
-        } else {
-            // Without actions nothing under the block needs element state.
-            match actions {
-                Some(actions) => block.id(id).child(actions).into_any_element(),
-                None => block.children(lang_label).into_any_element(),
-            }
-        };
 
         gapped(
             block,
@@ -5303,7 +5301,8 @@ impl BlockNode {
                     text_size * HEADING_BOTTOM_GAP
                 };
 
-                let context_menu = span.zip(node_cx.markdown_extensions.heading_context_menu_handler());
+                let context_menu =
+                    span.zip(node_cx.markdown_extensions.heading_context_menu_handler());
                 let heading_cx = context_menu
                     .map(|(span, show)| node_cx.with_heading_context_menu(span.start, show));
                 let content = children.render(
@@ -5347,9 +5346,16 @@ impl BlockNode {
                 } else {
                     heading.child(content)
                 };
-                let suffix = node_cx.markdown_extensions.render_prose_suffix(*span, window, cx);
+                let suffix = node_cx
+                    .markdown_extensions
+                    .render_prose_suffix(*span, window, cx);
                 if let Some(suffix) = suffix {
-                    div().pt(top).pb(bottom).child(heading).child(suffix).into_any_element()
+                    div()
+                        .pt(top)
+                        .pb(bottom)
+                        .child(heading)
+                        .child(suffix)
+                        .into_any_element()
                 } else {
                     heading.pt(top).pb(bottom).into_any_element()
                 }

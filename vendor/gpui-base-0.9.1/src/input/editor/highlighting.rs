@@ -77,6 +77,26 @@ pub trait InputHighlighter {
     fn supports_long_lines(&self) -> bool {
         false
     }
+
+    /// Return overlay styles (such as rainbow brackets) that take precedence over
+    /// LSP semantic tokens while yielding to hover links, decorations, and diagnostics.
+    fn bracket_styles(
+        &self,
+        _range: &Range<usize>,
+        _resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        Vec::new()
+    }
+
+    /// Return the matched UTF-8 byte ranges and capture name of the bracket pair adjacent to `offset`.
+    /// When `check_before` is true, checks `offset` first and falls back to `offset - 1`.
+    fn matching_bracket_pair(
+        &self,
+        _offset: usize,
+        _check_before: bool,
+    ) -> Option<(Range<usize>, Range<usize>, &'static str)> {
+        None
+    }
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;

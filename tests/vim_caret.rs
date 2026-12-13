@@ -87,6 +87,14 @@ fn vim_block_caret_uses_shaped_cells_and_inverts_the_glyph() -> anyhow::Result<(
                 )
             })?;
             let screenshot = app.capture_screenshot(window)?;
+            if offset == 0
+                && let Some(output) =
+                    std::env::var_os("STROLL_VIM_CARET_SCREENSHOTS").map(std::path::PathBuf::from)
+            {
+                std::fs::create_dir_all(&output)?;
+                let label = if theme.is_dark() { "dark" } else { "light" };
+                screenshot.save(output.join(format!("vim-caret-{label}.png")))?;
+            }
             let mut solid = 0;
             let mut glyph = 0;
             for y in (rect.top().as_f32() * scale).ceil() as u32

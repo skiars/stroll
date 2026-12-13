@@ -1,6 +1,8 @@
 #[cfg(test)]
 use crate::highlighter::HighlightTheme;
+use super::brackets;
 use crate::highlighter::{LanguageRegistry, RegisteredTokenizer, TokenizerState};
+use std::cell::Cell;
 
 use anyhow::{Context, Result, anyhow};
 use gpui::{HighlightStyle, SharedString};
@@ -55,6 +57,8 @@ pub struct SyntaxHighlighter {
     // Fractional scrolling and caret updates commonly repeat the exact query.
     // Cache captures before theme resolution so a theme change can reuse them.
     visible_captures: RefCell<Option<(Range<usize>, Vec<HighlightItem>)>>,
+    bracket_colorization: bool,
+    brackets: Vec<brackets::BracketToken>,
 }
 
 /// A parsed injection layer.
@@ -328,7 +332,7 @@ fn markdown_inline_range_has_trigger(text: &Rope, range: Range<usize>) -> bool {
 }
 
 #[derive(Debug, Default, Clone)]
-struct HighlightSummary {
+pub(super) struct HighlightSummary {
     count: usize,
     start: usize,
     end: usize,
@@ -338,11 +342,11 @@ struct HighlightSummary {
 
 /// The highlight item, the range is offset of the token in the tree.
 #[derive(Debug, Default, Clone)]
-struct HighlightItem {
+pub(super) struct HighlightItem {
     /// The byte range of the highlight in the text.
-    range: Range<usize>,
+    pub(super) range: Range<usize>,
     /// The highlight name, like `function`, `string`, `comment`, etc.
-    name: SharedString,
+    pub(super) name: SharedString,
 }
 
 impl HighlightItem {
@@ -515,6 +519,8 @@ impl SyntaxHighlighter {
             tree: None,
             injection_layers: Vec::new(),
             visible_captures: RefCell::default(),
+            bracket_colorization: false,
+            brackets: Vec::new(),
         }
     }
 
@@ -563,7 +569,43 @@ impl SyntaxHighlighter {
             tree: None,
             injection_layers: Vec::new(),
             visible_captures: RefCell::default(),
+            bracket_colorization: false,
+            brackets: Vec::new(),
         })
+    }
+
+    pub fn with_bracket_colorization(mut self, enabled: bool) -> Self {
+        self.bracket_colorization = enabled
+            && self.code_languages.is_none()
+            && brackets::supports_rainbow_brackets(&self.language);
+        self
+    }
+
+    fn compute_brackets(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<brackets::BracketToken>> {
+        if !self.bracket_colorization {
+            return Some(Vec::new());
+        }
+        let mut excluded = Vec::new();
+        if self.external.is_some() {
+            brackets::collect_external_excluded_ranges(&self.external_captures, &mut excluded);
+        } else if let Some(tree) = &self.tree {
+            brackets::collect_tree_excluded_ranges(tree, &self.language, &mut excluded);
+            for layer in &self.injection_layers {
+                if layer.language_name.as_ref() != "markdown_inline" {
+                    brackets::collect_tree_excluded_ranges(
+                        &layer.tree,
+                        &layer.language_name,
+                        &mut excluded,
+                    );
+                }
+            }
+        } else {
+            return Some(Vec::new());
+        }
+        brackets::scan_brackets(&self.text, &mut excluded, cancelled)
     }
 
     pub(crate) fn parse_background(
@@ -607,6 +649,7 @@ impl SyntaxHighlighter {
         self.text = text;
         self.tree = Some(tree);
         self.visible_captures.get_mut().take();
+        self.brackets = self.compute_brackets(&cancelled)?;
         Some(())
     }
 
@@ -654,6 +697,7 @@ impl SyntaxHighlighter {
             tree.edit(&edit);
         }
         self.edit_injection_layers(edit.as_ref());
+        brackets::edit_brackets(&mut self.brackets, edit.as_ref());
         self.text = text.clone();
     }
 
@@ -793,6 +837,28 @@ impl SyntaxHighlighter {
         self.tree = Some(new_tree.clone());
         self.text = text.clone();
         self.parse_injection_layers(&new_tree);
+        if self.bracket_colorization {
+            let timed_out = Cell::new(false);
+            let check_timeout = || {
+                if let Some(budget) = timeout
+                    && start.elapsed() > budget
+                {
+                    timed_out.set(true);
+                    return true;
+                }
+                false
+            };
+            if let Some(brackets) = self.compute_brackets(&check_timeout)
+                && !timed_out.get()
+            {
+                self.brackets = brackets;
+            } else {
+                for edit in edits {
+                    brackets::edit_brackets(&mut self.brackets, Some(edit));
+                }
+                return false;
+            }
+        }
         true
     }
 
@@ -1152,6 +1218,7 @@ impl SyntaxHighlighter {
         self.external_captures = captures;
         self.tokenizer_state = state;
         self.text = text.clone();
+        self.brackets = self.compute_brackets(cancelled)?;
         Some(())
     }
 
@@ -1303,6 +1370,7 @@ impl SyntaxHighlighter {
         self.tree = None;
         self.text = Rope::new();
         self.injection_layers.clear();
+        self.brackets.clear();
         let injections_query = self
             .injections_query
             .take_if(|_| self.language.as_ref() != "markdown");
@@ -1310,10 +1378,75 @@ impl SyntaxHighlighter {
         if injections_query.is_some() {
             self.injections_query = injections_query;
         }
-        self.match_styles(0..text.len())
+        let mut captures: Vec<(Range<usize>, SharedString)> = self
+            .match_styles(0..text.len())
             .into_iter()
             .map(|item| (item.range, item.name))
-            .collect()
+            .collect();
+        if self.bracket_colorization {
+            captures.extend(self.brackets.iter().map(|token| {
+                let start = token.offset as usize;
+                (
+                    start..start + 1,
+                    SharedString::new_static(brackets::bracket_capture_name(token.depth)),
+                )
+            }));
+        }
+        captures
+    }
+
+    pub fn bracket_styles(
+        &self,
+        range: &Range<usize>,
+        theme: &dyn gpui_base::input::HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if !self.bracket_colorization || self.brackets.is_empty() || range.is_empty() {
+            return Vec::new();
+        }
+        let Some(d0) = theme.style(brackets::BRACKET_CAPTURE_NAMES[0]) else {
+            return Vec::new();
+        };
+        let d1 = theme.style(brackets::BRACKET_CAPTURE_NAMES[1]).unwrap_or(d0);
+        let d2 = theme.style(brackets::BRACKET_CAPTURE_NAMES[2]).unwrap_or(d0);
+        let d3 = theme.style(brackets::BRACKET_CAPTURE_NAMES[3]).unwrap_or(d0);
+        let unmatched = theme
+            .style(brackets::BRACKET_UNMATCHED_CAPTURE)
+            .unwrap_or(d0);
+
+        let start_idx = self
+            .brackets
+            .partition_point(|token| (token.offset as usize) < range.start);
+        let text_len = self.text.len();
+        let mut styles = Vec::new();
+        for token in &self.brackets[start_idx..] {
+            let offset = token.offset as usize;
+            if offset >= range.end {
+                break;
+            }
+            if offset >= text_len || !brackets::is_bracket_byte(self.text.byte(offset)) {
+                continue;
+            }
+            let style = match token.depth {
+                0 => d0,
+                1 => d1,
+                2 => d2,
+                3 => d3,
+                _ => unmatched,
+            };
+            styles.push((offset..offset + 1, style));
+        }
+        styles
+    }
+
+    pub fn matching_bracket_pair(
+        &self,
+        offset: usize,
+        check_before: bool,
+    ) -> Option<(Range<usize>, Range<usize>, &'static str)> {
+        if !self.bracket_colorization || self.brackets.is_empty() {
+            return None;
+        }
+        brackets::matching_bracket_pair(&self.brackets, &self.text, offset, check_before)
     }
 
     /// Returns the syntax highlight styles for a range of text.
