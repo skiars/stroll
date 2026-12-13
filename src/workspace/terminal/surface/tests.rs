@@ -738,7 +738,7 @@ fn terminal_shortcut_requires_terminal_focus_and_shell_eof_closes_tabs() -> anyh
         &shell,
         r#"#!/bin/sh
 if [ "$1" = -lc ]; then
-exec /bin/sh -c "$2"
+    exec /bin/sh -c "$2"
 fi
 printf 'Ready\n'
 IFS= read -r line || exit 130

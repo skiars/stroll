@@ -1070,32 +1070,32 @@ root = Path(sys.argv[1])
 reader = sys.stdin.buffer
 writer = sys.stdout.buffer
 while header := reader.read(4):
-call = json.loads(reader.read(struct.unpack(">I", header)[0]))
-request = call["request"]
-if "Hello" in request:
-    reply = {"Ok": request["Hello"]}
-elif "OpenWorkspace" in request:
-    reply = {"Ok": {
-        "identity": "document-fixture", "root": str(root), "common_dir": str(root / ".git"),
-        "name": "documents", "branch": "main", "children": {},
-    }}
-elif "Read" in request:
-    path, asset = request["Read"]
-    if asset:
-        with (root / "image-requests").open("a") as log:
-            log.write(path + "\n")
-        deadline = time.monotonic() + 10
-        while not (root / "release-image").is_file() and time.monotonic() < deadline:
-            time.sleep(.005)
-    try:
-        reply = {"Ok": base64.b64encode((root / path).read_bytes()).decode()}
-    except OSError:
-        reply = {"Err": "Missing fixture image"}
-else:
-    reply = {"Err": "Unexpected fixture request"}
-data = json.dumps({"id": call["id"], "result": reply}).encode()
-writer.write(struct.pack(">I", len(data)) + data)
-writer.flush()
+    call = json.loads(reader.read(struct.unpack(">I", header)[0]))
+    request = call["request"]
+    if "Hello" in request:
+        reply = {"Ok": request["Hello"]}
+    elif "OpenWorkspace" in request:
+        reply = {"Ok": {
+            "identity": "document-fixture", "root": str(root), "common_dir": str(root / ".git"),
+            "name": "documents", "branch": "main", "children": {},
+        }}
+    elif "Read" in request:
+        path, asset = request["Read"]
+        if asset:
+            with (root / "image-requests").open("a") as log:
+                log.write(path + "\n")
+            deadline = time.monotonic() + 10
+            while not (root / "release-image").is_file() and time.monotonic() < deadline:
+                time.sleep(.005)
+        try:
+            reply = {"Ok": base64.b64encode((root / path).read_bytes()).decode()}
+        except OSError:
+            reply = {"Err": "Missing fixture image"}
+    else:
+        reply = {"Err": "Unexpected fixture request"}
+    data = json.dumps({"id": call["id"], "result": reply}).encode()
+    writer.write(struct.pack(">I", len(data)) + data)
+    writer.flush()
 "#,
         )
         .arg(root);
