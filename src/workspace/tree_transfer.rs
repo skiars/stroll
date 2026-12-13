@@ -125,7 +125,7 @@ struct SucceededTransfer {
 impl Workspace {
     pub(super) fn tree_drag_available(&self) -> bool {
         !self.tree_busy
-            && self.tree_edit.is_none()
+            && self.tree.tree_edit.is_none()
             && self.view == WorkspaceView::Editor
             && self.accepts_file_drop()
     }
@@ -145,7 +145,7 @@ impl Workspace {
 
     pub(super) fn tree_paste_available(&self, cx: &App) -> bool {
         self.tree_clipboard_available(cx)
-            && (self.tree_clipboard.is_some()
+            && (self.tree.tree_clipboard.is_some()
                 || (self.can_import_external()
                     && (native_clipboard_available(cx)
                         || cx.read_from_clipboard().is_some_and(|item| {
@@ -169,11 +169,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.cancel_tree_operation_reveal();
-        if self.tree_keyboard_path != path {
+        if self.tree.tree_keyboard_path != path {
             self.vim.dismiss_tree_info();
         }
-        self.tree_keyboard_path = path;
-        self.tree_focus.focus(window, cx);
+        self.tree.tree_keyboard_path = path;
+        self.tree.tree_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -181,7 +181,7 @@ impl Workspace {
         let entry = self
             .rows
             .iter()
-            .find(|row| row.entry.path == self.tree_keyboard_path)
+            .find(|row| row.entry.path == self.tree.tree_keyboard_path)
             .map(|row| row.entry.clone());
         if let Some(entry) = entry {
             self.tree_copy(&entry, cut, window, cx);
@@ -209,7 +209,7 @@ impl Workspace {
             {
                 write_native_clipboard(None, cx);
             }
-            self.tree_clipboard = Some(TreeClipboard {
+            self.tree.tree_clipboard = Some(TreeClipboard {
                 path: entry.path.clone(),
                 cut,
             });
@@ -218,9 +218,9 @@ impl Workspace {
             let item =
                 ClipboardItem::new_file_list(ExternalPaths([path].into_iter().collect()), cut);
             if write_native_clipboard(Some(item), cx) {
-                self.tree_clipboard = None;
+                self.tree.tree_clipboard = None;
             } else {
-                self.tree_clipboard = Some(TreeClipboard {
+                self.tree.tree_clipboard = Some(TreeClipboard {
                     path: entry.path.clone(),
                     cut,
                 });
@@ -235,7 +235,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = &self.tree_keyboard_path;
+        let path = &self.tree.tree_keyboard_path;
         let directory = if path.as_os_str().is_empty() {
             path.clone()
         } else if let Some(row) = self.rows.iter().find(|row| &row.entry.path == path) {
@@ -305,7 +305,7 @@ impl Workspace {
             }
             return;
         }
-        if let Some(item) = self.tree_clipboard.clone() {
+        if let Some(item) = self.tree.tree_clipboard.clone() {
             self.run_tree_transfer(
                 vec![Source::Worktree(item.path.clone())],
                 directory,
@@ -650,31 +650,19 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
+                let plan = TreeTransferPlan {
+                    repo,
+                    directory,
+                    move_entry,
+                    any_external,
+                    paste,
+                    items,
+                    preflight_errors: errors,
+                };
                 if conflict_indices.is_empty() {
-                    this.execute_tree_transfer(
-                        repo,
-                        directory,
-                        move_entry,
-                        any_external,
-                        paste,
-                        items,
-                        errors,
-                        window,
-                        cx,
-                    );
+                    this.execute_tree_transfer(plan, window, cx);
                 } else {
-                    this.open_transfer_conflict_dialog(
-                        repo,
-                        directory,
-                        move_entry,
-                        any_external,
-                        paste,
-                        items,
-                        conflict_indices,
-                        errors,
-                        window,
-                        cx,
-                    );
+                    this.open_transfer_conflict_dialog(plan, conflict_indices, window, cx);
                 }
             });
         })
@@ -682,19 +670,21 @@ impl Workspace {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_tree_transfer(
         &mut self,
-        repo: Arc<Repository>,
-        directory: PathBuf,
-        move_entry: bool,
-        any_external: bool,
-        paste: Option<Paste>,
-        items: Vec<TransferPlanItem>,
-        preflight_errors: Vec<(PathBuf, anyhow::Error)>,
+        plan: TreeTransferPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let TreeTransferPlan {
+            repo,
+            directory,
+            move_entry,
+            any_external,
+            paste,
+            items,
+            preflight_errors,
+        } = plan;
         let active_items: Vec<_> = items.into_iter().filter(|item| !item.skip).collect();
         if active_items.is_empty() {
             self.tree_busy = false;
@@ -790,11 +780,13 @@ impl Workspace {
                         Ok((destination, old, info)) => {
                             if info.overwrite {
                                 this.invalidate_overwritten_target(
-                                    &repo,
-                                    &destination,
-                                    info.source_is_dir,
-                                    info.dest_is_dir,
-                                    old.is_none() || !move_entry,
+                                    OverwrittenTarget {
+                                        repo: &repo,
+                                        destination: &destination,
+                                        source_is_dir: info.source_is_dir,
+                                        dest_is_dir: info.dest_is_dir,
+                                        reload_file_in_place: old.is_none() || !move_entry,
+                                    },
                                     &mut sync_files,
                                     window,
                                     cx,
@@ -825,9 +817,10 @@ impl Workspace {
                 if move_entry {
                     match paste {
                         Some(Paste::Internal(item))
-                            if failed.is_empty() && this.tree_clipboard.as_ref() == Some(&item) =>
+                            if failed.is_empty()
+                                && this.tree.tree_clipboard.as_ref() == Some(&item) =>
                         {
-                            this.tree_clipboard = None;
+                            this.tree.tree_clipboard = None;
                         }
                         Some(Paste::Native { paths, cut })
                             if failed.len() < paths.paths().len() =>
@@ -846,7 +839,7 @@ impl Workspace {
                     }
                 }
                 if let Some((last_path, last_is_dir)) = succeeded.last() {
-                    this.tree_operation_reveal =
+                    this.tree.tree_operation_reveal =
                         Some(repo_sync::TreeOperationReveal::with_options(
                             last_path,
                             *last_is_dir,
@@ -914,18 +907,20 @@ impl Workspace {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn invalidate_overwritten_target(
         &mut self,
-        repo: &Arc<Repository>,
-        destination: &Path,
-        source_is_dir: bool,
-        dest_is_dir: bool,
-        reload_file_in_place: bool,
+        target: OverwrittenTarget<'_>,
         sync_files: &mut Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let OverwrittenTarget {
+            repo,
+            destination,
+            source_is_dir,
+            dest_is_dir,
+            reload_file_in_place,
+        } = target;
         self.file_probes
             .invalidate(|path| path.starts_with(destination));
         self.markdown_titles
@@ -968,36 +963,18 @@ impl Workspace {
         self.remove_tree_path(repo, destination, affected, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_transfer_conflict_dialog(
         &mut self,
-        repo: Arc<Repository>,
-        directory: PathBuf,
-        move_entry: bool,
-        any_external: bool,
-        paste: Option<Paste>,
-        items: Vec<TransferPlanItem>,
+        plan: TreeTransferPlan,
         conflict_indices: Vec<usize>,
-        preflight_errors: Vec<(PathBuf, anyhow::Error)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let move_entry = plan.move_entry;
+        let any_external = plan.any_external;
         let workspace = cx.entity().downgrade();
-        let dialog_state = cx.new(|cx| {
-            TransferConflictDialog::new(
-                workspace,
-                repo,
-                directory,
-                move_entry,
-                any_external,
-                paste,
-                items,
-                conflict_indices,
-                preflight_errors,
-                window,
-                cx,
-            )
-        });
+        let dialog_state =
+            cx.new(|cx| TransferConflictDialog::new(workspace, plan, conflict_indices, window, cx));
         let title = if move_entry {
             t!("workspace.tree_conflict_move_title")
         } else if any_external {
@@ -1039,6 +1016,26 @@ impl Workspace {
     }
 }
 
+/// Resolved batch of file-tree copy or move operations ready to execute or prompt on conflicts.
+struct TreeTransferPlan {
+    repo: Arc<Repository>,
+    directory: PathBuf,
+    move_entry: bool,
+    any_external: bool,
+    paste: Option<Paste>,
+    items: Vec<TransferPlanItem>,
+    preflight_errors: Vec<(PathBuf, anyhow::Error)>,
+}
+
+/// Target entry metadata for cache and buffer invalidation after a tree overwrite.
+struct OverwrittenTarget<'a> {
+    repo: &'a Arc<Repository>,
+    destination: &'a Path,
+    source_is_dir: bool,
+    dest_is_dir: bool,
+    reload_file_in_place: bool,
+}
+
 struct TransferConflictDialog {
     workspace: WeakEntity<Workspace>,
     repo: Arc<Repository>,
@@ -1060,20 +1057,22 @@ struct TransferConflictDialog {
 }
 
 impl TransferConflictDialog {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         workspace: WeakEntity<Workspace>,
-        repo: Arc<Repository>,
-        directory: PathBuf,
-        move_entry: bool,
-        any_external: bool,
-        paste: Option<Paste>,
-        items: Vec<TransferPlanItem>,
+        plan: TreeTransferPlan,
         conflict_indices: Vec<usize>,
-        preflight_errors: Vec<(PathBuf, anyhow::Error)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let TreeTransferPlan {
+            repo,
+            directory,
+            move_entry,
+            any_external,
+            paste,
+            items,
+            preflight_errors,
+        } = plan;
         let name_input = cx.new(|cx| InputState::new(window, cx));
         let subscription =
             cx.subscribe_in(
@@ -1357,26 +1356,18 @@ impl TransferConflictDialog {
             }
         }
         self.resolved = true;
-        let items = std::mem::take(&mut self.items);
-        let preflight_errors = std::mem::take(&mut self.preflight_errors);
-        let paste = self.paste.take();
-        let repo = self.repo.clone();
-        let directory = self.directory.clone();
-        let move_entry = self.move_entry;
-        let any_external = self.any_external;
+        let plan = TreeTransferPlan {
+            repo: self.repo.clone(),
+            directory: self.directory.clone(),
+            move_entry: self.move_entry,
+            any_external: self.any_external,
+            paste: self.paste.take(),
+            items: std::mem::take(&mut self.items),
+            preflight_errors: std::mem::take(&mut self.preflight_errors),
+        };
         window.close_dialog(cx);
         _ = self.workspace.update(cx, |this, cx| {
-            this.execute_tree_transfer(
-                repo,
-                directory,
-                move_entry,
-                any_external,
-                paste,
-                items,
-                preflight_errors,
-                window,
-                cx,
-            );
+            this.execute_tree_transfer(plan, window, cx);
         });
     }
 
@@ -1950,19 +1941,19 @@ pub(super) fn tree_drop_target(
     })
     .on_drop(move |offer: &ExternalFileOffer, window, cx| {
         _ = offer_workspace.update(cx, |this, cx| {
-            this.tree_drop_target = None;
+            this.tree.tree_drop_target = None;
             this.import_file_offer(offer, offer_directory.clone(), window, cx)
         });
     })
     .on_drop(move |drag: &TreeDrag, window, cx| {
         _ = internal.update(cx, |this, cx| {
-            this.tree_drop_target = None;
+            this.tree.tree_drop_target = None;
             this.tree_drop(drag, internal_directory.clone(), window, cx)
         });
     })
     .on_drop(move |paths: &ExternalPaths, window, cx| {
         _ = workspace.update(cx, |this, cx| {
-            this.tree_drop_target = None;
+            this.tree.tree_drop_target = None;
             this.import_tree_drop(paths, directory.clone(), window, cx)
         });
     })
@@ -2032,8 +2023,8 @@ pub(super) fn drop_indicator_overlay(
                         let workspace = workspace.clone();
                         window.on_next_frame(move |_, cx| {
                             _ = workspace.update(cx, |this, cx| {
-                                if this.tree_drop_target != next_target {
-                                    this.tree_drop_target = next_target;
+                                if this.tree.tree_drop_target != next_target {
+                                    this.tree.tree_drop_target = next_target;
                                     cx.notify();
                                 }
                             });

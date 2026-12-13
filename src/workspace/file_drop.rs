@@ -27,9 +27,9 @@ impl Workspace {
     pub(super) fn accepts_file_drop(&self) -> bool {
         self.repository_ui.opening.is_none()
             && !self.repository_overlay_open()
-            && !self.confirming_close
+            && !self.tab_bar.confirming_close
             && !self.locator.open
-            && self.image_preview.is_none()
+            && self.image_ui.image_preview.is_none()
     }
 
     pub(super) fn file_drop_area(
@@ -50,7 +50,7 @@ impl Workspace {
             .get(path)
             .filter(|_| path.is_absolute())
             .map(|file| {
-                if self.standalone {
+                if self.standalone_state.standalone {
                     file.saved.clone()
                 } else {
                     file.committed.clone()
@@ -187,7 +187,7 @@ impl Workspace {
                             if let Some(prepared) = prepared.as_ref() {
                                 entry.title = prepared.title().map(str::to_owned);
                             }
-                            this.session_revision += 1;
+                            this.window_session.session_revision += 1;
                             document = Some((path, prepared.map(|doc| Task::ready(Ok(doc)))));
                             view = Some(WorkspaceView::Docs);
                         }
@@ -221,7 +221,7 @@ impl Workspace {
                         this.open_doc_at(path, None, None, prepared, window, cx);
                     }
                 }
-                if this.standalone {
+                if this.standalone_state.standalone {
                     this.sync_standalone_watcher(window, cx);
                     this.sync_standalone_title(window, cx);
                 }
@@ -407,7 +407,7 @@ mod tests {
             let root = Root::read(window, cx);
             let workspace = root.view().clone().downcast::<Workspace>().unwrap();
             let ws = workspace.read(cx);
-            assert!(ws.standalone);
+            assert!(ws.standalone_state.standalone);
             assert_eq!(ws.tabs.paths(), &[notes.clone(), text.clone()]);
             assert_eq!(ws.tabs.active(), Some(text.as_path()));
             let notifications = window.notifications(cx).len();
@@ -623,13 +623,13 @@ mod tests {
         }
         visual.update(|window, cx| {
             let this = workspace.read(cx);
-            assert!(this.tab_viewport_width < window.viewport_size().width);
+            assert!(this.tab_bar.tab_viewport_width < window.viewport_size().width);
             assert!(
-                this.tabs_overflow,
+                this.tab_bar.tabs_overflow,
                 "tab viewport: {}",
-                this.tab_viewport_width
+                this.tab_bar.tab_viewport_width
             );
-            assert!(this.tab_scroll.offset().x < px(0.));
+            assert!(this.tab_bar.tab_scroll.offset().x < px(0.));
         });
         visual.simulate_keystrokes("ctrl-tab");
         for _ in 0..3 {
@@ -639,7 +639,7 @@ mod tests {
         visual.update(|_, cx| {
             let this = workspace.read(cx);
             assert_eq!(this.tabs.active(), Some(text.as_path()));
-            assert_eq!(this.tab_scroll.offset().x, px(0.));
+            assert_eq!(this.tab_bar.tab_scroll.offset().x, px(0.));
         });
         visual.simulate_resize(size(px(900.), px(650.)));
         draw(&mut visual);
@@ -688,9 +688,9 @@ mod tests {
                 });
                 this.editor_changed(editor, window, cx);
                 assert!(!this.request_window_close(window, cx));
-                assert!(this.confirming_close);
+                assert!(this.tab_bar.confirming_close);
                 this.resolve_tab_close(&text, false, window, cx);
-                assert!(this.confirming_close);
+                assert!(this.tab_bar.confirming_close);
                 assert_eq!(this.tabs.paths(), std::slice::from_ref(&guide));
                 this.resolve_tab_close(&guide, false, window, cx);
             });

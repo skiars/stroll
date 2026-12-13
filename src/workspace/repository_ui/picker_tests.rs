@@ -166,7 +166,7 @@ fn start_page_file_picker_can_cancel_or_open_a_document_in_place() -> anyhow::Re
         let (start, workspace) = AppCoordinator::active_workspace_and_window(cx).unwrap();
         assert_eq!(start, handle);
         let ws = workspace.read(cx);
-        assert!(ws.standalone);
+        assert!(ws.standalone_state.standalone);
         assert_eq!(ws.view, WorkspaceView::Docs);
         assert_eq!(ws.standalone_active_path(), Some(path.as_path()));
     });

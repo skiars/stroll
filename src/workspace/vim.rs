@@ -431,8 +431,8 @@ impl Workspace {
                                 && this.vim_go_scope(window, cx) == Some(GoScope::Diff))
                             && !this.locator.open
                             && !this.repository_overlay_open()
-                            && !this.confirming_close
-                            && this.image_preview.is_none()
+                            && !this.tab_bar.confirming_close
+                            && this.image_ui.image_preview.is_none()
                             && !window.has_active_dialog(cx))
                         .then(|| this.git.clone())
                         .flatten()
@@ -453,8 +453,8 @@ impl Workspace {
         if !self.config.current().keyboard.vim_mode
             || self.locator.open
             || self.repository_overlay_open()
-            || self.confirming_close
-            || self.image_preview.is_some()
+            || self.tab_bar.confirming_close
+            || self.image_ui.image_preview.is_some()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
         {
@@ -683,7 +683,7 @@ impl Workspace {
     }
 
     fn vim_image_focused(&self, window: &Window) -> bool {
-        self.view == WorkspaceView::Editor && self.image_viewer_focus.is_focused(window)
+        self.view == WorkspaceView::Editor && self.image_ui.image_viewer_focus.is_focused(window)
     }
 
     fn vim_non_text_preview_focused(&self, window: &Window) -> bool {
@@ -696,7 +696,7 @@ impl Workspace {
 
     fn vim_eligible(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
-            || (self.tree_focus.is_focused(window) && self.tree_edit.is_none())
+            || (self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none())
             || self.vim_reader(window, cx).is_some()
             || self.vim_non_text_preview_focused(window)
             || self.vim_source(window, cx).is_some_and(|file| {
@@ -720,8 +720,8 @@ impl Workspace {
         }
         if self.locator.open
             || self.repository_overlay_open()
-            || self.confirming_close
-            || self.image_preview.is_some()
+            || self.tab_bar.confirming_close
+            || self.image_ui.image_preview.is_some()
         {
             self.cancel_vim_keys(cx);
             return;
@@ -1012,7 +1012,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.tree_focus.is_focused(window) || self.tree_edit.is_some() {
+        if !self.tree.tree_focus.is_focused(window) || self.tree.tree_edit.is_some() {
             return false;
         }
         let control = stroke.modifiers
@@ -1070,25 +1070,25 @@ impl Workspace {
             .vim
             .tree_info
             .as_ref()
-            .is_some_and(|info| info.path == self.tree_keyboard_path)
+            .is_some_and(|info| info.path == self.tree.tree_keyboard_path)
         {
             return;
         }
         let Some(index) = self
             .rows
             .iter()
-            .position(|row| !row.entry.directory && row.entry.path == self.tree_keyboard_path)
+            .position(|row| !row.entry.directory && row.entry.path == self.tree.tree_keyboard_path)
         else {
             return;
         };
         self.scroll_tree_row_into_view(index);
-        let focus_out = cx.on_focus_out(&self.tree_focus, window, |this, _, _, cx| {
+        let focus_out = cx.on_focus_out(&self.tree.tree_focus, window, |this, _, _, cx| {
             if this.vim.dismiss_tree_info() {
                 cx.notify();
             }
         });
         self.vim.tree_info = Some(TreeInfo {
-            path: self.tree_keyboard_path.clone(),
+            path: self.tree.tree_keyboard_path.clone(),
             card: Rc::default(),
             _focus_out: focus_out,
         });
@@ -1252,7 +1252,7 @@ impl Workspace {
         let source = self.vim_source(window, cx);
         match command {
             Command::Symbols => self.locator_symbols_available(cx),
-            Command::Projects => self.repository.is_some() && !self.standalone,
+            Command::Projects => self.repository.is_some() && !self.standalone_state.standalone,
             Command::Terminal => self.can_open_terminal(),
             Command::Close => self.view == WorkspaceView::Editor && self.tabs.active().is_some(),
             Command::Comment => source.is_some_and(|file| !self.file_editor_locked(file)),
@@ -1300,7 +1300,7 @@ impl Workspace {
                 self.switch_view_shortcut(&super::SwitchWorkspaceView(view), window, cx);
             }
             Command::Tree if self.view != WorkspaceView::Git => {
-                if self.tree_focus.is_focused(window) {
+                if self.tree.tree_focus.is_focused(window) {
                     if let Some(focus) = self.vim.return_from_tree.take() {
                         focus.focus(window, cx);
                     } else if self.view == WorkspaceView::Docs {
@@ -1461,10 +1461,10 @@ impl Workspace {
             && let Some(index) = self
                 .rows
                 .iter()
-                .position(|row| row.entry.path == self.tree_keyboard_path)
+                .position(|row| row.entry.path == self.tree.tree_keyboard_path)
         {
             self.scroll_tree_row_into_view(index);
-            self.tree_focus.focus(window, cx);
+            self.tree.tree_focus.focus(window, cx);
             cx.notify();
             return;
         }
@@ -1479,16 +1479,16 @@ impl Workspace {
         .filter(|path| !path.is_absolute());
         if let Some(path) = path {
             if self.view == WorkspaceView::Docs {
-                self.docs_tree_reveal =
+                self.docs_state.docs_tree_reveal =
                     Some(super::repo_sync::TreeRevealTarget::active_tab(path.clone()));
             } else {
-                self.tree_selected = Some(path.clone());
-                self.tree_reveal =
+                self.tree.tree_selected = Some(path.clone());
+                self.tree.tree_reveal =
                     Some(super::repo_sync::TreeRevealTarget::active_tab(path.clone()));
             }
             self.focus_tree(path, window, cx);
         } else {
-            self.tree_focus.focus(window, cx);
+            self.tree.tree_focus.focus(window, cx);
             cx.notify();
         }
         self.resume_tree_reveal(window, cx);
@@ -1507,7 +1507,7 @@ impl Workspace {
                 })
             });
         }
-        let in_tree = self.tree_focus.is_focused(window) && self.tree_edit.is_none();
+        let in_tree = self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none();
         let in_source = self.vim_source(window, cx).is_some();
         let reader = self.vim_reader(window, cx);
         let preview = self.view == WorkspaceView::Editor
@@ -1527,7 +1527,11 @@ impl Workspace {
             {
                 self.focus_workspace_content(None, window, cx);
             }
-            "h" if in_content && !in_tree && !self.standalone && self.repository.is_some() => {
+            "h" if in_content
+                && !in_tree
+                && !self.standalone_state.standalone
+                && self.repository.is_some() =>
+            {
                 self.focus_vim_tree(false, window, cx);
             }
             "l" if in_tree => {
@@ -1546,7 +1550,7 @@ impl Workspace {
                 if let Some(preview) = self.active_markdown_preview() {
                     preview.update(cx, |preview, cx| preview.focus_content(window, cx));
                 } else if svg_preview {
-                    self.image_viewer_focus.focus(window, cx);
+                    self.image_ui.image_viewer_focus.focus(window, cx);
                 } else {
                     return false;
                 }
@@ -1621,7 +1625,7 @@ impl Workspace {
 
         let width = window.viewport_size().width;
         let tree_width = self.visible_file_tree_width(width);
-        let in_tree = self.tree_focus.is_focused(window) && self.tree_edit.is_none();
+        let in_tree = self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none();
         let in_document = self.view == WorkspaceView::Docs && reader.is_some();
         if let Some(current) = tree_width
             && (in_tree || (delta < px(0.) && (in_source || in_document)))
@@ -1677,7 +1681,7 @@ impl Workspace {
                 return false;
             }
             return match key.key.as_str() {
-                "h" if !self.standalone && self.repository.is_some() => {
+                "h" if !self.standalone_state.standalone && self.repository.is_some() => {
                     self.focus_vim_tree(true, window, cx);
                     true
                 }
@@ -1707,7 +1711,8 @@ impl Workspace {
             "h" | "l" => self.vim_focus_left_or_right(&key.key, window, cx),
             "j" if self.view == WorkspaceView::Editor
                 && (source.is_some()
-                    || (self.tree_focus.is_focused(window) && self.tree_edit.is_none())
+                    || (self.tree.tree_focus.is_focused(window)
+                        && self.tree.tree_edit.is_none())
                     || self.focus.is_focused(window)
                     || self.vim_reader(window, cx).is_some()
                     || self.vim_non_text_preview_focused(window)

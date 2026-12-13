@@ -186,7 +186,7 @@ impl Workspace {
             || self.terminal_maximized()
             || self.locator.open
             || self.repository_overlay_open()
-            || self.confirming_close
+            || self.tab_bar.confirming_close
         {
             return;
         }

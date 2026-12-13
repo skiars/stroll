@@ -950,7 +950,7 @@ fn locator_matches_markdown_titles_in_docs_and_editor() -> Result<()> {
     wait_for(visual, "docs tree ready", |visual| {
         visual.update(|_, cx| {
             let this = workspace.read(cx);
-            this.view == WorkspaceView::Docs && this.docs_tree_complete
+            this.view == WorkspaceView::Docs && this.docs_state.docs_tree_complete
         })
     })?;
     visual.update(|window, cx| {
@@ -1068,8 +1068,8 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
                 && this.tabs.paths().is_empty()
                 && this.expanded.contains(Path::new("docs"))
                 && this.expanded.contains(Path::new("docs/api"))
-                && this.tree_keyboard_path == Path::new("docs/api")
-                && this.tree_focus.is_focused(window)
+                && this.tree.tree_keyboard_path == Path::new("docs/api")
+                && this.tree.tree_focus.is_focused(window)
         })
     })?;
 
@@ -1125,8 +1125,8 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
                 !this.locator.open
                     && this.tabs.paths().is_empty()
                     && this.expanded.contains(Path::new("src"))
-                    && this.tree_keyboard_path == Path::new("src/main.rs")
-                    && this.tree_focus.is_focused(window)
+                    && this.tree.tree_keyboard_path == Path::new("src/main.rs")
+                    && this.tree.tree_focus.is_focused(window)
             })
         },
     )?;
@@ -1159,7 +1159,7 @@ fn locator_directory_search_preview_and_tree_reveal() -> Result<()> {
                 let this = workspace.read(cx);
                 !this.locator.open
                     && this.tabs.paths().is_empty()
-                    && this.tree_keyboard_path == Path::new("docs/api/readme.md")
+                    && this.tree.tree_keyboard_path == Path::new("docs/api/readme.md")
             })
         },
     )?;
@@ -1386,7 +1386,7 @@ fn locator_fast_probe_non_blank_typing_and_docs_tree_search() -> Result<()> {
     wait_for(visual, "docs tree complete", |visual| {
         visual.update(|_, cx| {
             let this = workspace.read(cx);
-            this.view == WorkspaceView::Docs && this.docs_tree_complete
+            this.view == WorkspaceView::Docs && this.docs_state.docs_tree_complete
         })
     })?;
     visual.update(|window, cx| {

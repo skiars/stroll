@@ -12,6 +12,31 @@ use super::{
     selection_range, surround,
 };
 
+/// Parameters for executing a Vim operator across a resolved buffer range.
+pub(super) struct OperateRequest {
+    pub(super) operator: char,
+    pub(super) range: Range<usize>,
+    pub(super) linewise: bool,
+    pub(super) motion: Motion,
+    pub(super) reg: Option<char>,
+}
+
+/// Parameters for executing a Vim block-mode operator or replacement.
+pub(super) struct BlockEditRequest<'a> {
+    pub(super) span: Block,
+    pub(super) key: char,
+    pub(super) replacement: Option<&'a str>,
+    pub(super) reg: Option<char>,
+}
+
+/// Parameters for incrementing or decrementing numbers across a visual selection.
+struct VisualIncrementRequest {
+    delta: i64,
+    shape: SelectionShape,
+    is_block: bool,
+    progressive: bool,
+}
+
 impl Source {
     fn apply_edits(
         &mut self,
@@ -757,22 +782,35 @@ impl Source {
     ) {
         let at = editor.cursor();
         if let Some((range, linewise)) = self.resolve_motion_range(editor, motion, at, cx) {
-            self.operate(editor, operator, range, linewise, motion, reg, window, cx);
+            self.operate(
+                editor,
+                OperateRequest {
+                    operator,
+                    range,
+                    linewise,
+                    motion,
+                    reg,
+                },
+                window,
+                cx,
+            );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn operate(
         &mut self,
         editor: &mut EditorState,
-        operator: char,
-        range: Range<usize>,
-        linewise: bool,
-        motion: Motion,
-        reg: Option<char>,
+        request: OperateRequest,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        let OperateRequest {
+            operator,
+            range,
+            linewise,
+            motion,
+            reg,
+        } = request;
         if range.is_empty() && operator != 'c' && !linewise {
             if self.mode.visual() {
                 self.leave_visual(editor, range.start, cx);
@@ -955,17 +993,19 @@ impl Source {
         self.leave_visual(editor, head, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn block_edit(
         &mut self,
         editor: &mut EditorState,
-        span: Block,
-        key: char,
-        replacement: Option<&str>,
-        reg: Option<char>,
+        request: BlockEditRequest<'_>,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        let BlockEditRequest {
+            span,
+            key,
+            replacement,
+            reg,
+        } = request;
         let tab = editor.tab_width();
         if matches!(key, 'd' | 'c' | 'y') {
             let slices = span.slices(editor.text(), tab).collect::<Vec<_>>();
@@ -1357,7 +1397,17 @@ impl Source {
                 };
                 (shape, false)
             };
-            self.apply_increment_visual(editor, delta, shape, is_block, progressive, window, cx);
+            self.apply_increment_visual(
+                editor,
+                VisualIncrementRequest {
+                    delta,
+                    shape,
+                    is_block,
+                    progressive,
+                },
+                window,
+                cx,
+            );
             return;
         }
         self.apply_increment_normal(editor, delta, window, cx);
@@ -1394,17 +1444,19 @@ impl Source {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_increment_visual(
         &mut self,
         editor: &mut EditorState,
-        delta: i64,
-        shape: SelectionShape,
-        is_block: bool,
-        progressive: bool,
+        request: VisualIncrementRequest,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        let VisualIncrementRequest {
+            delta,
+            shape,
+            is_block,
+            progressive,
+        } = request;
         let text = editor.text();
         let mut edits = Vec::new();
         let mut step = 1i64;
@@ -1794,7 +1846,17 @@ impl Source {
                 let row = editor.text().offset_to_point(at).row;
                 let col = Row::new(editor.text(), row, editor.tab_width()).column(at);
                 let block = shape.at(row, col, editor.text());
-                self.block_edit(editor, block, key, Some(&text), None, window, cx);
+                self.block_edit(
+                    editor,
+                    BlockEditRequest {
+                        span: block,
+                        key,
+                        replacement: Some(&text),
+                        reg: None,
+                    },
+                    window,
+                    cx,
+                );
             }
             Change::BlockReplace(shape, key) => {
                 let row = editor.text().offset_to_point(at).row;
@@ -1872,10 +1934,12 @@ impl Source {
                 if let Some((shape, is_block)) = shape {
                     self.apply_increment_visual(
                         editor,
-                        delta,
-                        shape,
-                        is_block,
-                        progressive,
+                        VisualIncrementRequest {
+                            delta,
+                            shape,
+                            is_block,
+                            progressive,
+                        },
                         window,
                         cx,
                     );

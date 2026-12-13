@@ -72,7 +72,7 @@ fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
                     },
                     cx,
                 );
-                let LanguageService::Setup(setup) = &workspace.language_servers[&key] else {
+                let LanguageService::Setup(setup) = &workspace.lsp.language_servers[&key] else {
                     unreachable!()
                 };
                 Ok(setup.shared.clone())
@@ -327,7 +327,8 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
                 .server_project
                 .as_ref()
                 .unwrap();
-            let LanguageService::Setup(setup) = &workspace.language_servers[&project.key] else {
+            let LanguageService::Setup(setup) = &workspace.lsp.language_servers[&project.key]
+            else {
                 unreachable!()
             };
             setup.shared.clone()
@@ -381,7 +382,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
                             .server_project
                             .as_ref()
                             .unwrap();
-                        match workspace.language_servers.get(&project.key) {
+                        match workspace.lsp.language_servers.get(&project.key) {
                             Some(LanguageService::Setup(setup)) => setup.error(cx).unwrap(),
                             _ => unreachable!(),
                         }
@@ -400,7 +401,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
             assert!(workspace.store.lsp_prompt_dismissed("local", "tsc").unwrap());
             let file = workspace.active_file().unwrap();
             let key = &file.server_project.as_ref().unwrap().key;
-            assert!(matches!(workspace.language_servers.get(key), Some(LanguageService::Session { managed: Some(tool), .. }) if tool.version == Bundle::TypeScript.version()));
+            assert!(matches!(workspace.lsp.language_servers.get(key), Some(LanguageService::Session { managed: Some(tool), .. }) if tool.version == Bundle::TypeScript.version()));
             file.language_server.as_ref().unwrap().document.clone()
         });
         let hover = block_on(doc.hover(source.into(), source.rfind("answer").unwrap()))?;
@@ -480,7 +481,7 @@ fn workspace_managed_typescript_shares_ssh_setup_between_windows() -> Result<()>
             })?;
             let current_install = |view: &Workspace| {
                 let key = &view.active_file()?.server_project.as_ref()?.key;
-                match view.language_servers.get(key)? {
+                match view.lsp.language_servers.get(key)? {
                     LanguageService::Setup(setup) => Some(setup.shared.clone()),
                     _ => None,
                 }
@@ -522,7 +523,7 @@ fn workspace_managed_typescript_shares_ssh_setup_between_windows() -> Result<()>
                             ServiceStatus::Failed(error) => anyhow::bail!("{error}"),
                             ServiceStatus::InstallFailed => {
                                 let LanguageService::Setup(setup) =
-                                    &view.language_servers[&project.key]
+                                    &view.lsp.language_servers[&project.key]
                                 else {
                                     unreachable!()
                                 };

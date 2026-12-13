@@ -114,7 +114,7 @@ impl Workspace {
         corner: Pixels,
     ) -> impl IntoElement {
         let labels = self.tab_labels();
-        let more = self.tabs_overflow || self.open_files_list;
+        let more = self.tab_bar.tabs_overflow || self.tab_bar.open_files_list;
         h_flex()
             .id("editor-tab-bar")
             .debug_selector(|| "workspace-tab-bar".into())
@@ -159,10 +159,10 @@ impl Workspace {
         cx: &Context<Self>,
         colors: Palette,
     ) -> impl IntoElement {
-        let scroll = self.tab_scroll.clone();
+        let scroll = self.tab_bar.tab_scroll.clone();
         let measure = cx.weak_entity();
-        let width = self.tab_viewport_width;
-        let was_overflow = self.tabs_overflow;
+        let width = self.tab_bar.tab_viewport_width;
+        let was_overflow = self.tab_bar.tabs_overflow;
         let insertion_line = Rc::new(Cell::new(None));
         let strip = h_flex()
             .id("editor-tab-strip")
@@ -174,7 +174,7 @@ impl Workspace {
             .gap(px(6.))
             .overflow_x_scroll()
             .lock_scroll_axis()
-            .track_scroll(&self.tab_scroll)
+            .track_scroll(&self.tab_bar.tab_scroll)
             .children(
                 self.tabs
                     .paths()
@@ -182,9 +182,9 @@ impl Workspace {
                     .zip(labels)
                     .map(|(path, label)| self.tab_element(path, label, cx, colors)),
             )
-            .when(!self.standalone, |strip| {
+            .when(!self.standalone_state.standalone, |strip| {
                 let owner = cx.weak_entity();
-                let hover_scroll = self.tab_scroll.clone();
+                let hover_scroll = self.tab_bar.tab_scroll.clone();
                 let count = self.tabs.paths().len();
                 let insertion_line = insertion_line.clone();
                 strip
@@ -207,7 +207,7 @@ impl Workspace {
                     .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                         let x = window.mouse_position().x;
                         if let Some((slot, _)) =
-                            tab_insertion_slot(&this.tab_scroll, this.tabs.paths().len(), x)
+                            tab_insertion_slot(&this.tab_bar.tab_scroll, this.tabs.paths().len(), x)
                             && this.tabs.move_to_slot(&drag.path, slot)
                         {
                             this.reveal_active_tab();
@@ -241,8 +241,8 @@ impl Workspace {
                 if resized || overflow != was_overflow {
                     window.on_next_frame(move |_, cx| {
                         _ = measure.update(cx, |this, cx| {
-                            this.tab_viewport_width = bounds.size.width;
-                            this.tabs_overflow = overflow;
+                            this.tab_bar.tab_viewport_width = bounds.size.width;
+                            this.tab_bar.tabs_overflow = overflow;
                             if resized {
                                 this.reveal_active_tab();
                             }
@@ -251,12 +251,12 @@ impl Workspace {
                     });
                 }
             })
-            .child(ScrollableMask::vertical_wheel(&self.tab_scroll))
-            .when(self.tabs_overflow, |this| {
-                this.child(tab_overflow_indicator(&self.tab_scroll, colors))
+            .child(ScrollableMask::vertical_wheel(&self.tab_bar.tab_scroll))
+            .when(self.tab_bar.tabs_overflow, |this| {
+                this.child(tab_overflow_indicator(&self.tab_bar.tab_scroll, colors))
             })
-            .when(!self.standalone, |this| {
-                let scroll = self.tab_scroll.clone();
+            .when(!self.standalone_state.standalone, |this| {
+                let scroll = self.tab_bar.tab_scroll.clone();
                 this.child(
                     canvas(
                         |_, _, _| (),
@@ -317,7 +317,7 @@ impl Workspace {
             .border_1()
             .border_color(transparent_black())
             .text_color(colors.muted)
-            .when(self.standalone, |tab| {
+            .when(self.standalone_state.standalone, |tab| {
                 tab.when(cfg!(target_os = "windows"), |tab| tab.occlude())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -359,7 +359,7 @@ impl Workspace {
                                 this.keep_tab(&select, cx);
                             }
                         }))
-                        .when(!self.standalone, |label_element| {
+                        .when(!self.standalone_state.standalone, |label_element| {
                             label_element.on_drag(
                                 TabDrag {
                                     workspace: cx.weak_entity(),
@@ -409,20 +409,21 @@ impl Workspace {
         colors: Palette,
     ) -> impl IntoElement {
         let workspace = cx.weak_entity();
-        let scroll = self.open_files_scroll.clone();
+        let scroll = self.tab_bar.open_files_scroll.clone();
         Popover::new("all-open-files")
             .dropdown_motion()
             .scrollable(false)
             .anchor(Anchor::TopRight)
             .offset(px(6.))
             .p_2()
-            .open(self.open_files_list)
+            .open(self.tab_bar.open_files_list)
             .on_open_change(cx.listener(move |this, &open, _, cx| {
-                this.open_files_list = open;
+                this.tab_bar.open_files_list = open;
                 if open
                     && let Some(index) = this.tabs.active().and_then(|path| this.tabs.index(path))
                 {
-                    this.open_files_scroll
+                    this.tab_bar
+                        .open_files_scroll
                         .scroll_to_item(index, ScrollStrategy::Center);
                 }
                 cx.notify();
@@ -649,8 +650,9 @@ impl Workspace {
                     workspace
                         .read_with(cx, |this, _| {
                             let is_untitled = super::untitled::is_untitled(&path);
-                            let can_reveal_in_tree =
-                                !this.standalone && !is_untitled && !path.is_absolute();
+                            let can_reveal_in_tree = !this.standalone_state.standalone
+                                && !is_untitled
+                                && !path.is_absolute();
                             (
                                 is_untitled,
                                 can_reveal_in_tree,
@@ -1023,7 +1025,7 @@ mod tests {
         visual.read(|cx| assert_eq!(workspace.read(cx).tabs.paths()[0], paths[1]));
 
         begin_drag(visual);
-        let scroll = visual.read(|cx| workspace.read(cx).tab_scroll.clone());
+        let scroll = visual.read(|cx| workspace.read(cx).tab_bar.tab_scroll.clone());
         let strip = scroll.bounds();
         let destination = point(strip.right() - px(4.), strip.center().y);
         visual.simulate_mouse_move(destination, MouseButton::Left, Modifiers::none());
@@ -1113,7 +1115,7 @@ mod tests {
             .debug_bounds("open-files-trigger")
             .expect("overflow shows the open files trigger");
         assert_eq!(trigger.size, size(px(22.), px(22.)));
-        let scroll = visual.update(|_, cx| workspace.read(cx).tab_scroll.clone());
+        let scroll = visual.update(|_, cx| workspace.read(cx).tab_bar.tab_scroll.clone());
         let viewport = scroll.bounds();
         let select = visual
             .debug_bounds("select-tab:editor-interactions.ts")
@@ -1721,8 +1723,8 @@ mod tests {
             draw(&mut visual);
             visual.update(|window, cx| {
                 let this = workspace.read(cx);
-                assert!(this.tree_focus.is_focused(window));
-                assert_eq!(this.tree_keyboard_path, Path::new("alpha.rs"));
+                assert!(this.tree.tree_focus.is_focused(window));
+                assert_eq!(this.tree.tree_keyboard_path, Path::new("alpha.rs"));
             });
         }
         Ok(())

@@ -207,7 +207,8 @@ impl Workspace {
     }
 
     pub(super) fn can_open_terminal(&self) -> bool {
-        self.repository.is_some() || (self.standalone && self.view == WorkspaceView::Editor)
+        self.repository.is_some()
+            || (self.standalone_state.standalone && self.view == WorkspaceView::Editor)
     }
 
     fn terminal_worktree_key(&self) -> Option<&[u8]> {
@@ -267,7 +268,7 @@ impl Workspace {
         };
         let previous = panel.previous_focus.clone().filter(|previous| {
             self.focus.contains(previous, window)
-                && !self.tree_focus.contains(previous, window)
+                && !self.tree.tree_focus.contains(previous, window)
                 && !panel.focus.contains(previous, window)
         });
         if panel.maximized {
@@ -305,7 +306,7 @@ impl Workspace {
             let terminal = panel.snapshot(self.config.current().terminal.restore_scrollback, cx);
             if self.session.terminal != terminal {
                 self.session.terminal = terminal;
-                self.session_revision += 1;
+                self.window_session.session_revision += 1;
             }
         }
     }
@@ -402,8 +403,8 @@ impl Workspace {
         if !self.terminal_open()
             || self.locator.open
             || self.repository_overlay_open()
-            || self.confirming_close
-            || self.image_preview.is_some()
+            || self.tab_bar.confirming_close
+            || self.image_ui.image_preview.is_some()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || (self.terminal_focused(window, cx) && self.terminal_composing(cx))
@@ -423,7 +424,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.repository_overlay_open() || self.confirming_close || window.has_active_dialog(cx) {
+        if self.repository_overlay_open()
+            || self.tab_bar.confirming_close
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         if self.terminal_focused(window, cx) && self.terminal_composing(cx) {
@@ -452,7 +456,7 @@ impl Workspace {
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_terminal()
-            || self.confirming_close
+            || self.tab_bar.confirming_close
             || self.repository_overlay_open()
             || self.repository_ui.opening.is_some()
         {
@@ -472,6 +476,7 @@ impl Workspace {
         } else {
             self.terminals.standalone.get_or_insert_with(|| {
                 let directory = self
+                    .standalone_state
                     .standalone_home
                     .as_ref()
                     .filter(|home| home.is_dir())
@@ -557,14 +562,14 @@ impl Workspace {
                 SessionEvent::OpenPath { path, position } => {
                     if this.terminal_worktree_key() != worktree.as_deref()
                         || this.view != WorkspaceView::Editor
-                        || this.confirming_close
+                        || this.tab_bar.confirming_close
                         || this.repository_ui.opening.is_some()
                         || this.repository_overlay_open()
                     {
                         return;
                     }
                     let session = session.read(cx);
-                    let reveal_directory = position.is_none() && !this.standalone;
+                    let reveal_directory = position.is_none() && !this.standalone_state.standalone;
                     let path = match &this.repository {
                         Some(repo) => terminal_path_key(repo, path, session, reveal_directory),
                         None => Self::resolve_standalone_path(
@@ -956,7 +961,7 @@ impl Workspace {
                 .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
                     if !this.repository_overlay_open()
                         && this.repository_ui.opening.is_none()
-                        && !this.confirming_close
+                        && !this.tab_bar.confirming_close
                         && !window.has_active_dialog(cx)
                         && !this.terminal_composing(cx)
                     {

@@ -18,12 +18,23 @@ mod motion;
 mod surround;
 
 use block::{Block, Row};
+use edits::{BlockEditRequest, OperateRequest};
 use motion::{
     clip_to_char, count_prefix, first_non_blank, last_row, line, line_end, motion, move_cursor,
     next, parse_target, previous, row_boundary, selection_motion, selection_range,
     text_object_expanding,
 };
 use surround::{SurroundSpec, SurroundTarget};
+
+/// Parameters for applying a Vim `*`, `#`, or visual-mode search query.
+struct SearchQueryRequest {
+    word: String,
+    whole_word: bool,
+    previous: bool,
+    origin: usize,
+    jump_from: usize,
+    count: usize,
+}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Debug)]
 pub(in crate::workspace) enum Mode {
@@ -1808,7 +1819,17 @@ impl Source {
                         if matches!(key, 'D' | 'C') {
                             block.right = None;
                         }
-                        self.block_edit(editor, block, operator, None, reg, window, cx);
+                        self.block_edit(
+                            editor,
+                            BlockEditRequest {
+                                span: block,
+                                key: operator,
+                                replacement: None,
+                                reg,
+                            },
+                            window,
+                            cx,
+                        );
                     } else {
                         let linewise = self.mode == Mode::VisualLine || matches!(key, 'Y' | 'X');
                         let range = if linewise && self.mode == Mode::Visual {
@@ -1823,7 +1844,18 @@ impl Source {
                             editor.selected_range()
                         };
                         let motion = selection_motion(editor, self.mode);
-                        self.operate(editor, operator, range, linewise, motion, reg, window, cx);
+                        self.operate(
+                            editor,
+                            OperateRequest {
+                                operator,
+                                range,
+                                linewise,
+                                motion,
+                                reg,
+                            },
+                            window,
+                            cx,
+                        );
                     }
                 }
                 return handled;
@@ -1831,7 +1863,17 @@ impl Source {
             ("", 'I' | 'A') if self.mode == Mode::VisualBlock => {
                 self.pending_register = None;
                 if editable && let Some(block) = self.block(editor) {
-                    self.block_edit(editor, block, key, None, reg, window, cx);
+                    self.block_edit(
+                        editor,
+                        BlockEditRequest {
+                            span: block,
+                            key,
+                            replacement: None,
+                            reg,
+                        },
+                        window,
+                        cx,
+                    );
                 }
                 return handled;
             }
@@ -2216,7 +2258,18 @@ impl Source {
         };
         let origin = bounds.start + word.start();
         let word = word.as_str().to_owned();
-        self.apply_search_query(editor, word, whole_word, previous, origin, caret, count, cx);
+        self.apply_search_query(
+            editor,
+            SearchQueryRequest {
+                word,
+                whole_word,
+                previous,
+                origin,
+                jump_from: caret,
+                count,
+            },
+            cx,
+        );
     }
 
     fn search_visual(
@@ -2233,21 +2286,34 @@ impl Source {
         let query = editor.text().slice(range.clone()).to_string();
         let caret = range.start;
         self.leave_visual(editor, caret, cx);
-        self.apply_search_query(editor, query, false, previous, caret, caret, count, cx);
+        self.apply_search_query(
+            editor,
+            SearchQueryRequest {
+                word: query,
+                whole_word: false,
+                previous,
+                origin: caret,
+                jump_from: caret,
+                count,
+            },
+            cx,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_search_query(
         &mut self,
         editor: &mut EditorState,
-        word: String,
-        whole_word: bool,
-        previous: bool,
-        origin: usize,
-        jump_from: usize,
-        count: usize,
+        request: SearchQueryRequest,
         cx: &mut Context<EditorState>,
     ) {
+        let SearchQueryRequest {
+            word,
+            whole_word,
+            previous,
+            origin,
+            jump_from,
+            count,
+        } = request;
         let case_insensitive = editor.search_session().case_insensitive;
         if editor.search_session().in_selection {
             editor.set_find_in_selection(false, cx);

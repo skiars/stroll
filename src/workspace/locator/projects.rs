@@ -471,7 +471,7 @@ impl Workspace {
     ) {
         if !self.project_locator_active()
             || self.repository_ui.opening.is_some()
-            || self.confirming_close
+            || self.tab_bar.confirming_close
             || !self.saving.is_empty()
         {
             return;

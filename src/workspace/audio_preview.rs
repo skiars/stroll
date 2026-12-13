@@ -146,7 +146,7 @@ fn playback_command(path: &Path, format: AudioFormat) -> Command {
 
 impl Workspace {
     pub(super) fn preview_audio(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
-        if self.repository_ui.opening.is_some() || self.confirming_close {
+        if self.repository_ui.opening.is_some() || self.tab_bar.confirming_close {
             return;
         }
         let (Some(repo), Some(format)) = (self.repository.clone(), AudioFormat::from_path(&path))

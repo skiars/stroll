@@ -937,7 +937,7 @@ mod tests {
                 });
                 visual.update(|window, cx| {
                     workspace.update(cx, |this, cx| {
-                        this.standalone = true;
+                        this.standalone_state.standalone = true;
                         this.request_file(disk.clone(), FileOpen::Startup, window, cx);
                     });
                 });

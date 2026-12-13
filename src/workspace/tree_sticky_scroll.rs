@@ -76,19 +76,33 @@ fn pinned_rows(
     pinned
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn overlay(
-    rows: Rc<Vec<TreeRow>>,
-    frame: Option<Rc<tree_motion::TreeFrame<TreeRow>>>,
-    scroll: ScrollHandle,
-    workspace: WeakEntity<Workspace>,
-    active: Option<PathBuf>,
-    in_workspace: bool,
-    drop_hover: tree_transfer::DropHover,
-    drop_target: Option<PathBuf>,
-    colors: Palette,
-    gradient: Option<PaneGradient>,
-) -> impl IntoElement {
+/// Snapshot of sidebar tree state and appearance needed to render pinned ancestor rows.
+pub(super) struct StickyOverlayInput {
+    pub(super) rows: Rc<Vec<TreeRow>>,
+    pub(super) frame: Option<Rc<tree_motion::TreeFrame<TreeRow>>>,
+    pub(super) scroll: ScrollHandle,
+    pub(super) workspace: WeakEntity<Workspace>,
+    pub(super) active: Option<PathBuf>,
+    pub(super) in_workspace: bool,
+    pub(super) drop_hover: tree_transfer::DropHover,
+    pub(super) drop_target: Option<PathBuf>,
+    pub(super) colors: Palette,
+    pub(super) gradient: Option<PaneGradient>,
+}
+
+pub(super) fn overlay(input: StickyOverlayInput) -> impl IntoElement {
+    let StickyOverlayInput {
+        rows,
+        frame,
+        scroll,
+        workspace,
+        active,
+        in_workspace,
+        drop_hover,
+        drop_target,
+        colors,
+        gradient,
+    } = input;
     canvas(
         move |bounds, window, cx| {
             // The list prepaints first, so this includes wheel, scrollbar,

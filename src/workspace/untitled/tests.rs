@@ -197,7 +197,7 @@ fn local_repo_cli_keeps_the_draft_if_the_target_appears() -> Result<()> {
     app.dispatch_action(handle, CloseTab);
     app.update_window(handle, |_, window, cx| {
         view.update(cx, |this, cx| {
-            assert!(this.confirming_close);
+            assert!(this.tab_bar.confirming_close);
             let draft = this.tabs.active().unwrap().to_path_buf();
             this.resolve_tab_close(&draft, false, window, cx);
         });
@@ -268,7 +268,7 @@ fn new_standalone_file_menu_opens_a_fresh_window_each_time() -> Result<()> {
         let created = workspace(&mut app, handle)?;
         app.update(|cx| {
             let ws = created.read(cx);
-            assert!(ws.standalone);
+            assert!(ws.standalone_state.standalone);
             assert_eq!(ws.tab_labels(), ["Untitled"]);
         });
     }
@@ -295,7 +295,7 @@ fn new_file_replaces_the_start_page_even_with_another_standalone_window() -> Res
     app.update_window(start, |_, window, cx| {
         assert_eq!(cx.windows().len(), 2);
         assert_eq!(window.window_bounds().get_bounds(), before);
-        assert!(converted.read(cx).standalone);
+        assert!(converted.read(cx).standalone_state.standalone);
         assert_eq!(converted.read(cx).tab_labels(), ["Untitled"]);
         assert_eq!(existing.read(cx).tab_labels(), ["Untitled"]);
         assert!(
@@ -438,7 +438,7 @@ fn dirty_untitled_is_protected_when_closing_or_switching_worktrees() -> Result<(
     app.update_window(handle, |_, window, cx| {
         workspace.update(cx, |this, cx| {
             assert!(!this.request_window_close(window, cx));
-            assert!(this.confirming_close);
+            assert!(this.tab_bar.confirming_close);
             assert!(
                 !this
                     .session
@@ -457,7 +457,7 @@ fn dirty_untitled_is_protected_when_closing_or_switching_worktrees() -> Result<(
                 window,
                 cx,
             );
-            assert!(this.confirming_close);
+            assert!(this.tab_bar.confirming_close);
         });
     })?;
     app.run_until_parked();
@@ -481,7 +481,7 @@ fn dirty_untitled_is_protected_when_closing_or_switching_worktrees() -> Result<(
     app.update(|cx| {
         let this = workspace.read(cx);
         assert_eq!(this.repository.as_ref().unwrap().root, repo_b);
-        assert!(!this.confirming_close);
+        assert!(!this.tab_bar.confirming_close);
         assert!(!this.tabs.paths().iter().any(|path| is_untitled(path)));
     });
     Ok(())

@@ -191,6 +191,7 @@ impl ActiveMenuContext {
         let in_editor = ws.view == WorkspaceView::Editor;
         let has_active_file = in_editor && ws.active_file().is_some();
         let active_real_standalone = ws
+            .standalone_state
             .standalone
             .then(|| ws.standalone_active_path())
             .flatten()
@@ -214,7 +215,7 @@ impl ActiveMenuContext {
             has_window: true,
             has_repository: ws.repository.is_some(),
             can_open_terminal: ws.can_open_terminal(),
-            standalone: ws.standalone,
+            standalone: ws.standalone_state.standalone,
             in_editor,
             has_active_file,
             can_save,
@@ -596,7 +597,7 @@ impl Workspace {
             return;
         }
         self.repository_ui.menu_open = false;
-        self.open_files_list = false;
+        self.tab_bar.open_files_list = false;
         self.app_menu.action_context = window.focused(cx).or_else(|| Some(self.focus.clone()));
         let ctx = ActiveMenuContext::from_workspace(self);
         self.app_menu.menus = build_app_menus_for_context(ctx, cx)

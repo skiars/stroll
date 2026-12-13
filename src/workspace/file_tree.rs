@@ -411,10 +411,10 @@ pub(super) fn tree_menu(
                     this.repository.clone().map(|repo| {
                         (
                             repo,
-                            this.tree_busy || this.tree_edit.is_some(),
+                            this.tree_busy || this.tree.tree_edit.is_some(),
                             this.tree_clipboard_available(cx),
                             this.tree_paste_available(cx),
-                            this.tree_focus.clone(),
+                            this.tree.tree_focus.clone(),
                         )
                     })
                 })
@@ -569,7 +569,7 @@ pub(super) fn document_tree_menu(
                 .read_with(cx, |this, _| {
                     this.repository
                         .clone()
-                        .map(|repo| (repo, this.tree_focus.clone()))
+                        .map(|repo| (repo, this.tree.tree_focus.clone()))
                 })
                 .ok()
                 .flatten()
@@ -699,9 +699,9 @@ impl Workspace {
         let handle = &self.tree_horizontal.handle;
         if !self.config.current().appearance.file_tree_horizontal_scroll
             || !visible
-            || self.standalone
-            || self.tree_edit.is_some()
-            || self.confirming_close
+            || self.standalone_state.standalone
+            || self.tree.tree_edit.is_some()
+            || self.tab_bar.confirming_close
             || self.repository_overlay_open()
             || self.repository_ui.opening.is_some()
             || self.locator.open
@@ -751,7 +751,7 @@ impl Workspace {
             return true;
         }
         let expanded = if self.view == WorkspaceView::Docs {
-            &mut self.docs_expanded
+            &mut self.docs_state.docs_expanded
         } else {
             &mut self.expanded
         };
@@ -786,15 +786,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.tree_focus.is_focused(window)
-            || self.tree_edit.is_some()
+        if !self.tree.tree_focus.is_focused(window)
+            || self.tree.tree_edit.is_some()
             || self.repository_ui.opening.is_some()
-            || self.confirming_close
+            || self.tab_bar.confirming_close
         {
             return;
         }
         let Some(entry) = self.rows.iter().map(|row| &row.entry).find(|entry| {
-            entry.path == self.tree_keyboard_path && !entry.directory && !entry.symlink
+            entry.path == self.tree.tree_keyboard_path && !entry.directory && !entry.symlink
         }) else {
             return;
         };
@@ -814,7 +814,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.tree_focus.is_focused(window) || self.tree_edit.is_some() || self.rows.is_empty() {
+        if !self.tree.tree_focus.is_focused(window)
+            || self.tree.tree_edit.is_some()
+            || self.rows.is_empty()
+        {
             return;
         }
 
@@ -822,6 +825,7 @@ impl Workspace {
         let row_height = self.tree_motion.borrow().row_height();
         let half_page = ((viewport.size.height / row_height) / 2.).max(1.) as usize;
         let mut visible_path = self
+            .tree
             .tree_keyboard_path
             .ancestors()
             .filter_map(|path| self.rows.iter().position(|row| row.entry.path == path));
@@ -829,7 +833,7 @@ impl Workspace {
             NavigateTree::First => Some(0),
             NavigateTree::Last => Some(self.rows.len() - 1),
             _ => match visible_path.next() {
-                Some(index) if self.rows[index].entry.path == self.tree_keyboard_path => {
+                Some(index) if self.rows[index].entry.path == self.tree.tree_keyboard_path => {
                     let row = &self.rows[index];
                     match direction {
                         NavigateTree::Up => index.checked_sub(1),
@@ -869,13 +873,13 @@ impl Workspace {
     }
 
     pub(super) fn copy_tree_relative_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tree_focus.is_focused(window) || self.tree_edit.is_some() {
+        if !self.tree.tree_focus.is_focused(window) || self.tree.tree_edit.is_some() {
             return;
         }
         if let Some(row) = self
             .rows
             .iter()
-            .find(|row| row.entry.path == self.tree_keyboard_path)
+            .find(|row| row.entry.path == self.tree.tree_keyboard_path)
         {
             self.tree_action(
                 TreeAction::CopyPath(false),
@@ -892,7 +896,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view != WorkspaceView::Editor || self.tree_busy || self.tree_edit.is_some() {
+        if self.view != WorkspaceView::Editor || self.tree_busy || self.tree.tree_edit.is_some() {
             return;
         }
         let Some(repo) = &self.repository else {
@@ -909,7 +913,7 @@ impl Workspace {
         let entry = self
             .rows
             .iter()
-            .find(|row| row.entry.path == self.tree_keyboard_path)
+            .find(|row| row.entry.path == self.tree.tree_keyboard_path)
             .map(|row| row.entry.clone());
         if entry.is_some() || matches!(action, TreeAction::Refresh) {
             self.tree_action(action, entry, window, cx);
@@ -982,7 +986,7 @@ impl Workspace {
                 self.begin_tree_edit(path, directory, None, window, cx)
             }
             TreeAction::Rename | TreeAction::Delete => {
-                if self.tree_busy || self.tree_edit.is_some() {
+                if self.tree_busy || self.tree.tree_edit.is_some() {
                     return;
                 }
                 self.tree_busy = true;
@@ -1025,7 +1029,7 @@ impl Workspace {
             TreeAction::Collapse => {
                 self.tree_motion.get_mut().start();
                 self.expanded.clear();
-                self.tree_reveal = None;
+                self.tree.tree_reveal = None;
                 self.cancel_tree_operation_reveal();
                 self.rebuild_tree();
                 cx.notify();
@@ -1041,7 +1045,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tree_busy || self.tree_edit.is_some() {
+        if self.tree_busy || self.tree.tree_edit.is_some() {
             return;
         }
         self.cancel_tree_operation_reveal();
@@ -1066,7 +1070,7 @@ impl Workspace {
                 |this, input, event, window, cx| match event {
                     InputEvent::PressEnter { .. } => this.submit_tree_edit(window, cx),
                     InputEvent::Change => {
-                        if let Some(edit) = &mut this.tree_edit
+                        if let Some(edit) = &mut this.tree.tree_edit
                             && edit
                                 .error
                                 .as_ref()
@@ -1076,7 +1080,7 @@ impl Workspace {
                             cx.notify();
                         }
                     }
-                    InputEvent::Blur if this.tree_edit.is_some() => {
+                    InputEvent::Blur if this.tree.tree_edit.is_some() => {
                         this.finish_tree_edit(window, cx)
                     }
                     _ => {}
@@ -1104,12 +1108,12 @@ impl Workspace {
         edit.input.update(cx, |state, cx| {
             state.set_selected_range(0..selection_end, cx)
         });
-        self.tree_edit = Some(edit);
+        self.tree.tree_edit = Some(edit);
         cx.notify();
     }
 
     pub(super) fn finish_tree_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(edit) = self.tree_edit.take()
+        if let Some(edit) = self.tree.tree_edit.take()
             && edit.input.read(cx).focus_handle(cx).is_focused(window)
             && let Some(focus) = edit.return_focus
         {
@@ -1120,7 +1124,7 @@ impl Workspace {
     }
 
     fn submit_tree_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.tree_edit.as_mut().filter(|_| !self.tree_busy) else {
+        let Some(edit) = self.tree.tree_edit.as_mut().filter(|_| !self.tree_busy) else {
             return;
         };
         let name = edit.input.read(cx).value().to_string();
@@ -1340,7 +1344,7 @@ impl Workspace {
             .unwrap_or_default();
         self.cancel_file_open();
         self.tree_busy = true;
-        if let Some(edit) = &mut self.tree_edit {
+        if let Some(edit) = &mut self.tree.tree_edit {
             edit.error = None;
         }
         let target = path.clone();
@@ -1361,12 +1365,12 @@ impl Workspace {
                     Ok(()) => {
                         let editing = this.view == WorkspaceView::Editor
                             && this.repository_ui.opening.is_none()
-                            && !this.confirming_close
-                            && this.tree_edit.as_ref().is_some_and(|edit| {
+                            && !this.tab_bar.confirming_close
+                            && this.tree.tree_edit.as_ref().is_some_and(|edit| {
                                 edit.input.read(cx).focus_handle(cx).is_focused(window)
                             });
                         if editing {
-                            this.tree_reveal = None;
+                            this.tree.tree_reveal = None;
                         }
                         this.finish_tree_edit(window, cx);
                         let reveal = if create {
@@ -1383,10 +1387,10 @@ impl Workspace {
                             }
                         }
                         if editing && let Some(target) = reveal {
-                            this.tree_operation_reveal =
+                            this.tree.tree_operation_reveal =
                                 Some(repo_sync::TreeOperationReveal::new(&target));
                             if !open {
-                                this.tree_focus.focus(window, cx);
+                                this.tree.tree_focus.focus(window, cx);
                             }
                         } else if deleted
                             && this.view == WorkspaceView::Editor
@@ -1394,9 +1398,9 @@ impl Workspace {
                             && !window.has_active_dialog(cx)
                             && !this.locator.open
                             && !this.repository_overlay_open()
-                            && !this.confirming_close
+                            && !this.tab_bar.confirming_close
                         {
-                            this.tree_focus.focus(window, cx);
+                            this.tree.tree_focus.focus(window, cx);
                         }
                         let parents = path.ancestors().skip(1);
                         if create {
@@ -1418,7 +1422,7 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        if let Some(edit) = &mut this.tree_edit {
+                        if let Some(edit) = &mut this.tree.tree_edit {
                             edit.error = Some(TreeEditError {
                                 value: edit.input.read(cx).value().to_string(),
                                 message: format!("{error:#}").into(),
@@ -1471,7 +1475,7 @@ impl Workspace {
             .is_some_and(|path| path.starts_with(from));
         self.capture_active_file_position(cx);
         self.capture_document_position(cx);
-        if self.standalone {
+        if self.standalone_state.standalone {
             self.sync_standalone_title(window, cx);
             self.sync_standalone_watcher(window, cx);
         }
@@ -1573,9 +1577,14 @@ impl Workspace {
         if let Some(history) = self.source_history_mut() {
             history.remap(&map);
         }
-        self.tree_keyboard_path = map(&self.tree_keyboard_path);
+        self.tree.tree_keyboard_path = map(&self.tree.tree_keyboard_path);
         self.expanded = self.expanded.iter().map(|path| map(path)).collect();
-        self.docs_expanded = self.docs_expanded.iter().map(|path| map(path)).collect();
+        self.docs_state.docs_expanded = self
+            .docs_state
+            .docs_expanded
+            .iter()
+            .map(|path| map(path))
+            .collect();
         self.session.documents = std::mem::take(&mut self.session.documents)
             .into_iter()
             .map(|(path, position)| (map(&path), position))
@@ -1608,7 +1617,7 @@ impl Workspace {
                 self.watch_editor_git(window, cx);
             }
         }
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
         self.queue_draft_relocations(relocations);
         if let Err(error) = self.flush_session(cx) {
             self.show_error(error, window, cx);
@@ -1630,8 +1639,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tree_keyboard_path.starts_with(target) {
-            self.tree_keyboard_path =
+        if self.tree.tree_keyboard_path.starts_with(target) {
+            self.tree.tree_keyboard_path =
                 if let Some(index) = self.rows.iter().position(|row| row.entry.path == target) {
                     let parent = self.rows[index].parent;
                     let subtree_end = self.rows[index].subtree_end;
@@ -1650,8 +1659,8 @@ impl Workspace {
                     target.parent().unwrap_or(Path::new("")).to_owned()
                 };
         }
-        self.tree_reveal = None;
-        self.docs_tree_reveal = None;
+        self.tree.tree_reveal = None;
+        self.docs_state.docs_tree_reveal = None;
         self.cancel_tree_operation_reveal();
         let previous = self.tabs.active().map(Path::to_owned);
         if matches!(
@@ -1709,8 +1718,10 @@ impl Workspace {
             }
         }
         self.expanded.retain(|path| !path.starts_with(target));
-        self.docs_expanded.retain(|path| !path.starts_with(target));
-        self.tree_selected = self
+        self.docs_state
+            .docs_expanded
+            .retain(|path| !path.starts_with(target));
+        self.tree.tree_selected = self
             .tabs
             .active()
             .filter(|path| !path.is_absolute() && !untitled::is_untitled(path))
@@ -1718,7 +1729,7 @@ impl Workspace {
         if previous.as_deref() != self.tabs.active() {
             self.restore_active_file_preserving_tree(window, cx);
         }
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
     }
 
     fn save_tree_copy(

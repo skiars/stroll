@@ -32,12 +32,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.repository.clone().filter(|_| self.startup_lsp.enabled) else {
+        let Some(repo) = self
+            .repository
+            .clone()
+            .filter(|_| self.lsp.startup_lsp.enabled)
+        else {
             return;
         };
         let trusted = self.session.worktree_lsp_trusted;
         let previous = repo.worktree_lsp.read().unwrap().clone();
-        let defaults = self.startup_lsp.clone();
+        let defaults = self.lsp.startup_lsp.clone();
         let paths: Vec<_> = self
             .files
             .values()
@@ -80,7 +84,7 @@ impl Workspace {
                 (config, update)
             })
         };
-        self.worktree_language.reload = cx.spawn_in(window, async move |this, cx| {
+        self.lsp.worktree_language.reload = cx.spawn_in(window, async move |this, cx| {
             let (config, update) = reading.await;
             _ = this.update_in(cx, |this, window, cx| {
                 if !this
@@ -93,17 +97,17 @@ impl Workspace {
                 }
                 match config {
                     Ok(config) => {
-                        this.worktree_language.error = None;
-                        this.worktree_language.configured = !config.is_empty();
-                        if !trusted && !config.is_empty() && !this.worktree_language.prompted {
+                        this.lsp.worktree_language.error = None;
+                        this.lsp.worktree_language.configured = !config.is_empty();
+                        if !trusted && !config.is_empty() && !this.lsp.worktree_language.prompted {
                             this.prompt_worktree_language_trust(window, cx);
                         }
                     }
                     Err(error) => {
                         let error = format!("{error:#}");
-                        if this.worktree_language.error.as_ref() != Some(&error) {
+                        if this.lsp.worktree_language.error.as_ref() != Some(&error) {
                             toast::error(window, cx, error.clone());
-                            this.worktree_language.error = Some(error);
+                            this.lsp.worktree_language.error = Some(error);
                         }
                     }
                 }
@@ -138,7 +142,7 @@ impl Workspace {
                         this.resolve_file_language_service(&path, cx);
                     }
                 }
-                if this.worktree_language.configured && this.repository_watch_pending {
+                if this.lsp.worktree_language.configured && this.repository_watch_pending {
                     this.repository_watch_pending = false;
                     this.watch_repository(window, cx);
                 }
@@ -151,7 +155,7 @@ impl Workspace {
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        self.worktree_language.prompted = true;
+        self.lsp.worktree_language.prompted = true;
         let prompt = window.prompt(
             PromptLevel::Warning,
             &t!("lsp.worktree_trust_title"),
@@ -188,7 +192,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.session.worktree_lsp_trusted = trusted;
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
         self.refresh_worktree_language(window, cx);
     }
 
@@ -198,17 +202,19 @@ impl Workspace {
         colors: Palette,
     ) -> Option<impl IntoElement> {
         let trusted = self.session.worktree_lsp_trusted;
-        if !self.worktree_language.configured && !trusted && self.worktree_language.error.is_none()
+        if !self.lsp.worktree_language.configured
+            && !trusted
+            && self.lsp.worktree_language.error.is_none()
         {
             return None;
         }
         Some(
             v_flex()
                 .gap_2()
-                .when_some(self.worktree_language.error.clone(), |panel, error| {
+                .when_some(self.lsp.worktree_language.error.clone(), |panel, error| {
                     panel.child(last_error(error, colors))
                 })
-                .when(self.worktree_language.configured || trusted, |panel| {
+                .when(self.lsp.worktree_language.configured || trusted, |panel| {
                     panel.child(
                         action_button("worktree-language-trust")
                             .small()
@@ -260,7 +266,7 @@ impl Workspace {
                     .map(|project| project.key.clone())
             })
             .collect();
-        self.language_servers.retain(|key, service| {
+        self.lsp.language_servers.retain(|key, service| {
             let obsolete = match &key.server {
                 ServiceServer::Worktree(server) => {
                     config.entry(&server.0.entry.id).is_none_or(|entry| {
@@ -272,7 +278,7 @@ impl Workspace {
             if !in_use.contains(key) && (obsolete || previous.contains(key)) {
                 if let LanguageService::Session { client, .. } = service {
                     client.stop();
-                    self.worktree_language.retiring.push((
+                    self.lsp.worktree_language.retiring.push((
                         key.server_id().to_owned(),
                         key.remote,
                         client.stopped(),
@@ -288,7 +294,7 @@ impl Workspace {
                 .server_project
                 .as_ref()
                 .map(|project| project.key.clone());
-            if let Some(key) = key.filter(|key| !self.language_servers.contains_key(key)) {
+            if let Some(key) = key.filter(|key| !self.lsp.language_servers.contains_key(key)) {
                 self.start_language_service(&key, cx);
             } else {
                 self.connect_file_to_language_service(&path, cx);

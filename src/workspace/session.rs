@@ -112,13 +112,15 @@ impl Workspace {
                     .await;
                 let Ok(write) = workspace.update(cx, |this, cx| {
                     this.capture_session(cx);
-                    if this.session_revision == this.session_write.lock().unwrap().revision {
+                    if this.window_session.session_revision
+                        == this.window_session.session_write.lock().unwrap().revision
+                    {
                         return None;
                     }
                     let session = this.saved_session()?;
                     let store = this.store.clone();
-                    let state = this.session_write.clone();
-                    let revision = this.session_revision;
+                    let state = this.window_session.session_write.clone();
+                    let revision = this.window_session.session_revision;
                     let write = cx.background_spawn(async move {
                         state.lock().unwrap().write(&store, revision, session)
                     });
@@ -130,7 +132,7 @@ impl Workspace {
                     && let Err(error) = write.await
                 {
                     let _ = workspace.update(cx, |this, cx| {
-                        if revision == this.session_revision {
+                        if revision == this.window_session.session_revision {
                             // The session writer runs without a window to own a toast.
                             eprintln!("session write failed: {error:#}");
                             cx.notify();
@@ -143,7 +145,7 @@ impl Workspace {
     }
 
     pub(super) fn capture_session(&mut self, cx: &App) {
-        if self.repository.is_none() && !self.standalone {
+        if self.repository.is_none() && !self.standalone_state.standalone {
             return;
         }
         self.capture_terminal_session(cx);
@@ -162,26 +164,26 @@ impl Workspace {
         }
         if panels != self.session.panels {
             self.session.panels = panels;
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
         if self.session.editor_tree_expanded != self.expanded {
             self.session.editor_tree_expanded.clone_from(&self.expanded);
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
-        if self.session.docs_tree_expanded != self.docs_expanded {
+        if self.session.docs_tree_expanded != self.docs_state.docs_expanded {
             self.session
                 .docs_tree_expanded
-                .clone_from(&self.docs_expanded);
-            self.session_revision += 1;
+                .clone_from(&self.docs_state.docs_expanded);
+            self.window_session.session_revision += 1;
         }
         if self.session.view != Some(self.view)
-            && (!self.standalone
+            && (!self.standalone_state.standalone
                 || self
                     .standalone_active_path()
                     .is_some_and(|path| !super::untitled::is_untitled(path)))
         {
             self.session.view = Some(self.view);
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
         let mut tabs = self.tabs.clone();
         if tabs
@@ -193,14 +195,14 @@ impl Workspace {
         }
         if self.session.tabs != tabs {
             self.session.tabs = tabs;
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
         if let Some(panel) = &self.git {
             let message = panel.read(cx).commit_draft(cx);
             let draft = (!message.is_empty()).then_some(message.as_str());
             if self.session.commit_draft.as_deref() != draft {
                 self.session.commit_draft = draft.map(str::to_owned);
-                self.session_revision += 1;
+                self.window_session.session_revision += 1;
             }
         }
         match self.view {
@@ -218,7 +220,7 @@ impl Workspace {
                     && self.session.git.as_ref() != Some(&state)
                 {
                     self.session.git = Some(state);
-                    self.session_revision += 1;
+                    self.window_session.session_revision += 1;
                 }
             }
             WorkspaceView::Git => {}
@@ -234,7 +236,7 @@ impl Workspace {
             && self.session.files.get(&path) != Some(&position)
         {
             self.session.files.insert(path, position);
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
@@ -246,12 +248,12 @@ impl Workspace {
             && self.session.documents.get(&doc.path) != Some(&position)
         {
             self.session.documents.insert(doc.path.clone(), position);
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
     fn saved_session(&self) -> Option<SavedSession> {
-        if self.standalone {
+        if self.standalone_state.standalone {
             let path = self
                 .standalone_active_path()
                 .filter(|path| !super::untitled::is_untitled(path))?;
@@ -278,7 +280,7 @@ impl Workspace {
         repo: &Repository,
         session: WorktreeSession,
     ) {
-        let mut writer = self.session_write.lock().unwrap();
+        let mut writer = self.window_session.session_write.lock().unwrap();
         // A reopen may have read the database before flushing this window.
         if !matches!(&writer.baseline, Some(SavedSession::Worktree { key, checkout, .. })
             if key == repo.storage_key() && checkout == repo.checkout_key())
@@ -288,19 +290,25 @@ impl Workspace {
     }
 
     pub(super) fn set_standalone_session_baseline(&self, path: &Path, session: &StandaloneSession) {
-        self.session_write.lock().unwrap().baseline = Some(SavedSession::Standalone {
-            path: path.to_owned(),
-            session: session.clone(),
-        });
+        self.window_session.session_write.lock().unwrap().baseline =
+            Some(SavedSession::Standalone {
+                path: path.to_owned(),
+                session: session.clone(),
+            });
     }
 
     pub(super) fn queue_draft_relocations(&mut self, relocations: Vec<DraftRelocation>) {
-        let revision = self.session_revision;
-        self.session_write.lock().unwrap().relocations.extend(
-            relocations
-                .into_iter()
-                .map(|relocation| (revision, relocation)),
-        );
+        let revision = self.window_session.session_revision;
+        self.window_session
+            .session_write
+            .lock()
+            .unwrap()
+            .relocations
+            .extend(
+                relocations
+                    .into_iter()
+                    .map(|relocation| (revision, relocation)),
+            );
     }
 
     pub(super) fn restore_panel_preferences(&mut self) {
@@ -314,11 +322,11 @@ impl Workspace {
     pub(super) fn flush_session(&mut self, cx: &App) -> Result<()> {
         self.capture_session(cx);
         {
-            let mut writer = self.session_write.lock().unwrap();
-            if writer.revision < self.session_revision
+            let mut writer = self.window_session.session_write.lock().unwrap();
+            if writer.revision < self.window_session.session_revision
                 && let Some(session) = self.saved_session()
             {
-                writer.write(&self.store, self.session_revision, session)?;
+                writer.write(&self.store, self.window_session.session_revision, session)?;
             }
         }
         self.mark_terminal_session_saved();

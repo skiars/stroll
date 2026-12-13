@@ -1169,7 +1169,7 @@ impl Workspace {
         } else {
             Mode::ALL.as_slice()
         };
-        if self.standalone {
+        if self.standalone_state.standalone {
             &modes[..modes.len() - 1]
         } else {
             modes
@@ -1239,7 +1239,7 @@ impl Workspace {
         if (self.repository.is_none() && mode != Mode::References)
             || self.locator.open
             || self.repository_overlay_open()
-            || self.confirming_close
+            || self.tab_bar.confirming_close
             || window.has_active_dialog(cx)
             || self
                 .active_file()
@@ -1278,8 +1278,8 @@ impl Workspace {
             .retarget(true, now);
         self.locator.open = true;
         self.repository_ui.menu_open = false;
-        self.open_files_list = false;
-        self.lsp_panel = None;
+        self.tab_bar.open_files_list = false;
+        self.lsp.lsp_panel = None;
         self.locator.source = self.locator_source(cx).map(Path::to_owned);
         if let Some(file) = self.active_file() {
             file.editor
@@ -1675,7 +1675,7 @@ impl Workspace {
             FileType::All
         };
         let docs_seeded_catalog =
-            (mode == Mode::Files && docs_view && self.docs_tree_seeded).then(|| {
+            (mode == Mode::Files && docs_view && self.docs_state.docs_tree_seeded).then(|| {
                 for (path, title) in self.markdown_titles.cache.iter() {
                     if !path.is_absolute() {
                         titles.seed_known(
@@ -1685,7 +1685,10 @@ impl Workspace {
                         );
                     }
                 }
-                (self.docs_tree.to_locator_catalog(), self.docs_tree_complete)
+                (
+                    self.docs_state.docs_tree.to_locator_catalog(),
+                    self.docs_state.docs_tree_complete,
+                )
             });
         let local_snapshot = (mode == Mode::Files
             && !docs_view
@@ -1907,7 +1910,7 @@ impl Workspace {
                 this.locator.busy = false;
                 let waiting = wait_for_background
                     && if docs_view {
-                        !this.docs_tree_complete
+                        !this.docs_state.docs_tree_complete
                     } else {
                         this.locator.warm_revision.is_some()
                     };
@@ -1938,7 +1941,7 @@ impl Workspace {
                 if this
                     .update_in(cx, |this, window, cx| {
                         let still_waiting_docs =
-                            mode == Mode::Files && docs_view && !this.docs_tree_complete;
+                            mode == Mode::Files && docs_view && !this.docs_state.docs_tree_complete;
                         let still_waiting_tier2 = mode == Mode::Files
                             && !docs_view
                             && this.locator.warm_revision.is_some();
@@ -3427,7 +3430,7 @@ impl Workspace {
                 if !this.locator.results_current {
                     return;
                 }
-                if !this.standalone
+                if !this.standalone_state.standalone
                     && super::shortcuts::matches("locator.reveal", &event.keystroke, cx)
                 {
                     let selected = this.locator_tab().selected;
@@ -3772,7 +3775,7 @@ impl Workspace {
                             button
                                 .tooltip(locator_shortcut_help(
                                     self.locator.mode,
-                                    !self.standalone,
+                                    !self.standalone_state.standalone,
                                     cx,
                                 ))
                                 .tooltip_placement(gpui_component::Placement::Top)
@@ -3794,7 +3797,7 @@ impl Workspace {
                                 .py_1()
                                 .child(locator_shortcut_help(
                                     self.locator.mode,
-                                    !self.standalone,
+                                    !self.standalone_state.standalone,
                                     cx,
                                 )),
                         )
@@ -4034,7 +4037,7 @@ impl Workspace {
         } else {
             path_with_line(entry)
         };
-        let can_reveal = !self.standalone && !entry.path.is_absolute();
+        let can_reveal = !self.standalone_state.standalone && !entry.path.is_absolute();
         let is_directory = entry.directory;
         let title = if let Some(hit) = &entry.hit {
             let accent = colors.accent;
@@ -4435,7 +4438,7 @@ impl Workspace {
         let Some(entry) = self.locator.items.get(index).cloned() else {
             return;
         };
-        if self.standalone || entry.path.is_absolute() {
+        if self.standalone_state.standalone || entry.path.is_absolute() {
             return;
         }
         self.close_locator(false, window, cx);

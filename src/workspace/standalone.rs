@@ -117,12 +117,20 @@ impl StandaloneFiles {
     }
 }
 
+/// Options for opening pre-resolved standalone file paths in a workspace window.
+pub(super) struct StandaloneOpenOptions<'a> {
+    pub(super) drafts: &'a HashSet<PathBuf>,
+    pub(super) fragment: Option<String>,
+    pub(super) view: Option<WorkspaceView>,
+    pub(super) new_window: bool,
+}
+
 impl Workspace {
     pub(super) fn start_page_available(&self) -> bool {
-        !self.standalone
+        !self.standalone_state.standalone
             && self.repository.is_none()
             && self.repository_ui.opening.is_none()
-            && !self.confirming_close
+            && !self.tab_bar.confirming_close
     }
 
     fn is_current_start_page(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -271,7 +279,7 @@ impl Workspace {
             .filter(|(handle, workspace)| {
                 *handle != source && {
                     let workspace = workspace.read(cx);
-                    workspace.standalone && !workspace.confirming_close
+                    workspace.standalone_state.standalone && !workspace.tab_bar.confirming_close
                 }
             })
             .collect::<Vec<_>>();
@@ -319,6 +327,7 @@ impl Workspace {
     fn has_open_standalone_path(&self, path: &Path) -> bool {
         self.tabs.index(path).is_some()
             || self
+                .docs_state
                 .doc_loading
                 .as_ref()
                 .is_some_and(|doc| doc.path == path)
@@ -381,29 +390,34 @@ impl Workspace {
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
         let (resolved, _) = StandaloneFiles::resolve(&store, paths, false)?;
+        let drafts = HashSet::new();
         Self::open_resolved_standalone_files(
             store,
             config,
             resolved,
-            &HashSet::new(),
-            fragment,
-            view,
-            new_window,
+            StandaloneOpenOptions {
+                drafts: &drafts,
+                fragment,
+                view,
+                new_window,
+            },
             cx,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_resolved_standalone_files(
         store: Arc<Store>,
         config: ConfigFile,
         mut resolved: Vec<PathBuf>,
-        drafts: &HashSet<PathBuf>,
-        fragment: Option<String>,
-        view: Option<WorkspaceView>,
-        new_window: bool,
+        options: StandaloneOpenOptions<'_>,
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
+        let StandaloneOpenOptions {
+            drafts,
+            fragment,
+            view,
+            new_window,
+        } = options;
         let mut seen = HashSet::new();
         resolved.retain(|path| seen.insert(path.clone()));
         let view = if resolved.iter().any(|path| drafts.contains(path)) {
@@ -566,7 +580,7 @@ impl Workspace {
             if let Some(root) = handle.downcast::<gpui_component::Root>()
                 && let Ok(root_view) = root.read(cx)
                 && let Ok(ws) = root_view.view().clone().downcast::<Self>()
-                && ws.read(cx).standalone
+                && ws.read(cx).standalone_state.standalone
             {
                 return Some(handle);
             }
@@ -750,7 +764,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.standalone {
+        if self.standalone_state.standalone {
             if let Ok(resolved) = Self::resolve_standalone_path(&self.store, &path) {
                 self.open_files_in_standalone(vec![resolved], fragment, None, window, cx);
             }
@@ -939,7 +953,7 @@ impl Workspace {
     }
 
     pub(super) fn sync_standalone_title(&self, window: &mut Window, cx: &mut App) {
-        if !self.standalone {
+        if !self.standalone_state.standalone {
             return;
         }
         let title = self.standalone_window_title();
@@ -1149,7 +1163,7 @@ fn standalone_markdown_keeps_the_editor_buffer_and_reads_saved_text() -> Result<
         workspace.update(cx, |this, cx| {
             assert!(this.tab_is_dirty(&path));
             assert!(!this.request_window_close(window, cx));
-            assert!(this.confirming_close);
+            assert!(this.tab_bar.confirming_close);
             this.cancel_tab_close(window, cx);
             window.close_dialog(cx);
 
@@ -1393,6 +1407,7 @@ fn standalone_embedded_images_open_the_original_in_the_preview() -> Result<()> {
         visual.update(|_, cx| {
             let preview = workspace
                 .read(cx)
+                .image_ui
                 .image_preview
                 .as_ref()
                 .expect("click should open the image preview");
@@ -1404,7 +1419,7 @@ fn standalone_embedded_images_open_the_original_in_the_preview() -> Result<()> {
         });
         visual.simulate_keystrokes("escape");
         visual.update(|window, cx| {
-            assert!(workspace.read(cx).image_preview.is_none());
+            assert!(workspace.read(cx).image_ui.image_preview.is_none());
             window.remove_window();
         });
     }
@@ -1607,7 +1622,7 @@ fn untitled_tabs_number_sequentially_default_to_plain_text_and_save_as_file() ->
 
     let (first_path, second_path) = app.update(|cx| {
         let ws = workspace.read(cx);
-        assert!(ws.standalone);
+        assert!(ws.standalone_state.standalone);
         let paths = ws.tabs.paths().to_vec();
         assert_eq!(paths.len(), 2);
         assert!(untitled::is_untitled(&paths[0]));
@@ -1741,7 +1756,7 @@ fn app_coordinator_routes_files_by_active_repository_and_shared_standalone_windo
             .downcast::<Workspace>()
             .unwrap();
         let ws = ws.read(cx);
-        assert!(!ws.standalone);
+        assert!(!ws.standalone_state.standalone);
         assert_eq!(ws.tabs.paths(), &[PathBuf::from("lib.rs")]);
     })?;
 
@@ -1754,7 +1769,7 @@ fn app_coordinator_routes_files_by_active_repository_and_shared_standalone_windo
             .downcast::<Workspace>()
             .unwrap();
         let ws = ws.read(cx);
-        assert!(ws.standalone);
+        assert!(ws.standalone_state.standalone);
         assert_eq!(ws.tabs.paths(), &[ext_a.clone(), ext_b.clone()]);
     })?;
     Ok(())

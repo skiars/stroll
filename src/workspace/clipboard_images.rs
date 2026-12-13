@@ -40,7 +40,7 @@ impl RootPlugin for ImagePaste {
                     .clone()
                     .downcast::<Workspace>()
                     && workspace.read(cx).view == WorkspaceView::Editor
-                    && workspace.read(cx).tree_focus.is_focused(window)
+                    && workspace.read(cx).tree.tree_focus.is_focused(window)
                 {
                     workspace.update(cx, |this, cx| this.tree_key_paste(false, window, cx));
                 } else if item.text().is_none() {
@@ -189,7 +189,7 @@ impl SaveImage {
                                     window.close_dialog(cx);
                                 }
                                 if current {
-                                    this.tree_operation_reveal =
+                                    this.tree.tree_operation_reveal =
                                         Some(repo_sync::TreeOperationReveal::with_options(
                                             &destination,
                                             false,

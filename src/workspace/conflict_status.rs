@@ -236,9 +236,9 @@ impl Workspace {
             .scrollable(false)
             .offset(px(6.))
             .p_3()
-            .open(self.conflict_status_open)
+            .open(self.conflict_ui.conflict_status_open)
             .on_open_change(cx.listener(|this, &open, _, cx| {
-                this.conflict_status_open = open;
+                this.conflict_ui.conflict_status_open = open;
                 cx.notify();
             }))
             .trigger(
@@ -273,7 +273,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .id("conflict-status-tooltip-trigger")
                 .debug_selector(|| "status-conflict-indicator".into())
-                .when(!self.conflict_status_open, |trigger| {
+                .when(!self.conflict_ui.conflict_status_open, |trigger| {
                     let tooltip = tooltip.clone();
                     trigger.managed_tooltip(move |window, cx| {
                         Tooltip::new(tooltip.clone()).build(window, cx)
@@ -503,7 +503,7 @@ impl Workspace {
                 let ws_abort = workspace.clone();
                 let ws_complete = workspace.clone();
                 let op_title_abort = op_title.clone();
-                let merge_input = self.conflict_status.merge_message.clone();
+                let merge_input = self.conflict_ui.conflict_status.merge_message.clone();
                 let merge_input_read = merge_input.clone();
                 let merge_empty = merge_input
                     .as_ref()
@@ -530,7 +530,7 @@ impl Workspace {
                                         .label(t!("conflict.abort_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_abort.update(cx, |this, _| {
-                                                this.conflict_status_open = false;
+                                                this.conflict_ui.conflict_status_open = false;
                                             });
                                             confirm_conflict_action(
                                                 ws_abort.clone(),
@@ -598,7 +598,7 @@ impl Workspace {
                                         .label(t!("conflict.abort_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_abort.update(cx, |this, _| {
-                                                this.conflict_status_open = false;
+                                                this.conflict_ui.conflict_status_open = false;
                                             });
                                             confirm_conflict_action(
                                                 ws_abort.clone(),
@@ -617,7 +617,7 @@ impl Workspace {
                                         .label(t!("conflict.skip_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_skip.update(cx, |this, _| {
-                                                this.conflict_status_open = false;
+                                                this.conflict_ui.conflict_status_open = false;
                                             });
                                             confirm_conflict_action(
                                                 ws_skip.clone(),

@@ -480,15 +480,17 @@ impl AppCoordinator {
             let target_reusable = if reuse_window {
                 Self::windows_by_recency(cx).into_iter().find(|(_, ws)| {
                     let ws = ws.read(cx);
-                    !ws.standalone && !ws.confirming_close && ws.repository_ui.opening.is_none()
+                    !ws.standalone_state.standalone
+                        && !ws.tab_bar.confirming_close
+                        && ws.repository_ui.opening.is_none()
                 })
             } else if !new_window {
                 Self::windows_by_recency(cx).into_iter().find(|(_, ws)| {
                     let ws = ws.read(cx);
-                    !ws.standalone
+                    !ws.standalone_state.standalone
                         && ws.repository.is_none()
                         && ws.repository_ui.opening.is_none()
-                        && !ws.confirming_close
+                        && !ws.tab_bar.confirming_close
                 })
             } else {
                 None
@@ -499,7 +501,7 @@ impl AppCoordinator {
                     window.activate_window();
                     workspace.update(cx, |this, cx| {
                         if let Some(view) = view {
-                            this.startup_view = Some(view);
+                            this.window_session.startup_view = Some(view);
                         }
                         this.open_repository_at_directory(loc, directory, open, window, cx);
                     });
@@ -585,7 +587,19 @@ impl AppCoordinator {
         cx.activate(true);
         Ok(handle.into())
     }
+}
 
+/// Options for opening local file paths across repository and standalone windows.
+struct LocalFileOpenOptions {
+    preferred_window: Option<AnyWindowHandle>,
+    force_standalone: bool,
+    view: Option<WorkspaceView>,
+    fragment: Option<String>,
+    new_window: bool,
+    cli: bool,
+}
+
+impl AppCoordinator {
     pub fn open_local_files(
         paths: Vec<PathBuf>,
         preferred_window: Option<AnyWindowHandle>,
@@ -597,27 +611,31 @@ impl AppCoordinator {
     ) -> Result<Vec<AnyWindowHandle>> {
         Self::open_local_files_inner(
             paths,
+            LocalFileOpenOptions {
+                preferred_window,
+                force_standalone,
+                view,
+                fragment,
+                new_window,
+                cli: false,
+            },
+            cx,
+        )
+    }
+
+    fn open_local_files_inner(
+        paths: Vec<PathBuf>,
+        options: LocalFileOpenOptions,
+        cx: &mut App,
+    ) -> Result<Vec<AnyWindowHandle>> {
+        let LocalFileOpenOptions {
             preferred_window,
             force_standalone,
             view,
             fragment,
             new_window,
-            false,
-            cx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_local_files_inner(
-        paths: Vec<PathBuf>,
-        preferred_window: Option<AnyWindowHandle>,
-        force_standalone: bool,
-        view: Option<WorkspaceView>,
-        fragment: Option<String>,
-        new_window: bool,
-        cli: bool,
-        cx: &mut App,
-    ) -> Result<Vec<AnyWindowHandle>> {
+            cli,
+        } = options;
         let (store, config) = {
             let state = cx
                 .try_global::<Self>()
@@ -652,10 +670,12 @@ impl AppCoordinator {
                 store,
                 config,
                 standalone_paths,
-                &drafts,
-                fragment,
-                view,
-                new_window,
+                super::standalone::StandaloneOpenOptions {
+                    drafts: &drafts,
+                    fragment,
+                    view,
+                    new_window,
+                },
                 cx,
             )?;
             handles.push(handle);
@@ -678,9 +698,9 @@ impl AppCoordinator {
             .filter(|(handle, _)| Some(*handle) != excluded_window)
             .filter(|(_, ws)| {
                 let ws = ws.read(cx);
-                !ws.standalone
+                !ws.standalone_state.standalone
                     && ws.repository.is_some()
-                    && !ws.confirming_close
+                    && !ws.tab_bar.confirming_close
                     && ws.repository_ui.opening.is_none()
             })
             .collect::<Vec<_>>();
@@ -820,7 +840,9 @@ impl AppCoordinator {
                 {
                     handle.update(cx, |_, window, cx| {
                         if let Some(view) = request.view {
-                            workspace.update(cx, |this, _| this.startup_view = Some(view));
+                            workspace.update(cx, |this, _| {
+                                this.window_session.startup_view = Some(view)
+                            });
                         }
                         window.activate_window();
                     })?;
@@ -873,12 +895,14 @@ impl AppCoordinator {
         };
         let handles = Self::open_local_files_inner(
             request.paths,
-            preferred,
-            request.standalone,
-            request.view,
-            None,
-            request.new_window,
-            true,
+            LocalFileOpenOptions {
+                preferred_window: preferred,
+                force_standalone: request.standalone,
+                view: request.view,
+                fragment: None,
+                new_window: request.new_window,
+                cli: true,
+            },
             cx,
         )?;
         if let Some(token) = wait {
@@ -894,20 +918,22 @@ impl AppCoordinator {
         cx: &mut App,
     ) -> Result<AnyWindowHandle> {
         let windows = Self::windows_by_recency(cx);
-        let handle =
-            if let Some((handle, _)) = windows.iter().find(|(_, ws)| !ws.read(cx).standalone) {
-                *handle
+        let handle = if let Some((handle, _)) = windows
+            .iter()
+            .find(|(_, ws)| !ws.read(cx).standalone_state.standalone)
+        {
+            *handle
+        } else {
+            let state = cx
+                .try_global::<Self>()
+                .ok_or_else(|| anyhow::anyhow!("AppCoordinator not initialized"))?;
+            let (store, config) = (state.store.clone(), state.config.clone());
+            if windows.is_empty() {
+                Self::restore_app_session(store, config, view, cx)?
             } else {
-                let state = cx
-                    .try_global::<Self>()
-                    .ok_or_else(|| anyhow::anyhow!("AppCoordinator not initialized"))?;
-                let (store, config) = (state.store.clone(), state.config.clone());
-                if windows.is_empty() {
-                    Self::restore_app_session(store, config, view, cx)?
-                } else {
-                    Self::spawn_repository_window(store, config, None, None, view, true, cx)?
-                }
-            };
+                Self::spawn_repository_window(store, config, None, None, view, true, cx)?
+            }
+        };
         _ = handle.update(cx, |_, window, _| window.activate_window());
         cx.activate(true);
         Ok(handle)
@@ -1227,7 +1253,7 @@ impl AppCoordinator {
                 continue;
             };
             let ws = ws.read(cx);
-            let saved = if ws.standalone {
+            let saved = if ws.standalone_state.standalone {
                 let paths: Vec<PathBuf> = ws
                     .tabs
                     .paths()
@@ -1832,7 +1858,7 @@ mod tests {
                     let ws = ws.read(cx);
                     ws.expanded.contains(Path::new("src"))
                         && ws.expanded.contains(Path::new("src/nested_dir"))
-                        && ws.tree_keyboard_path == Path::new("src/nested_dir")
+                        && ws.tree.tree_keyboard_path == Path::new("src/nested_dir")
                 })
             });
             if revealed {

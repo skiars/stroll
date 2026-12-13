@@ -87,7 +87,7 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
             let with_child = memory(visual).unwrap();
 
             click(visual, "status-language-service")?;
-            assert!(visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none()));
+            assert!(visual.update(|_, cx| workspace.read(cx).lsp.lsp_panel.is_none()));
             assert!(memory(visual).is_none());
             wait(visual, "LSP panel dismissal", |visual| {
                 visual.debug_bounds("language-service-memory").is_none()
@@ -177,6 +177,7 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
                     view.active_language_service_key().is_some_and(|key| {
                         key != &alpha
                             && view
+                                .lsp
                                 .language_servers
                                 .get(key)
                                 .and_then(|service| service.client())
@@ -197,7 +198,7 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
             assert!(visual.debug_bounds("language-service-current").is_some());
             visual.simulate_keystrokes("escape");
             wait(visual, "closed LSP panel", |visual| {
-                visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none())
+                visual.update(|_, cx| workspace.read(cx).lsp.lsp_panel.is_none())
             })?;
 
             open(visual, "notes.txt");
@@ -211,7 +212,7 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
             })?;
             let (alpha_process, beta_process) = visual.update(|_, cx| {
                 let view = workspace.read(cx);
-                assert!(view.lsp_panel.is_none());
+                assert!(view.lsp.lsp_panel.is_none());
                 (
                     view.language_memory_process(&alpha).unwrap(),
                     view.language_memory_process(&beta).unwrap(),
@@ -233,7 +234,7 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
             wait(visual, "status tooltip with combined RSS", |visual| {
                 visual.debug_bounds(tooltip_selector).is_some()
             })?;
-            assert!(visual.update(|_, cx| workspace.read(cx).lsp_panel.is_none()));
+            assert!(visual.update(|_, cx| workspace.read(cx).lsp.lsp_panel.is_none()));
 
             click(visual, "status-language-service")?;
             wait(

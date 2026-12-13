@@ -369,7 +369,7 @@ fn rapid_vim_terminal_switch_preserves_the_destination_focus() -> anyhow::Result
             editor,
             editor_focus,
             terminal_focus,
-            view.tree_focus.clone(),
+            view.tree.tree_focus.clone(),
         )
     });
     assert!(visual.debug_bounds("terminal-toolbar").is_some());
@@ -411,7 +411,7 @@ fn rapid_vim_terminal_switch_preserves_the_destination_focus() -> anyhow::Result
 
     switch(visual, "ctrl-h", &tree_focus);
     visual.simulate_keystrokes("j");
-    visual.update(|_, cx| assert_eq!(workspace.read(cx).tree_keyboard_path, second));
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).tree.tree_keyboard_path, second));
     Ok(())
 }
 
@@ -618,7 +618,7 @@ fn docs_shortcut_opens_workspace_terminal_and_restores_worktree_tabs(cx: &mut Te
     visual.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             assert!(view.terminal_maximized());
-            assert!(view.tree_focus.is_focused(window));
+            assert!(view.tree.tree_focus.is_focused(window));
             view.focus_tree(doc_path.into(), window, cx);
         });
     });
@@ -631,8 +631,8 @@ fn docs_shortcut_opens_workspace_terminal_and_restores_worktree_tabs(cx: &mut Te
     visual.simulate_keystrokes("ctrl-h");
     visual.update(|window, cx| {
         let view = workspace.read(cx);
-        assert!(view.tree_focus.is_focused(window));
-        assert_eq!(view.tree_keyboard_path, doc_path);
+        assert!(view.tree.tree_focus.is_focused(window));
+        assert_eq!(view.tree.tree_keyboard_path, doc_path);
     });
     visual.simulate_keystrokes("ctrl-j ctrl-k");
     visual.update(|window, cx| {
@@ -963,7 +963,9 @@ fn standalone_terminal_starts_at_home_and_ends_with_the_window() -> anyhow::Resu
 
     let (workspace, mut visual) = open(&mut app)?;
     visual.update(|window, cx| {
-        workspace.update(cx, |view, _| view.standalone_home = Some(home.clone()));
+        workspace.update(cx, |view, _| {
+            view.standalone_state.standalone_home = Some(home.clone())
+        });
         assert!(workspace.read(cx).repository.is_none());
         window.draw(cx).clear(cx);
     });
@@ -1049,7 +1051,7 @@ fn standalone_terminal_starts_at_home_and_ends_with_the_window() -> anyhow::Resu
     visual.update(|window, cx| {
         reopened.update(cx, |view, _| {
             assert!(view.current_terminal().is_none());
-            view.standalone_home = None;
+            view.standalone_state.standalone_home = None;
         });
         window.draw(cx).clear(cx);
     });
@@ -2281,7 +2283,7 @@ fn terminal_file_links_open_and_position_the_workspace_editor() -> anyhow::Resul
         loop {
             visual.executor().advance_clock(Duration::from_millis(20));
             visual.run_until_parked();
-            if visual.update(|_, cx| workspace.read(cx).tree_keyboard_path == target) {
+            if visual.update(|_, cx| workspace.read(cx).tree.tree_keyboard_path == target) {
                 break;
             }
             anyhow::ensure!(
@@ -2293,7 +2295,7 @@ fn terminal_file_links_open_and_position_the_workspace_editor() -> anyhow::Resul
         visual.update(|window, cx| {
             let view = workspace.read(cx);
             assert!(view.session.panels.editor_tree);
-            assert!(view.tree_focus.is_focused(window));
+            assert!(view.tree.tree_focus.is_focused(window));
             assert!(view.expanded.contains(&target));
             assert_eq!(view.tabs.active(), Some(path));
             assert_eq!(view.tabs.paths().len(), 1);

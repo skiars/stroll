@@ -642,7 +642,7 @@ impl ServiceSignal {
 
 impl Workspace {
     fn can_start_language_service(&self, key: &ServerKey) -> bool {
-        self.startup_lsp.enabled
+        self.lsp.startup_lsp.enabled
             && (!matches!(key.server, ServiceServer::Worktree(_))
                 || self.session.worktree_lsp_trusted)
     }
@@ -698,7 +698,7 @@ impl Workspace {
         managed: Option<Installed>,
         cx: &mut Context<Self>,
     ) {
-        let barriers = &mut self.worktree_language.retiring;
+        let barriers = &mut self.lsp.worktree_language.retiring;
         barriers.retain(|(_, _, stopped)| !stopped.is_closed());
         let wait: Vec<_> = barriers
             .iter()
@@ -759,7 +759,7 @@ impl Workspace {
                     ServiceServer::Builtin(server) => {
                         let server = *server;
                         let (command, source) = server
-                            .local_command(&self.startup_lsp.server(server).command)
+                            .local_command(&self.lsp.startup_lsp.server(server).command)
                             .expect("startup LSP configuration was validated");
                         Client::start_with_command(
                             move || {
@@ -818,7 +818,7 @@ impl Workspace {
         let client = match start {
             Ok(client) => client,
             Err(error) => {
-                self.language_servers.insert(
+                self.lsp.language_servers.insert(
                     key.clone(),
                     LanguageService::Failed(format!(
                         "Could not start the language server: {error:#}"
@@ -845,7 +845,7 @@ impl Workspace {
                 this.language_service_exited(&watched_key, cx)
             });
         });
-        self.language_servers.insert(
+        self.lsp.language_servers.insert(
             key.clone(),
             LanguageService::Session {
                 client,
@@ -935,9 +935,9 @@ impl Workspace {
     }
 
     pub(super) fn refresh_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.startup_lsp.enabled
+        if self.lsp.startup_lsp.enabled
             && let Some(project) = &self.files[path].server_project
-            && !self.language_servers.contains_key(&project.key)
+            && !self.lsp.language_servers.contains_key(&project.key)
         {
             self.start_language_service(&project.key.clone(), cx);
         } else {
@@ -952,7 +952,7 @@ impl Workspace {
         }
         let connection = file.server_project.as_ref().and_then(|project| {
             let Some(LanguageService::Session { client, .. }) =
-                self.language_servers.get(&project.key)
+                self.lsp.language_servers.get(&project.key)
             else {
                 return None;
             };
@@ -1168,7 +1168,8 @@ impl Workspace {
     }
 
     fn language_service_exited(&mut self, key: &ServerKey, cx: &mut Context<Self>) {
-        let Some(LanguageService::Session { restart, .. }) = self.language_servers.get(key) else {
+        let Some(LanguageService::Session { restart, .. }) = self.lsp.language_servers.get(key)
+        else {
             return;
         };
         if *restart {
@@ -1188,14 +1189,14 @@ impl Workspace {
             return;
         }
         if matches!(
-            self.language_servers.get(key),
+            self.lsp.language_servers.get(key),
             Some(LanguageService::Checking { .. } | LanguageService::Setup(_))
         ) {
             return;
         }
         if let Some(LanguageService::Session {
             client, restart, ..
-        }) = self.language_servers.get_mut(key)
+        }) = self.lsp.language_servers.get_mut(key)
         {
             match client.state() {
                 SessionState::Starting if start => return,
@@ -1222,7 +1223,8 @@ impl Workspace {
     }
 
     fn language_service_keys(&self) -> HashSet<&ServerKey> {
-        self.language_servers
+        self.lsp
+            .language_servers
             .keys()
             .chain(
                 self.files
@@ -1236,10 +1238,10 @@ impl Workspace {
         let Some(key) = key else {
             return ServiceStatus::Unsupported;
         };
-        if !self.startup_lsp.enabled {
+        if !self.lsp.startup_lsp.enabled {
             return ServiceStatus::Disabled;
         }
-        match self.language_servers.get(key) {
+        match self.lsp.language_servers.get(key) {
             None => ServiceStatus::Idle,
             Some(LanguageService::Checking { .. }) => ServiceStatus::Starting,
             Some(LanguageService::Setup(setup)) => setup.status(cx),
@@ -1255,11 +1257,15 @@ impl Workspace {
     }
 
     fn language_memory_process(&self, key: &ServerKey) -> Option<LanguageProcess> {
-        self.language_servers.get(key)?.client()?.memory_process()
+        self.lsp
+            .language_servers
+            .get(key)?
+            .client()?
+            .memory_process()
     }
 
     fn language_service_memory(&self, key: &ServerKey) -> Option<ProcessMemory> {
-        self.valid_language_service_memory(key, self.lsp_panel.as_ref()?.memory.get(key)?)
+        self.valid_language_service_memory(key, self.lsp.lsp_panel.as_ref()?.memory.get(key)?)
     }
 
     fn valid_language_service_memory(
@@ -1272,6 +1278,7 @@ impl Workspace {
 
     fn sample_language_service_memory(&self, cx: &App) -> Task<LanguageServiceMemory> {
         let processes: Vec<_> = self
+            .lsp
             .language_servers
             .keys()
             .filter_map(|key| Some((key.clone(), self.language_memory_process(key)?)))
@@ -1291,7 +1298,7 @@ impl Workspace {
     }
 
     fn open_language_service_panel(&mut self, selected: Option<ServerKey>, cx: &mut Context<Self>) {
-        if let Some(panel) = &mut self.lsp_panel {
+        if let Some(panel) = &mut self.lsp.lsp_panel {
             panel.selected = selected;
             return;
         }
@@ -1300,7 +1307,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|repo| repo.ssh.is_some());
         let poll =
-            (self.startup_lsp.enabled && (ProcessMemory::SUPPORTED || remotely)).then(|| {
+            (self.lsp.startup_lsp.enabled && (ProcessMemory::SUPPORTED || remotely)).then(|| {
                 cx.spawn(async move |this, cx| {
                     loop {
                         let Ok(sample) = this.read_with(cx, Self::sample_language_service_memory)
@@ -1310,7 +1317,7 @@ impl Workspace {
                         let samples = sample.await;
                         if this
                             .update(cx, |this, cx| {
-                                if let Some(panel) = &mut this.lsp_panel
+                                if let Some(panel) = &mut this.lsp.lsp_panel
                                     && panel.memory != samples
                                 {
                                     panel.memory = samples;
@@ -1325,7 +1332,7 @@ impl Workspace {
                     }
                 })
             });
-        self.lsp_panel = Some(LanguageServicePanel {
+        self.lsp.lsp_panel = Some(LanguageServicePanel {
             selected,
             memory: HashMap::new(),
             _poll_memory: poll,
@@ -1341,6 +1348,7 @@ impl Workspace {
     ) -> Option<impl IntoElement> {
         let project = file.server_project.as_ref()?;
         let progress = self
+            .lsp
             .language_servers
             .get(&project.key)?
             .client()?
@@ -1390,6 +1398,7 @@ impl Workspace {
         for key in self.language_service_keys() {
             let status = self.language_service_state(Some(key), cx);
             let working = self
+                .lsp
                 .language_servers
                 .get(key)
                 .and_then(LanguageService::client)
@@ -1400,7 +1409,7 @@ impl Workspace {
             .into_iter()
             .find(|signal| counts[*signal as usize] > 0)
             .unwrap_or(ServiceSignal::Inactive);
-        let summary = if !self.startup_lsp.enabled {
+        let summary = if !self.lsp.startup_lsp.enabled {
             t!("lsp.disabled").into_owned()
         } else if counts.iter().all(|count| *count == 0) {
             t!("lsp.no_services").into_owned()
@@ -1423,7 +1432,7 @@ impl Workspace {
             .scrollable(false)
             .offset(px(6.))
             .p_3()
-            .open(self.lsp_panel.is_some())
+            .open(self.lsp.lsp_panel.is_some())
             .on_open_change(cx.listener(|this, &open, _, cx| {
                 if open {
                     this.open_language_service_panel(None, cx);
@@ -1432,7 +1441,7 @@ impl Workspace {
                             .update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
                     }
                 } else {
-                    this.lsp_panel = None;
+                    this.lsp.lsp_panel = None;
                 }
                 cx.notify();
             }))
@@ -1469,7 +1478,7 @@ impl Workspace {
             });
         div()
             .id("language-service-tooltip-trigger")
-            .when(self.lsp_panel.is_none(), |trigger| {
+            .when(self.lsp.lsp_panel.is_none(), |trigger| {
                 trigger.managed_tooltip_request(false, move |bounds, window, cx| {
                     Some(LanguageServiceTooltip::request(
                         workspace.clone(),
@@ -1499,6 +1508,7 @@ impl Workspace {
             .text_size(px(12.));
         let body_height = (viewport.height - px(102.)).max(px(0.)).min(px(420.));
         if let Some(key) = self
+            .lsp
             .lsp_panel
             .as_ref()
             .and_then(|panel| panel.selected.as_ref())
@@ -1516,7 +1526,7 @@ impl Workspace {
                         .debug_selector(|| "language-service-back".into())
                         .on_click(move |_, window, cx| {
                             _ = back_workspace.update(cx, |this, cx| {
-                                if let Some(panel) = &mut this.lsp_panel {
+                                if let Some(panel) = &mut this.lsp.lsp_panel {
                                     panel.selected = None;
                                     focus.focus(window, cx);
                                     cx.notify();
@@ -1555,7 +1565,7 @@ impl Workspace {
                 t!("lsp.service_count_other", count = count)
             };
             let summary = format!("{} · {}", count_label, memory_label(total));
-            let empty = if self.startup_lsp.enabled {
+            let empty = if self.lsp.startup_lsp.enabled {
                 t!("lsp.no_services")
             } else {
                 t!("lsp.disabled")
@@ -1611,7 +1621,7 @@ impl Workspace {
             ServiceServer::Builtin(server) => {
                 if key.remote
                     || matches!(
-                        self.language_servers.get(key),
+                        self.lsp.language_servers.get(key),
                         Some(
                             LanguageService::Setup(_)
                                 | LanguageService::Session {
@@ -1623,7 +1633,7 @@ impl Workspace {
                 {
                     server.name().to_owned()
                 } else {
-                    server.local_display_name(&self.startup_lsp.server(*server).command)
+                    server.local_display_name(&self.lsp.startup_lsp.server(*server).command)
                 }
             }
             ServiceServer::External(server) => server.server.command.clone(),
@@ -1643,6 +1653,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let status = self.language_service_state(Some(key), cx);
         let progress = self
+            .lsp
             .language_servers
             .get(key)
             .and_then(LanguageService::client)
@@ -1774,7 +1785,7 @@ impl Workspace {
             )
             .on_click(move |_, window, cx| {
                 _ = workspace.update(cx, |this, cx| {
-                    if let Some(panel) = &mut this.lsp_panel {
+                    if let Some(panel) = &mut this.lsp.lsp_panel {
                         panel.selected = Some(key.clone());
                         focus.focus(window, cx);
                         cx.notify();
@@ -1791,7 +1802,7 @@ impl Workspace {
         cx: &App,
     ) -> Div {
         let status = self.language_service_state(Some(key), cx);
-        let service = self.language_servers.get(key);
+        let service = self.lsp.language_servers.get(key);
         let setup = match service {
             Some(LanguageService::Setup(setup)) => Some(setup),
             _ => None,
@@ -2186,7 +2197,7 @@ mod tests {
                     let view = workspace.read(cx);
                     let file = view.active_file().unwrap();
                     let key = &file.server_project.as_ref().unwrap().key;
-                    let LanguageService::Session { client, .. } = &view.language_servers[key]
+                    let LanguageService::Session { client, .. } = &view.lsp.language_servers[key]
                     else {
                         panic!("Expected a running language server");
                     };

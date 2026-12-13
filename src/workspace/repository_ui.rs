@@ -423,7 +423,8 @@ impl Workspace {
     }
 
     fn repository_picker_visible(&self) -> bool {
-        !self.standalone && (self.repository.is_none() || self.repository_ui.picker_open)
+        !self.standalone_state.standalone
+            && (self.repository.is_none() || self.repository_ui.picker_open)
     }
 
     pub fn show_repository_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -439,7 +440,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.standalone || self.confirming_close || self.repository_ui.opening.is_some() {
+        if self.standalone_state.standalone
+            || self.tab_bar.confirming_close
+            || self.repository_ui.opening.is_some()
+        {
             return;
         }
         if self.repository.is_none() {
@@ -451,7 +455,7 @@ impl Workspace {
                 file.editor
                     .update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
             }
-            self.open_files_list = false;
+            self.tab_bar.open_files_list = false;
             self.repository_ui.menu_open = false;
             self.repository_ui.error = None;
             self.repository_ui.previous_focus =
@@ -1485,7 +1489,7 @@ impl Workspace {
             .open(ui.menu_open)
             .track_focus(&ui.menu_focus)
             .on_open_change(cx.listener(|this, &open, window, cx| {
-                if open && (this.repository_ui.picker_open || this.confirming_close) {
+                if open && (this.repository_ui.picker_open || this.tab_bar.confirming_close) {
                     if this.repository_ui.picker_open {
                         this.repository_ui
                             .input()
@@ -1504,7 +1508,7 @@ impl Workspace {
                     this.repository_ui
                         .menu_scroll
                         .set_offset(point(px(0.), px(0.)));
-                    this.open_files_list = false;
+                    this.tab_bar.open_files_list = false;
                     if let Some(file) = this.active_file() {
                         file.editor
                             .update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
@@ -2586,7 +2590,7 @@ impl Workspace {
         let Some((target, workspace)) = AppCoordinator::find_repository_window(root, cx) else {
             return false;
         };
-        if target == window.window_handle() || workspace.read(cx).confirming_close {
+        if target == window.window_handle() || workspace.read(cx).tab_bar.confirming_close {
             return false;
         }
         if target

@@ -198,7 +198,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|panel| panel.read(cx).vim_focused(window, cx));
         if (self.view == WorkspaceView::Git && !git_focused)
-            || self.confirming_close
+            || self.tab_bar.confirming_close
             || self.repository_overlay_open()
             || self.repository_ui.opening.is_some()
             || self.locator.open
@@ -218,41 +218,42 @@ impl Workspace {
         }
         let history = &self.session.source_history;
         if !forward {
-            let pending_origin = match self.view {
-                WorkspaceView::Editor => match &self.loading_file {
-                    Some((_, FileOpen::Jump { from, .. })) => Some(from),
-                    Some((_, FileOpen::Restore { from, .. } | FileOpen::Locate { from, .. })) => {
-                        from.as_ref()
-                    }
-                    _ => None,
-                },
-                WorkspaceView::Docs => {
-                    self.doc_loading
-                        .as_ref()
-                        .and_then(|open| match &open.navigation {
+            let pending_origin =
+                match self.view {
+                    WorkspaceView::Editor => match &self.loading_file {
+                        Some((_, FileOpen::Jump { from, .. })) => Some(from),
+                        Some((
+                            _,
+                            FileOpen::Restore { from, .. } | FileOpen::Locate { from, .. },
+                        )) => from.as_ref(),
+                        _ => None,
+                    },
+                    WorkspaceView::Docs => self.docs_state.doc_loading.as_ref().and_then(|open| {
+                        match &open.navigation {
                             Some(super::DocumentNavigation::Record(Some(from)))
                                 if from.document.is_none() =>
                             {
                                 Some(from)
                             }
                             _ => None,
-                        })
-                }
-                WorkspaceView::Git => None,
-            };
+                        }
+                    }),
+                    WorkspaceView::Git => None,
+                };
             if let Some(origin) = pending_origin.cloned() {
                 // The view has switched, but loading has not committed its history entry.
                 self.replay_source_location(history.index, origin, window, cx);
                 return;
             }
         }
-        let pending_document = self
-            .doc_loading
-            .as_ref()
-            .and_then(|open| match &open.navigation {
-                Some(super::DocumentNavigation::Replay { index, .. }) => Some(*index),
-                _ => None,
-            });
+        let pending_document =
+            self.docs_state
+                .doc_loading
+                .as_ref()
+                .and_then(|open| match &open.navigation {
+                    Some(super::DocumentNavigation::Replay { index, .. }) => Some(*index),
+                    _ => None,
+                });
         let cursor = match &self.loading_file {
             Some((_, FileOpen::History { index, .. })) => *index,
             _ => pending_document.unwrap_or(history.index),
@@ -282,7 +283,7 @@ impl Workspace {
                 && *current != location
             {
                 *current = location;
-                self.session_revision += 1;
+                self.window_session.session_revision += 1;
             }
         } else {
             self.capture_source_viewport(cx);
@@ -353,8 +354,8 @@ impl Workspace {
                 self.capture_document_position(cx);
                 self.cancel_document_open(window, cx);
                 self.doc = None;
-                self.doc_open_failed = false;
-                self.doc_reload_warning = None;
+                self.docs_state.doc_open_failed = false;
+                self.docs_state.doc_reload_warning = None;
                 self.session.document = None;
                 self.session.open_documents.get_or_insert_default();
             }
@@ -437,7 +438,7 @@ impl Workspace {
             && *current != location
         {
             *current = location;
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
@@ -468,10 +469,10 @@ impl Workspace {
     }
 
     pub(super) fn source_history_mut(&mut self) -> Option<&mut SourceHistory> {
-        if self.repository.is_none() && !self.standalone {
+        if self.repository.is_none() && !self.standalone_state.standalone {
             return None;
         }
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
         Some(&mut self.session.source_history)
     }
 
@@ -565,7 +566,7 @@ impl Workspace {
     }
 
     pub(super) fn source_location(&self, cx: &App) -> Option<SourceLocation> {
-        if self.repository.is_none() && !self.standalone {
+        if self.repository.is_none() && !self.standalone_state.standalone {
             return None;
         }
         let path = self.tabs.active()?.to_owned();
@@ -604,7 +605,7 @@ impl Workspace {
         // An explicit search jump also records a new origin when the target
         // already happens to be the current entry in the history.
         self.session.source_history.record(source, target);
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
     }
 
     pub(super) fn record_source_navigation(&mut self, source: Option<SourceLocation>, cx: &App) {
@@ -639,7 +640,7 @@ impl Workspace {
             return;
         }
         history.record(source, target);
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
     }
 
     pub(super) fn capture_source_viewport(&mut self, cx: &App) {
@@ -652,7 +653,7 @@ impl Workspace {
             && *current != location
         {
             *current = location;
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 

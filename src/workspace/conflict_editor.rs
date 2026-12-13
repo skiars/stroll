@@ -673,9 +673,9 @@ impl Workspace {
         let Some(repo) = self.repository.clone() else {
             self.conflict_session = None;
             self.conflict_data.clear();
-            self.conflict_data_loading.clear();
-            self.special_conflict_previews.clear();
-            self.conflict_status_open = false;
+            self.conflict_ui.conflict_data_loading.clear();
+            self.conflict_ui.special_conflict_previews.clear();
+            self.conflict_ui.conflict_status_open = false;
             return;
         };
         let backend = repo.git_backend();
@@ -683,13 +683,14 @@ impl Workspace {
             self.conflict_session = None;
             return;
         }
-        self.conflict_session_gen = self.conflict_session_gen.wrapping_add(1);
-        let generation = self.conflict_session_gen;
+        self.conflict_ui.conflict_session_gen =
+            self.conflict_ui.conflict_session_gen.wrapping_add(1);
+        let generation = self.conflict_ui.conflict_session_gen;
         let task = cx.background_spawn(async move { backend.conflict_session() });
-        self.conflict_session_task = cx.spawn_in(window, async move |this, cx| {
+        self.conflict_ui.conflict_session_task = cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             _ = this.update_in(cx, |this, window, cx| {
-                if this.conflict_session_gen != generation
+                if this.conflict_ui.conflict_session_gen != generation
                     || !this
                         .repository
                         .as_ref()
@@ -716,8 +717,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.conflict_session = session;
-        self.conflict_status
-            .sync_merge_message(self.conflict_session.as_ref(), window, cx);
+        self.conflict_ui.conflict_status.sync_merge_message(
+            self.conflict_session.as_ref(),
+            window,
+            cx,
+        );
         if let Some(session) = &self.conflict_session {
             let unresolved: HashSet<&str> = session
                 .unresolved
@@ -728,7 +732,8 @@ impl Workspace {
                 repo_relative_path(self.repository.as_deref(), path)
                     .is_some_and(|rel| unresolved.contains(rel.as_str()))
             });
-            self.special_conflict_previews
+            self.conflict_ui
+                .special_conflict_previews
                 .retain(|path, _| self.conflict_data.contains_key(path));
 
             if let Some(active_path) = self.tabs.active().map(Path::to_owned)
@@ -755,10 +760,10 @@ impl Workspace {
                 self.sync_conflict_decorations(&path, cx);
             }
         } else {
-            self.conflict_status_open = false;
+            self.conflict_ui.conflict_status_open = false;
             self.conflict_data.clear();
-            self.conflict_data_loading.clear();
-            self.special_conflict_previews.clear();
+            self.conflict_ui.conflict_data_loading.clear();
+            self.conflict_ui.special_conflict_previews.clear();
             let open_paths: Vec<PathBuf> = self.files.keys().cloned().collect();
             for path in open_paths {
                 self.sync_conflict_decorations(&path, cx);
@@ -774,7 +779,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.conflict_data.contains_key(path) || self.conflict_data_loading.contains(path) {
+        if self.conflict_data.contains_key(path)
+            || self.conflict_ui.conflict_data_loading.contains(path)
+        {
             return;
         }
         let Some(repo) = self.repository.clone() else {
@@ -787,7 +794,9 @@ impl Workspace {
         if !backend.supports_conflict_editor() {
             return;
         }
-        self.conflict_data_loading.insert(path.to_owned());
+        self.conflict_ui
+            .conflict_data_loading
+            .insert(path.to_owned());
         let path_owned = path.to_owned();
         let is_image = image_viewer::is_image(path);
         let renderer = cx.svg_renderer();
@@ -812,7 +821,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.conflict_data_loading.remove(&path_key);
+                this.conflict_ui.conflict_data_loading.remove(&path_key);
                 match result {
                     Ok((data, images, repo)) => {
                         if !this
@@ -824,7 +833,8 @@ impl Workspace {
                         }
                         this.conflict_data.insert(path_key.clone(), data);
                         if let Some(images) = images {
-                            this.special_conflict_previews
+                            this.conflict_ui
+                                .special_conflict_previews
                                 .insert(path_key.clone(), images);
                         }
                         this.sync_conflict_decorations(&path_key, cx);
@@ -854,7 +864,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.conflict_status_open = false;
+        self.conflict_ui.conflict_status_open = false;
         self.switch_view(WorkspaceView::Editor, window, cx);
         let path_owned = path.to_owned();
         self.ensure_conflict_file_data(&path_owned, window, cx);
@@ -1935,7 +1945,9 @@ impl Workspace {
                         }
                         this.queue_drafts(window, cx);
                         this.conflict_data.remove(&path_for_cb);
-                        this.special_conflict_previews.remove(&path_for_cb);
+                        this.conflict_ui
+                            .special_conflict_previews
+                            .remove(&path_for_cb);
                         this.apply_conflict_session(session, window, cx);
                         this.rescan_workspace(window, cx);
                         this.watch_editor_git(window, cx);
@@ -2008,7 +2020,9 @@ impl Workspace {
                 match result {
                     Ok(session) => {
                         this.conflict_data.remove(&path_owned);
-                        this.special_conflict_previews.remove(&path_owned);
+                        this.conflict_ui
+                            .special_conflict_previews
+                            .remove(&path_owned);
                         let exists_on_disk = repo.exists(&path_owned);
                         let was_active_tab = this.tabs.active() == Some(path_owned.as_path());
                         if (!exists_on_disk
@@ -2078,7 +2092,7 @@ impl Workspace {
         };
         let backend = repo.git_backend();
         self.conflict_busy = true;
-        self.conflict_status_open = false;
+        self.conflict_ui.conflict_status_open = false;
         cx.notify();
 
         let task = cx.background_spawn(async move {
@@ -2100,7 +2114,7 @@ impl Workspace {
                 match result {
                     Ok(session) => {
                         this.conflict_data.clear();
-                        this.special_conflict_previews.clear();
+                        this.conflict_ui.special_conflict_previews.clear();
                         let open_paths: Vec<PathBuf> = this.files.keys().cloned().collect();
                         this.sync_document_paths(open_paths, window, cx);
                         this.apply_conflict_session(session, window, cx);
@@ -2820,7 +2834,7 @@ pub(super) fn render_special_conflict_view(
         };
 
     let comparison_area = if is_image {
-        let previews = workspace.special_conflict_previews.get(path);
+        let previews = workspace.conflict_ui.special_conflict_previews.get(path);
         h_flex()
             .gap_3()
             .items_stretch()

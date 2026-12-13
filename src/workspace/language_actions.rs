@@ -431,7 +431,7 @@ impl ActionSource {
             && workspace.tabs.active() == Some(self.path.as_path())
             && workspace.repository_ui.opening.is_none()
             && !workspace.repository_ui.picker_open
-            && !workspace.confirming_close
+            && !workspace.tab_bar.confirming_close
             && editor.current(cx)
             && workspace.files.get(&self.path).is_some_and(|file| {
                 file.editor == editor.editor
@@ -978,7 +978,7 @@ impl Workspace {
                 ..Default::default()
             },
         );
-        self.language_format = cx.spawn_in(window, async move |this, cx| {
+        self.lsp.language_format = cx.spawn_in(window, async move |this, cx| {
             let result = result.await;
             _ = this.update_in(cx, |workspace, window, cx| {
                 if !source.current(workspace, &editor, cx)
@@ -1010,7 +1010,7 @@ impl Workspace {
         self.view == WorkspaceView::Editor
             && self.repository_ui.opening.is_none()
             && !self.repository_overlay_open()
-            && !self.confirming_close
+            && !self.tab_bar.confirming_close
             && !file.document.conflict
             && !self.file_editor_locked(file)
             && file.editor.read(cx).is_editable()
@@ -1049,9 +1049,9 @@ impl Workspace {
             self.flush_file_diagnostics(path, cx);
         }
         if let Some(group) = group {
-            self.language_action_groups.insert(group, paths);
-            if self.language_action_groups.len() > 1000 {
-                self.language_action_groups.pop_first();
+            self.lsp.language_action_groups.insert(group, paths);
+            if self.lsp.language_action_groups.len() > 1000 {
+                self.lsp.language_action_groups.pop_first();
             }
         }
         self.capture_session(cx);
@@ -1066,6 +1066,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let paths = match self
+            .lsp
             .language_action_groups
             .get(&group)
             .cloned()
@@ -1128,7 +1129,7 @@ impl Workspace {
             return;
         }
         let offset = editor.editor.read(cx).cursor();
-        self.language_rename = cx.spawn_in(window, async move |this, cx| {
+        self.lsp.language_rename = cx.spawn_in(window, async move |this, cx| {
             let prepared = if source.document.action_capabilities().prepare_rename {
                 source
                     .document
@@ -2002,7 +2003,7 @@ mod tests {
         let finished = Rc::new(Cell::new(false));
         visual.update(|_, cx| {
             let task = workspace.update(cx, |workspace, _| {
-                std::mem::replace(&mut workspace.language_format, Task::ready(()))
+                std::mem::replace(&mut workspace.lsp.language_format, Task::ready(()))
             });
             let finished = finished.clone();
             cx.spawn(async move |_| {

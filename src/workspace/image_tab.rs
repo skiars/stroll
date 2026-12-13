@@ -339,10 +339,10 @@ impl Workspace {
         let pane = v_flex()
             .id("workspace-image-pane")
             .key_context("ImageViewer")
-            .track_focus(&self.image_viewer_focus)
+            .track_focus(&self.image_ui.image_viewer_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
-                if !this.image_viewer_focus.is_focused(window)
+                if !this.image_ui.image_viewer_focus.is_focused(window)
                     || this.active_editor_preview_mode() == EditorPreviewMode::Split
                 {
                     return;
@@ -529,7 +529,7 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.image_viewer_focus.focus(window, cx);
+                        this.image_ui.image_viewer_focus.focus(window, cx);
                         this.update_image_view(cx, |tab| {
                             if let Some(zoom) = tab.zoom
                                 && let Some(Ok(data)) = &tab.loaded
@@ -675,7 +675,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             if let Some((current, next)) = lookup.await {
                 _ = this.update_in(cx, |this, window, cx| {
-                    if this.image_viewer_focus.is_focused(window)
+                    if this.image_ui.image_viewer_focus.is_focused(window)
                         && this.tabs.active() == Some(&current)
                         && this
                             .repository

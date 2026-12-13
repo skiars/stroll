@@ -677,7 +677,7 @@ impl Workspace {
             self.check_git_file(path, action)?;
         }
         if self.tabs.active().is_some_and(|path| paths.contains(path)) {
-            self.language_format = Task::ready(());
+            self.lsp.language_format = Task::ready(());
         }
         self.git_edit = paths;
         cx.notify();

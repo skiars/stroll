@@ -84,13 +84,13 @@ pub(super) fn new_local_destination(path: &Path) -> Result<Option<PathBuf>> {
 
 impl Workspace {
     pub(super) fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirming_close
+        if self.tab_bar.confirming_close
             || self.repository_ui.opening.is_some()
             || window.has_active_dialog(cx)
         {
             return;
         }
-        if self.standalone || self.repository.is_some() {
+        if self.standalone_state.standalone || self.repository.is_some() {
             if !self.repository_overlay_open() {
                 self.create_untitled_tab(window, cx);
             }
@@ -121,8 +121,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> PathBuf {
         let path = next_untitled_path();
-        let title = allocate_title(&self.untitled_titles);
-        self.untitled_titles.insert(path.clone(), title);
+        let title = allocate_title(&self.standalone_state.untitled_titles);
+        self.standalone_state
+            .untitled_titles
+            .insert(path.clone(), title);
         if self.view != WorkspaceView::Editor {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
@@ -159,6 +161,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> PathBuf {
         if let Some((key, _)) = self
+            .standalone_state
             .untitled_destinations
             .iter()
             .find(|(_, target)| **target == destination)
@@ -166,7 +169,9 @@ impl Workspace {
             return key.clone();
         }
         let path = next_untitled_path();
-        self.untitled_destinations.insert(path.clone(), destination);
+        self.standalone_state
+            .untitled_destinations
+            .insert(path.clone(), destination);
         self.install_file(
             &path,
             FileBuffer::new(Document::untitled()),
@@ -205,7 +210,12 @@ impl Workspace {
         if self.tree_busy || self.saving.contains(&source) {
             return;
         }
-        if let Some(destination) = self.untitled_destinations.get(&source).cloned() {
+        if let Some(destination) = self
+            .standalone_state
+            .untitled_destinations
+            .get(&source)
+            .cloned()
+        {
             if close_after {
                 window.close_dialog(cx);
             }
@@ -245,6 +255,7 @@ impl Workspace {
             return;
         }
         let (directory, suggested) = self
+            .standalone_state
             .untitled_destinations
             .get(&source)
             .and_then(|target| {
@@ -366,7 +377,7 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
-        let is_bound = self.untitled_destinations.get(&source) == Some(&dest);
+        let is_bound = self.standalone_state.untitled_destinations.get(&source) == Some(&dest);
         let destination = untitled_destination(repo.as_deref(), dest, is_bound).and_then(|path| {
             anyhow::ensure!(
                 !is_untitled(&path) && self.tabs.index(&path).is_none(),
@@ -402,7 +413,7 @@ impl Workspace {
                     this.bind_untitled_path(&source, &path, document, saved, window, cx)
                 }) {
                     Ok(()) => {
-                        if close_after && this.confirming_close {
+                        if close_after && this.tab_bar.confirming_close {
                             if this.tab_is_dirty(&path) {
                                 this.confirm_tab_close(path, window, cx);
                             } else {
@@ -448,8 +459,8 @@ impl Workspace {
             self.cancel_file_open();
         }
         let active = self.tabs.active() == Some(source);
-        self.untitled_titles.remove(source);
-        self.untitled_destinations.remove(source);
+        self.standalone_state.untitled_titles.remove(source);
+        self.standalone_state.untitled_destinations.remove(source);
         if let Some(format) = Rc::make_mut(&mut self.file_formats).remove(source) {
             Rc::make_mut(&mut self.file_formats).insert(path.to_owned(), format);
         }
@@ -480,7 +491,7 @@ impl Workspace {
         self.files.insert(path.to_owned(), file);
         self.set_file_language(path, language, window, cx);
         self.resolve_file_language_service(path, cx);
-        if self.standalone {
+        if self.standalone_state.standalone {
             let _ = self.store.record_standalone_opened(path);
             self.sync_standalone_watcher(window, cx);
             self.sync_standalone_title(window, cx);

@@ -171,9 +171,9 @@ fn watched_tree(
         this.repository_watch_active
             && !this.workspace_refreshing
             && (view != WorkspaceView::Docs
-                || (this.docs_tree_complete
-                    && !this.docs_tree_loading
-                    && this.doc_loading.is_none()))
+                || (this.docs_state.docs_tree_complete
+                    && !this.docs_state.docs_tree_loading
+                    && this.docs_state.doc_loading.is_none()))
             && tree_row(this, "row-44.md").is_some()
     });
     Ok((root, workspace, visual.clone()))
@@ -236,8 +236,8 @@ fn repository_updates_anchor_the_scrolled_file_tree() -> Result<()> {
         );
         visual.update(|window, cx| {
             let this = workspace.read(cx);
-            assert_eq!(this.tree_keyboard_path, Path::new("row-15.md"));
-            assert!(this.tree_focus.is_focused(window));
+            assert_eq!(this.tree.tree_keyboard_path, Path::new("row-15.md"));
+            assert!(this.tree.tree_focus.is_focused(window));
         });
 
         fs::remove_file(root.join(added))?;
@@ -383,8 +383,11 @@ fn externally_renamed_tree_keeps_expanded_descendants_in_the_first_frame() -> Re
         for path in ["renamed", "renamed/nested"] {
             assert!(tree_row(this, path).unwrap().expanded);
         }
-        assert_eq!(this.tree_keyboard_path, Path::new("renamed/nested/deep.md"));
-        assert!(this.tree_focus.is_focused(window));
+        assert_eq!(
+            this.tree.tree_keyboard_path,
+            Path::new("renamed/nested/deep.md")
+        );
+        assert!(this.tree.tree_focus.is_focused(window));
     });
     assert_eq!(visual.debug_bounds(old), None);
     assert_eq!(
@@ -435,7 +438,7 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
 
     let document_is_open = |this: &Workspace, path: &str| {
         this.doc.is_some()
-            && this.doc_loading.is_none()
+            && this.docs_state.doc_loading.is_none()
             && this.session.document.as_deref() == Some(Path::new(path))
     };
     let assert_visible = |visual: &mut VisualTestContext, selector: &'static str| {
@@ -455,7 +458,7 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
     };
 
     settle(visual, &workspace, |this| {
-        this.docs_tree_complete && document_is_open(this, "README.md")
+        this.docs_state.docs_tree_complete && document_is_open(this, "README.md")
     });
     let guide = visual.debug_bounds("workspace-tree-row:guide").unwrap();
     visual.simulate_click(guide.center(), Modifiers::default());
@@ -468,7 +471,7 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
             let this = workspace.read(cx);
             let row_height = tree_motion::row_height(window);
             assert_eq!(
-                this.tree_keyboard_path,
+                this.tree.tree_keyboard_path,
                 PathBuf::from(format!("guide/nested/{index:02}.md"))
             );
             assert!(row.top() - viewport.top() >= row_height * 4. - px(1.));
@@ -484,8 +487,8 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
     let target = "guide/nested/39.md";
     visual.update(|window, cx| {
         let this = workspace.read(cx);
-        assert!(this.tree_focus.is_focused(window));
-        assert_eq!(this.tree_keyboard_path, Path::new(target));
+        assert!(this.tree.tree_focus.is_focused(window));
+        assert_eq!(this.tree.tree_keyboard_path, Path::new(target));
         assert!(document_is_open(this, "README.md"));
     });
     assert_visible(visual, "workspace-tree-row:guide/nested/39.md");
@@ -502,9 +505,9 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
             this.focus.focus(window, cx);
             this.set_file_tree_visible(false);
             this.toggle_tree_directory("guide".into(), window, cx);
-            this.docs_tree = Rc::new(DocumentTree::from_paths(vec!["README.md".into()]));
-            this.docs_tree_complete = false;
-            this.docs_tree_dirty = true;
+            this.docs_state.docs_tree = Rc::new(DocumentTree::from_paths(vec!["README.md".into()]));
+            this.docs_state.docs_tree_complete = false;
+            this.docs_state.docs_tree_dirty = true;
             this.rebuild_tree();
             this.follow_document_link(Path::new("README.md"), target, window, cx);
         });
@@ -515,19 +518,26 @@ fn document_tree_keyboard_navigation_and_open_reveal() -> Result<()> {
     settle(visual, &workspace, |_| true);
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            assert_eq!(this.docs_tree_reveal.as_deref(), Some(Path::new(target)));
+            assert_eq!(
+                this.docs_state.docs_tree_reveal.as_deref(),
+                Some(Path::new(target))
+            );
             this.load_docs_tree(window, cx);
         });
     });
     settle(visual, &workspace, |this| {
-        this.docs_tree_complete && this.docs_tree_reveal.is_none()
+        this.docs_state.docs_tree_complete && this.docs_state.docs_tree_reveal.is_none()
     });
     assert_visible(visual, "workspace-tree-row:guide/nested/39.md");
     visual.update(|window, cx| {
         let this = workspace.read(cx);
-        assert!(!this.tree_focus.is_focused(window));
-        assert!(this.docs_expanded.contains(Path::new("guide")));
-        assert!(this.docs_expanded.contains(Path::new("guide/nested")));
+        assert!(!this.tree.tree_focus.is_focused(window));
+        assert!(this.docs_state.docs_expanded.contains(Path::new("guide")));
+        assert!(
+            this.docs_state
+                .docs_expanded
+                .contains(Path::new("guide/nested"))
+        );
     });
     Ok(())
 }
@@ -620,7 +630,7 @@ fn workspace_and_docs_tree_horizontal_scroll() -> Result<()> {
             workspace.update(cx, |this, cx| this.switch_view(view, window, cx));
         });
         settle(visual, &workspace, |this| {
-            (view != WorkspaceView::Docs || this.docs_tree_complete)
+            (view != WorkspaceView::Docs || this.docs_state.docs_tree_complete)
                 && this.rows.iter().any(|row| row.entry.path == Path::new("a"))
         });
         visual.update(|window, cx| {
@@ -794,7 +804,7 @@ fn workspace_and_docs_tree_sticky_scroll() -> Result<()> {
             cx.set_reduce_motion(true);
         });
         settle(visual, &workspace, |this| {
-            (view != WorkspaceView::Docs || this.docs_tree_complete)
+            (view != WorkspaceView::Docs || this.docs_state.docs_tree_complete)
                 && this.rows.iter().any(|row| row.entry.path == Path::new("a"))
         });
         for (folder, child) in [("a", "a/b"), ("a/b", "a/b/00.md"), ("a/c", "a/c/00.md")] {
@@ -960,14 +970,14 @@ fn workspace_and_docs_tree_sticky_scroll() -> Result<()> {
         let sticky_c = visual.debug_bounds(c_id).unwrap();
         visual.simulate_click(sticky_c.center(), Modifiers::default());
         settle(visual, &workspace, |this| {
-            this.tree_keyboard_path == Path::new("a/c")
+            this.tree.tree_keyboard_path == Path::new("a/c")
         });
         let c = visual.debug_bounds("workspace-tree-row:a/c").unwrap();
         assert!(c.top() >= pinned_root.bottom());
         assert!(visual.debug_bounds(c_id).is_none());
         visual.update(|window, cx| {
             let this = workspace.read(cx);
-            assert!(this.tree_focus.is_focused(window));
+            assert!(this.tree.tree_focus.is_focused(window));
             assert!(
                 this.rows
                     .iter()
@@ -1284,7 +1294,9 @@ fn file_tree_context_menus_open_docs_and_source_and_copy_paths() -> Result<()> {
         assert_eq!(this.session.document.as_deref(), Some(path));
         assert!(!this.tabs.paths().iter().any(|tab| tab == path));
     });
-    settle(visual, &workspace, |this| this.docs_tree_complete);
+    settle(visual, &workspace, |this| {
+        this.docs_state.docs_tree_complete
+    });
     let folder = visual.debug_bounds("workspace-tree-row:nested").unwrap();
     visual.simulate_click(folder.center(), Modifiers::default());
     settle(visual, &workspace, |this| {
@@ -1331,12 +1343,12 @@ fn file_tree_context_menus_open_docs_and_source_and_copy_paths() -> Result<()> {
     visual.simulate_keystrokes("down down enter");
     settle(visual, &workspace, |this| {
         this.view == WorkspaceView::Editor
-            && this.tree_keyboard_path == source
+            && this.tree.tree_keyboard_path == source
             && this.loading_file.is_none()
     });
     visual.update(|window, cx| {
         let this = workspace.read(cx);
-        assert!(this.tree_focus.is_focused(window));
+        assert!(this.tree.tree_focus.is_focused(window));
         assert!(this.expanded.contains(Path::new("nested")));
         assert_eq!(this.tabs.active(), Some(editor));
         assert_eq!(this.tabs.paths().len(), 1);
@@ -1524,7 +1536,7 @@ fn workspace_tree_opens_image_tabs_and_previews_audio_in_place() -> Result<()> {
         assert!(this.tabs.is_preview(picture));
         assert!(this.active_file().is_none());
         assert!(!this.tab_is_dirty(picture));
-        assert!(this.image_preview.is_none());
+        assert!(this.image_ui.image_preview.is_none());
     });
 
     let mut scroll = ScrollEvent {
@@ -1764,7 +1776,7 @@ fn tree_expansion_survives_switching_worktrees_and_reopening() -> Result<()> {
                 this.switch_view(WorkspaceView::Docs, window, cx)
             });
         });
-        settle(visual, workspace, |this| this.docs_tree_complete);
+        settle(visual, workspace, |this| this.docs_state.docs_tree_complete);
     };
     let has_row = |workspace: &Workspace, path: &str| {
         workspace
@@ -1801,7 +1813,7 @@ fn tree_expansion_survives_switching_worktrees_and_reopening() -> Result<()> {
     open(visual, &workspace, &other);
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        assert!(this.expanded.is_empty() && this.docs_expanded.is_empty());
+        assert!(this.expanded.is_empty() && this.docs_state.docs_expanded.is_empty());
     });
     open(visual, &workspace, &root);
     settle(visual, &workspace, |this| has_row(this, "docs/page.md"));
@@ -1914,13 +1926,13 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
         visual.simulate_keystrokes("enter");
         let path = Path::new("base").join(name);
         settle(visual, &workspace, |this| {
-            this.tree_keyboard_path == path && (directory || this.tabs.active() == Some(&path))
+            this.tree.tree_keyboard_path == path && (directory || this.tabs.active() == Some(&path))
         });
         assert_visible(visual, selector);
         assert_eq!(root.join(&path).is_dir(), directory);
         visual.update(|window, cx| {
             let this = workspace.read(cx);
-            assert_eq!(this.tree_focus.is_focused(window), directory);
+            assert_eq!(this.tree.tree_focus.is_focused(window), directory);
             if !directory {
                 assert!(
                     this.active_file()
@@ -1943,13 +1955,13 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
                 this.tree_key_action(TreeAction::Rename, window, cx);
             });
         });
-        settle(visual, &workspace, |this| this.tree_edit.is_some());
+        settle(visual, &workspace, |this| this.tree.tree_edit.is_some());
     };
     begin_rename(visual, file);
     assert_eq!(visual.debug_bounds("workspace-tree-edit").unwrap(), before);
     visual.update(|window, cx| {
         let this = workspace.read(cx);
-        let input = this.tree_edit.as_ref().unwrap().input.read(cx);
+        let input = this.tree.tree_edit.as_ref().unwrap().input.read(cx);
         assert!(input.focus_handle(cx).is_focused(window));
         assert_eq!(input.selected_range(), 0.."zz-初稿".len());
     });
@@ -1957,7 +1969,7 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
     visual.simulate_keystrokes("enter");
     draw_tree_frame(visual, Duration::ZERO);
     visual.update(|_, cx| {
-        let edit = workspace.read(cx).tree_edit.as_ref().unwrap();
+        let edit = workspace.read(cx).tree.tree_edit.as_ref().unwrap();
         assert_eq!(edit.input.read(cx).value().as_ref(), "bad/name.txt");
         assert_eq!(
             edit.error.as_ref().unwrap().message.as_ref(),
@@ -1975,11 +1987,11 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
     visual.simulate_input("file-0000.txt");
     visual.simulate_keystrokes("enter");
     settle(visual, &workspace, |this| {
-        !this.tree_busy && this.tree_edit.as_ref().unwrap().error.is_some()
+        !this.tree_busy && this.tree.tree_edit.as_ref().unwrap().error.is_some()
     });
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        let edit = this.tree_edit.as_ref().unwrap();
+        let edit = this.tree.tree_edit.as_ref().unwrap();
         assert_eq!(
             edit.error.as_ref().unwrap().message.as_ref(),
             t!("workspace.tree_destination_exists").as_ref()
@@ -1993,7 +2005,7 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
     visual.simulate_keystrokes("enter");
     let renamed = Path::new("base/aaaa-终稿.txt");
     settle(visual, &workspace, |this| {
-        this.tree_keyboard_path == renamed && listed(this, renamed)
+        this.tree.tree_keyboard_path == renamed && listed(this, renamed)
     });
     let renamed_row = assert_visible(visual, "workspace-tree-row:base/aaaa-终稿.txt");
     assert!(root.join(renamed).is_file());
@@ -2005,7 +2017,7 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
         point(renamed_row.right() + px(20.), renamed_row.center().y),
         Modifiers::default(),
     );
-    settle(visual, &workspace, |this| this.tree_edit.is_none());
+    settle(visual, &workspace, |this| this.tree.tree_edit.is_none());
     assert!(root.join(renamed).is_file());
     assert!(!root.join("base/cancelled.txt").exists());
 
@@ -2013,6 +2025,7 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
     visual.update(|_, cx| {
         let input = workspace
             .read(cx)
+            .tree
             .tree_edit
             .as_ref()
             .unwrap()
@@ -2024,7 +2037,7 @@ fn workspace_tree_creates_nested_paths_and_reveals_the_result() -> Result<()> {
     visual.simulate_keystrokes("enter");
     let renamed_dir = Path::new("base/zz-new/new-dir");
     settle(visual, &workspace, |this| {
-        this.tree_keyboard_path == renamed_dir && listed(this, renamed_dir)
+        this.tree.tree_keyboard_path == renamed_dir && listed(this, renamed_dir)
     });
     assert_visible(visual, "workspace-tree-row:base/zz-new/new-dir");
     assert!(root.join(renamed_dir).is_dir());
@@ -2127,7 +2140,7 @@ fn workspace_lazy_tree_loads_one_layer_and_reveals_active_tab() -> Result<()> {
         settle(visual, &workspace, |this| this.repository_watch_active);
         let watch_ready = start.elapsed();
         settle(visual, &workspace, |this| {
-            !this.workspace_refreshing && this.tree_status.files.contains_key(".visible")
+            !this.workspace_refreshing && this.tree.tree_status.files.contains_key(".visible")
         });
         eprintln!(
             "workspace SSH={remote}, 100000 bulk files, first frame {:.1} ms, watch ready {:.1} ms, first refresh/status {:.1} ms",
@@ -2341,7 +2354,7 @@ fn workspace_tree_drag_moves_drafts_and_imports_external_entries() -> Result<()>
     });
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            assert!(this.tree_focus.is_focused(window));
+            assert!(this.tree.tree_focus.is_focused(window));
             let editor = this.active_file().unwrap().editor.clone();
             editor.update(cx, |editor, cx| editor.set_value("unsaved", window, cx));
             this.editor_changed(editor, window, cx);
@@ -2575,8 +2588,8 @@ fn editor_file_tree_navigates_with_arrow_keys() -> Result<()> {
     visual.simulate_keystrokes("down");
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            assert!(!this.tree_focus.is_focused(window));
-            assert!(this.tree_keyboard_path.as_os_str().is_empty());
+            assert!(!this.tree.tree_focus.is_focused(window));
+            assert!(this.tree.tree_keyboard_path.as_os_str().is_empty());
             this.focus_tree(PathBuf::new(), window, cx);
         });
     });
@@ -2587,8 +2600,8 @@ fn editor_file_tree_navigates_with_arrow_keys() -> Result<()> {
         settle(visual, &workspace, |_| true);
         visual.update(|window, cx| {
             let this = workspace.read(cx);
-            assert!(this.tree_focus.is_focused(window));
-            assert_eq!(this.tree_keyboard_path, Path::new(selected), "{keys}");
+            assert!(this.tree.tree_focus.is_focused(window));
+            assert_eq!(this.tree.tree_keyboard_path, Path::new(selected), "{keys}");
             assert_eq!(this.tabs.active(), Some(Path::new("notes.txt")));
         });
     };
@@ -2648,8 +2661,8 @@ fn editor_file_tree_navigates_with_arrow_keys() -> Result<()> {
     visual.update(|window, cx| {
         let this = workspace.read(cx);
         assert!(this.tabs.is_preview(sibling));
-        assert_eq!(this.tree_keyboard_path, Path::new("notes.txt"));
-        assert!(this.tree_focus.is_focused(window));
+        assert_eq!(this.tree.tree_keyboard_path, Path::new("notes.txt"));
+        assert!(this.tree.tree_focus.is_focused(window));
     });
 
     let open = if cfg!(target_os = "macos") {
@@ -2779,7 +2792,7 @@ fn file_tree_shortcuts_and_context_menu_hints() -> Result<()> {
     } else {
         "f2"
     });
-    settle(visual, &workspace, |this| this.tree_edit.is_some());
+    settle(visual, &workspace, |this| this.tree.tree_edit.is_some());
     visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
     assert_eq!(
         visual.read_from_clipboard().and_then(|item| item.text()),
@@ -2796,7 +2809,7 @@ fn file_tree_shortcuts_and_context_menu_hints() -> Result<()> {
     visual.simulate_keystrokes("left backspace");
     // File tree shortcuts must not intercept editing in the rename input.
     visual.simulate_keystrokes("f2");
-    assert!(visual.update(|_, cx| workspace.read(cx).tree_edit.is_some()));
+    assert!(visual.update(|_, cx| workspace.read(cx).tree.tree_edit.is_some()));
     visual.simulate_keystrokes("enter");
     settle(visual, &workspace, |this| {
         this.tabs.active() == Some(Path::new("keyboard.txt"))
@@ -3054,7 +3067,7 @@ fn workspace_file_tree_watcher_and_inline_edit() -> Result<()> {
     visual.simulate_mouse_up(folder.center(), MouseButton::Right, Modifiers::default());
     settle(visual, &workspace, |_| true);
     visual.simulate_keystrokes("down enter");
-    settle(visual, &workspace, |this| this.tree_edit.is_some());
+    settle(visual, &workspace, |this| this.tree.tree_edit.is_some());
     visual.simulate_input("created.txt");
     visual.simulate_keystrokes("enter");
     settle(visual, &workspace, |this| {
@@ -3194,7 +3207,7 @@ fn docs_tree_title_toggle_and_hover_markdown_titles() -> Result<()> {
         });
     });
     settle(visual, &workspace, |this| {
-        this.view == WorkspaceView::Docs && this.docs_tree_complete
+        this.view == WorkspaceView::Docs && this.docs_state.docs_tree_complete
     });
     let toggle = visual
         .debug_bounds("toggle-docs-tree-titles")
@@ -3281,7 +3294,9 @@ fn docs_tree_title_toggle_and_hover_markdown_titles() -> Result<()> {
             this.open_repository(Location { root, file: None }, window, cx);
         });
     });
-    settle(reopened_visual, &reopened, |this| this.docs_tree_complete);
+    settle(reopened_visual, &reopened, |this| {
+        this.docs_state.docs_tree_complete
+    });
     reopened_visual.update(|_, cx| {
         assert!(reopened.read(cx).session.panels.docs_tree_titles);
     });
@@ -3404,9 +3419,9 @@ fn delete_active_tab_file_keeps_tree_focus_and_position_and_supports_enter_esc_t
     });
     visual.update(|window, cx| {
         let this = workspace.read(cx);
-        assert_eq!(this.tree_keyboard_path, Path::new("a/3.txt"));
+        assert_eq!(this.tree.tree_keyboard_path, Path::new("a/3.txt"));
         assert!(!this.expanded.contains(Path::new("z")));
-        assert!(this.tree_focus.is_focused(window));
+        assert!(this.tree.tree_focus.is_focused(window));
     });
 
     // Reveal in file tree (used by tab context menu) jumps to z/other.txt and expands z.
@@ -3417,7 +3432,7 @@ fn delete_active_tab_file_keeps_tree_focus_and_position_and_supports_enter_esc_t
     });
     settle(visual, &workspace, |this| {
         this.expanded.contains(Path::new("z"))
-            && this.tree_keyboard_path == Path::new("z/other.txt")
+            && this.tree.tree_keyboard_path == Path::new("z/other.txt")
     });
     Ok(())
 }
@@ -3538,7 +3553,7 @@ fn clipboard_image_paste_names_saves_and_reveals_the_file() -> Result<()> {
         .center();
     visual.simulate_click(button, Modifiers::default());
     settle(visual, &workspace, |this| {
-        !this.tree_busy && this.tree_keyboard_path == Path::new("images/截图.png")
+        !this.tree_busy && this.tree.tree_keyboard_path == Path::new("images/截图.png")
     });
     visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     assert_eq!(fs::read(root.join("images/截图.png"))?, image.bytes);
@@ -3657,7 +3672,9 @@ fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fal
         tree_row(this, "src/dup.txt").is_some()
     });
     visual.simulate_keystrokes("ctrl-c");
-    settle(visual, &workspace, |this| this.tree_clipboard.is_some());
+    settle(visual, &workspace, |this| {
+        this.tree.tree_clipboard.is_some()
+    });
 
     // Trigger PasteEntry on file row src/dup.txt (same dir copy must open rename dialog, NO auto-naming).
     visual.update(|window, cx| {
@@ -3741,7 +3758,7 @@ fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fal
     });
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        assert_eq!(this.tree_keyboard_path, Path::new("dst/dup.txt"));
+        assert_eq!(this.tree.tree_keyboard_path, Path::new("dst/dup.txt"));
     });
     Ok(())
 }
@@ -4040,7 +4057,7 @@ fn unsaved_tab_close_dialog_enter_esc_and_lock_safety() -> Result<()> {
     settle(visual, &workspace, |_| true);
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        assert!(!this.confirming_close);
+        assert!(!this.tab_bar.confirming_close);
         assert!(this.tabs.index(Path::new("dirty.txt")).is_some());
     });
 
@@ -4057,13 +4074,13 @@ fn unsaved_tab_close_dialog_enter_esc_and_lock_safety() -> Result<()> {
     visual.update(|_, cx| {
         let this = workspace.read(cx);
         assert!(this.tabs.index(Path::new("dirty.txt")).is_some());
-        assert!(this.confirming_close);
+        assert!(this.tab_bar.confirming_close);
     });
     visual.simulate_keystrokes("escape");
     settle(visual, &workspace, |_| true);
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        assert!(!this.confirming_close);
+        assert!(!this.tab_bar.confirming_close);
     });
 
     // Unlocked confirm_tab_close closes tab on Enter.
@@ -4076,7 +4093,7 @@ fn unsaved_tab_close_dialog_enter_esc_and_lock_safety() -> Result<()> {
     settle(visual, &workspace, |_| true);
     visual.simulate_keystrokes("enter");
     settle(visual, &workspace, |this| {
-        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.confirming_close
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
     });
     Ok(())
 }

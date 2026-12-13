@@ -1191,11 +1191,11 @@ fn editor_preview_file_commands_reuse_save_and_close_paths() -> anyhow::Result<(
             });
             visual.simulate_keystrokes(": q enter");
             draw(visual);
-            visual.update(|_, cx| assert!(workspace.read(cx).confirming_close));
+            visual.update(|_, cx| assert!(workspace.read(cx).tab_bar.confirming_close));
             assert_eq!(fs::read_to_string(&path).unwrap(), "# Guide\n");
             visual.simulate_keystrokes("escape");
             wait_for_preview_key_state(visual, |window, cx| {
-                !workspace.read(cx).confirming_close
+                !workspace.read(cx).tab_bar.confirming_close
                     && workspace.read(cx).vim_reader(window, cx).is_some()
             });
             visual.simulate_keystrokes(": w enter");
@@ -1301,7 +1301,9 @@ fn file_information_uses_preview_vim_commands_and_keeps_the_status_bar() -> anyh
             draw(visual);
             visual.simulate_keystrokes("ctrl-h");
             draw(visual);
-            visual.update(|window, cx| assert!(workspace.read(cx).tree_focus.is_focused(window)));
+            visual.update(|window, cx| {
+                assert!(workspace.read(cx).tree.tree_focus.is_focused(window))
+            });
             visual.simulate_keystrokes("ctrl-l");
             wait_for_binary(visual);
             visual.simulate_keystrokes("ctrl-h");
@@ -3136,8 +3138,8 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                 draw(visual);
                 visual.update(|window, cx| {
                     let this = workspace.read(cx);
-                    assert!(this.tree_focus.is_focused(window));
-                    assert_eq!(this.tree_keyboard_path, PathBuf::from(path));
+                    assert!(this.tree.tree_focus.is_focused(window));
+                    assert_eq!(this.tree.tree_keyboard_path, PathBuf::from(path));
                 });
             };
             let assert_editor = |visual: &mut VisualTestContext, step| {
@@ -3147,7 +3149,7 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                     assert!(
                         this.vim_source(window, cx).is_some(),
                         "{step}: source should have focus, tree focus = {}",
-                        this.tree_focus.is_focused(window),
+                        this.tree.tree_focus.is_focused(window),
                     );
                 });
             };
@@ -3171,7 +3173,7 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
                 visual.update(|_, cx| {
                     workspace.update(cx, |this, cx| {
                         this.set_file_tree_visible(false);
-                        this.tree_keyboard_path = "a.txt".into();
+                        this.tree.tree_keyboard_path = "a.txt".into();
                         cx.notify();
                     });
                 });
@@ -3282,7 +3284,7 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
 
             switch(visual, WorkspaceView::Docs);
             wait(visual, &|this, _| {
-                this.doc.is_some() && this.docs_tree_complete
+                this.doc.is_some() && this.docs_state.docs_tree_complete
             });
             assert_doc(visual);
             visual.simulate_keystrokes("j j j");
@@ -3377,7 +3379,12 @@ fn vim_panes_keep_document_focus_and_reveal_the_active_buffer() -> anyhow::Resul
             assert_tree(visual, "guide/nested");
             visual.read(|cx| {
                 let this = workspace.read(cx);
-                assert!(!this.docs_expanded.contains(Path::new("guide/nested")));
+                assert!(
+                    !this
+                        .docs_state
+                        .docs_expanded
+                        .contains(Path::new("guide/nested"))
+                );
                 assert_eq!(this.doc.as_ref().unwrap().read(cx).path, doc_path);
             });
             visual.simulate_keystrokes("ctrl-l");

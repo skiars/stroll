@@ -253,30 +253,30 @@ impl OpenFile {
 impl Workspace {
     pub(super) fn reset_workspace_tree(&mut self, cx: &mut Context<Self>) {
         self.clear_editor_commit_markers(cx);
-        self.tree_status_task = Task::ready(());
-        self.doc_sync = Task::ready(());
-        self.doc_refresh_after_open = None;
+        self.tree.tree_status_task = Task::ready(());
+        self.docs_state.doc_sync = Task::ready(());
+        self.docs_state.doc_refresh_after_open = None;
         self.repository_snapshot = None;
-        self.tree_load_pending.clear();
-        self.tree_reveal = None;
-        self.tree_operation_reveal = None;
-        self.tree_selected = None;
-        self.tree_keyboard_path.clear();
-        self.tree_clipboard = None;
-        self.docs_tree = Rc::default();
-        self.docs_tree_reveal = None;
-        self.docs_tree_seeded = false;
-        self.docs_tree_complete = false;
-        self.docs_scan_pending = false;
+        self.tree.tree_load_pending.clear();
+        self.tree.tree_reveal = None;
+        self.tree.tree_operation_reveal = None;
+        self.tree.tree_selected = None;
+        self.tree.tree_keyboard_path.clear();
+        self.tree.tree_clipboard = None;
+        self.docs_state.docs_tree = Rc::default();
+        self.docs_state.docs_tree_reveal = None;
+        self.docs_state.docs_tree_seeded = false;
+        self.docs_state.docs_tree_complete = false;
+        self.docs_state.docs_scan_pending = false;
         self.repository_watch_pending = false;
-        self.docs_tree_task = Task::ready(());
-        self.docs_tree_loading = false;
-        self.docs_tree_dirty = true;
+        self.docs_state.docs_tree_task = Task::ready(());
+        self.docs_state.docs_tree_loading = false;
+        self.docs_state.docs_tree_dirty = true;
         self.workspace_refresh = Task::ready(());
         self.workspace_refresh_pending = Default::default();
         self.workspace_refreshing = false;
-        self.tree_status = Rc::default();
-        self.tree_edit = None;
+        self.tree.tree_status = Rc::default();
+        self.tree.tree_edit = None;
         self.tree_busy = false;
         self.markdown_titles.clear();
     }
@@ -297,7 +297,7 @@ impl Workspace {
             })
             .cloned()
             .collect();
-        self.tree_load_pending.extend(directories);
+        self.tree.tree_load_pending.extend(directories);
         self.queue_workspace_refresh(Default::default(), window, cx);
     }
 
@@ -318,21 +318,27 @@ impl Workspace {
             .tabs
             .active()
             .filter(|path| !path.is_absolute() && !untitled::is_untitled(path));
-        if self.tree_selected.as_deref() != active {
+        if self.tree.tree_selected.as_deref() != active {
             if self
+                .tree
                 .tree_operation_reveal
                 .as_ref()
                 .is_some_and(|reveal| !active.is_some_and(|path| path.starts_with(&reveal.path)))
             {
-                self.tree_operation_reveal = None;
+                self.tree.tree_operation_reveal = None;
             }
-            self.tree_selected = active.map(Path::to_owned);
+            self.tree.tree_selected = active.map(Path::to_owned);
             if !self
+                .tree
                 .tree_reveal
                 .as_ref()
                 .is_some_and(|reveal| !reveal.from_active_tab)
             {
-                self.tree_reveal = self.tree_selected.clone().map(TreeRevealTarget::active_tab);
+                self.tree.tree_reveal = self
+                    .tree
+                    .tree_selected
+                    .clone()
+                    .map(TreeRevealTarget::active_tab);
             }
         }
         self.resume_tree_reveal(window, cx);
@@ -347,7 +353,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel_tree_operation_reveal(&mut self) {
-        if let Some(reveal) = self.tree_operation_reveal.take() {
+        if let Some(reveal) = self.tree.tree_operation_reveal.take() {
             if self
                 .loading_file
                 .as_ref()
@@ -355,7 +361,7 @@ impl Workspace {
             {
                 self.cancel_file_open();
             }
-            self.tree_reveal = None;
+            self.tree.tree_reveal = None;
         }
     }
 
@@ -367,16 +373,16 @@ impl Workspace {
     ) {
         if self.view != WorkspaceView::Editor
             || !self.session.panels.editor_tree
-            || self.tree_edit.is_some()
+            || self.tree.tree_edit.is_some()
         {
             return;
         }
-        if let Some(reveal) = &self.tree_operation_reveal {
+        if let Some(reveal) = &self.tree.tree_operation_reveal {
             if !reveal.refreshed {
                 return;
             }
-            let reveal = self.tree_operation_reveal.take().unwrap();
-            self.tree_reveal = None;
+            let reveal = self.tree.tree_operation_reveal.take().unwrap();
+            self.tree.tree_reveal = None;
             if reveal.directory
                 && reveal.expand_target
                 && self.tree_snapshot().is_some_and(|repo| {
@@ -385,8 +391,8 @@ impl Workspace {
             {
                 let target = reveal.path.to_path_buf();
                 self.expanded.insert(target.clone());
-                self.tree_load_pending.insert(target.clone());
-                self.tree_reveal = Some(TreeRevealTarget::explicit(
+                self.tree.tree_load_pending.insert(target.clone());
+                self.tree.tree_reveal = Some(TreeRevealTarget::explicit(
                     target,
                     true,
                     true,
@@ -400,33 +406,33 @@ impl Workspace {
                 reveal.directory && reveal.expand_target,
                 cx,
             ) {
-                self.tree_keyboard_path = reveal.path.to_path_buf();
+                self.tree.tree_keyboard_path = reveal.path.to_path_buf();
                 if reveal.focus_tree
                     && !window.has_active_dialog(cx)
                     && !self.locator.open
                     && !self.repository_overlay_open()
-                    && !self.confirming_close
+                    && !self.tab_bar.confirming_close
                 {
-                    self.tree_focus.focus(window, cx);
+                    self.tree.tree_focus.focus(window, cx);
                 }
             }
             return;
         }
-        let Some(target) = self.tree_reveal.clone().filter(|target| {
+        let Some(target) = self.tree.tree_reveal.clone().filter(|target| {
             !target.from_active_tab || self.tabs.active() == Some(target.path.as_path())
         }) else {
             return;
         };
         if target.path.as_os_str().is_empty() {
-            self.tree_reveal = None;
+            self.tree.tree_reveal = None;
             if target.focus_tree {
-                self.tree_keyboard_path.clear();
+                self.tree.tree_keyboard_path.clear();
                 if !window.has_active_dialog(cx)
                     && !self.locator.open
                     && !self.repository_overlay_open()
-                    && !self.confirming_close
+                    && !self.tab_bar.confirming_close
                 {
-                    self.tree_focus.focus(window, cx);
+                    self.tree.tree_focus.focus(window, cx);
                 }
                 cx.notify();
             }
@@ -450,7 +456,7 @@ impl Workspace {
                     || (attempted.contains(pair[0])
                         && !self.workspace_refresh_pending.directories.contains(pair[0]))
                 {
-                    self.tree_reveal = None;
+                    self.tree.tree_reveal = None;
                     return;
                 }
                 missing.insert(pair[0].to_owned());
@@ -472,24 +478,24 @@ impl Workspace {
             if target.directory && target.expand_target {
                 self.expanded.insert(target.path.clone());
             }
-            self.tree_load_pending.extend(missing);
+            self.tree.tree_load_pending.extend(missing);
             self.queue_workspace_refresh(Default::default(), window, cx);
             return;
         }
-        self.tree_reveal = None;
+        self.tree.tree_reveal = None;
         if self.reveal_tree_path_with_expand(
             &target.path,
             target.directory && target.expand_target,
             cx,
         ) && target.focus_tree
         {
-            self.tree_keyboard_path = target.path;
+            self.tree.tree_keyboard_path = target.path;
             if !window.has_active_dialog(cx)
                 && !self.locator.open
                 && !self.repository_overlay_open()
-                && !self.confirming_close
+                && !self.tab_bar.confirming_close
             {
-                self.tree_focus.focus(window, cx);
+                self.tree.tree_focus.focus(window, cx);
             }
         }
     }
@@ -502,11 +508,11 @@ impl Workspace {
         if self.view != WorkspaceView::Docs || !self.session.panels.docs_tree {
             return;
         }
-        let Some(target) = self.docs_tree_reveal.as_ref() else {
+        let Some(target) = self.docs_state.docs_tree_reveal.as_ref() else {
             return;
         };
         if target.from_active_tab && self.session.document.as_ref() != Some(&target.path) {
-            self.docs_tree_reveal = None;
+            self.docs_state.docs_tree_reveal = None;
             return;
         }
         let listed = if target.path.as_os_str().is_empty() {
@@ -515,7 +521,7 @@ impl Workspace {
             target
                 .path
                 .parent()
-                .and_then(|parent| self.docs_tree.children.get(parent))
+                .and_then(|parent| self.docs_state.docs_tree.children.get(parent))
                 .is_some_and(|entries| {
                     entries.iter().any(|entry| {
                         entry.path == target.path && entry.directory == target.directory
@@ -523,37 +529,40 @@ impl Workspace {
                 })
         };
         if listed {
-            let target = self.docs_tree_reveal.take().unwrap();
+            let target = self.docs_state.docs_tree_reveal.take().unwrap();
             if self.reveal_tree_path_with_expand(
                 &target.path,
                 target.directory && target.expand_target,
                 cx,
             ) && target.focus_tree
             {
-                self.tree_keyboard_path = target.path;
+                self.tree.tree_keyboard_path = target.path;
                 if !window.has_active_dialog(cx)
                     && !self.locator.open
                     && !self.repository_overlay_open()
-                    && !self.confirming_close
+                    && !self.tab_bar.confirming_close
                 {
-                    self.tree_focus.focus(window, cx);
+                    self.tree.tree_focus.focus(window, cx);
                 }
             }
-        } else if !self.docs_tree_loading && !self.docs_tree_dirty {
-            self.docs_tree_reveal = None;
+        } else if !self.docs_state.docs_tree_loading && !self.docs_state.docs_tree_dirty {
+            self.docs_state.docs_tree_reveal = None;
         }
     }
 
     pub(super) fn load_docs_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != WorkspaceView::Docs || !self.docs_tree_dirty || self.docs_tree_loading {
+        if self.view != WorkspaceView::Docs
+            || !self.docs_state.docs_tree_dirty
+            || self.docs_state.docs_tree_loading
+        {
             return;
         }
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        self.docs_tree_loading = true;
-        if self.docs_tree_seeded {
-            self.docs_scan_pending = true;
+        self.docs_state.docs_tree_loading = true;
+        if self.docs_state.docs_tree_seeded {
+            self.docs_state.docs_scan_pending = true;
             cx.notify();
             return;
         }
@@ -567,7 +576,7 @@ impl Workspace {
                 Ok(DocumentTree::default())
             }
         });
-        self.docs_tree_task = cx.spawn_in(window, async move |this, cx| {
+        self.docs_state.docs_tree_task = cx.spawn_in(window, async move |this, cx| {
             let tree = task.await.unwrap_or_default();
             _ = this.update_in(cx, |this, window, cx| {
                 if this
@@ -576,7 +585,7 @@ impl Workspace {
                     .is_some_and(|current| Arc::ptr_eq(current, &repo))
                 {
                     this.publish_docs_tree(tree, false, window, cx);
-                    this.docs_scan_pending = true;
+                    this.docs_state.docs_scan_pending = true;
                 }
             });
         });
@@ -586,10 +595,11 @@ impl Workspace {
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        self.docs_tree_dirty = false;
+        self.docs_state.docs_tree_dirty = false;
         let source = repo.clone();
-        let incremental = !self.docs_tree_complete;
+        let incremental = !self.docs_state.docs_tree_complete;
         let mut shown: BTreeSet<_> = self
+            .docs_state
             .docs_tree
             .children
             .values()
@@ -597,9 +607,9 @@ impl Workspace {
             .filter(|entry| !entry.directory)
             .map(|entry| entry.path.clone())
             .collect();
-        let fast_paths = self.docs_tree.fast_paths.clone();
+        let fast_paths = self.docs_state.docs_tree.fast_paths.clone();
         let work = cx.background_spawn(async move { source.supports_document_batches() });
-        self.docs_tree_task = cx.spawn_in(window, async move |this, cx| {
+        self.docs_state.docs_tree_task = cx.spawn_in(window, async move |this, cx| {
             let result: Result<()> = async {
                 if !work.await {
                     let source = repo.clone();
@@ -698,7 +708,7 @@ impl Workspace {
                 {
                     return;
                 }
-                this.docs_tree_loading = false;
+                this.docs_state.docs_tree_loading = false;
                 if let Err(error) = result
                     && this.view == WorkspaceView::Docs
                 {
@@ -718,15 +728,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.docs_tree = Rc::new(tree);
-        self.docs_tree_seeded = true;
-        self.docs_tree_complete = complete;
+        self.docs_state.docs_tree = Rc::new(tree);
+        self.docs_state.docs_tree_seeded = true;
+        self.docs_state.docs_tree_complete = complete;
         if self.view == WorkspaceView::Docs {
             self.rebuild_refreshed_tree(&self.rows.clone(), cx);
             self.resume_document_tree_reveal(window, cx);
             if self.doc.is_none()
-                && self.doc_loading.is_none()
-                && !self.doc_open_failed
+                && self.docs_state.doc_loading.is_none()
+                && !self.docs_state.doc_open_failed
                 && let Some(path) = self.initial_document()
             {
                 self.open_doc(path, None, window, cx);
@@ -742,7 +752,7 @@ impl Workspace {
             previous,
             &self.rows,
             |row| row.entry.path.clone(),
-            self.tree_edit.is_none().then_some(&self.tree_scroll),
+            self.tree.tree_edit.is_none().then_some(&self.tree_scroll),
             cx,
         );
     }
@@ -759,7 +769,7 @@ impl Workspace {
                 window,
                 cx,
             );
-        } else if self.standalone {
+        } else if self.standalone_state.standalone {
             self.sync_document_paths(
                 self.files
                     .keys()
@@ -801,7 +811,7 @@ impl Workspace {
     ) {
         self.workspace_refresh_pending.merge(changes);
         if self.workspace_refreshing
-            || (self.workspace_refresh_pending.is_empty() && self.tree_load_pending.is_empty())
+            || (self.workspace_refresh_pending.is_empty() && self.tree.tree_load_pending.is_empty())
         {
             return;
         }
@@ -832,7 +842,7 @@ impl Workspace {
             || changes.index
             || changes.refs
             || (changes.structure && changes.directories.is_empty());
-        let mut directories = std::mem::take(&mut self.tree_load_pending);
+        let mut directories = std::mem::take(&mut self.tree.tree_load_pending);
         let mut invalidate = BTreeSet::new();
         let visible = |path: &Path| self.tree_directory_is_expanded(path);
         let changed: BTreeSet<_> = if refresh_all {
@@ -853,6 +863,7 @@ impl Workspace {
             }
         }
         let operation_path = self
+            .tree
             .tree_operation_reveal
             .as_ref()
             .filter(|reveal| !reveal.refreshed)
@@ -923,7 +934,8 @@ impl Workspace {
                     .is_some_and(|current| Arc::ptr_eq(current, &repo))
                 {
                     this.workspace_refreshing = false;
-                    this.tree_load_pending
+                    this.tree
+                        .tree_load_pending
                         .retain(|path| !attempted.contains(path));
                     let (tree, error) = match tree {
                         Ok(tree) => (tree, None),
@@ -1034,6 +1046,7 @@ impl Workspace {
                             if this.view == WorkspaceView::Editor {
                                 this.rebuild_refreshed_tree(&previous_rows, cx);
                                 if this
+                                    .tree
                                     .tree_edit
                                     .as_ref()
                                     .is_some_and(|edit| edit.row(&this.rows).is_none())
@@ -1046,19 +1059,19 @@ impl Workspace {
                         }
                     }
                     this.workspace_refreshing = false;
-                    if let Some(reveal) = &mut this.tree_operation_reveal
+                    if let Some(reveal) = &mut this.tree.tree_operation_reveal
                         && operation_path
                             .as_ref()
                             .is_some_and(|path| Rc::ptr_eq(path, &reveal.path))
                     {
                         if error.is_some() {
-                            this.tree_operation_reveal = None;
+                            this.tree.tree_operation_reveal = None;
                         } else {
                             reveal.refreshed = true;
                         }
                     }
                     if let Some(error) = error {
-                        this.tree_reveal = None;
+                        this.tree.tree_reveal = None;
                         if repo.ssh.as_ref().is_some_and(|ssh| ssh.failure().is_some()) {
                             this.reconnect_ssh(window, cx);
                         } else {
@@ -1072,16 +1085,16 @@ impl Workspace {
             });
         });
         if let Some(task) = status_task {
-            self.tree_status_task = cx.spawn_in(window, async move |this, cx| {
+            self.tree.tree_status_task = cx.spawn_in(window, async move |this, cx| {
                 if let Some(status) = task.await {
                     _ = this.update_in(cx, |this, _, cx| {
                         if this
                             .repository
                             .as_ref()
                             .is_some_and(|current| Arc::ptr_eq(current, &repo))
-                            && *this.tree_status != status
+                            && *this.tree.tree_status != status
                         {
-                            this.tree_status = Rc::new(status);
+                            this.tree.tree_status = Rc::new(status);
                             cx.notify();
                         }
                     });
@@ -1123,12 +1136,12 @@ impl Workspace {
     }
 
     pub(super) fn sync_standalone_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.standalone || self.repository.is_some() {
+        if !self.standalone_state.standalone || self.repository.is_some() {
             return;
         }
         let paths = self.standalone_watched_files();
         let dirs = Self::standalone_watch_dirs(&paths);
-        if dirs.is_empty() || dirs == self.standalone_watched_dirs {
+        if dirs.is_empty() || dirs == self.standalone_state.standalone_watched_dirs {
             return;
         }
         self.watch_repository(window, cx);
@@ -1138,12 +1151,12 @@ impl Workspace {
         self.repository_watch = Task::ready(());
         self.repository_watch_active = false;
         let repo = self.repository.clone();
-        let standalone_files = if repo.is_none() && self.standalone {
+        let standalone_files = if repo.is_none() && self.standalone_state.standalone {
             let files = self.standalone_watched_files();
-            self.standalone_watched_dirs = Self::standalone_watch_dirs(&files);
+            self.standalone_state.standalone_watched_dirs = Self::standalone_watch_dirs(&files);
             files
         } else {
-            self.standalone_watched_dirs.clear();
+            self.standalone_state.standalone_watched_dirs.clear();
             Vec::new()
         };
         if repo.is_none() && standalone_files.is_empty() {
@@ -1289,7 +1302,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.standalone {
+        if !self.standalone_state.standalone {
             return;
         }
         let paths: BTreeSet<PathBuf> = self.standalone_watched_files().into_iter().collect();
@@ -1317,7 +1330,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let moves = check.await;
             let retry = this.update_in(cx, |this, window, cx| {
-                if !this.standalone {
+                if !this.standalone_state.standalone {
                     return Vec::new();
                 }
                 let mut retry = Vec::new();
@@ -1369,7 +1382,7 @@ impl Workspace {
             self.refresh_worktree_language(window, cx);
         }
         let git_rescan = changes.rescan;
-        if !self.standalone && (git_rescan || changes.refs) {
+        if !self.standalone_state.standalone && (git_rescan || changes.refs) {
             self.refresh_worktrees(cx);
         }
         changes.rescan |= changes.ignored_paths.iter().any(|path| {
@@ -1434,7 +1447,7 @@ impl Workspace {
             self.sync_document_paths(paths, window, cx);
         }
         if changes.rescan || changes.refs || changes.structure {
-            self.docs_tree_dirty = true;
+            self.docs_state.docs_tree_dirty = true;
             self.load_docs_tree(window, cx);
         }
         if changes.refs || git_rescan {
@@ -1498,9 +1511,9 @@ impl Workspace {
         let Some(path) = self.session.document.clone() else {
             return;
         };
-        if let Some(open) = &self.doc_loading {
+        if let Some(open) = &self.docs_state.doc_loading {
             if open.path == path {
-                self.doc_refresh_after_open = Some(path);
+                self.docs_state.doc_refresh_after_open = Some(path);
             }
             return;
         }
@@ -1517,7 +1530,9 @@ impl Workspace {
             .map(|reader| reader.read(cx).source_text());
         let origin = self.repository.clone();
         let repo = origin.clone();
-        let local_text = self.local_document_text(&path).filter(|_| !self.standalone);
+        let local_text = self
+            .local_document_text(&path)
+            .filter(|_| !self.standalone_state.standalone);
         let root = repo.as_ref().map_or_else(
             || path.parent().unwrap_or(Path::new("")).to_owned(),
             |repo| repo.root.clone(),
@@ -1550,7 +1565,7 @@ impl Workspace {
             })
         });
         // Replacing the waiter prevents older requests from publishing after a new write.
-        self.doc_sync = cx.spawn_in(window, async move |this, cx| {
+        self.docs_state.doc_sync = cx.spawn_in(window, async move |this, cx| {
             let can_publish = |this: &Self| {
                 this.view == WorkspaceView::Docs
                     && match (&this.repository, &origin) {
@@ -1559,7 +1574,7 @@ impl Workspace {
                         _ => false,
                     }
                     && this.session.document.as_ref() == Some(&path)
-                    && this.doc_loading.is_none()
+                    && this.docs_state.doc_loading.is_none()
             };
             let result = load.await;
             _ = this.update_in(cx, |this, window, cx| {
@@ -1571,14 +1586,14 @@ impl Workspace {
                         (*document, after, edits)
                     }
                     Ok(DocumentReload::Unchanged) => {
-                        this.doc_reload_warning = None;
+                        this.docs_state.doc_reload_warning = None;
                         return;
                     }
                     Err(error) => {
                         let message = SharedString::from(format!("{error:#}"));
-                        if this.doc_reload_warning.as_ref() != Some(&message) {
+                        if this.docs_state.doc_reload_warning.as_ref() != Some(&message) {
                             toast::warning(window, cx, message.clone());
-                            this.doc_reload_warning = Some(message);
+                            this.docs_state.doc_reload_warning = Some(message);
                         }
                         return;
                     }
@@ -1596,7 +1611,7 @@ impl Workspace {
                     reader.set_outline_layout(
                         this.outline_width,
                         this.outline_visibility,
-                        this.standalone,
+                        this.standalone_state.standalone,
                     );
                     if let (Some(previous), Some(edits)) = (&this.doc, &edits) {
                         reader.inherit_document(
@@ -1612,8 +1627,8 @@ impl Workspace {
                 this.update_document_title(&path, reader.read(cx).document_title());
                 cx.observe(&reader, |_, _, cx| cx.notify()).detach();
                 this.doc = Some(reader);
-                this.doc_open_failed = false;
-                this.doc_reload_warning = None;
+                this.docs_state.doc_open_failed = false;
+                this.docs_state.doc_reload_warning = None;
                 cx.notify();
             });
         });
@@ -1873,7 +1888,7 @@ impl Workspace {
                         if this.active_file().is_some_and(|file| {
                             file.document.conflict || this.file_editor_locked(file)
                         }) {
-                            this.language_format = Task::ready(());
+                            this.lsp.language_format = Task::ready(());
                         }
                         this.watch_editor_git(window, cx);
                     }

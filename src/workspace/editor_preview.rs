@@ -148,7 +148,7 @@ impl Workspace {
         let value = (fraction != DEFAULT_SPLIT_FRACTION).then_some(fraction);
         if *split != value {
             *split = value;
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
@@ -215,7 +215,7 @@ impl Workspace {
 
     pub(super) fn set_editor_preview_mode(&mut self, path: &Path, mode: EditorPreviewMode) {
         if self.session.editor_previews.insert(path.to_owned(), mode) != Some(mode) {
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
@@ -223,7 +223,7 @@ impl Workspace {
         self.editor_previews.markdown.remove(path);
         self.editor_previews.svg_source_errors.remove(path);
         if self.session.editor_previews.remove(path).is_some() {
-            self.session_revision += 1;
+            self.window_session.session_revision += 1;
         }
     }
 
@@ -284,7 +284,7 @@ impl Workspace {
         let mode = self.editor_preview_mode(path);
         let (glyph, selector) = mode.glyph(cx.theme().mode == ThemeMode::Dark);
         let path = path.to_owned();
-        let button = if self.standalone {
+        let button = if self.standalone_state.standalone {
             toolbar_icon_button("editor-preview-mode", glyph, mode.label()).icon_size(px(16.))
         } else {
             tab_bar_icon_control("editor-preview-mode", glyph, mode.label()).tab_stop(false)
@@ -399,7 +399,7 @@ impl Workspace {
         } else if mode == EditorPreviewMode::Full
             || current == EditorPreviewMode::Full
             || (mode == EditorPreviewMode::Source
-                && (self.image_viewer_focus.is_focused(window)
+                && (self.image_ui.image_viewer_focus.is_focused(window)
                     || self
                         .active_markdown_preview()
                         .is_some_and(|reader| reader.read(cx).content_focused(window, cx))))
@@ -411,7 +411,7 @@ impl Workspace {
 
     fn editor_preview_menu_available(&self, path: &Path) -> bool {
         self.view == WorkspaceView::Editor
-            && (self.standalone || self.repository.is_some())
+            && (self.standalone_state.standalone || self.repository.is_some())
             && self.tabs.active() == Some(path)
     }
 
@@ -725,7 +725,7 @@ impl Workspace {
                     return;
                 };
                 let revision = editor.document_revision();
-                let standalone = this.standalone;
+                let standalone = this.standalone_state.standalone;
                 let reader = cx.new(|cx| {
                     let mut reader = docs::DocReader::new(
                         root,

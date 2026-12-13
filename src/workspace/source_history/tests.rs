@@ -576,7 +576,7 @@ fn source_history_replays_files_jumps_and_worktree_positions() -> Result<()> {
             let index = workspace.session.source_history.index;
             workspace.doc = None;
             workspace.switch_view_from_topbar(WorkspaceView::Docs, window, cx);
-            assert!(workspace.doc_loading.is_some());
+            assert!(workspace.docs_state.doc_loading.is_some());
             workspace.source_back(&SourceBack, window, cx);
             assert_eq!(workspace.view, WorkspaceView::Editor);
             assert_eq!(workspace.tabs.active(), Some(readme));

@@ -426,10 +426,10 @@ impl Workspace {
     }
 
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.confirming_close || !self.saving.is_empty() {
+        if self.tab_bar.confirming_close || !self.saving.is_empty() {
             return false;
         }
-        let dirty = if self.standalone {
+        let dirty = if self.standalone_state.standalone {
             self.tabs
                 .paths()
                 .iter()
@@ -441,7 +441,7 @@ impl Workspace {
         };
         if !dirty.is_empty() {
             self.capture_session(cx);
-            self.after_tab_close = Some(super::AfterTabClose::Window);
+            self.tab_bar.after_tab_close = Some(super::AfterTabClose::Window);
             self.close_tabs(dirty, window, cx);
             return false;
         }
@@ -1211,7 +1211,7 @@ impl Render for SettingsPage {
         }
         let error = (!errors.is_empty()).then(|| errors.join("\n"));
         let restart =
-            workspace.is_some_and(|owner| owner.startup_lsp != owner.config.current().lsp);
+            workspace.is_some_and(|owner| owner.lsp.startup_lsp != owner.config.current().lsp);
         let pages = self.pages(workspace, cx.weak_entity(), cx);
         let font_size = px(self.draft.read(cx).appearance.ui_font_size as f32);
         let radii = window_corner_radii(window, cx);
@@ -1625,7 +1625,7 @@ impl SettingsPage {
             t!("settings.enable_lsp"),
             self.switch(default.lsp.enabled, |c| &mut c.lsp.enabled),
         ));
-        let startup_lsp = workspace.map(|workspace| &workspace.startup_lsp);
+        let startup_lsp = workspace.map(|workspace| &workspace.lsp.startup_lsp);
         for (server, title, field) in [
             (
                 LanguageServer::Rust,
@@ -2677,7 +2677,7 @@ mod tests {
                                 })
                                 .is_some_and(|workspace| {
                                     let workspace = workspace.read(cx);
-                                    workspace.standalone
+                                    workspace.standalone_state.standalone
                                         && workspace.standalone_active_path()
                                             == Some(path.as_path())
                                         && workspace.view == WorkspaceView::Editor

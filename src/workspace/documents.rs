@@ -36,19 +36,21 @@ impl Workspace {
         let Some(repo) = &self.repository else {
             return;
         };
-        if !self.docs_tree_seeded {
+        if !self.docs_state.docs_tree_seeded {
             return;
         }
         if let Some(reader) = &self.doc {
             reader.update(cx, |reader, cx| reader.release_online_images(cx));
         }
         let key = repo.checkout_key().to_vec();
-        self.recent_docs.retain(|cached| cached.key != key);
-        self.recent_docs.push_front(CachedDocs {
+        self.docs_state
+            .recent_docs
+            .retain(|cached| cached.key != key);
+        self.docs_state.recent_docs.push_front(CachedDocs {
             key,
             root: repo.root.clone(),
-            tree: self.docs_tree.clone(),
-            complete: self.docs_tree_complete,
+            tree: self.docs_state.docs_tree.clone(),
+            complete: self.docs_state.docs_tree_complete,
             scroll: if self.view == super::WorkspaceView::Docs {
                 self.tree_scroll.clone()
             } else {
@@ -56,14 +58,16 @@ impl Workspace {
             },
             reader: self.doc.clone(),
         });
-        self.recent_docs.truncate(super::RECENT_REPOSITORY_LIMIT);
+        self.docs_state
+            .recent_docs
+            .truncate(super::RECENT_REPOSITORY_LIMIT);
     }
 
     pub(super) fn initial_document(&self) -> Option<PathBuf> {
         if self.session.open_documents.is_some() {
             return None;
         }
-        if !self.docs_tree_complete
+        if !self.docs_state.docs_tree_complete
             && let Some(repo) = self
                 .repository_snapshot
                 .as_ref()
@@ -78,7 +82,7 @@ impl Workspace {
         {
             return Some(readme.path.clone());
         }
-        self.docs_tree.initial.clone()
+        self.docs_state.docs_tree.initial.clone()
     }
 
     fn open_documents(&self) -> &[OpenDocument] {
@@ -101,13 +105,13 @@ impl Workspace {
         let Some(index) = self.session.close_document(path) else {
             return;
         };
-        self.session_revision += 1;
+        self.window_session.session_revision += 1;
         if active {
             self.pause_document_images(true, cx);
             self.doc = None;
             self.cancel_document_open(window, cx);
-            self.doc_open_failed = false;
-            self.doc_reload_warning = None;
+            self.docs_state.doc_open_failed = false;
+            self.docs_state.doc_reload_warning = None;
             if let Some(next) = self.session.document.clone() {
                 self.open_doc(next, None, window, cx);
             }
@@ -116,9 +120,12 @@ impl Workspace {
             self.dismiss_document_list(window, cx);
         } else {
             self.select_document_row(index.min(self.open_documents().len() - 1), cx);
-            self.document_list_focus.focus(window, cx);
+            self.docs_state.document_list_focus.focus(window, cx);
         }
-        if self.standalone && self.session.document.is_none() && self.tabs.paths().is_empty() {
+        if self.standalone_state.standalone
+            && self.session.document.is_none()
+            && self.tabs.paths().is_empty()
+        {
             if self.request_window_close(window, cx) {
                 window.remove_window();
             }
@@ -126,9 +133,9 @@ impl Workspace {
     }
 
     fn dismiss_document_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_documents_list = false;
+        self.docs_state.open_documents_list = false;
         if self.shows_document_list() {
-            self.document_list_trigger.focus(window, cx);
+            self.docs_state.document_list_trigger.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
         }
@@ -145,8 +152,9 @@ impl Workspace {
     }
 
     fn select_document_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.document_list_selection = index;
-        self.open_documents_scroll
+        self.docs_state.document_list_selection = index;
+        self.docs_state
+            .open_documents_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
         cx.notify();
     }
@@ -167,7 +175,7 @@ impl Workspace {
             .unwrap_or_else(|| t!("docs.open_documents").into_owned());
         let trigger = quiet_button("open-documents-trigger")
             .debug_selector(|| "open-documents-trigger".into())
-            .track_focus(&self.document_list_trigger)
+            .track_focus(&self.docs_state.document_list_trigger)
             .input_h(gpui_component::Size::default())
             .min_w_0()
             .px(px(6.))
@@ -220,7 +228,7 @@ impl Workspace {
     }
 
     pub(super) fn shows_document_list(&self) -> bool {
-        !self.standalone || self.open_documents().len() > 1
+        !self.standalone_state.standalone || self.open_documents().len() > 1
     }
 
     pub(super) fn titlebar_document_list(
@@ -233,7 +241,7 @@ impl Workspace {
         let trigger = Button::new("open-documents-trigger")
             .text()
             .debug_selector(|| "open-documents-trigger".into())
-            .track_focus(&self.document_list_trigger)
+            .track_focus(&self.docs_state.document_list_trigger)
             .h(px(28.))
             .min_w_0()
             .px_0()
@@ -302,10 +310,10 @@ impl Workspace {
             .offset(px(6.))
             .p(OPEN_DOCUMENTS_PADDING)
             .min_w_0()
-            .open(self.open_documents_list)
-            .track_focus(&self.document_list_focus)
+            .open(self.docs_state.open_documents_list)
+            .track_focus(&self.docs_state.document_list_focus)
             .on_open_change(cx.listener(|this, &open, _, cx| {
-                this.open_documents_list = open;
+                this.docs_state.open_documents_list = open;
                 if open {
                     this.focus_active_document_row(cx);
                 } else {
@@ -326,9 +334,11 @@ impl Workspace {
             .id("open-documents-control")
             .min_w_0()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "down" && this.document_list_trigger.is_focused(window) {
+                if event.keystroke.key == "down"
+                    && this.docs_state.document_list_trigger.is_focused(window)
+                {
                     cx.stop_propagation();
-                    this.open_documents_list = true;
+                    this.docs_state.open_documents_list = true;
                     this.focus_active_document_row(cx);
                 }
             }))
@@ -349,14 +359,14 @@ impl Workspace {
             .min(window.viewport_size().height * 0.55);
         let padding = OPEN_DOCUMENTS_PADDING.to_pixels(window.rem_size());
         let thumb_width = px(4.);
-        let scroll = self.open_documents_scroll.clone();
+        let scroll = self.docs_state.open_documents_scroll.clone();
         let scrollbar = popup_scrollbar(&scroll).styles(|styles| {
             styles
                 .track(|track| track.width(padding))
                 .thumb(|thumb| thumb.width(thumb_width).inset((padding - thumb_width) / 2.))
         });
         let keys_workspace = workspace.clone();
-        let focus = self.document_list_focus.clone();
+        let focus = self.docs_state.document_list_focus.clone();
         let rows = uniform_list("open-documents-list", length, move |range, _, cx| {
             workspace
                 .read_with(cx, |this, _| {
@@ -385,10 +395,10 @@ impl Workspace {
                 }
                 _ = keys_workspace.update(cx, |this, cx| {
                     let count = this.open_documents().len();
-                    if !this.open_documents_list || count == 0 {
+                    if !this.docs_state.open_documents_list || count == 0 {
                         return;
                     }
-                    let index = this.document_list_selection;
+                    let index = this.docs_state.document_list_selection;
                     match event.keystroke.key.as_str() {
                         "up" => this.select_document_row((index + count - 1) % count, cx),
                         "down" => this.select_document_row((index + 1) % count, cx),
@@ -468,7 +478,7 @@ impl Workspace {
             .gap(px(4.))
             .rounded(px(6.))
             .hover(|row| row.bg(colors.hover))
-            .when(index == self.document_list_selection, |row| {
+            .when(index == self.docs_state.document_list_selection, |row| {
                 row.bg(colors.hover)
             })
             .when(active, |row| row.bg(colors.accent.opacity(0.15)))
@@ -617,7 +627,9 @@ mod tests {
                 })
             });
             wait(visual, &|this, _, count| {
-                this.view == WorkspaceView::Docs && this.doc_loading.is_none() && count == 1
+                this.view == WorkspaceView::Docs
+                    && this.docs_state.doc_loading.is_none()
+                    && count == 1
             });
             assert!(
                 visual.debug_bounds("notification-message").is_some(),
@@ -646,7 +658,7 @@ mod tests {
             });
         });
         wait(visual, &|this, _, count| {
-            count == 1 && this.doc.is_none() && this.doc_open_failed
+            count == 1 && this.doc.is_none() && this.docs_state.doc_open_failed
         });
         assert!(visual.debug_bounds("notification-message").is_some());
         Ok(())
@@ -937,7 +949,8 @@ mod tests {
             });
         };
         let document_count = |this: &Workspace| {
-            this.docs_tree
+            this.docs_state
+                .docs_tree
                 .children
                 .values()
                 .flatten()
@@ -956,7 +969,7 @@ mod tests {
                 (
                     this.doc.is_some(),
                     document_count(this),
-                    this.docs_tree_complete,
+                    this.docs_state.docs_tree_complete,
                 )
             });
             if !ran
@@ -1039,7 +1052,7 @@ mod tests {
             let ran = dispatcher.tick(false);
             let ready = visual.update(|_, cx| {
                 let this = workspace.read(cx);
-                this.doc.as_ref() == Some(&original_reader) && this.docs_tree_complete
+                this.doc.as_ref() == Some(&original_reader) && this.docs_state.docs_tree_complete
             });
             if ready {
                 draw(visual);
@@ -1121,7 +1134,8 @@ mod tests {
         visual.simulate_click(trigger.center(), Modifiers::none());
         frame(visual);
 
-        let scroll = visual.update(|_, cx| workspace.read(cx).open_documents_scroll.clone());
+        let scroll =
+            visual.update(|_, cx| workspace.read(cx).docs_state.open_documents_scroll.clone());
         let viewport = scroll.viewport_bounds();
         let row = visual.debug_bounds("open-document-0").unwrap();
         let (surface, thumb, device_pixel) = visual.update(|window, _| {
@@ -1179,7 +1193,7 @@ mod tests {
         visual.simulate_click(track, Modifiers::none());
         frame(visual);
         assert!(scroll.offset().y < wheel_offset);
-        visual.update(|_, cx| assert!(workspace.read(cx).open_documents_list));
+        visual.update(|_, cx| assert!(workspace.read(cx).docs_state.open_documents_list));
         Ok(())
     }
 
@@ -1273,9 +1287,9 @@ mod tests {
                 this.open_doc(readme.clone(), None, window, cx);
                 assert_eq!(this.doc, reader);
                 this.open_doc(notes.clone(), None, window, cx);
-                let revision = this.session_revision;
+                let revision = this.window_session.session_revision;
                 this.open_doc(notes.clone(), None, window, cx);
-                assert_eq!(this.session_revision, revision);
+                assert_eq!(this.window_session.session_revision, revision);
                 let position = this.session.documents[&readme];
                 assert!(position.block > 0);
                 assert_eq!(this.open_documents().len(), 2);
@@ -1300,6 +1314,7 @@ mod tests {
         visual.update(|window, cx| {
             workspace
                 .read(cx)
+                .docs_state
                 .document_list_trigger
                 .clone()
                 .focus(window, cx);
@@ -1308,8 +1323,14 @@ mod tests {
         visual.simulate_keystrokes("down");
         draw(visual);
         visual.update(|window, cx| {
-            assert!(workspace.read(cx).open_documents_list);
-            assert!(workspace.read(cx).document_list_focus.is_focused(window));
+            assert!(workspace.read(cx).docs_state.open_documents_list);
+            assert!(
+                workspace
+                    .read(cx)
+                    .docs_state
+                    .document_list_focus
+                    .is_focused(window)
+            );
         });
         visual.simulate_keystrokes("up enter");
         visual.run_until_parked();
@@ -1317,7 +1338,7 @@ mod tests {
         draw(visual);
         visual.update(|_, cx| {
             let this = workspace.read(cx);
-            assert!(!this.open_documents_list);
+            assert!(!this.docs_state.open_documents_list);
             let reader = this.doc.as_ref().unwrap().read(cx);
             assert_eq!(reader.path, readme);
             assert_eq!(reader.session_position(cx), Some(position));
@@ -1367,7 +1388,7 @@ mod tests {
         draw(visual);
         visual.update(|_, cx| {
             let this = workspace.read(cx);
-            assert!(this.open_documents_list);
+            assert!(this.docs_state.open_documents_list);
             assert_eq!(this.session.document.as_ref(), Some(&notes));
         });
         let close = visual.debug_bounds("close-open-document-0").unwrap();

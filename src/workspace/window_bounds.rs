@@ -138,7 +138,7 @@ fn visible_area(bounds: &Bounds<Pixels>) -> f32 {
 impl Workspace {
     pub(super) fn window_slot(&self) -> WindowSlot {
         slot(
-            self.standalone && self.repository.is_none(),
+            self.standalone_state.standalone && self.repository.is_none(),
             Some(self.view),
         )
     }
@@ -147,15 +147,15 @@ impl Workspace {
         cx.observe_window_bounds(window, |this, window, cx| {
             let slot = this.window_slot();
             let geometry = record(window.window_bounds());
-            if this.saved_window == Some((slot, geometry)) {
+            if this.window_session.saved_window == Some((slot, geometry)) {
                 // The window is back at the remembered geometry, so a pending
                 // write would only overwrite it with an older placement.
-                this.window_write = Task::ready(());
-                this.pending_window = None;
+                this.window_session.window_write = Task::ready(());
+                this.window_session.pending_window = None;
                 return;
             }
-            this.pending_window = Some((slot, geometry));
-            this.window_write = cx.spawn(async move |this, cx| {
+            this.window_session.pending_window = Some((slot, geometry));
+            this.window_session.window_write = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SAVE_DELAY).await;
                 _ = this.update(cx, |this, _| this.flush_window_geometry());
             });
@@ -164,28 +164,28 @@ impl Workspace {
     }
 
     fn flush_window_geometry(&mut self) {
-        let Some((slot, geometry)) = self.pending_window.take() else {
+        let Some((slot, geometry)) = self.window_session.pending_window.take() else {
             return;
         };
-        if self.saved_window == Some((slot, geometry)) {
+        if self.window_session.saved_window == Some((slot, geometry)) {
             return;
         }
         match self.store.save_window_geometry(slot, geometry) {
-            Ok(()) => self.saved_window = Some((slot, geometry)),
+            Ok(()) => self.window_session.saved_window = Some((slot, geometry)),
             Err(error) => eprintln!("window size not saved: {error:#}"),
         }
     }
 
     pub(super) fn save_window_geometry(&mut self, window: &Window) {
-        self.window_write = Task::ready(());
-        self.pending_window = None;
+        self.window_session.window_write = Task::ready(());
+        self.window_session.pending_window = None;
         let slot = self.window_slot();
         let geometry = record(window.window_bounds());
-        if self.saved_window == Some((slot, geometry)) {
+        if self.window_session.saved_window == Some((slot, geometry)) {
             return;
         }
         match self.store.save_window_geometry(slot, geometry) {
-            Ok(()) => self.saved_window = Some((slot, geometry)),
+            Ok(()) => self.window_session.saved_window = Some((slot, geometry)),
             Err(error) => eprintln!("window size not saved: {error:#}"),
         }
     }

@@ -195,7 +195,7 @@ fn markdown_docs_reload_keeps_the_body_and_visible_heading() -> Result<()> {
         let saw_loading = saw_loading.clone();
         cx.observe(&workspace, move |workspace, cx| {
             let workspace = workspace.read(cx);
-            if workspace.doc_loading.is_some() && workspace.doc.is_none() {
+            if workspace.docs_state.doc_loading.is_some() && workspace.doc.is_none() {
                 saw_loading.set(true);
             }
         })
@@ -219,7 +219,7 @@ fn markdown_docs_reload_keeps_the_body_and_visible_heading() -> Result<()> {
                     .flatten()
             });
             (
-                workspace.doc_loading.is_some() && workspace.doc.is_none(),
+                workspace.docs_state.doc_loading.is_some() && workspace.doc.is_none(),
                 after,
             )
         });

@@ -220,7 +220,7 @@ impl Workspace {
             ServiceServer::Builtin(server)
                 if key.remote
                     || matches!(
-                        server.local_command(&self.startup_lsp.server(*server).command),
+                        server.local_command(&self.lsp.startup_lsp.server(*server).command),
                         Some((_, CommandSource::Path))
                     ) =>
             {
@@ -272,7 +272,7 @@ impl Workspace {
                     if !this.can_start_language_service(&key)
                         || this.language_service_files(&key).is_empty()
                     {
-                        this.language_servers.remove(&key);
+                        this.lsp.language_servers.remove(&key);
                         return;
                     }
                     match result {
@@ -281,7 +281,8 @@ impl Workspace {
                         }
                         Ok(None) => this.launch_language_service(&key, None, cx),
                         Err(error) => {
-                            this.language_servers
+                            this.lsp
+                                .language_servers
                                 .insert(key, LanguageService::Failed(format!("{error:#}")));
                             cx.notify();
                         }
@@ -289,7 +290,8 @@ impl Workspace {
                 });
             }
         });
-        self.language_servers
+        self.lsp
+            .language_servers
             .insert(key, LanguageService::Checking { _task: checked });
         cx.notify();
         true
@@ -335,14 +337,14 @@ impl Workspace {
                 if let InstallState::Ready(installed) = &shared.read(cx).state {
                     if this.can_start_language_service(&key)
                         && !this.language_service_files(&key).is_empty()
-                        && matches!(this.language_servers.get(&key),
+                        && matches!(this.lsp.language_servers.get(&key),
                             Some(LanguageService::Setup(setup)) if setup.shared == shared)
                     {
                         this.launch_language_service(&key, Some(installed.clone()), cx);
-                    } else if matches!(this.language_servers.get(&key),
+                    } else if matches!(this.lsp.language_servers.get(&key),
                         Some(LanguageService::Setup(setup)) if setup.shared == shared)
                     {
-                        this.language_servers.remove(&key);
+                        this.lsp.language_servers.remove(&key);
                     }
                 }
                 cx.notify();
@@ -359,7 +361,8 @@ impl Workspace {
             _watch: watch,
         };
         self.show_install_prompt(key, &setup, cx);
-        self.language_servers
+        self.lsp
+            .language_servers
             .insert(key.clone(), LanguageService::Setup(setup));
         cx.notify();
     }
@@ -369,7 +372,7 @@ impl Workspace {
             return;
         }
         let prompt = setup.prompt.clone();
-        let handle = self.lsp_window;
+        let handle = self.lsp.lsp_window;
         if cx
             .default_global::<SetupRegistry>()
             .shown
@@ -456,7 +459,7 @@ impl Workspace {
         if !self.can_start_language_service(key) || self.language_service_files(key).is_empty() {
             return;
         }
-        let Some(LanguageService::Setup(setup)) = self.language_servers.get(key) else {
+        let Some(LanguageService::Setup(setup)) = self.lsp.language_servers.get(key) else {
             return;
         };
         if prompt.is_some_and(|prompt| prompt != &setup.prompt)

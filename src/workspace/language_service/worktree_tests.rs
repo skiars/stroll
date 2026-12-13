@@ -144,7 +144,7 @@ fn reload_workflow(ssh_authority: Option<&str>) -> Result<()> {
     })?;
     atomic_write(&file, b"{ broken")?;
     wait(visual, "invalid configuration reported", |visual| {
-        visual.update(|_, cx| workspace.read(cx).worktree_language.error.is_some())
+        visual.update(|_, cx| workspace.read(cx).lsp.worktree_language.error.is_some())
     })?;
     assert_eq!(events(&root, "cpp.log").len(), 2);
 
