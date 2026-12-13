@@ -104,7 +104,7 @@
   "conflict.magic_wand_summary_resolved": "已自动解决 %{resolved} 处冲突",
   "conflict.malformed_markers": "存在格式异常的冲突标记",
   "conflict.mark_resolved": "标记为已解决",
-  "conflict.mark_resolved_and_next": "标记为已解决并继续 →",
+  "conflict.mark_resolved_and_next": "标记为已解决并继续",
   "conflict.merge_message_placeholder": "合并提交信息…",
   "conflict.more_actions": "更多冲突操作",
   "conflict.next": "下一处冲突",

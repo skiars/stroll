@@ -104,7 +104,7 @@
   "conflict.magic_wand_summary_resolved": "Resolved %{resolved} conflicts",
   "conflict.malformed_markers": "Malformed conflict markers",
   "conflict.mark_resolved": "Mark Resolved",
-  "conflict.mark_resolved_and_next": "Mark Resolved & Next →",
+  "conflict.mark_resolved_and_next": "Mark Resolved & Next",
   "conflict.merge_message_placeholder": "Merge commit message…",
   "conflict.more_actions": "More conflict actions",
   "conflict.next": "Next conflict",

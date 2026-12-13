@@ -2721,10 +2721,19 @@ fn git_panel_conflict_tree_grouping_inplace_editor_and_merge_banner() {
     assert!(uu_row.top() < changes_sec.top());
     assert!(du_row.top() < changes_sec.top());
     assert!(changes_sec.top() < clean_row.top());
+    assert!(visual.debug_bounds("git-tree-stage:dir/uu.txt").is_none());
 
     // Clicking conflicted file opens in-place conflict editor without leaving Git view.
     visual.simulate_click(uu_row.center(), Modifiers::default());
     draw(visual);
+    let uu_row_after = visual.debug_bounds("git-tree-row:file:dir/uu.txt").unwrap();
+    let uu_hunks = visual
+        .debug_bounds("git-tree-conflict-hunks:dir/uu.txt")
+        .expect("conflict hunk badge in file tree");
+    assert!(
+        (uu_row_after.right() - uu_hunks.right() - px(16.)).abs() < px(0.5),
+        "conflict row must align hunk badge to standard 16px right padding without a reserved checkbox slot: row={uu_row_after:?}, hunks={uu_hunks:?}"
+    );
     visual.update(|window, cx| {
         assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
         let panel = panel.read(cx);

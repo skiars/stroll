@@ -8,7 +8,7 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::ButtonVariants as _,
     h_flex,
     input::{
@@ -2473,7 +2473,12 @@ pub(super) fn render_conflict_toolbar(
                         .debug_selector(|| "conflict-mark-resolved".into())
                         .small()
                         .h(px(24.))
+                        .icon(IconName::Check)
+                        .icon_size(px(12.))
                         .label(label)
+                        .when(has_next_unresolved, |btn| {
+                            btn.child(Icon::new(IconName::ArrowRight).size(px(12.)))
+                        })
                         .disabled(workspace.conflict_busy)
                         .map(|btn| {
                             if unresolved_markers == 0 {
@@ -3345,6 +3350,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing toolbar button {selector}"));
             assert_eq!(bounds.size.height, px(24.), "{selector} height");
         }
+        assert!(
+            !t!("conflict.mark_resolved_and_next").contains('→')
+                && !t!("conflict.mark_resolved_and_next").contains("->"),
+            "mark_resolved_and_next label must use an icon instead of a text arrow"
+        );
+        let toolbar_bounds = visual
+            .debug_bounds("conflict-toolbar")
+            .expect("conflict toolbar bounds");
+        let more_bounds = visual
+            .debug_bounds("conflict-more-actions")
+            .expect("more-actions button bounds");
+        let resolve_bounds = visual
+            .debug_bounds("conflict-mark-resolved")
+            .expect("mark-resolved button bounds");
+        assert!(
+            more_bounds.right() <= resolve_bounds.left()
+                && resolve_bounds.right() <= toolbar_bounds.right(),
+            "mark-resolved ({resolve_bounds:?}) must fit inside toolbar ({toolbar_bounds:?}) without overlapping more-actions ({more_bounds:?})"
+        );
 
         // Place caret on line 0 (`fn header_line() {}`, byte offset 4), expand Base on conflict #1,
         // then run Magic Wand to resolve conflict #0: caret must stay at offset 4, and expanded_base

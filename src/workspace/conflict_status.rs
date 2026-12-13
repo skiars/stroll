@@ -178,6 +178,11 @@ fn confirm_conflict_action(
                     ))
                     .child(dialog_action_button(
                         action_button("conflict-confirm-accept")
+                            .icon(if is_abort {
+                                IconName::OctagonX
+                            } else {
+                                IconName::SkipForward
+                            })
                             .map(|btn| {
                                 if is_abort {
                                     btn.danger()
@@ -527,6 +532,8 @@ impl Workspace {
                                         .small()
                                         .danger()
                                         .disabled(self.conflict_busy)
+                                        .icon(IconName::OctagonX)
+                                        .icon_size(px(12.))
                                         .label(t!("conflict.abort_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_abort.update(cx, |this, _| {
@@ -548,6 +555,8 @@ impl Workspace {
                                         .disabled(
                                             !all_resolved || self.conflict_busy || merge_empty,
                                         )
+                                        .icon(IconName::GitMerge)
+                                        .icon_size(px(12.))
                                         .label(t!("conflict.complete_merge"))
                                         .on_click(move |_, window, cx| {
                                             let msg = merge_input_read
@@ -595,6 +604,8 @@ impl Workspace {
                                         .small()
                                         .danger()
                                         .disabled(self.conflict_busy)
+                                        .icon(IconName::OctagonX)
+                                        .icon_size(px(12.))
                                         .label(t!("conflict.abort_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_abort.update(cx, |this, _| {
@@ -614,6 +625,8 @@ impl Workspace {
                                         .small()
                                         .secondary()
                                         .disabled(self.conflict_busy)
+                                        .icon(IconName::SkipForward)
+                                        .icon_size(px(12.))
                                         .label(t!("conflict.skip_op"))
                                         .on_click(move |_, window, cx| {
                                             _ = ws_skip.update(cx, |this, _| {
@@ -634,6 +647,8 @@ impl Workspace {
                                 .small()
                                 .primary()
                                 .disabled(!all_resolved || self.conflict_busy)
+                                .icon(IconName::Play)
+                                .icon_size(px(12.))
                                 .label(t!("conflict.continue_op"))
                                 .on_click(move |_, window, cx| {
                                     _ = ws_continue.update(cx, |this, cx| {

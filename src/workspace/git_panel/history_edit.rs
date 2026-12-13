@@ -910,6 +910,11 @@ impl GitPanel {
         };
 
         let op = session.and_then(|s| s.operation.as_ref());
+        let continue_icon = if matches!(op, Some(git::ConflictOperationKind::Merge { .. })) {
+            IconName::GitMerge
+        } else {
+            IconName::Play
+        };
         let (title, location, can_skip, has_op_actions, continue_label): (
             Cow<'static, str>,
             Option<String>,
@@ -1116,6 +1121,8 @@ impl GitPanel {
                             action_button("git-history-continue")
                                 .debug_selector(|| "git-history-continue".into())
                                 .small()
+                                .icon(continue_icon)
+                                .icon_size(px(12.))
                                 .label(continue_label)
                                 .disabled(busy || blocked || stopped_before_pick)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1148,6 +1155,8 @@ impl GitPanel {
                                     .debug_selector(|| "git-history-skip".into())
                                     .secondary()
                                     .small()
+                                    .icon(IconName::SkipForward)
+                                    .icon_size(px(12.))
                                     .label(t!("conflict.skip_op"))
                                     .disabled(busy)
                                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -1180,6 +1189,8 @@ impl GitPanel {
                                 .debug_selector(|| "git-history-abort".into())
                                 .secondary()
                                 .small()
+                                .icon(IconName::OctagonX)
+                                .icon_size(px(12.))
                                 .label(abort_label.clone())
                                 .disabled(busy)
                                 .on_click(cx.listener(move |panel, _, window, cx| {

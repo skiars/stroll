@@ -1111,7 +1111,8 @@ impl GitPanel {
                         let system_workspace = workspace.clone();
                         let stage = stage_paths(&detail, &[ix], true, stage_allowed);
                         let unstage = stage_paths(&detail, &[ix], false, stage_allowed);
-                        tree_row("file", &path, *depth, colors, stage_slot, selected)
+                        let row_stage_slot = stage_slot.filter(|_| !file.conflict());
+                        tree_row("file", &path, *depth, colors, row_stage_slot, selected)
                             .child(status_badge(file, colors, file_name_size, cx))
                             .child(
                                 h_flex()
@@ -1175,7 +1176,7 @@ impl GitPanel {
                             .when(stat.binary, |row| {
                                 row.child(div().text_color(colors.muted).child("bin"))
                             })
-                            .when(stage_allowed, |row| {
+                            .when(stage_allowed && !file.conflict(), |row| {
                                 row.child(stage_checkbox(&path, &[ix], false))
                             })
                             .on_click(move |_, window, cx| {
