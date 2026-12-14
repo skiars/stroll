@@ -189,6 +189,16 @@ impl LinkPreviewSource {
                     })
                     .flatten()
             })
+            .or_else(|| {
+                (crate::workspace::language_for(&path) == "text")
+                    .then(|| {
+                        resources
+                            .for_modeline_source(&rope)
+                            .filter(|(id, _)| *id != "text")
+                            .map(|(_, syntax)| syntax)
+                    })
+                    .flatten()
+            })
             .unwrap_or_else(|| language_for_source(&path, &rope).into());
         let target_line = if let Some(fragment) = fragment {
             let line = match fragment.split_once(',') {

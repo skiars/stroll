@@ -126,6 +126,7 @@ impl Drop for ClientHandle {
 pub(crate) struct ServerOptions {
     pub initialization: Value,
     pub workspace: Option<Value>,
+    pub startup_notifications: Vec<(String, Value)>,
     pub dynamic_formatting: bool,
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
@@ -140,6 +141,7 @@ impl ServerOptions {
         Self {
             initialization,
             workspace,
+            startup_notifications: Vec::new(),
             dynamic_formatting,
             initialize_timeout: INITIALIZE_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
@@ -705,7 +707,7 @@ enum Query {
     PrepareRename(Position),
     Rename(Position, String, Option<i32>),
     Format(FormattingOptions),
-    IndentOnType(Position),
+    IndentOnType(Position, gpui_component::input::TabSize),
     RustOnEnter(Position, Rope),
     LeanPlainGoal(Position),
     LeanPlainTermGoal(Position),
@@ -983,6 +985,9 @@ impl Session {
                 WORKSPACE_CONFIGURATION_CHANGED,
                 json!({ "settings": settings }),
             )?;
+        }
+        for (method, params) in self.options.startup_notifications.clone() {
+            self.notify(&method, params)?;
         }
         initialized(&self.capabilities, version);
         for event in deferred {
@@ -1319,7 +1324,7 @@ impl Session {
             return Ok(());
         }
         let supports_newline = match &query {
-            Query::IndentOnType(_) => self
+            Query::IndentOnType(..) => self
                 .capabilities
                 .document_on_type_formatting_provider
                 .as_ref()
@@ -1341,7 +1346,7 @@ impl Session {
             _ => true,
         };
         if !supports_newline
-            || (matches!(query, Query::IndentOnType(_) | Query::RustOnEnter(..))
+            || (matches!(query, Query::IndentOnType(..) | Query::RustOnEnter(..))
                 && reply.is_canceled())
         {
             _ = reply.send(Ok(Response::default()));
@@ -1410,8 +1415,7 @@ impl Session {
         let mut after_enter = None;
         let mut supplemental_code_actions = Vec::new();
         let (method, legend) = match query {
-            Query::IndentOnType(position) => {
-                let tab = gpui_component::input::TabSize::default();
+            Query::IndentOnType(position, tab) => {
                 params["position"] = json!(position);
                 params["ch"] = json!("\n");
                 params["options"] =
@@ -2375,5 +2379,97 @@ print("Unexpected startup output")
         let (range, text) = incremental_change(&old_insert, &new_insert);
         assert_eq!(range, Range::new(Position::new(0, 5), Position::new(0, 5)));
         assert_eq!(text, "y");
+    }
+
+    #[test]
+    fn startup_notifications_and_indent_on_type_tab_options_are_sent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import json, sys
+stream = sys.stdin.buffer
+out = sys.stdout.buffer
+seen = []
+while header := stream.readline():
+    length = int(header.split(b":", 1)[1])
+    while stream.readline().strip():
+        pass
+    message = json.loads(stream.read(length))
+    method = message.get("method")
+    if method in ("initialized", "workspace/didChangeConfiguration", "tombi/associateSchema"):
+        seen.append((method, message.get("params")))
+    if "id" not in message:
+        continue
+    result = None
+    if method == "initialize":
+        result = {
+            "capabilities": {
+                "textDocumentSync": 1,
+                "hoverProvider": True,
+                "documentOnTypeFormattingProvider": {"firstTriggerCharacter": "\n"}
+            }
+        }
+    elif method == "textDocument/onTypeFormatting":
+        opts = message["params"]["options"]
+        seen.append(("onType", opts))
+        indent = "\t" if not opts["insertSpaces"] else " " * opts["tabSize"]
+        pos = message["params"]["position"]
+        result = [{
+            "range": {"start": pos, "end": pos},
+            "newText": indent
+        }]
+    elif method == "textDocument/hover":
+        result = {"contents": json.dumps(seen)}
+    reply = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+    out.write(b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+    out.flush()
+"#,
+        ]);
+
+        let mut options = ServerOptions::new(Value::Null, Some(json!({"k": 1})), true);
+        options.startup_notifications.push((
+            "tombi/associateSchema".into(),
+            json!({"uri": "file:///schema.json", "fileMatch": ["**/stroll/config.toml"]}),
+        ));
+        let client =
+            Client::start_with_command(move || Ok(command), dir.path().to_owned(), options)?;
+        let initial = Rope::from("func f() {\n");
+        let (document, _) =
+            client.open_document(&dir.path().join("main.go"), "go", initial.clone(), initial)?;
+
+        let edits: Option<Vec<lsp_types::TextEdit>> = serde_json::from_value(
+            block_on(document.request(
+                Query::IndentOnType(
+                    Position::new(1, 0),
+                    gpui_component::input::TabSize {
+                        tab_size: 8,
+                        hard_tabs: true,
+                    },
+                ),
+                Rope::from("func f() {\n\n"),
+            ))?
+            .value,
+        )?;
+        assert_eq!(edits.unwrap()[0].new_text, "\t");
+
+        let hover = block_on(document.hover(Rope::from("func f() {\n"), 0))?.unwrap();
+        let lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(raw)) = hover.contents
+        else {
+            panic!("expected scalar hover");
+        };
+        let seen: Vec<Value> = serde_json::from_str(&raw)?;
+        assert_eq!(seen[0][0], "initialized");
+        assert_eq!(seen[1][0], "workspace/didChangeConfiguration");
+        assert_eq!(seen[2][0], "tombi/associateSchema");
+        assert_eq!(
+            seen[2][1],
+            json!({"uri": "file:///schema.json", "fileMatch": ["**/stroll/config.toml"]})
+        );
+        assert_eq!(seen[3][0], "onType");
+        assert_eq!(seen[3][1], json!({"tabSize": 8, "insertSpaces": false}));
+        Ok(())
     }
 }

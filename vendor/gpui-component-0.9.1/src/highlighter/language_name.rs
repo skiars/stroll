@@ -64,6 +64,7 @@ pub fn is_bash_source(name: &str, first_line: Option<&str>) -> bool {
             | ".mkshrc"
             | ".ashrc"
             | ".envrc"
+            | ".direnvrc"
             | "pkgbuild"
             | "apkbuild"
     ) || name.rsplit_once('.').is_some_and(|(_, suffix)| {
@@ -160,6 +161,278 @@ pub fn shebang_language(first_line: &str) -> Option<&'static str> {
         "cmake" => Some("cmake"),
         _ => None,
     }
+}
+
+const MAX_MODELINE_LINE_LEN: usize = 512;
+
+/// Extracts a raw language/mode token from a Vim or Emacs inline modeline.
+pub fn modeline_token(line: &str) -> Option<&str> {
+    let line = line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if line.len() > MAX_MODELINE_LINE_LEN {
+        return None;
+    }
+    parse_vim_modeline(line).or_else(|| parse_emacs_modeline(line))
+}
+
+/// Extracts a mode token from an Emacs `Local Variables:` footer block.
+pub fn emacs_local_variables_mode<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    const HEADER: &str = "Local Variables:";
+    for (start, raw) in lines.iter().enumerate() {
+        let line = raw
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(['\r', '\n']);
+        if line.len() > MAX_MODELINE_LINE_LEN {
+            continue;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.len() < HEADER.len()
+            || !trimmed[trimmed.len() - HEADER.len()..].eq_ignore_ascii_case(HEADER)
+        {
+            continue;
+        }
+        let prefix = &trimmed[..trimmed.len() - HEADER.len()];
+        let trimmed_prefix = prefix.trim_end();
+        let mut mode = None;
+        for raw_entry in &lines[start + 1..] {
+            let entry = raw_entry.trim_end_matches(['\r', '\n']);
+            if entry.len() > MAX_MODELINE_LINE_LEN {
+                continue;
+            }
+            let rest = if !prefix.is_empty() && entry.starts_with(prefix) {
+                &entry[prefix.len()..]
+            } else if !trimmed_prefix.is_empty() && entry.starts_with(trimmed_prefix) {
+                &entry[trimmed_prefix.len()..]
+            } else {
+                entry
+            };
+            let body = rest.trim();
+            if body.eq_ignore_ascii_case("End:") {
+                return mode;
+            }
+            if let Some((key, val)) = body.split_once(':')
+                && key.trim().eq_ignore_ascii_case("mode")
+            {
+                let candidate = strip_mode_suffix(val.trim());
+                if is_valid_modeline_value(candidate) {
+                    mode = Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a modeline language/mode token to a canonical built-in language ID.
+pub fn resolve_builtin_modeline(token: &str) -> Option<&'static str> {
+    let trimmed = strip_mode_suffix(token.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(language) = resolve_single_builtin_modeline(trimmed) {
+        return Some(language);
+    }
+    if trimmed.contains('.') {
+        for segment in trimmed.split('.') {
+            if let Some(language) = resolve_single_builtin_modeline(segment) {
+                return Some(language);
+            }
+        }
+    }
+    None
+}
+
+/// Detects a canonical built-in language ID from a Vim or Emacs inline modeline.
+pub fn modeline_language(line: &str) -> Option<&'static str> {
+    modeline_token(line).and_then(resolve_builtin_modeline)
+}
+
+fn resolve_single_builtin_modeline(token: &str) -> Option<&'static str> {
+    match token.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some("rust"),
+        "typescript" | "ts" => Some("typescript"),
+        "tsx" | "typescriptreact" | "typescript.tsx" => Some("tsx"),
+        "javascript" | "js" | "jsx" | "javascriptreact" | "javascript.jsx" | "ecmascript"
+        | "es6" | "mjs" | "cjs" | "node" => Some("javascript"),
+        "json" => Some("json"),
+        "jsonc" | "json5" => Some("jsonc"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "python" | "py" | "python2" | "python3" | "pyi" | "starlark" | "bzl" => Some("python"),
+        "c" => Some("c"),
+        "cpp" | "c++" | "cxx" | "cc" | "hpp" | "hxx" | "hh" => Some("cpp"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "less" => Some("less"),
+        "html" | "htm" => Some("html"),
+        "bash" | "sh" | "shell" | "shell-script" | "zsh" | "ksh" | "ash" | "dash" | "mksh" => {
+            Some("bash")
+        }
+        "cmake" => Some("cmake"),
+        "markdown" | "md" | "mdown" | "mkd" | "mdx" | "gfm" => Some("markdown"),
+        "xml" | "xhtml" | "xsl" | "xslt" | "xsd" => Some("xml"),
+        "svg" => Some("svg"),
+        "dtd" => Some("dtd"),
+        "vue" => Some("vue"),
+        "lean4" | "lean" => Some("lean4"),
+        "ini" | "dosini" | "cfg" | "systemd" | "gitconfig" | "editorconfig" => Some("ini"),
+        "dotenv" | "env" | "properties" | "jproperties" | "conf-javaprop" => Some("dotenv"),
+        "conf" | "config" | "conf-unix" | "conf-space" | "conf-colon" | "sshconfig"
+        | "ssh_config" | "nginx" | "tmux" | "haproxy" | "fstab" | "resolv" | "hosts" => {
+            Some("conf")
+        }
+        "ignore" | "gitignore" | "dockerignore" => Some("ignore"),
+        "diff" | "patch" => Some("diff"),
+        "text" | "plain" | "plaintext" | "txt" | "fundamental" => Some("text"),
+        _ => None,
+    }
+}
+
+fn is_valid_modeline_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+}
+
+fn strip_mode_suffix(value: &str) -> &str {
+    if value.len() > 5 && value[value.len() - 5..].eq_ignore_ascii_case("-mode") {
+        &value[..value.len() - 5]
+    } else {
+        value
+    }
+}
+
+fn parse_vim_modeline(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') {
+            if let Some(after) = match_vim_keyword(&line[i..]) {
+                if let Some(token) = parse_vim_options(after) {
+                    return Some(token);
+                }
+            }
+        }
+        i += 1;
+        while i < bytes.len() && !line.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn match_vim_keyword(slice: &str) -> Option<&str> {
+    for prefix in ["vim:", "Vim:", "vi:", "ex:"] {
+        if let Some(rest) = slice.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    let after_vim = slice.strip_prefix("vim")?;
+    let mut rest = after_vim;
+    if let Some(stripped) = rest
+        .strip_prefix("<=")
+        .or_else(|| rest.strip_prefix(">="))
+        .or_else(|| rest.strip_prefix('<'))
+        .or_else(|| rest.strip_prefix('>'))
+        .or_else(|| rest.strip_prefix('='))
+    {
+        rest = stripped;
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    rest[digits..].strip_prefix(':')
+}
+
+fn parse_vim_options(after: &str) -> Option<&str> {
+    let rest = after.trim_start_matches([' ', '\t']);
+    let set_body = rest
+        .strip_prefix("set")
+        .or_else(|| rest.strip_prefix("se"))
+        .filter(|tail| tail.starts_with([' ', '\t']));
+
+    let mut primary = None;
+    let mut fallback = None;
+
+    if let Some(tail) = set_body {
+        let opts = tail.trim_start_matches([' ', '\t']);
+        let end = find_unescaped_colon(opts).unwrap_or(opts.len());
+        for option in opts[..end].split(|ch| matches!(ch, ' ' | '\t')) {
+            record_vim_option(option, &mut primary, &mut fallback);
+        }
+    } else {
+        for option in rest.split(|ch| matches!(ch, ' ' | '\t' | ':')) {
+            record_vim_option(option, &mut primary, &mut fallback);
+        }
+    }
+
+    primary.or(fallback)
+}
+
+fn find_unescaped_colon(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut backslashes = 0usize;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\\' {
+            backslashes += 1;
+            continue;
+        }
+        if byte == b':' && backslashes % 2 == 0 {
+            return Some(idx);
+        }
+        backslashes = 0;
+    }
+    None
+}
+
+fn record_vim_option<'a>(
+    option: &'a str,
+    primary: &mut Option<&'a str>,
+    fallback: &mut Option<&'a str>,
+) {
+    let Some((key, val)) = option.split_once('=') else {
+        return;
+    };
+    if !is_valid_modeline_value(val) {
+        return;
+    }
+    match key {
+        "ft" | "filetype" => *primary = Some(val),
+        "syn" | "syntax" => *fallback = Some(val),
+        _ => {}
+    }
+}
+
+fn parse_emacs_modeline(line: &str) -> Option<&str> {
+    let start = line.find("-*-")?;
+    let after_open = &line[start + 3..];
+    let end = after_open.find("-*-")?;
+    let inner = after_open[..end].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if !inner.contains(':') {
+        if inner.bytes().any(|b| b.is_ascii_whitespace() || b == b';') {
+            return None;
+        }
+        let mode = strip_mode_suffix(inner);
+        return is_valid_modeline_value(mode).then_some(mode);
+    }
+    for pair in inner.split(';') {
+        let Some((key, val)) = pair.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("mode") {
+            let mode = strip_mode_suffix(val.trim());
+            if is_valid_modeline_value(mode) {
+                return Some(mode);
+            }
+        }
+    }
+    None
 }
 
 fn is_versioned_python(name: &str) -> bool {
@@ -326,5 +599,72 @@ mod tests {
         ] {
             assert_eq!(language_name(alias).as_ref(), expected, "{alias}");
         }
+    }
+
+    #[test]
+    fn is_bash_source_recognizes_direnvrc() {
+        assert!(is_bash_source(".direnvrc", None));
+    }
+
+    #[test]
+    fn modeline_parses_vim_forms_and_rejects_non_keywords() {
+        for (line, expected) in [
+            ("# vim: ft=yaml", Some("yaml")),
+            ("# vi: filetype=python", Some("python")),
+            ("/* ex: syn=cpp */", Some("cpp")),
+            ("// Vim: syntax=rust", Some("rust")),
+            ("# vim: set ft=yaml et ts=2:", Some("yaml")),
+            ("# vim: se ft=toml :", Some("toml")),
+            ("# vim: set statusline=a\\:b ft=yaml:", Some("yaml")),
+            ("# vim: set syn=ini ft=conf: extra text", Some("conf")),
+            ("# vim: set ft=yaml\\:extra:", None),
+            ("# vim>=800: set ft=jsonc:", Some("jsonc")),
+            ("# vim800: ft=bash", Some("bash")),
+            ("# vim<900: set filetype=markdown:", Some("markdown")),
+            ("# vim: ft=yaml.ansible", Some("yaml")),
+            ("# vim: ft=typescript.tsx", Some("tsx")),
+            ("# navi: ft=yaml", None),
+            ("# https://vi: ft=yaml", None),
+            ("# vim: set ft=yaml", Some("yaml")),
+        ] {
+            assert_eq!(modeline_language(line), expected, "{line:?}");
+        }
+        let oversized = format!("# vim: ft=yaml {}", "x".repeat(520));
+        assert_eq!(modeline_language(&oversized), None);
+    }
+
+    #[test]
+    fn modeline_parses_emacs_inline_and_local_variables_blocks() {
+        for (line, expected) in [
+            ("# -*- yaml -*-", Some("yaml")),
+            ("# -*- yaml-mode -*-", Some("yaml")),
+            ("// -*- mode: c++; indent-tabs-mode: nil -*-", Some("cpp")),
+            ("; -*- Mode: Shell-Script-Mode -*-", Some("bash")),
+            ("# -*- coding: utf-8 -*-", None),
+            ("# -*- -*-", None),
+            ("# -*- invalid syntax -*-", None),
+        ] {
+            assert_eq!(modeline_language(line), expected, "{line:?}");
+        }
+
+        let block = [
+            "# Local Variables:",
+            "# mode: yaml",
+            "# indent-tabs-mode: nil",
+            "# End:",
+        ];
+        assert_eq!(
+            emacs_local_variables_mode(&block).and_then(resolve_builtin_modeline),
+            Some("yaml")
+        );
+
+        let block_compact = ["# Local Variables:", "#mode: python-mode", "#End:"];
+        assert_eq!(
+            emacs_local_variables_mode(&block_compact).and_then(resolve_builtin_modeline),
+            Some("python")
+        );
+
+        let unclosed = ["# Local Variables:", "# mode: yaml"];
+        assert_eq!(emacs_local_variables_mode(&unclosed), None);
     }
 }

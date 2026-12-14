@@ -426,6 +426,143 @@ fn shebang_language_and_diff_detect_multiple_interpreters() {
     }
 }
 
+#[test]
+fn config_filenames_and_modelines_detect_language() {
+    use gpui_component::{
+        diff::DiffFile,
+        highlighter::{
+            emacs_local_variables_mode, is_bash_source, modeline_language, resolve_builtin_modeline,
+        },
+    };
+
+    assert_eq!(language_for(Path::new(".clangd")), "yaml");
+    assert_eq!(language_for(Path::new(".kube/config")), "yaml");
+    assert_eq!(language_for(Path::new(".cargo/config")), "toml");
+    assert_eq!(language_for(Path::new(".direnvrc")), "bash");
+    assert_eq!(language_for(Path::new("BUILD.bazel")), "python");
+    assert!(is_bash_source(".direnvrc", None));
+
+    for (line, expected) in [
+        ("# vim: ft=yaml", Some("yaml")),
+        ("# vi: filetype=python", Some("python")),
+        ("/* ex: syn=cpp */", Some("cpp")),
+        ("// Vim: syntax=rust", Some("rust")),
+        ("# vim: set ft=yaml et ts=2:", Some("yaml")),
+        ("# vim: se ft=toml :", Some("toml")),
+        ("# vim: set statusline=a\\:b ft=yaml:", Some("yaml")),
+        ("# vim: set ft=yaml\\:extra:", None),
+        ("# vim>=800: set ft=jsonc:", Some("jsonc")),
+        ("# vim800: ft=bash", Some("bash")),
+        ("# vim: ft=yaml.ansible", Some("yaml")),
+        ("# vim: ft=typescript.tsx", Some("tsx")),
+        ("# navi: ft=yaml", None),
+        ("# https://vi: ft=yaml", None),
+        ("# -*- yaml -*-", Some("yaml")),
+        ("# -*- yaml-mode -*-", Some("yaml")),
+        ("// -*- mode: c++; indent-tabs-mode: nil -*-", Some("cpp")),
+        ("# -*- coding: utf-8 -*-", None),
+        ("# -*- -*-", None),
+    ] {
+        assert_eq!(modeline_language(line), expected, "{line:?}");
+    }
+    let oversized = format!("# vim: ft=yaml {}", "x".repeat(520));
+    assert_eq!(modeline_language(&oversized), None);
+
+    let closed_block = [
+        "# Local Variables:",
+        "# mode: yaml",
+        "# indent-tabs-mode: nil",
+        "# End:",
+    ];
+    assert_eq!(
+        emacs_local_variables_mode(&closed_block).and_then(resolve_builtin_modeline),
+        Some("yaml")
+    );
+    let unclosed_block = ["# Local Variables:", "# mode: yaml"];
+    assert_eq!(emacs_local_variables_mode(&unclosed_block), None);
+
+    let clangd_diff =
+        DiffFile::parse("--- a/.clangd\n+++ b/.clangd\n@@ -1 +1 @@\n-old\n+Completion:\n")
+            .unwrap()
+            .remove(0);
+    assert_eq!(clangd_diff.language().as_str(), "yaml");
+
+    assert_eq!(
+        language_for_source(
+            Path::new("customfile"),
+            &Rope::from("# vim: set ft=yaml:\nCompileFlags:\n")
+        ),
+        "yaml"
+    );
+    assert_eq!(
+        language_for_source(
+            Path::new("settings.custom"),
+            &Rope::from("# -*- mode: toml -*-\n[section]\n")
+        ),
+        "toml"
+    );
+    assert_eq!(
+        language_for_source(
+            Path::new("notes.rc"),
+            &Rope::from(format!("{}# vim: ft=python\n", "x\n".repeat(10)))
+        ),
+        "python"
+    );
+    assert_eq!(
+        language_for_source(
+            Path::new("notes.inc"),
+            &Rope::from(format!(
+                "{}# Local Variables:\n# mode: yaml\n# End:\n",
+                "x\n".repeat(10)
+            ))
+        ),
+        "yaml"
+    );
+    // Shebang remains gated on extensionless paths.
+    assert_eq!(
+        language_for_source(Path::new("run.txt"), &Rope::from("#!/bin/bash\necho hi\n")),
+        "text"
+    );
+}
+
+#[gpui::test]
+fn modeline_diff_highlights_top_line_modeline(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Entity, Render, Styled as _, UnderlineStyle, Window, px};
+    use gpui_component::{
+        Root, Theme,
+        diff::{Diff, DiffFile, DiffState},
+    };
+
+    struct DiffOnly(Entity<DiffState>);
+    impl Render for DiffOnly {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            Diff::new(&self.0).size_full()
+        }
+    }
+
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let mut theme = (*HighlightTheme::default_dark()).clone();
+        theme.style.syntax.keyword.as_mut().unwrap().underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        });
+        Theme::global_mut(cx).highlight_theme = std::sync::Arc::new(theme);
+        let patch = "--- a/config.custom\n+++ b/config.custom\n@@ -1,3 +1,3 @@\n # header\n # vim: set ft=python:\n-def old(): pass\n+def new(): pass\n";
+        let diff = cx.new(|cx| DiffState::new(DiffFile::parse(patch).unwrap(), cx));
+        Root::new(cx.new(|_| DiffOnly(diff)), window, cx)
+    });
+    for _ in 0..5 {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let underlines = visual.update(|window, _| window.painted_underlines());
+    assert!(
+        !underlines.is_empty(),
+        "expected Python keyword underlines in modeline diff"
+    );
+}
+
 #[gpui::test]
 fn python_shebang_diff_highlights_extensionless_script(cx: &mut gpui::TestAppContext) {
     use gpui::{AppContext as _, Context, Entity, Render, Styled as _, UnderlineStyle, Window, px};

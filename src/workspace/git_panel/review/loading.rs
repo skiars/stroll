@@ -34,6 +34,16 @@ impl GitPanel {
                         })
                         .flatten()
                 })
+                .or_else(|| {
+                    (crate::workspace::language_for(path) == "text")
+                        .then(|| {
+                            resources
+                                .for_modeline_source(text)
+                                .filter(|(id, _)| *id != "text")
+                                .map(|(_, syntax)| syntax)
+                        })
+                        .flatten()
+                })
                 .unwrap_or_else(|| {
                     resources.syntax_for_language(crate::workspace::language_for_source(path, text))
                 });
@@ -1353,24 +1363,13 @@ impl GitPanel {
                             let worktree_path =
                                 snapshot_worktree_path(&review.detail.comparison, file, key.1);
                             let snap_path = snapshot_path(file, key.1);
-                            let first_line = crate::workspace::first_line_of(&text);
                             let selected = workspace.as_ref().and_then(|workspace| {
-                                let workspace = workspace.read(cx);
-                                workspace.path_highlight_override(snap_path).or_else(|| {
-                                    let resources = workspace.source_resources(snap_path);
-                                    (snap_path.extension().is_none()
-                                        && resources.for_path(snap_path).is_none())
-                                    .then(|| {
-                                        resources
-                                            .for_first_line(&first_line)
-                                            .map(|(_, syntax)| syntax)
-                                    })
-                                    .flatten()
-                                })
+                                snapshot_highlight_override(workspace.read(cx), snap_path, &text)
                             });
                             let document = &mut review.documents[ix];
                             if (language != "text" || selected.is_some())
-                                && snap_path.extension().is_none()
+                                && (snap_path.extension().is_none()
+                                    || crate::workspace::language_for(snap_path) == "text")
                                 && !editors.contains_key(&key)
                             {
                                 let side_lang = selected.clone().unwrap_or_else(|| language.into());
@@ -1389,8 +1388,15 @@ impl GitPanel {
                                 replacements.push(document.clone());
                             }
                             editors.entry(key).or_insert_with(|| {
+                                let tab_path = worktree_path.as_deref().unwrap_or(snap_path);
+                                let tab_size = super::super::editor::resolve_tab_size(
+                                    workspace.as_ref(),
+                                    tab_path,
+                                    &text,
+                                    cx,
+                                );
                                 let editor = super::super::editor::snapshot_editor(
-                                    text, language, selected, window, cx,
+                                    text, language, selected, tab_size, window, cx,
                                 );
                                 super::super::editor::SnapshotEditor::new(editor, worktree_path)
                             });
@@ -1497,6 +1503,7 @@ impl GitPanel {
         self.snapshot_task = cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             _ = this.update_in(cx, move |this, window, cx| {
+                let workspace = this.workspace.upgrade();
                 let Some(snapshot) = &mut this.snapshot else {
                     return;
                 };
@@ -1520,9 +1527,8 @@ impl GitPanel {
                             .saturating_sub(1)
                             .min(source.bytes().filter(|&byte| byte == b'\n').count());
                         let source = Rope::from(source.as_str());
-                        let language = this
-                            .workspace
-                            .upgrade()
+                        let language = workspace
+                            .as_ref()
                             .map(|workspace| {
                                 let workspace = workspace.read(cx);
                                 workspace
@@ -1532,12 +1538,19 @@ impl GitPanel {
                             .unwrap_or_else(|| {
                                 crate::workspace::language_for_source(path, &source).into()
                             });
+                        let tab_size = super::super::editor::resolve_tab_size(
+                            workspace.as_ref(),
+                            path,
+                            &source,
+                            cx,
+                        );
                         let editor = cx.new(|cx| {
                             EditorState::new(window, cx)
                                 .progressive_wrap()
                                 .line_number(true)
                                 .language(language)
                                 .soft_wrap(this.layout.wrap)
+                                .tab_size(tab_size)
                                 .default_file_text(source)
                         });
                         if truncated {
@@ -1657,6 +1670,7 @@ impl GitPanel {
             _ = this.update_in(cx, |this, window, cx| {
                 this.loader.live_tasks.remove(&edit_path);
                 cx.notify();
+                let workspace = this.workspace.upgrade();
                 let Some(review) = this.review.as_mut().filter(|review| {
                     Arc::ptr_eq(&review.detail, &detail)
                         && review.versions.get(&ix) == Some(&patch_version)
@@ -1691,24 +1705,19 @@ impl GitPanel {
                                 &source,
                             );
                             let snap_path = snapshot_path(&detail.files[ix], DiffSide::Original);
-                            let first_line = crate::workspace::first_line_of(&source);
                             let selected = this.workspace.upgrade().and_then(|workspace| {
-                                let workspace = workspace.read(cx);
-                                workspace.path_highlight_override(snap_path).or_else(|| {
-                                    let resources = workspace.source_resources(snap_path);
-                                    (snap_path.extension().is_none()
-                                        && resources.for_path(snap_path).is_none())
-                                    .then(|| {
-                                        resources
-                                            .for_first_line(&first_line)
-                                            .map(|(_, syntax)| syntax)
-                                    })
-                                    .flatten()
-                                })
+                                snapshot_highlight_override(workspace.read(cx), snap_path, &source)
                             });
+                            let tab_path = worktree_path.as_deref().unwrap_or(snap_path);
+                            let tab_size = super::super::editor::resolve_tab_size(
+                                workspace.as_ref(),
+                                tab_path,
+                                &source,
+                                cx,
+                            );
                             super::super::editor::SnapshotEditor::new(
                                 super::super::editor::snapshot_editor(
-                                    source, language, selected, window, cx,
+                                    source, language, selected, tab_size, window, cx,
                                 ),
                                 worktree_path,
                             )
@@ -1725,4 +1734,31 @@ impl GitPanel {
         });
         self.loader.live_tasks.insert(path, task);
     }
+}
+
+fn snapshot_highlight_override(
+    workspace: &crate::workspace::Workspace,
+    path: &Path,
+    source: &Rope,
+) -> Option<SharedString> {
+    workspace.path_highlight_override(path).or_else(|| {
+        let resources = workspace.source_resources(path);
+        if resources.for_path(path).is_some() {
+            return None;
+        }
+        if path.extension().is_none()
+            && let Some((_, syntax)) =
+                resources.for_first_line(&crate::workspace::first_line_of(source))
+        {
+            return Some(syntax);
+        }
+        (crate::workspace::language_for(path) == "text")
+            .then(|| {
+                resources
+                    .for_modeline_source(source)
+                    .filter(|(id, _)| *id != "text")
+                    .map(|(_, syntax)| syntax)
+            })
+            .flatten()
+    })
 }

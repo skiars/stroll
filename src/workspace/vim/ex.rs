@@ -4,11 +4,11 @@ use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, Context, Window};
 use gpui_component::{
     highlighter::LanguageRegistry,
-    input::{Rope, RopeExt as _},
+    input::{Rope, RopeExt as _, TabSize},
 };
 use rust_i18n::t;
 
-use super::source::SetOptionOp;
+use super::source::{ExLineAddress, ExLineRange, SetOptionOp};
 use crate::{
     paths,
     repository::Document,
@@ -951,10 +951,112 @@ impl Workspace {
                         );
                     }
                 }
+                SetOptionOp::TabStopSet(size) | SetOptionOp::ShiftWidthSet(size) => {
+                    if let Some(file) = self.files.get(&path) {
+                        let tab = file.editor.read(cx).tab_settings();
+                        self.set_file_indentation(
+                            &path,
+                            TabSize {
+                                tab_size: size,
+                                hard_tabs: tab.hard_tabs,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                SetOptionOp::TabStopQuery => {
+                    if let Some(file) = self.files.get(&path) {
+                        let tab = file.editor.read(cx).tab_settings();
+                        toast::info(window, cx, format!("  tabstop={}", tab.tab_size));
+                    }
+                }
+                SetOptionOp::ShiftWidthQuery => {
+                    if let Some(file) = self.files.get(&path) {
+                        let tab = file.editor.read(cx).tab_settings();
+                        toast::info(window, cx, format!("  shiftwidth={}", tab.tab_size));
+                    }
+                }
+                SetOptionOp::ExpandTab(choice) => {
+                    if let Some(file) = self.files.get(&path) {
+                        let tab = file.editor.read(cx).tab_settings();
+                        let next_et = choice.unwrap_or(tab.hard_tabs);
+                        self.set_file_indentation(
+                            &path,
+                            TabSize {
+                                tab_size: tab.tab_size,
+                                hard_tabs: !next_et,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                SetOptionOp::ExpandTabQuery => {
+                    if let Some(file) = self.files.get(&path) {
+                        let tab = file.editor.read(cx).tab_settings();
+                        toast::info(
+                            window,
+                            cx,
+                            if !tab.hard_tabs {
+                                "  expandtab"
+                            } else {
+                                "noexpandtab"
+                            },
+                        );
+                    }
+                }
+                SetOptionOp::InvalidOptionValue(msg) => {
+                    toast::error(window, cx, msg);
+                }
                 SetOptionOp::Unknown(opt) => {
                     toast::error(window, cx, format!("E518: Unknown option: {opt}"));
                 }
             }
+        }
+    }
+
+    pub(super) fn vim_retab(
+        &mut self,
+        range: Option<ExLineRange>,
+        bang: bool,
+        tab_size: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.tabs.active().map(Path::to_owned) else {
+            toast::error(window, cx, "E32: No file name");
+            return;
+        };
+        let Some(file) = self.files.get(&path) else {
+            toast::error(window, cx, "E21: Cannot make changes, 'modifiable' is off");
+            return;
+        };
+        if self.file_editor_locked(file) || !file.editor.read(cx).is_editable() {
+            toast::error(window, cx, "E21: Cannot make changes, 'modifiable' is off");
+            return;
+        }
+        let rows = match resolve_ex_line_range(file, range, cx) {
+            Ok(rows) => rows,
+            Err(msg) => {
+                toast::error(window, cx, msg);
+                return;
+            }
+        };
+        let current = file.editor.read(cx).tab_settings();
+        let to = TabSize {
+            tab_size: tab_size.unwrap_or(current.tab_size),
+            hard_tabs: current.hard_tabs,
+        };
+        if let Some(file) = self.files.get_mut(&path)
+            && file.vim.mode().visual()
+        {
+            let editor = file.editor.clone();
+            editor.update(cx, |editor, cx| file.vim.exit_visual_mode(editor, cx));
+        }
+        self.convert_file_indentation(&path, to, rows, bang, window, cx);
+        if tab_size.is_some() {
+            self.set_file_indentation(&path, to, window, cx);
         }
     }
 
@@ -985,6 +1087,53 @@ impl Workspace {
         } else {
             toast::error(window, cx, format!("Unknown filetype: {language}"));
         }
+    }
+}
+
+fn resolve_ex_line_range(
+    file: &OpenFile,
+    range: Option<ExLineRange>,
+    cx: &App,
+) -> std::result::Result<Option<std::ops::Range<usize>>, &'static str> {
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    match range {
+        ExLineRange::All => Ok(None),
+        ExLineRange::Single(addr) => {
+            let row = resolve_ex_line_address(file, addr, cx)?;
+            Ok(Some(row..(row + 1)))
+        }
+        ExLineRange::Span(start_addr, end_addr) => {
+            let start = resolve_ex_line_address(file, start_addr, cx)?;
+            let end = resolve_ex_line_address(file, end_addr, cx)?;
+            Ok(Some(start.min(end)..(start.max(end) + 1)))
+        }
+    }
+}
+
+fn resolve_ex_line_address(
+    file: &OpenFile,
+    addr: ExLineAddress,
+    cx: &App,
+) -> std::result::Result<usize, &'static str> {
+    let editor = file.editor.read(cx);
+    let text = editor.text();
+    let max_row = super::source::last_row_index(text);
+    match addr {
+        ExLineAddress::Line(n) => Ok(n.saturating_sub(1).min(max_row)),
+        ExLineAddress::Current => Ok(text.offset_to_point(editor.cursor()).row.min(max_row)),
+        ExLineAddress::Last => Ok(max_row),
+        ExLineAddress::VisualStart => file
+            .vim
+            .visual_marks_rows(editor)
+            .map(|(start, _)| start.min(max_row))
+            .ok_or("E20: Mark not set"),
+        ExLineAddress::VisualEnd => file
+            .vim
+            .visual_marks_rows(editor)
+            .map(|(_, end)| end.min(max_row))
+            .ok_or("E20: Mark not set"),
     }
 }
 

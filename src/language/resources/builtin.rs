@@ -61,22 +61,51 @@ pub(super) fn for_path(path: &Path) -> Option<&'static str> {
         return Some(language);
     }
     match filename.as_str() {
-        "cargo.lock" | "pipfile" | "poetry.lock" => return Some("toml"),
-        ".clang-format" | ".clang-tidy" | ".yamllint" => return Some("yaml"),
-        "flake.lock" => return Some("json"),
-        ".eslintrc" | ".babelrc" | ".prettierrc" => return Some("jsonc"),
+        "cargo.lock" | "pipfile" | "poetry.lock" | "uv.lock" | "pdm.lock" | "gopkg.lock" => {
+            return Some("toml");
+        }
+        ".clang-format" | ".clang-tidy" | ".clangd" | ".yamllint" | ".ansible-lint" | ".gemrc"
+        | ".condarc" => return Some("yaml"),
+        "flake.lock" | ".watchmanconfig" | ".firebaserc" | ".bowerrc" | ".markdownlintrc"
+        | "composer.lock" | "pipfile.lock" => return Some("json"),
+        ".eslintrc" | ".babelrc" | ".prettierrc" | "bun.lock" | ".jshintrc" | ".swcrc"
+        | ".parcelrc" | ".stylelintrc" | ".nycrc" => return Some("jsonc"),
         ".gitconfig" | ".gitmodules" | ".editorconfig" | "php.ini" | "my.cnf" | "smb.conf"
-        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" => return Some("ini"),
+        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" | ".hgrc" | "hgrc" | ".flake8"
+        | ".pylintrc" | "pylintrc" | ".coveragerc" | ".pycodestyle" => return Some("ini"),
         ".env" | "os-release" | "lsb-release" | "machine-info" | "locale.conf"
-        | "vconsole.conf" | "environment" => return Some("dotenv"),
+        | "vconsole.conf" | "environment" | ".flaskenv" => return Some("dotenv"),
         "ssh_config" | "sshd_config" | "nginx.conf" | "haproxy.cfg" | "tmux.conf"
         | ".tmux.conf" | "resolv.conf" | "hosts" | "hosts.allow" | "hosts.deny" | "fstab"
         | "crypttab" | "crontab" | "sudoers" | "nsswitch.conf" | "limits.conf"
         | "logrotate.conf" | "ld.so.conf" | "sysctl.conf" | ".npmrc" | ".yarnrc" | ".curlrc"
         | ".wgetrc" | ".inputrc" | ".screenrc" | ".nanorc" | ".dircolors" | "xresources"
-        | ".xresources" => return Some("conf"),
-        ".gitignore" | ".dockerignore" | ".ignore" | ".rgignore" | ".fdignore" | ".npmignore"
-        | ".eslintignore" | ".prettierignore" | ".hgignore" => return Some("ignore"),
+        | ".xresources" | ".gitattributes" | ".gdbinit" | ".lldbinit" | ".ripgreprc"
+        | "codeowners" => return Some("conf"),
+        ".gitignore"
+        | ".dockerignore"
+        | ".ignore"
+        | ".rgignore"
+        | ".fdignore"
+        | ".npmignore"
+        | ".eslintignore"
+        | ".prettierignore"
+        | ".hgignore"
+        | ".clang-format-ignore"
+        | ".agignore"
+        | ".stylelintignore"
+        | ".helmignore"
+        | ".terraformignore"
+        | ".gcloudignore"
+        | ".vercelignore"
+        | ".cursorignore"
+        | ".vscodeignore"
+        | ".bzrignore"
+        | ".cvsignore"
+        | ".p4ignore"
+        | ".stignore" => return Some("ignore"),
+        "sconstruct" | "sconscript" | "wscript" | "build.bazel" | "workspace.bazel"
+        | "module.bazel" | "tiltfile" => return Some("python"),
         _ if filename.starts_with(".env.") => return Some("dotenv"),
         _ => {}
     }
@@ -88,6 +117,7 @@ pub(super) fn for_path(path: &Path) -> Option<&'static str> {
         "conf" | "cnf" => Some("conf"),
         "diff" | "patch" => Some("diff"),
         "lean" => Some("lean4"),
+        "bzl" => Some("python"),
         _ => None,
     }
 }
@@ -108,6 +138,8 @@ fn match_tail_components(path: &Path) -> Option<&'static str> {
         (_, Some(".git" | "git"), "config") => Some("ini"),
         (Some(".git"), Some("info"), "exclude") => Some("ignore"),
         (_, Some(".aws"), "config" | "credentials") => Some("ini"),
+        (_, Some(".kube"), "config") => Some("yaml"),
+        (_, Some(".cargo"), "config" | "credentials") => Some("toml"),
         _ => None,
     }
 }

@@ -17,9 +17,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
     button::ButtonVariants,
     h_flex,
-    input::{
-        CodeActionProvider, EditorState, Input, InputEvent, InputState, Rope, RopeExt, TabSize,
-    },
+    input::{CodeActionProvider, EditorState, Input, InputEvent, InputState, Rope, RopeExt},
     v_flex,
 };
 use lsp_types::{
@@ -911,10 +909,17 @@ impl Workspace {
         if !newline.is_current(state) || !state.focus_handle(cx).is_focused(window) {
             return;
         }
+        let tab = state.tab_settings();
+        if matches!(kind, lsp::NewlineServer::RustAnalyzer) && (tab.hard_tabs || tab.tab_size != 4)
+        {
+            // rust-analyzer's experimental/onEnter hardcodes 4-space indentation;
+            // fall back to the local editor's indentation rules when customized.
+            return;
+        }
 
         let editor = editor.clone();
         let document = server.document.clone();
-        let request = document.newline_indentation(state.text().clone(), newline, kind);
+        let request = document.newline_indentation(state.text().clone(), newline, kind, tab);
         file.newline_task = cx.spawn_in(window, async move |workspace, cx| {
             let Ok(Some(indentation)) = request.await else {
                 return;
@@ -968,8 +973,7 @@ impl Workspace {
             path: file.path.clone(),
         };
         let editor = TargetEditor::new(file.editor.clone(), cx);
-        // The workspace editor uses the component's default indentation.
-        let tab = TabSize::default();
+        let tab = file.editor.read(cx).tab_settings();
         let result = source.document.format_document(
             editor.text.clone(),
             FormattingOptions {
@@ -1784,6 +1788,17 @@ mod tests {
             })
         })?;
         let editor = visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_file_indentation(
+                    &PathBuf::from("main.cpp"),
+                    gpui_component::input::TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
             let editor = workspace.read(cx).active_file().unwrap().editor.clone();
             editor.update(cx, |state, cx| {
                 state.focus(window, cx);
@@ -1870,6 +1885,17 @@ mod tests {
             }) && root.join("unsolicited-edit-denied").exists()
         })?;
         let editor = visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_file_indentation(
+                    &PathBuf::from("main.cpp"),
+                    gpui_component::input::TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
             let editor = workspace.read(cx).active_file().unwrap().editor.clone();
             editor.update(cx, |state, cx| {
                 assert_eq!(state.text(), ORIGINAL);
@@ -2044,6 +2070,17 @@ mod tests {
                 })
         })?;
         let editor = visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_file_indentation(
+                    &PathBuf::from("main.cpp"),
+                    gpui_component::input::TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
             let editor = workspace.read(cx).active_file().unwrap().editor.clone();
             editor.update(cx, |editor, cx| {
                 editor.focus(window, cx);
@@ -2292,6 +2329,17 @@ mod tests {
             start..start + "unchanged".len()
         };
         let editor = visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_file_indentation(
+                    &PathBuf::from("main.cpp"),
+                    gpui_component::input::TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
             let editor = workspace.read(cx).active_file().unwrap().editor.clone();
             editor.update(cx, |editor, cx| {
                 editor.focus(window, cx);
@@ -2331,6 +2379,271 @@ mod tests {
         assert_eq!(observe(visual, &original), top);
         visual.update(|window, cx| window.dispatch_action(Box::new(Redo), cx));
         assert_eq!(observe(visual, &formatted), top);
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_document_sends_editor_tab_settings() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(root.join("main.cpp"), "int old = 0;\n")?;
+        let script = fixture.path().join("format_options_lsp.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+from pathlib import Path
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "documentFormattingProvider": True}}})
+    elif method == "textDocument/formatting":
+        Path("format-options.json").write_text(json.dumps(msg["params"]["options"], sort_keys=True))
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": []})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        break
+"#,
+        )?;
+        let config_path = fixture.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[lsp.clangd]\ncommand = 'python3 -u {}'\n",
+                script.display()
+            ),
+        )?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(config_path));
+        let mut app = test_app();
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    crate::repository::Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("main.cpp")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        pump(visual, "clangd ready", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .and_then(|file| file.language_server.as_ref())
+                    .is_some()
+            })
+        })?;
+
+        let editor = visual.update(|window, cx| {
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            editor
+        });
+        let options_file = root.join("format-options.json");
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.format_document(&FormatDocument, window, cx));
+        });
+        pump(visual, "first format options", |_| options_file.exists())?;
+        assert_eq!(
+            fs::read_to_string(&options_file)?,
+            r#"{"insertSpaces": true, "tabSize": 4}"#
+        );
+
+        fs::remove_file(&options_file)?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_indentation(
+                    Path::new("main.cpp"),
+                    gpui_component::input::TabSize {
+                        tab_size: 8,
+                        hard_tabs: true,
+                    },
+                    window,
+                    cx,
+                );
+                ws.format_document(&FormatDocument, window, cx);
+            });
+        });
+        pump(visual, "second format options", |_| options_file.exists())?;
+        assert_eq!(
+            fs::read_to_string(&options_file)?,
+            r#"{"insertSpaces": false, "tabSize": 8}"#
+        );
+        let _ = editor;
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn rust_analyzer_newline_indentation_skipped_when_not_four_spaces() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        let script = fixture.path().join("rust_analyzer_on_enter.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+from pathlib import Path
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "experimental": {"onEnter": True}}}})
+    elif method == "experimental/onEnter":
+        Path("on-enter-called").touch()
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        break
+"#,
+        )?;
+        let config_path = fixture.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[lsp.rust]\ncommand = 'python3 -u {}'\n", script.display()),
+        )?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(config_path));
+        let mut app = test_app();
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    crate::repository::Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("src/main.rs")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        pump(visual, "rust-analyzer ready", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .and_then(|file| file.language_server.as_ref())
+                    .is_some()
+            })
+        })?;
+        let editor = visual.update(|window, cx| {
+            let editor = workspace.read(cx).active_file().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                let pos = "fn main() {".len();
+                editor.set_selected_range(pos..pos, cx);
+            });
+            editor
+        });
+        let marker = root.join("on-enter-called");
+        visual.simulate_keystrokes("enter");
+        pump(visual, "rust-analyzer onEnter with 4 spaces", |_| {
+            marker.exists()
+        })?;
+
+        fs::remove_file(&marker)?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_indentation(
+                    Path::new("src/main.rs"),
+                    gpui_component::input::TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                let pos = editor.text().to_string().find('{').unwrap() + 1;
+                editor.set_selected_range(pos..pos, cx);
+            });
+        });
+        visual.simulate_keystrokes("enter");
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        assert!(!marker.exists(), "onEnter must be skipped for 2-space Rust");
         Ok(())
     }
 

@@ -4,12 +4,16 @@ mod ai;
 #[cfg(feature = "desktop")]
 pub mod config;
 #[cfg(feature = "desktop")]
+pub mod config_schema;
+#[cfg(feature = "desktop")]
 mod doc_graphics;
 #[cfg(feature = "desktop")]
 pub mod docs;
 mod git;
 #[cfg(feature = "desktop")]
 mod image_viewer;
+#[cfg(feature = "desktop")]
+pub mod indentation;
 #[cfg(feature = "desktop")]
 pub mod instance;
 mod language;

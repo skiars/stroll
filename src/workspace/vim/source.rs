@@ -73,6 +73,22 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum ExLineAddress {
+    Line(usize),
+    Current,
+    Last,
+    VisualStart,
+    VisualEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum ExLineRange {
+    All,
+    Single(ExLineAddress),
+    Span(ExLineAddress, ExLineAddress),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::workspace) enum SetOptionOp {
     FileTypeSet(String),
@@ -81,6 +97,13 @@ pub(in crate::workspace) enum SetOptionOp {
     WrapQuery,
     LineNumbers(Option<bool>),
     LineNumbersQuery,
+    TabStopSet(usize),
+    TabStopQuery,
+    ShiftWidthSet(usize),
+    ShiftWidthQuery,
+    ExpandTab(Option<bool>),
+    ExpandTabQuery,
+    InvalidOptionValue(String),
     Unknown(String),
 }
 
@@ -121,6 +144,12 @@ pub(in crate::workspace) enum Action {
         language: String,
         force: bool,
     },
+    Retab {
+        range: Option<ExLineRange>,
+        bang: bool,
+        tab_size: Option<usize>,
+    },
+    CommandError(String),
     UnknownCommand(String),
 }
 
@@ -158,9 +187,12 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
         return ExAction::Substitute(sub);
     }
 
-    let (head, raw_arg) = match cmd.find(char::is_whitespace) {
-        Some(idx) => (&cmd[..idx], cmd[idx..].trim_start()),
-        None => (cmd, ""),
+    let Some((range, after_range)) = parse_ex_range(cmd) else {
+        return ExAction::Workspace(Action::UnknownCommand(cmd.to_owned()));
+    };
+    let (head, raw_arg) = match after_range.find(char::is_whitespace) {
+        Some(idx) => (&after_range[..idx], after_range[idx..].trim_start()),
+        None => (after_range, ""),
     };
     let (name, force) = match head.strip_suffix('!') {
         Some(name) => (name, true),
@@ -168,7 +200,8 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
     };
     let arg = parse_ex_arg(raw_arg);
 
-    if !force
+    if range.is_none()
+        && !force
         && arg.is_none()
         && let Some(value) = name
             .strip_prefix("ft=")
@@ -179,55 +212,67 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
         )]));
     }
 
-    match (name, force, arg) {
-        ("noh" | "nohl" | "nohlsearch", false, None) => ExAction::ClearSearch,
-        ("f" | "fi" | "fil" | "file", _, None) => ExAction::Workspace(Action::FileInfo),
-        ("f" | "fi" | "fil" | "file", _, Some(path)) => {
+    match (range, name, force, arg) {
+        (range, "ret" | "retab", bang, arg) => match parse_retab_tab_size(arg) {
+            Ok(tab_size) => ExAction::Workspace(Action::Retab {
+                range,
+                bang,
+                tab_size,
+            }),
+            Err(msg) => ExAction::Workspace(Action::CommandError(msg)),
+        },
+        (None, "noh" | "nohl" | "nohlsearch", false, None) => ExAction::ClearSearch,
+        (None, "f" | "fi" | "fil" | "file", _, None) => ExAction::Workspace(Action::FileInfo),
+        (None, "f" | "fi" | "fil" | "file", _, Some(path)) => {
             ExAction::Workspace(Action::RenameFile(path))
         }
-        ("w" | "write", false, None) => ExAction::Workspace(Action::Save),
-        ("w" | "write", true, None) => ExAction::Workspace(Action::SaveForce),
-        ("w" | "write", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
+        (None, "w" | "write", false, None) => ExAction::Workspace(Action::Save),
+        (None, "w" | "write", true, None) => ExAction::Workspace(Action::SaveForce),
+        (None, "w" | "write", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
             path,
             force,
             saveas: false,
         }),
-        ("sav" | "saveas", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
+        (None, "sav" | "saveas", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
             path,
             force,
             saveas: true,
         }),
-        ("sav" | "saveas", _, None) => ExAction::Workspace(Action::UnknownCommand(cmd.to_owned())),
-        ("wq" | "x" | "xit", false, None) => ExAction::Workspace(Action::SaveAndClose),
-        ("wq" | "x" | "xit", true, None) => ExAction::Workspace(Action::SaveAndCloseForce),
-        ("wa" | "wall", false, None) => ExAction::Workspace(Action::SaveAll),
-        ("q" | "quit", false, None) => ExAction::Workspace(Action::Close),
-        ("q" | "quit", true, None) => ExAction::Workspace(Action::ForceClose),
-        ("qa" | "qall", false, None) => ExAction::Workspace(Action::CloseAll),
-        ("qa" | "qall", true, None) => ExAction::Workspace(Action::ForceCloseAll),
-        ("wqa" | "xa" | "wqall" | "xall", false, None) => {
+        (None, "sav" | "saveas", _, None) => {
+            ExAction::Workspace(Action::UnknownCommand(cmd.to_owned()))
+        }
+        (None, "wq" | "x" | "xit", false, None) => ExAction::Workspace(Action::SaveAndClose),
+        (None, "wq" | "x" | "xit", true, None) => ExAction::Workspace(Action::SaveAndCloseForce),
+        (None, "wa" | "wall", false, None) => ExAction::Workspace(Action::SaveAll),
+        (None, "q" | "quit", false, None) => ExAction::Workspace(Action::Close),
+        (None, "q" | "quit", true, None) => ExAction::Workspace(Action::ForceClose),
+        (None, "qa" | "qall", false, None) => ExAction::Workspace(Action::CloseAll),
+        (None, "qa" | "qall", true, None) => ExAction::Workspace(Action::ForceCloseAll),
+        (None, "wqa" | "xa" | "wqall" | "xall", false, None) => {
             ExAction::Workspace(Action::SaveAndCloseAll)
         }
-        ("bd" | "bdelete", false, None) => ExAction::Workspace(Action::Close),
-        ("bd" | "bdelete", true, None) => ExAction::Workspace(Action::ForceClose),
-        ("bn" | "bnext", false, None) => ExAction::Workspace(Action::Tab(true)),
-        ("bp" | "bprev" | "bprevious", false, None) => ExAction::Workspace(Action::Tab(false)),
-        ("e" | "edit", force, path) => ExAction::Workspace(Action::Edit { path, force }),
-        ("ene" | "enew", false, None) => ExAction::Workspace(Action::EditNew),
-        ("tabe" | "tabedit" | "tabnew", _, None) => ExAction::Workspace(Action::EditNew),
-        ("tabe" | "tabedit" | "tabnew", force, Some(path)) => ExAction::Workspace(Action::Edit {
-            path: Some(path),
-            force,
-        }),
-        ("ft?" | "filetype?", false, None) | ("ft" | "filetype", false, None) => {
+        (None, "bd" | "bdelete", false, None) => ExAction::Workspace(Action::Close),
+        (None, "bd" | "bdelete", true, None) => ExAction::Workspace(Action::ForceClose),
+        (None, "bn" | "bnext", false, None) => ExAction::Workspace(Action::Tab(true)),
+        (None, "bp" | "bprev" | "bprevious", false, None) => {
+            ExAction::Workspace(Action::Tab(false))
+        }
+        (None, "e" | "edit", force, path) => ExAction::Workspace(Action::Edit { path, force }),
+        (None, "ene" | "enew", false, None) => ExAction::Workspace(Action::EditNew),
+        (None, "tabe" | "tabedit" | "tabnew", _, None) => ExAction::Workspace(Action::EditNew),
+        (None, "tabe" | "tabedit" | "tabnew", force, Some(path)) => {
+            ExAction::Workspace(Action::Edit {
+                path: Some(path),
+                force,
+            })
+        }
+        (None, "ft?" | "filetype?", false, None) | (None, "ft" | "filetype", false, None) => {
             ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeQuery]))
         }
-        ("ft=" | "filetype=", false, Some(arg)) => {
-            ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
-                arg.trim().to_owned(),
-            )]))
-        }
-        ("ft" | "filetype", _, Some(arg)) => {
+        (None, "ft=" | "filetype=", false, Some(arg)) => ExAction::Workspace(Action::SetOption(
+            vec![SetOptionOp::FileTypeSet(arg.trim().to_owned())],
+        )),
+        (None, "ft" | "filetype", _, Some(arg)) => {
             let trimmed = arg.trim();
             if trimmed == "?" {
                 ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeQuery]))
@@ -238,15 +283,84 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
                 )]))
             }
         }
-        ("setf" | "setfiletype", force, opt_arg) => ExAction::Workspace(Action::SetFileType {
-            language: opt_arg.unwrap_or_default(),
-            force,
-        }),
-        ("se" | "set" | "setl" | "setlocal", false, _) => {
+        (None, "setf" | "setfiletype", force, opt_arg) => {
+            ExAction::Workspace(Action::SetFileType {
+                language: opt_arg.unwrap_or_default(),
+                force,
+            })
+        }
+        (None, "se" | "set" | "setl" | "setlocal", false, _) => {
             ExAction::Workspace(Action::SetOption(parse_set_options(raw_arg)))
         }
         _ => ExAction::Workspace(Action::UnknownCommand(cmd.to_owned())),
     }
+}
+
+fn parse_ex_address(input: &str) -> Option<(ExLineAddress, &str)> {
+    if let Some(rest) = input.strip_prefix("'<") {
+        return Some((ExLineAddress::VisualStart, rest));
+    }
+    if let Some(rest) = input.strip_prefix("'>") {
+        return Some((ExLineAddress::VisualEnd, rest));
+    }
+    if let Some(rest) = input.strip_prefix('.') {
+        return Some((ExLineAddress::Current, rest));
+    }
+    if let Some(rest) = input.strip_prefix('$') {
+        return Some((ExLineAddress::Last, rest));
+    }
+    let digits = input
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits > 0 {
+        let num = input[..digits].parse::<usize>().ok()?;
+        return Some((ExLineAddress::Line(num), &input[digits..]));
+    }
+    None
+}
+
+fn parse_ex_range(cmd: &str) -> Option<(Option<ExLineRange>, &str)> {
+    if let Some(rest) = cmd.strip_prefix('%') {
+        return Some((Some(ExLineRange::All), rest.trim_start()));
+    }
+    let Some((first, after_first)) = parse_ex_address(cmd) else {
+        return Some((None, cmd));
+    };
+    let after_ws = after_first.trim_start();
+    if let Some(after_comma) = after_ws.strip_prefix(',') {
+        let (second, after_second) = parse_ex_address(after_comma.trim_start())?;
+        return Some((
+            Some(ExLineRange::Span(first, second)),
+            after_second.trim_start(),
+        ));
+    }
+    Some((Some(ExLineRange::Single(first)), after_ws))
+}
+
+fn parse_retab_tab_size(arg: Option<String>) -> Result<Option<usize>, String> {
+    let Some(raw) = arg else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.split_whitespace().count() > 1 {
+        return Err(format!("E488: Trailing characters: {trimmed}"));
+    }
+    let Ok(size) = trimmed.parse::<usize>() else {
+        return Err(format!("E474: Invalid argument: {trimmed}"));
+    };
+    let range = crate::config::EDITOR_TAB_SIZE_RANGE;
+    if !range.contains(&size) {
+        return Err(format!(
+            "E487: Argument must be between {} and {}: {trimmed}",
+            range.start(),
+            range.end()
+        ));
+    }
+    Ok(Some(size))
 }
 
 fn parse_ex_arg(raw_arg: &str) -> Option<String> {
@@ -279,6 +393,21 @@ fn parse_ex_arg(raw_arg: &str) -> Option<String> {
     }
 }
 
+fn parse_tab_size_option(token: &str, value: &str) -> Result<usize, String> {
+    let Ok(n) = value.parse::<usize>() else {
+        return Err(format!("E521: Number required after =: {token}"));
+    };
+    let range = crate::config::EDITOR_TAB_SIZE_RANGE;
+    if !range.contains(&n) {
+        return Err(format!(
+            "E487: Argument must be between {} and {}: {token}",
+            range.start(),
+            range.end()
+        ));
+    }
+    Ok(n)
+}
+
 fn parse_set_options(raw_arg: &str) -> Vec<SetOptionOp> {
     raw_arg
         .split_whitespace()
@@ -292,6 +421,26 @@ fn parse_set_options(raw_arg: &str) -> Vec<SetOptionOp> {
                 SetOptionOp::FileTypeSet(value.to_owned())
             } else if matches!(token, "ft?" | "filetype?") {
                 SetOptionOp::FileTypeQuery
+            } else if let Some(value) = token
+                .strip_prefix("ts=")
+                .or_else(|| token.strip_prefix("tabstop="))
+                .or_else(|| token.strip_prefix("ts:"))
+                .or_else(|| token.strip_prefix("tabstop:"))
+            {
+                match parse_tab_size_option(token, value) {
+                    Ok(n) => SetOptionOp::TabStopSet(n),
+                    Err(msg) => SetOptionOp::InvalidOptionValue(msg),
+                }
+            } else if let Some(value) = token
+                .strip_prefix("sw=")
+                .or_else(|| token.strip_prefix("shiftwidth="))
+                .or_else(|| token.strip_prefix("sw:"))
+                .or_else(|| token.strip_prefix("shiftwidth:"))
+            {
+                match parse_tab_size_option(token, value) {
+                    Ok(n) => SetOptionOp::ShiftWidthSet(n),
+                    Err(msg) => SetOptionOp::InvalidOptionValue(msg),
+                }
             } else {
                 match token {
                     "wrap" => SetOptionOp::Wrap(Some(true)),
@@ -302,6 +451,12 @@ fn parse_set_options(raw_arg: &str) -> Vec<SetOptionOp> {
                     "nonu" | "nonumber" => SetOptionOp::LineNumbers(Some(false)),
                     "nu!" | "number!" | "invnu" | "invnumber" => SetOptionOp::LineNumbers(None),
                     "nu?" | "number?" => SetOptionOp::LineNumbersQuery,
+                    "ts" | "tabstop" | "ts?" | "tabstop?" => SetOptionOp::TabStopQuery,
+                    "sw" | "shiftwidth" | "sw?" | "shiftwidth?" => SetOptionOp::ShiftWidthQuery,
+                    "et" | "expandtab" => SetOptionOp::ExpandTab(Some(true)),
+                    "noet" | "noexpandtab" => SetOptionOp::ExpandTab(Some(false)),
+                    "et!" | "expandtab!" | "invet" | "invexpandtab" => SetOptionOp::ExpandTab(None),
+                    "et?" | "expandtab?" => SetOptionOp::ExpandTabQuery,
                     _ => SetOptionOp::Unknown(token.to_owned()),
                 }
             }
@@ -1178,6 +1333,35 @@ impl Source {
         Some((r1, r2))
     }
 
+    pub(super) fn visual_marks_rows(&self, editor: &EditorState) -> Option<(usize, usize)> {
+        if let Some(range) = self.visual_line_range(editor) {
+            return Some(range);
+        }
+        let last = self.last_visual?;
+        let text = editor.text();
+        let start = clip_to_char(text, last.start);
+        let end = clip_to_char(text, last.end).max(start);
+        let last_char = if last.mode == Mode::Visual && end > start {
+            previous(text, end)
+        } else {
+            end
+        };
+        let r1 = text.offset_to_point(start).row;
+        let r2 = text.offset_to_point(last_char).row;
+        Some((r1.min(r2), r1.max(r2)))
+    }
+
+    pub(super) fn exit_visual_mode(
+        &mut self,
+        editor: &mut EditorState,
+        cx: &mut Context<EditorState>,
+    ) {
+        if self.mode.visual() {
+            let head = editor.cursor();
+            self.leave_visual(editor, head, cx);
+        }
+    }
+
     pub(super) fn execute_ex_action(
         &mut self,
         state: &Entity<EditorState>,
@@ -1188,6 +1372,22 @@ impl Source {
         cx: &mut App,
     ) -> Action {
         match action {
+            ExAction::Workspace(Action::Retab {
+                range,
+                bang,
+                tab_size,
+            }) => {
+                let range = range.or_else(|| {
+                    ex_visual.map(|(r1, r2)| {
+                        ExLineRange::Span(ExLineAddress::Line(r1 + 1), ExLineAddress::Line(r2 + 1))
+                    })
+                });
+                Action::Retab {
+                    range,
+                    bang,
+                    tab_size,
+                }
+            }
             ExAction::Workspace(action) => action,
             ExAction::ClearSearch => {
                 state.update(cx, |editor, cx| editor.close_search(cx));
@@ -3070,6 +3270,14 @@ impl Workspace {
             Action::SetFileType { language, force } => {
                 self.vim_set_filetype(language, force, window, cx)
             }
+            Action::Retab {
+                range,
+                bang,
+                tab_size,
+            } => self.vim_retab(range, bang, tab_size, window, cx),
+            Action::CommandError(msg) => {
+                super::super::toast::error(window, cx, msg);
+            }
             Action::UnknownCommand(cmd) => {
                 super::super::toast::error(
                     window,
@@ -3079,6 +3287,10 @@ impl Workspace {
             }
         }
     }
+}
+
+pub(super) fn last_row_index(text: &Rope) -> usize {
+    last_row(text)
 }
 
 #[cfg(test)]

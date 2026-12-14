@@ -200,6 +200,12 @@ impl Workspace {
         self.detect_language(path, source).display
     }
 
+    pub(super) fn file_language_id<'a>(&self, file: &'a OpenFile) -> &'a str {
+        file.language_override
+            .as_deref()
+            .unwrap_or(file.detected_language.as_ref())
+    }
+
     pub(super) fn effective_language_display(&self, file: &OpenFile) -> SharedString {
         let path = &file.path;
         let resources = self.source_resources(self.effective_detection_path(path).unwrap_or(path));
@@ -305,6 +311,7 @@ impl Workspace {
         if language_changed {
             self.resolve_file_language_service(path, cx);
         }
+        self.recompute_file_indentation_and_wrap(path, window, cx);
         self.refresh_active_editor_preview(window, cx);
         cx.notify();
     }
@@ -354,6 +361,7 @@ impl Workspace {
             editor.apply_highlighter_fold_candidates(Vec::new(), cx);
             editor.prepare_language(window, cx);
         });
+        self.recompute_file_indentation_and_wrap(path, window, cx);
         self.refresh_active_editor_preview(window, cx);
         if !untitled::is_untitled(path) {
             if debounce_lsp {
@@ -1120,7 +1128,11 @@ impl Workspace {
             let default_wrap = if file.large_file {
                 false
             } else {
-                self.config.current().editor.soft_wrap
+                let language = file
+                    .language_override
+                    .as_deref()
+                    .unwrap_or(file.detected_language.as_ref());
+                self.config.current().editor.effective_soft_wrap(language)
             };
             let next_wrap = wrap.unwrap_or(default_wrap);
             file.apply_wrap(next_wrap, window, cx);
@@ -1135,6 +1147,188 @@ impl Workspace {
             toast::warning(window, cx, hint);
         }
         cx.notify();
+    }
+
+    /// Recomputes indentation and soft-wrap defaults for `path` from config and
+    /// effective language when no manual/session override is active.
+    pub(super) fn recompute_file_indentation_and_wrap(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(path) else {
+            return;
+        };
+        let language = self.file_language_id(file).to_owned();
+        let update_indent = file.indentation_override.is_none();
+        let update_wrap = !file.large_file && !self.session.file_wraps.contains_key(path);
+        let editor_config = &self.config.current().editor;
+        let resolved_indent = update_indent.then(|| {
+            let text = file.editor.read(cx).text().clone();
+            crate::indentation::resolve_indentation(editor_config, &language, &text)
+        });
+        let next_wrap = update_wrap.then(|| editor_config.effective_soft_wrap(&language));
+        let editor = file.editor.clone();
+        if let Some(resolved) = resolved_indent {
+            if let Some(file) = self.files.get_mut(path) {
+                file.indentation_source = resolved.source;
+            }
+            editor.update(cx, |editor, cx| {
+                let current = editor.tab_settings();
+                if current.tab_size != resolved.tab.tab_size
+                    || current.hard_tabs != resolved.tab.hard_tabs
+                {
+                    editor.set_tab_size(resolved.tab, cx);
+                }
+            });
+        }
+        if let Some(wrap) = next_wrap
+            && let Some(file) = self.files.get_mut(path)
+        {
+            file.apply_wrap(wrap, window, cx);
+        }
+        if resolved_indent.is_some()
+            && let Some(panel) = self.git.clone()
+        {
+            panel.update(cx, |panel, cx| {
+                panel.sync_source_indentation(Some(path), cx)
+            });
+        }
+    }
+
+    /// Sets an explicit manual indentation configuration on `path` and syncs diff views.
+    pub(super) fn set_file_indentation(
+        &mut self,
+        path: &Path,
+        tab: gpui_component::input::TabSize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = gpui_component::input::TabSize {
+            tab_size: tab.tab_size.max(1),
+            hard_tabs: tab.hard_tabs,
+        };
+        let Some(file) = self.files.get_mut(path) else {
+            return;
+        };
+        file.indentation_override = Some(tab);
+        file.indentation_source = crate::indentation::IndentationSource::Manual;
+        let editor = file.editor.clone();
+        editor.update(cx, |editor, cx| {
+            let current = editor.tab_settings();
+            if current.tab_size != tab.tab_size || current.hard_tabs != tab.hard_tabs {
+                editor.set_tab_size(tab, cx);
+            }
+        });
+        if let Some(panel) = self.git.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.sync_source_indentation(Some(path), cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Clears any manual indentation override on `path` and re-resolves from language/content.
+    pub(super) fn reset_file_indentation(
+        &mut self,
+        path: &Path,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(path) else {
+            return;
+        };
+        let language = self.file_language_id(file).to_owned();
+        let text = file.editor.read(cx).text().clone();
+        let resolved = crate::indentation::resolve_indentation(
+            &self.config.current().editor,
+            &language,
+            &text,
+        );
+        let editor = file.editor.clone();
+        if let Some(file) = self.files.get_mut(path) {
+            file.indentation_override = None;
+            file.indentation_source = resolved.source;
+        }
+        editor.update(cx, |editor, cx| {
+            let current = editor.tab_settings();
+            if current.tab_size != resolved.tab.tab_size
+                || current.hard_tabs != resolved.tab.hard_tabs
+            {
+                editor.set_tab_size(resolved.tab, cx);
+            }
+        });
+        if let Some(panel) = self.git.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.sync_source_indentation(Some(path), cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Converts indentation across `rows` (or the whole document) to `to`, returning whether any text changed.
+    pub(super) fn convert_file_indentation(
+        &mut self,
+        path: &Path,
+        to: gpui_component::input::TabSize,
+        rows: Option<std::ops::Range<usize>>,
+        include_inline_tabs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let to = gpui_component::input::TabSize {
+            tab_size: to.tab_size.max(1),
+            hard_tabs: to.hard_tabs,
+        };
+        let Some(file) = self.files.get(path) else {
+            return false;
+        };
+        if self.file_editor_locked(file) || !file.editor.read(cx).is_editable() {
+            return false;
+        }
+        let from_tab = file.editor.read(cx).tab_settings();
+        let text = file.editor.read(cx).text().clone();
+        let edits = crate::indentation::convert_indentation_edits(
+            &text,
+            rows,
+            from_tab.tab_size,
+            to,
+            include_inline_tabs,
+        );
+        let changed = !edits.is_empty();
+        let editor = file.editor.clone();
+        if changed {
+            editor.update(cx, |editor, cx| {
+                editor.edit_ranges_mapping_selections(
+                    &edits,
+                    None,
+                    |text, old| {
+                        let mut delta = 0isize;
+                        for (range, replacement) in &edits {
+                            if old <= range.start {
+                                break;
+                            }
+                            if old < range.end {
+                                let clamped = (old - range.start).min(replacement.len());
+                                return (range.start as isize + delta + clamped as isize)
+                                    .clamp(0, text.len() as isize)
+                                    as usize;
+                            }
+                            delta +=
+                                replacement.len() as isize - (range.end - range.start) as isize;
+                        }
+                        (old as isize + delta).clamp(0, text.len() as isize) as usize
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        if changed || to.tab_size != from_tab.tab_size || to.hard_tabs != from_tab.hard_tabs {
+            self.set_file_indentation(path, to, window, cx);
+        }
+        changed
     }
 
     pub(super) fn active_file(&self) -> Option<&OpenFile> {
@@ -1679,5 +1873,268 @@ impl Workspace {
         let previous = self.tabs.active().map(Path::to_owned);
         self.remove_tab(path, window, cx);
         self.drain_close_queue(previous.as_deref(), window, cx);
+    }
+}
+
+#[cfg(test)]
+mod indentation_tests {
+    use super::*;
+    use crate::{
+        config::{ConfigFile, LanguageEditorSettings},
+        indentation::IndentationSource,
+        repository::{Location, Store},
+    };
+    use gpui::{TestAppContext, TestDispatcher};
+    use gpui_component::{Root, input::TabSize};
+    use std::process::Command;
+
+    #[::core::prelude::v1::test]
+    fn indentation_defaults_overrides_hot_reload_language_switch_and_convert() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        std::fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        std::fs::write(root.join("main.rs"), "")?;
+        std::fs::write(root.join("app.js"), "")?;
+        std::fs::write(root.join("main.go"), "")?;
+        std::fs::write(root.join("two_space.py"), "def f():\n  return 1\n")?;
+        std::fs::write(root.join("empty.py"), "")?;
+        std::fs::write(root.join("custom.rs"), "fn a() {\n  let x = 1;\n}\n")?;
+        std::fs::write(root.join("notes.txt"), "hello\n")?;
+
+        let config_path = fixture.path().join("config.toml");
+        std::fs::write(&config_path, "[lsp]\nenabled = false\n")?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+
+        let open_and_pump = |visual: &mut VisualTestContext, rel: &str| {
+            let path = PathBuf::from(rel);
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    if this.repository.is_none() {
+                        this.open_repository(
+                            Location {
+                                root: root.clone(),
+                                file: Some(path.clone()),
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.open_file(path.clone(), false, window, cx);
+                    }
+                });
+            });
+            visual.run_until_parked();
+        };
+
+        for file in [
+            "main.rs",
+            "app.js",
+            "main.go",
+            "two_space.py",
+            "empty.py",
+            "custom.rs",
+            "notes.txt",
+        ] {
+            open_and_pump(visual, file);
+        }
+
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let check = |rel: &str, size: usize, hard: bool, source: IndentationSource| {
+                let file = &ws.files[Path::new(rel)];
+                let tab = file.editor.read(cx).tab_settings();
+                assert_eq!((tab.tab_size, tab.hard_tabs), (size, hard), "{rel}");
+                assert_eq!(file.indentation_source, source, "{rel}");
+            };
+            check("main.rs", 4, false, IndentationSource::LanguageDefault);
+            check("app.js", 2, false, IndentationSource::LanguageDefault);
+            check("two_space.py", 2, false, IndentationSource::Detected);
+            check("empty.py", 4, false, IndentationSource::LanguageDefault);
+            check("custom.rs", 2, false, IndentationSource::Detected);
+            check("notes.txt", 4, false, IndentationSource::GlobalDefault);
+        });
+
+        // Switch main.go to Go language mode and verify built-in Go tab default, then manually override it.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_language(Path::new("main.go"), Some("go".into()), window, cx);
+                let go = &ws.files[Path::new("main.go")];
+                assert_eq!(go.editor.read(cx).tab_settings().tab_size, 4);
+                assert!(go.editor.read(cx).tab_settings().hard_tabs);
+                assert_eq!(go.indentation_source, IndentationSource::LanguageDefault);
+            });
+        });
+
+        // Lock main.go manually before hot-reloading per-language config overrides.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_indentation(
+                    Path::new("main.go"),
+                    TabSize {
+                        tab_size: 8,
+                        hard_tabs: false,
+                    },
+                    window,
+                    cx,
+                );
+                let mut next = ws.config.current().clone();
+                next.editor.languages.insert(
+                    "rust".into(),
+                    LanguageEditorSettings {
+                        tab_size: Some(2),
+                        hard_tabs: Some(true),
+                        detect_indentation: Some(false),
+                        soft_wrap: Some(false),
+                    },
+                );
+                next.editor.languages.insert(
+                    "javascript".into(),
+                    LanguageEditorSettings {
+                        soft_wrap: Some(false),
+                        ..Default::default()
+                    },
+                );
+                ws.commit_settings(next, window, cx).unwrap();
+
+                let rs = &ws.files[Path::new("main.rs")];
+                assert_eq!(rs.editor.read(cx).tab_settings().tab_size, 2);
+                assert!(rs.editor.read(cx).tab_settings().hard_tabs);
+                assert!(!rs.wrap);
+                assert_eq!(rs.indentation_source, IndentationSource::LanguageConfig);
+
+                // With detect_indentation = false for Rust, 2-space content uses LanguageConfig.
+                let custom_rs = &ws.files[Path::new("custom.rs")];
+                assert!(custom_rs.editor.read(cx).tab_settings().hard_tabs);
+                assert_eq!(
+                    custom_rs.indentation_source,
+                    IndentationSource::LanguageConfig
+                );
+
+                // Manual override stays untouched by config reload.
+                let go = &ws.files[Path::new("main.go")];
+                assert_eq!(go.editor.read(cx).tab_settings().tab_size, 8);
+                assert!(!go.editor.read(cx).tab_settings().hard_tabs);
+                assert_eq!(go.indentation_source, IndentationSource::Manual);
+
+                // Language picker override recalculates both indentation and soft_wrap.
+                ws.set_file_language(
+                    Path::new("notes.txt"),
+                    Some("javascript".into()),
+                    window,
+                    cx,
+                );
+                let notes = &ws.files[Path::new("notes.txt")];
+                assert_eq!(notes.editor.read(cx).tab_settings().tab_size, 2);
+                assert!(!notes.wrap);
+                assert_eq!(notes.indentation_source, IndentationSource::LanguageDefault);
+
+                ws.set_file_language(Path::new("notes.txt"), None, window, cx);
+                let notes = &ws.files[Path::new("notes.txt")];
+                assert_eq!(notes.editor.read(cx).tab_settings().tab_size, 4);
+                assert!(notes.wrap);
+                assert_eq!(notes.indentation_source, IndentationSource::GlobalDefault);
+
+                // Convert two_space.py to hard tabs, then expand at tab_size 4.
+                assert!(ws.convert_file_indentation(
+                    Path::new("two_space.py"),
+                    TabSize {
+                        tab_size: 2,
+                        hard_tabs: true,
+                    },
+                    None,
+                    false,
+                    window,
+                    cx,
+                ));
+                assert_eq!(
+                    ws.files[Path::new("two_space.py")]
+                        .editor
+                        .read(cx)
+                        .text()
+                        .to_string(),
+                    "def f():\n\treturn 1\n"
+                );
+                ws.set_file_indentation(
+                    Path::new("two_space.py"),
+                    TabSize {
+                        tab_size: 4,
+                        hard_tabs: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(ws.convert_file_indentation(
+                    Path::new("two_space.py"),
+                    TabSize {
+                        tab_size: 4,
+                        hard_tabs: false,
+                    },
+                    None,
+                    false,
+                    window,
+                    cx,
+                ));
+                assert_eq!(
+                    ws.files[Path::new("two_space.py")]
+                        .editor
+                        .read(cx)
+                        .text()
+                        .to_string(),
+                    "def f():\n    return 1\n"
+                );
+
+                // Converting multiple indented lines preserves a single cursor without spawning multi-cursors.
+                ws.files[Path::new("two_space.py")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("def f():\n    a = 1\n    b = 2\n", window, cx);
+                        editor.set_selected_range(13..13, cx);
+                    });
+                assert!(ws.convert_file_indentation(
+                    Path::new("two_space.py"),
+                    TabSize {
+                        tab_size: 4,
+                        hard_tabs: true,
+                    },
+                    None,
+                    false,
+                    window,
+                    cx,
+                ));
+                let py_editor = ws.files[Path::new("two_space.py")].editor.read(cx);
+                assert_eq!(py_editor.text().to_string(), "def f():\n\ta = 1\n\tb = 2\n");
+                assert_eq!(
+                    py_editor.selection_endpoints().collect::<Vec<_>>(),
+                    vec![(10, 10)]
+                );
+            });
+        });
+
+        Ok(())
     }
 }

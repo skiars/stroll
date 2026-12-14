@@ -277,221 +277,304 @@ impl ExCmdline {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SpecDesc {
+    Key(&'static str),
+}
+
+impl SpecDesc {
+    fn resolve(self) -> String {
+        match self {
+            Self::Key(key) => t!(key).into_owned(),
+        }
+    }
+}
+
 struct CommandSpec {
     name: &'static str,
     takes_arg: bool,
-    desc_key: &'static str,
+    desc: SpecDesc,
 }
 
 const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "w",
         takes_arg: false,
-        desc_key: "vim.ex_desc_write",
+        desc: SpecDesc::Key("vim.ex_desc_write"),
     },
     CommandSpec {
         name: "write",
         takes_arg: false,
-        desc_key: "vim.ex_desc_write",
+        desc: SpecDesc::Key("vim.ex_desc_write"),
     },
     CommandSpec {
         name: "wq",
         takes_arg: false,
-        desc_key: "vim.ex_desc_wq",
+        desc: SpecDesc::Key("vim.ex_desc_wq"),
     },
     CommandSpec {
         name: "x",
         takes_arg: false,
-        desc_key: "vim.ex_desc_wq",
+        desc: SpecDesc::Key("vim.ex_desc_wq"),
     },
     CommandSpec {
         name: "wa",
         takes_arg: false,
-        desc_key: "vim.ex_desc_wall",
+        desc: SpecDesc::Key("vim.ex_desc_wall"),
     },
     CommandSpec {
         name: "wqa",
         takes_arg: false,
-        desc_key: "vim.ex_desc_wqall",
+        desc: SpecDesc::Key("vim.ex_desc_wqall"),
     },
     CommandSpec {
         name: "q",
         takes_arg: false,
-        desc_key: "vim.ex_desc_quit",
+        desc: SpecDesc::Key("vim.ex_desc_quit"),
     },
     CommandSpec {
         name: "quit",
         takes_arg: false,
-        desc_key: "vim.ex_desc_quit",
+        desc: SpecDesc::Key("vim.ex_desc_quit"),
     },
     CommandSpec {
         name: "qa",
         takes_arg: false,
-        desc_key: "vim.ex_desc_qall",
+        desc: SpecDesc::Key("vim.ex_desc_qall"),
     },
     CommandSpec {
         name: "bd",
         takes_arg: false,
-        desc_key: "vim.close_tab",
+        desc: SpecDesc::Key("vim.close_tab"),
     },
     CommandSpec {
         name: "bn",
         takes_arg: false,
-        desc_key: "vim.next_tab",
+        desc: SpecDesc::Key("vim.next_tab"),
     },
     CommandSpec {
         name: "bp",
         takes_arg: false,
-        desc_key: "vim.previous_tab",
+        desc: SpecDesc::Key("vim.previous_tab"),
     },
     CommandSpec {
         name: "e",
         takes_arg: true,
-        desc_key: "vim.ex_desc_edit",
+        desc: SpecDesc::Key("vim.ex_desc_edit"),
     },
     CommandSpec {
         name: "edit",
         takes_arg: true,
-        desc_key: "vim.ex_desc_edit",
+        desc: SpecDesc::Key("vim.ex_desc_edit"),
     },
     CommandSpec {
         name: "enew",
         takes_arg: false,
-        desc_key: "vim.ex_desc_enew",
+        desc: SpecDesc::Key("vim.ex_desc_enew"),
     },
     CommandSpec {
         name: "tabe",
         takes_arg: true,
-        desc_key: "vim.ex_desc_tabedit",
+        desc: SpecDesc::Key("vim.ex_desc_tabedit"),
     },
     CommandSpec {
         name: "tabedit",
         takes_arg: true,
-        desc_key: "vim.ex_desc_tabedit",
+        desc: SpecDesc::Key("vim.ex_desc_tabedit"),
     },
     CommandSpec {
         name: "tabnew",
         takes_arg: true,
-        desc_key: "vim.ex_desc_tabedit",
+        desc: SpecDesc::Key("vim.ex_desc_tabedit"),
     },
     CommandSpec {
         name: "f",
         takes_arg: true,
-        desc_key: "vim.ex_desc_file",
+        desc: SpecDesc::Key("vim.ex_desc_file"),
     },
     CommandSpec {
         name: "file",
         takes_arg: true,
-        desc_key: "vim.ex_desc_file",
+        desc: SpecDesc::Key("vim.ex_desc_file"),
     },
     CommandSpec {
         name: "sav",
         takes_arg: true,
-        desc_key: "vim.ex_desc_saveas",
+        desc: SpecDesc::Key("vim.ex_desc_saveas"),
     },
     CommandSpec {
         name: "saveas",
         takes_arg: true,
-        desc_key: "vim.ex_desc_saveas",
+        desc: SpecDesc::Key("vim.ex_desc_saveas"),
     },
     CommandSpec {
         name: "filetype",
         takes_arg: true,
-        desc_key: "vim.ex_desc_filetype",
+        desc: SpecDesc::Key("vim.ex_desc_filetype"),
     },
     CommandSpec {
         name: "ft",
         takes_arg: true,
-        desc_key: "vim.ex_desc_filetype",
+        desc: SpecDesc::Key("vim.ex_desc_filetype"),
     },
     CommandSpec {
         name: "setf",
         takes_arg: true,
-        desc_key: "vim.ex_desc_setfiletype",
+        desc: SpecDesc::Key("vim.ex_desc_setfiletype"),
     },
     CommandSpec {
         name: "setfiletype",
         takes_arg: true,
-        desc_key: "vim.ex_desc_setfiletype",
+        desc: SpecDesc::Key("vim.ex_desc_setfiletype"),
     },
     CommandSpec {
         name: "set",
         takes_arg: true,
-        desc_key: "vim.ex_desc_set",
+        desc: SpecDesc::Key("vim.ex_desc_set"),
     },
     CommandSpec {
         name: "setlocal",
         takes_arg: true,
-        desc_key: "vim.ex_desc_set",
+        desc: SpecDesc::Key("vim.ex_desc_set"),
+    },
+    CommandSpec {
+        name: "retab",
+        takes_arg: true,
+        desc: SpecDesc::Key("vim.ex_desc_retab"),
+    },
+    CommandSpec {
+        name: "retab!",
+        takes_arg: true,
+        desc: SpecDesc::Key("vim.ex_desc_retab_bang"),
     },
     CommandSpec {
         name: "noh",
         takes_arg: false,
-        desc_key: "vim.ex_desc_noh",
+        desc: SpecDesc::Key("vim.ex_desc_noh"),
     },
 ];
 
 struct OptionSpec {
     name: &'static str,
     expects_value: bool,
-    desc_key: &'static str,
+    desc: SpecDesc,
 }
 
 const SET_OPTION_SPECS: &[OptionSpec] = &[
     OptionSpec {
         name: "filetype=",
         expects_value: true,
-        desc_key: "vim.ex_desc_filetype",
+        desc: SpecDesc::Key("vim.ex_desc_filetype"),
     },
     OptionSpec {
         name: "ft=",
         expects_value: true,
-        desc_key: "vim.ex_desc_filetype",
+        desc: SpecDesc::Key("vim.ex_desc_filetype"),
     },
     OptionSpec {
         name: "filetype?",
         expects_value: false,
-        desc_key: "vim.ex_desc_filetype_query",
+        desc: SpecDesc::Key("vim.ex_desc_filetype_query"),
     },
     OptionSpec {
         name: "wrap",
         expects_value: false,
-        desc_key: "vim.ex_desc_wrap_on",
+        desc: SpecDesc::Key("vim.ex_desc_wrap_on"),
     },
     OptionSpec {
         name: "nowrap",
         expects_value: false,
-        desc_key: "vim.ex_desc_wrap_off",
+        desc: SpecDesc::Key("vim.ex_desc_wrap_off"),
     },
     OptionSpec {
         name: "wrap!",
         expects_value: false,
-        desc_key: "vim.ex_desc_wrap_toggle",
+        desc: SpecDesc::Key("vim.ex_desc_wrap_toggle"),
     },
     OptionSpec {
         name: "wrap?",
         expects_value: false,
-        desc_key: "vim.ex_desc_wrap_query",
+        desc: SpecDesc::Key("vim.ex_desc_wrap_query"),
     },
     OptionSpec {
         name: "number",
         expects_value: false,
-        desc_key: "vim.ex_desc_number_on",
+        desc: SpecDesc::Key("vim.ex_desc_number_on"),
     },
     OptionSpec {
         name: "nonumber",
         expects_value: false,
-        desc_key: "vim.ex_desc_number_off",
+        desc: SpecDesc::Key("vim.ex_desc_number_off"),
     },
     OptionSpec {
         name: "number!",
         expects_value: false,
-        desc_key: "vim.ex_desc_number_toggle",
+        desc: SpecDesc::Key("vim.ex_desc_number_toggle"),
     },
     OptionSpec {
         name: "number?",
         expects_value: false,
-        desc_key: "vim.ex_desc_number_query",
+        desc: SpecDesc::Key("vim.ex_desc_number_query"),
+    },
+    OptionSpec {
+        name: "tabstop=",
+        expects_value: true,
+        desc: SpecDesc::Key("vim.ex_desc_tabstop_set"),
+    },
+    OptionSpec {
+        name: "ts=",
+        expects_value: true,
+        desc: SpecDesc::Key("vim.ex_desc_tabstop_set"),
+    },
+    OptionSpec {
+        name: "tabstop?",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_tabstop_query"),
+    },
+    OptionSpec {
+        name: "shiftwidth=",
+        expects_value: true,
+        desc: SpecDesc::Key("vim.ex_desc_shiftwidth_set"),
+    },
+    OptionSpec {
+        name: "sw=",
+        expects_value: true,
+        desc: SpecDesc::Key("vim.ex_desc_shiftwidth_set"),
+    },
+    OptionSpec {
+        name: "shiftwidth?",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_shiftwidth_query"),
+    },
+    OptionSpec {
+        name: "expandtab",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_on"),
+    },
+    OptionSpec {
+        name: "et",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_on"),
+    },
+    OptionSpec {
+        name: "noexpandtab",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_off"),
+    },
+    OptionSpec {
+        name: "noet",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_off"),
+    },
+    OptionSpec {
+        name: "expandtab!",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_toggle"),
+    },
+    OptionSpec {
+        name: "expandtab?",
+        expects_value: false,
+        desc: SpecDesc::Key("vim.ex_desc_expandtab_query"),
     },
 ];
 
@@ -579,13 +662,15 @@ fn parse_completion_context(input: &str, cursor: usize) -> ParsedCompletionConte
             let token_offset = arg_prefix.rfind(char::is_whitespace).map_or(0, |i| i + 1);
             let token_start = arg_start + token_offset;
             let token = &arg_prefix[token_offset..];
-            if let Some(sep) = token.find(['=', ':'])
-                && matches!(&token[..sep], "ft" | "filetype")
-            {
-                let start = token_start + sep + 1;
-                ParsedCompletionContext::FileTypes {
-                    query: input[start..cursor].to_owned(),
-                    replace_range: start..cursor,
+            if let Some(sep) = token.find(['=', ':']) {
+                if matches!(&token[..sep], "ft" | "filetype") {
+                    let start = token_start + sep + 1;
+                    ParsedCompletionContext::FileTypes {
+                        query: input[start..cursor].to_owned(),
+                        replace_range: start..cursor,
+                    }
+                } else {
+                    ParsedCompletionContext::None
                 }
             } else {
                 ParsedCompletionContext::Options {
@@ -1119,7 +1204,7 @@ impl Workspace {
                 label: spec.name.to_owned(),
                 insert_text: spec.name.to_owned(),
                 replace_range: replace_range.clone(),
-                detail: t!(spec.desc_key).into_owned(),
+                detail: spec.desc.resolve(),
                 kind: CompletionKind::Command {
                     takes_arg: spec.takes_arg,
                 },
@@ -1149,7 +1234,7 @@ impl Workspace {
                 label: spec.name.to_owned(),
                 insert_text: spec.name.to_owned(),
                 replace_range: replace_range.clone(),
-                detail: t!(spec.desc_key).into_owned(),
+                detail: spec.desc.resolve(),
                 kind: CompletionKind::Option {
                     expects_value: spec.expects_value,
                 },

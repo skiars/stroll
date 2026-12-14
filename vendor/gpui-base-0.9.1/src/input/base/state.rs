@@ -2766,6 +2766,175 @@ impl<M: InputModeKind> InputBaseState<M> {
         })
     }
 
+    /// Compute the soft-tab backspace deletion range before `offset` when inside
+    /// leading indentation of a code editor configured with space indentation.
+    pub fn soft_tab_backspace_range(&self, offset: usize) -> Option<Range<usize>> {
+        let tab = self.mode.tab_size();
+        if !self.is_code_editor() || tab.hard_tabs || tab.tab_size <= 1 {
+            return None;
+        }
+        if offset > self.text.len() || !self.text.is_char_boundary(offset) {
+            return None;
+        }
+        let tab_size = tab.tab_size;
+        let row = self.text.offset_to_point(offset).row;
+        let line_start = self.text.line_start_offset(row);
+        if offset <= line_start {
+            return None;
+        }
+        let prefix = self.text.slice(line_start..offset);
+        let mut col = 0usize;
+        let mut last_char = None;
+        for ch in prefix.chars() {
+            match ch {
+                ' ' => col += 1,
+                '\t' => col += tab_size - (col % tab_size),
+                _ => return None,
+            }
+            last_char = Some(ch);
+        }
+        if last_char != Some(' ') || col == 0 {
+            return None;
+        }
+        let target_col = ((col - 1) / tab_size) * tab_size;
+        let to_delete = col - target_col;
+        let spaces = self
+            .text
+            .chars_at(offset)
+            .reversed()
+            .take_while(|&ch| ch == ' ')
+            .take(to_delete)
+            .count();
+        let delete_start = offset.saturating_sub(spaces).max(line_start);
+        (delete_start < offset).then_some(delete_start..offset)
+    }
+
+    /// Compute the line-indentation replacement when typing a closing bracket on
+    /// an indented whitespace-only prefix in a code editor.
+    fn auto_outdent_target_at(
+        &self,
+        offset: usize,
+        new_text: &str,
+        cx: &App,
+    ) -> Option<(Range<usize>, String)> {
+        if self.silent_replace_text
+            || self.ime_marked_range.is_some()
+            || !self.is_code_editor()
+            || !self.mode.is_smart_indent()
+            || new_text.chars().count() != 1
+        {
+            return None;
+        }
+        let rules = self.language_config_at(offset, cx)?;
+        let pair = rules
+            .brackets
+            .iter()
+            .find(|pair| pair.open != pair.close && pair.close.as_ref() == new_text)?;
+        let row = self.text.offset_to_point(offset).row;
+        let line_start = self.text.line_start_offset(row);
+        if offset <= line_start {
+            return None;
+        }
+        let current_ws = self.text.slice(line_start..offset);
+        if !current_ws.chars().all(|c| matches!(c, ' ' | '\t')) {
+            return None;
+        }
+        let line_end = self.line_content_end(row);
+        if offset < line_end
+            && !self
+                .text
+                .slice(offset..line_end)
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t'))
+        {
+            return None;
+        }
+        if self.skip_over_target_at(offset, new_text, cx).is_some() {
+            return None;
+        }
+        if self.editing_context_at(offset, cx) != crate::input::SyntaxContext::Code {
+            return None;
+        }
+
+        let tab = self.mode.tab_size();
+        let current_indent_count = tab.indent_count(&current_ws);
+        let opener_indent = if pair.open.chars().count() == 1 {
+            let open_ch = pair.open.chars().next()?;
+            let close_ch = new_text.chars().next()?;
+            self.find_matching_opener_indent(row, line_start, open_ch, close_ch, cx)
+                .filter(|indent| {
+                    tab.indent_count(&Rope::from(indent.as_str()).slice(..)) < current_indent_count
+                })
+        } else {
+            None
+        };
+
+        let target_indent = match opener_indent {
+            Some(indent) => indent,
+            None => {
+                let (cut, _, replacement) =
+                    super::indent::outdent_whitespace_slice(current_ws, tab)?;
+                format!("{}{}", current_ws.slice(..cut), replacement)
+            }
+        };
+
+        if current_ws == target_indent.as_str() {
+            return None;
+        }
+        Some((line_start..offset, format!("{target_indent}{new_text}")))
+    }
+
+    /// Scan backward from `line_start` (bounded to 2000 lines / 128 KiB) to find
+    /// the leading whitespace of the matching unmatched `open_ch` line.
+    fn find_matching_opener_indent(
+        &self,
+        row: usize,
+        line_start: usize,
+        open_ch: char,
+        close_ch: char,
+        cx: &App,
+    ) -> Option<String> {
+        const MAX_SCAN_LINES: usize = 2000;
+        const MAX_SCAN_BYTES: usize = 128 * 1024;
+        let min_row = row.saturating_sub(MAX_SCAN_LINES);
+        let min_offset = line_start.saturating_sub(MAX_SCAN_BYTES);
+        let mut depth = 0usize;
+
+        for scan_row in (min_row..row).rev() {
+            let scan_start = self.text.line_start_offset(scan_row);
+            if scan_start < min_offset {
+                break;
+            }
+            let scan_end = self.line_content_end(scan_row);
+            let slice = self.text.slice(scan_start..scan_end);
+            let mut char_end = scan_end;
+            for ch in slice.chars_at(slice.len_chars()).reversed() {
+                let char_start = char_end - ch.len_utf8();
+                if ch == close_ch {
+                    if self.editing_context_at(char_start, cx) == crate::input::SyntaxContext::Code
+                    {
+                        depth += 1;
+                    }
+                } else if ch == open_ch
+                    && self.editing_context_at(char_start, cx) == crate::input::SyntaxContext::Code
+                {
+                    if depth == 0 {
+                        let indent: String = self
+                            .text
+                            .slice(scan_start..scan_end)
+                            .chars()
+                            .take_while(|c| matches!(c, ' ' | '\t'))
+                            .collect();
+                        return Some(indent);
+                    }
+                    depth -= 1;
+                }
+                char_end = char_start;
+            }
+        }
+        None
+    }
+
     pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to delete at the start of the text. Propagate so an ancestor
         // (e.g. a command palette navigating back a level) can act on it.
@@ -2813,14 +2982,54 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
+        let mut soft_tab_ranges: Vec<(usize, Range<usize>)> = Vec::new();
+        let mut all_soft_tab = false;
+        let mut any_multi_space = false;
+        if self.is_code_editor() {
+            let collapsed: Vec<usize> = self
+                .selections
+                .iter()
+                .filter(|sel| sel.is_empty())
+                .map(|sel| sel.cursor_offset())
+                .collect();
+            if !collapsed.is_empty() {
+                all_soft_tab = true;
+                for offset in collapsed {
+                    if pair_ranges
+                        .iter()
+                        .any(|range| range.start <= offset && offset <= range.end)
+                    {
+                        all_soft_tab = false;
+                        continue;
+                    }
+                    if let Some(range) = self.soft_tab_backspace_range(offset) {
+                        if range.len() > 1 {
+                            any_multi_space = true;
+                        }
+                        soft_tab_ranges.push((offset, range));
+                    } else {
+                        all_soft_tab = false;
+                    }
+                }
+            }
+        }
+        let collapsed_intent = if all_soft_tab || any_multi_space {
+            EditIntent::Atomic
+        } else {
+            EditIntent::Backspace
+        };
+
         self.delete_selections(
             false,
-            EditIntent::Backspace,
+            collapsed_intent,
             |s, offset| {
                 if let Some(range) = pair_ranges
                     .iter()
                     .find(|range| range.start <= offset && offset <= range.end)
                 {
+                    return range.clone();
+                }
+                if let Some((_, range)) = soft_tab_ranges.iter().find(|(off, _)| *off == offset) {
                     return range.clone();
                 }
                 s.previous_boundary(offset)..s.grapheme_boundary(offset, Bias::Right)
@@ -6947,32 +7156,52 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 enum MultiAction {
                     Skip(usize),
                     AutoClose(usize, SharedString),
+                    AutoOutdent(Range<usize>, String),
                     Insert,
                 }
 
-                let check_pairing = !self.silent_replace_text
+                let check_char = !self.silent_replace_text
                     && self.is_code_editor()
-                    && new_text.chars().count() == 1
-                    && self.mode.is_auto_close();
+                    && new_text.chars().count() == 1;
+                let check_pairing = check_char && self.mode.is_auto_close();
+                let check_auto_outdent = check_char && self.mode.is_smart_indent();
                 let mut actions = Vec::with_capacity(selections.len());
                 let mut any_edit = false;
                 let mut any_special = false;
+                let mut prev_edit_end: Option<usize> = None;
                 for sel in &selections {
-                    if check_pairing && sel.is_empty() {
-                        if let Some(target) = self.skip_over_target_at(sel.start, new_text, cx) {
-                            actions.push(MultiAction::Skip(target));
-                            any_special = true;
-                            continue;
+                    if sel.is_empty() {
+                        if check_pairing {
+                            if let Some(target) = self.skip_over_target_at(sel.start, new_text, cx)
+                            {
+                                actions.push(MultiAction::Skip(target));
+                                any_special = true;
+                                prev_edit_end = Some(target);
+                                continue;
+                            }
+                            if let Some((open_len, closer)) =
+                                self.auto_close_target_at(sel.start, new_text, cx)
+                            {
+                                actions.push(MultiAction::AutoClose(open_len, closer));
+                                any_edit = true;
+                                any_special = true;
+                                prev_edit_end = Some(sel.start);
+                                continue;
+                            }
                         }
-                        if let Some((open_len, closer)) =
-                            self.auto_close_target_at(sel.start, new_text, cx)
+                        if check_auto_outdent
+                            && let Some((outdent_range, replacement)) =
+                                self.auto_outdent_target_at(sel.start, new_text, cx)
+                            && prev_edit_end.is_none_or(|end| outdent_range.start >= end)
                         {
-                            actions.push(MultiAction::AutoClose(open_len, closer));
+                            prev_edit_end = Some(outdent_range.end);
+                            actions.push(MultiAction::AutoOutdent(outdent_range, replacement));
                             any_edit = true;
                             any_special = true;
                             continue;
                         }
                     }
+                    prev_edit_end = Some(sel.end);
                     actions.push(MultiAction::Insert);
                     any_edit = true;
                 }
@@ -7039,6 +7268,13 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                                 pair_records.push((caret - open_len, caret, caret + closer.len()));
                                 delta += replacement.len() as isize;
                                 edits.push((sel.start..sel.start, replacement));
+                                targets_by_id.push((sel.id, caret));
+                            }
+                            MultiAction::AutoOutdent(outdent_range, replacement) => {
+                                let new_start = outdent_range.start.saturating_add_signed(delta);
+                                let caret = new_start + replacement.len();
+                                delta += replacement.len() as isize - outdent_range.len() as isize;
+                                edits.push((outdent_range.clone(), replacement.clone()));
                                 targets_by_id.push((sel.id, caret));
                             }
                             MultiAction::Insert => {
@@ -7109,6 +7345,19 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                     self.undo_manager.record_selections(
                         vec![selection_before],
                         self.selections.iter().copied().collect(),
+                    );
+                } else if range.is_empty()
+                    && range.start == self.cursor()
+                    && self.selections.is_single()
+                    && self.active_selection().is_empty()
+                    && let Some((outdent_range, replacement)) =
+                        self.auto_outdent_target_at(range.start, new_text, cx)
+                {
+                    self.replace_text_in_ranges_focusing(
+                        &[(outdent_range.clone(), replacement)],
+                        Some(&outdent_range),
+                        window,
+                        cx,
                     );
                 } else {
                     self.replace_text_in_ranges(
@@ -14656,7 +14905,7 @@ mod tests {
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 
-        // A mid-line indent lands at the cursor, and the outdent does not
+        // A mid-line indent snaps to the next tab stop, and the outdent does not
         // take it back: it only ever removes leading line indentation.
         setup_cursors(&mut cx, &input, "1|2\n1|2");
         cx.update(|window, cx| {
@@ -14664,14 +14913,14 @@ mod tests {
                 state.indent(false, window, cx);
             });
         });
-        assert_cursors(&mut cx, &input, "1  |2\n1  |2");
+        assert_cursors(&mut cx, &input, "1 |2\n1 |2");
 
         cx.update(|window, cx| {
             input.update(cx, |state, cx| {
                 state.outdent(false, window, cx);
             });
         });
-        assert_cursors(&mut cx, &input, "1  |2\n1  |2");
+        assert_cursors(&mut cx, &input, "1 |2\n1 |2");
 
         // A line with leading indentation loses that, wherever the cursor is.
         setup_cursors(&mut cx, &input, "  1|2\n  1|2");
@@ -15492,6 +15741,545 @@ mod tests {
             assert_eq!(state.selected_range(), 26..26);
             assert!(!state.selecting);
         });
+    }
+
+    #[gpui::test]
+    fn test_soft_tab_backspace_single_cursor_and_undo(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "        |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |code");
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|code");
+
+        // Each soft-tab backspace is an atomic undo step.
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                assert_eq!(state.undo_manager.undo_count(), 2);
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "        |code");
+
+        // Unaligned spaces snap to previous tab stop; mixed tab + spaces stops at tab.
+        setup_cursors(&mut cx, &input, "     |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |code");
+
+        setup_cursors(&mut cx, &input, "\t  |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "\t|code");
+
+        // Immediately after a tab deletes only that tab.
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                assert_eq!(state.soft_tab_backspace_range(state.cursor()), None);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|code");
+
+        // Trailing spaces after code are deleted one by one.
+        setup_cursors(&mut cx, &input, "foo    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                assert_eq!(state.soft_tab_backspace_range(state.cursor()), None);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "foo   |");
+
+        // Pair deletion retains higher priority than soft-tab backspace.
+        setup_cursors(&mut cx, &input, "  (|)");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  |");
+
+        // CRLF line endings keep preceding line break untouched.
+        setup_cursors(&mut cx, &input, "  \r\n    |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  \r\n|code");
+
+        // Hard tabs disable soft-tab backspace.
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_tab_size(
+                    TabSize {
+                        tab_size: 4,
+                        hard_tabs: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        setup_cursors(&mut cx, &input, "    |code");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                assert_eq!(state.soft_tab_backspace_range(state.cursor()), None);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "   |code");
+    }
+
+    #[gpui::test]
+    fn test_soft_tab_backspace_non_code_editor_disabled(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "    |text");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                assert_eq!(state.soft_tab_backspace_range(state.cursor()), None);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "   |text");
+    }
+
+    #[gpui::test]
+    fn test_soft_tab_backspace_multi_cursor_and_undo(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "    |a\n    |b\n  |c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a\n|b\n|c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |a\n    |b\n  |c");
+
+        // Mixed soft-tab (>1 space) + normal cursor stays atomic on undo.
+        setup_cursors(&mut cx, &input, "    |a\nxy|z");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a\nx|z");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+                assert_eq!(state.undo_manager.undo_count(), 2);
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a\nx|z");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |a\nxy|z");
+
+        // Overlapping soft-tab ranges on the same line merge cleanly.
+        setup_cursors(&mut cx, &input, "  |  |a");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a");
+    }
+
+    #[gpui::test]
+    fn test_inline_indent_snaps_to_tab_stop_and_hard_tabs(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        // Multi-cursor at varying columns inserts 4, 3, and 1 spaces respectively.
+        setup_cursors(&mut cx, &input, "|a\nx|y\n123|z");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    |a\nx   |y\n123 |z");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a\nx|y\n123|z");
+
+        // Two cursors on the same line track variable insertion lengths.
+        setup_cursors(&mut cx, &input, "a|b|c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "a   |b  |c");
+
+        // Tabs and multi-codepoint graphemes advance visual column accurately.
+        setup_cursors(&mut cx, &input, "\ta|b\ne\u{0301}|c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "\ta   |b\ne\u{0301}   |c");
+
+        // Hard tabs insert literal tabs at each cursor.
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_tab_size(
+                    TabSize {
+                        tab_size: 4,
+                        hard_tabs: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        setup_cursors(&mut cx, &input, "a|b\ncd|e");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "a\t|b\ncd\t|e");
+    }
+
+    #[gpui::test]
+    fn test_block_indent_selection_end_col_zero_and_empty_lines(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        // Selection ending at column 0 of the next line excludes that line.
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("line1\nline2\nline3", window, cx);
+                let id = state.selections.generate_id();
+                state
+                    .selections
+                    .replace_all(vec![CursorSelection::new(id, 0, 6)]);
+                state.indent(true, window, cx);
+            });
+        });
+        input.read_with(&cx, |state, _| {
+            assert_eq!(state.value(), "  line1\nline2\nline3");
+            assert_eq!(state.selected_range(), 2..8);
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent(true, window, cx);
+            });
+        });
+        input.read_with(&cx, |state, _| {
+            assert_eq!(state.value(), "line1\nline2\nline3");
+            assert_eq!(state.selected_range(), 0..6);
+        });
+
+        // Non-collapsed selection skips completely empty lines (including CRLF).
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("a\r\n\r\nb", window, cx);
+                let id = state.selections.generate_id();
+                state
+                    .selections
+                    .replace_all(vec![CursorSelection::new(id, 0, 6)]);
+                state.indent(true, window, cx);
+            });
+        });
+        input.read_with(&cx, |state, _| {
+            assert_eq!(state.value(), "  a\r\n\r\n  b");
+        });
+
+        // Multi-cursor collapsed block indent skips completely empty lines.
+        setup_cursors(&mut cx, &input, "|a\n|\n|b");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(true, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  |a\n|\n  |b");
+
+        // Single-row collapsed explicit block indent still indents an empty line.
+        setup_cursors(&mut cx, &input, "a\n|\nb");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.indent(true, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "a\n  |\nb");
+    }
+
+    #[gpui::test]
+    fn test_visual_outdent_tabs_spaces_and_multi_cursor_same_line(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "\t|a\n  \t|b\n     |c\n\t  |d\n \t\t|e");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a\n|b\n    |c\n\t|d\n \t|e");
+
+        // Multiple cursors on the same line outdent that line only once.
+        setup_cursors(&mut cx, &input, "    a|b|c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "a|b|c");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    a|b|c");
+
+        // Cursors inside removed whitespace clamp and merge cleanly.
+        setup_cursors(&mut cx, &input, " | |a");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent(false, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|a");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, " | |a");
+
+        // Cursor inside partial outdent clamps to the retained indent end.
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.set_tab_size(
+                    TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        setup_cursors(&mut cx, &input, "   | a");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent(true, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  |a");
+    }
+
+    #[gpui::test]
+    fn test_auto_outdent_closing_bracket(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 2,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        // Matches opener indentation and outdents atomically with undo/redo.
+        setup_cursors(&mut cx, &input, "fn main() {\n  if x {\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn main() {\n  if x {\n  }|");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn main() {\n  if x {\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.redo(&Redo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn main() {\n  if x {\n  }|");
+
+        // Balanced nested brackets find outer opener; works for `]` and `)`.
+        setup_cursors(&mut cx, &input, "fn f() {\n  let _ = {\n    1\n  };\n  |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\n  let _ = {\n    1\n  };\n}|");
+
+        setup_cursors(&mut cx, &input, "let v = [\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "]", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "let v = [\n]|");
+
+        // Fallback to one tab-stop outdent when no opener is found or opener indent >= current.
+        setup_cursors(&mut cx, &input, "    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  }|");
+
+        setup_cursors(&mut cx, &input, "    fn f() {\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "    fn f() {\n  }|");
+
+        // Trailing whitespace after cursor still auto-outdents; non-whitespace code does not.
+        setup_cursors(&mut cx, &input, "fn f() {\n    |   \n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\n}|   \n}");
+
+        setup_cursors(&mut cx, &input, "fn f() {\n    |x\n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\n    }|x\n}");
+
+        // Skip-over takes priority over auto-outdent.
+        setup_cursors(&mut cx, &input, "{\n  (|)\n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, ")", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "{\n  ()|\n}");
+
+        // CRLF preservation.
+        setup_cursors(&mut cx, &input, "fn f() {\r\n    |\r\n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\r\n}|\r\n}");
+
+        // Multi-cursor auto-outdent and undo.
+        setup_cursors(&mut cx, &input, "fn a() {\n  |\n}\nfn b() {\n  |\n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn a() {\n}|\n}\nfn b() {\n}|\n}");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn a() {\n  |\n}\nfn b() {\n  |\n}");
+
+        // Suppressed when smart_indent is off or inside strings/comments.
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_smart_indent(false, window, cx);
+            });
+        });
+        setup_cursors(&mut cx, &input, "fn f() {\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\n    }|");
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_smart_indent(true, window, cx);
+                set_test_syntax_provider(std::rc::Rc::new(StringAllProvider), cx);
+            });
+        });
+        setup_cursors(&mut cx, &input, "fn f() {\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn f() {\n    }|");
     }
 }
 

@@ -118,13 +118,26 @@ fn language_service_panel_samples_the_current_process_tree() -> Result<()> {
 
             visual.simulate_resize(size(px(520.), px(480.)));
             frame(visual);
-            let row = visual.debug_bounds("language-service-memory").unwrap();
-            assert!(row.left() >= px(0.) && row.right() <= px(520.));
             let title = visual
                 .debug_bounds("language-service-server: python3 · 2.3.4")
                 .unwrap();
-            assert!(title.right() <= row.left());
-            assert_eq!(title.center().y, row.center().y);
+            let version = visual.debug_bounds("language-service-version").unwrap();
+            let copy = visual.debug_bounds("copy-language-service-info").unwrap();
+            let memory_bounds = visual.debug_bounds("language-service-memory").unwrap();
+            assert!(title.right() <= version.left());
+            assert!(version.right() <= copy.left());
+            assert_eq!(title.center().y, version.center().y);
+            assert!((title.center().y - copy.center().y).abs() <= px(1.));
+            assert!(title.bottom() <= memory_bounds.top());
+            assert!(memory_bounds.left() >= px(0.) && memory_bounds.right() <= px(520.));
+
+            click(visual, "copy-language-service-info")?;
+            let copied = visual
+                .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .unwrap();
+            assert!(copied.contains("python3 2.3.4"));
+            assert!(copied.contains(&t!("lsp.memory_rss").as_ref()));
+            assert!(copied.contains(&paths::display(&key.root)));
             Ok(())
         },
     )
@@ -264,19 +277,88 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
                 });
                 samples.is_some_and(|(left, right)| bounds(visual, left + right).is_some())
             })?;
-            let row = |key: &super::ServerKey| {
-                format!(
-                    "language-service-row:{}:{}",
-                    key.server_id(),
-                    paths::display(&key.root)
-                )
+            let row = |prefix: &str, key: &super::ServerKey| {
+                format!("{prefix}:{}:{}", key.server_id(), paths::display(&key.root))
             };
-            let alpha_row = row(&alpha).leak();
-            let beta_row = row(&beta).leak();
+            let alpha_row = row("language-service-row", &alpha).leak();
+            let beta_row = row("language-service-row", &beta).leak();
+            let alpha_row_stop = row("language-service-row-stop", &alpha).leak();
+            let alpha_row_restart = row("language-service-row-restart", &alpha).leak();
             assert!(
                 visual.debug_bounds(alpha_row).unwrap().top()
                     < visual.debug_bounds(beta_row).unwrap().top()
             );
+            assert!(visual.debug_bounds("language-service-footer").is_some());
+
+            // Row-level Stop stops only alpha and stays on the list view.
+            click(visual, alpha_row_stop)?;
+            assert!(visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                view.lsp
+                    .lsp_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.selected.is_none())
+                    && view.language_service_memory(&alpha).is_none()
+                    && view.language_service_memory(&beta).is_some()
+            }));
+            wait(visual, "total RSS without row-stopped service", |visual| {
+                visual
+                    .update(|_, cx| {
+                        let view = workspace.read(cx);
+                        view.language_service_memory(&beta)
+                            .map(|sample| sample.bytes)
+                    })
+                    .is_some_and(|bytes| bounds(visual, bytes).is_some())
+            })?;
+
+            // Row-level Start restarts alpha without leaving the list view.
+            click(visual, alpha_row_restart)?;
+            wait(visual, "row-restarted alpha service ready", |visual| {
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    view.lsp
+                        .lsp_panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.selected.is_none())
+                        && view
+                            .lsp
+                            .language_servers
+                            .get(&alpha)
+                            .and_then(|service| service.client())
+                            .is_some_and(|client| client.state() == SessionState::Ready)
+                })
+            })?;
+
+            // Footer Stop All stops both alpha and beta.
+            click(visual, "language-service-stop-all")?;
+            assert!(visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                view.language_service_memory(&alpha).is_none()
+                    && view.language_service_memory(&beta).is_none()
+            }));
+
+            // Footer Start All brings both alpha and beta back up.
+            click(visual, "language-service-restart-all")?;
+            wait(
+                visual,
+                "footer start-all brings both services ready and sampled",
+                |visual| {
+                    visual.update(|_, cx| {
+                        let view = workspace.read(cx);
+                        [&alpha, &beta].into_iter().all(|key| {
+                            view.lsp
+                                .language_servers
+                                .get(key)
+                                .and_then(|service| service.client())
+                                .is_some_and(|client| client.state() == SessionState::Ready)
+                                && view
+                                    .language_service_memory(key)
+                                    .is_some_and(|sample| sample.bytes > 0)
+                        })
+                    })
+                },
+            )?;
+
             click(visual, alpha_row)?;
             click(visual, "stop-language-service")?;
             assert!(visual.update(|_, cx| {

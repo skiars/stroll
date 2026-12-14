@@ -736,23 +736,40 @@ pub(super) fn scope_diff_document(
                         document = document.with_syntax_line_limit(64 * 1024);
                     }
                     document = document.with_side_language(side, language);
-                } else if path_ref.extension().is_none() && resources.for_path(path_ref).is_none() {
-                    let first_line = document
-                        .patch_source_lines()
-                        .find(|(s, line, _)| *line == 1 && *s == side)
-                        .or_else(|| {
-                            (side == DiffSide::Original)
-                                .then(|| {
-                                    document
-                                        .patch_source_lines()
-                                        .find(|(s, line, _)| *line == 1 && *s == DiffSide::Modified)
-                                })
-                                .flatten()
-                        })
-                        .map(|(_, _, line)| line);
-                    if let Some(first_line) = first_line
-                        && let Some((_, syntax)) = resources.for_first_line(first_line)
-                    {
+                } else if resources.for_path(path_ref).is_none() {
+                    let mut matched = None;
+                    if path_ref.extension().is_none() {
+                        let first_line = document
+                            .patch_source_lines()
+                            .find(|(s, line, _)| *line == 1 && *s == side)
+                            .or_else(|| {
+                                (side == DiffSide::Original)
+                                    .then(|| {
+                                        document.patch_source_lines().find(|(s, line, _)| {
+                                            *line == 1 && *s == DiffSide::Modified
+                                        })
+                                    })
+                                    .flatten()
+                            })
+                            .map(|(_, _, line)| line);
+                        if let Some(first_line) = first_line
+                            && let Some((_, syntax)) = resources.for_first_line(first_line)
+                        {
+                            matched = Some(syntax);
+                        }
+                    }
+                    if matched.is_none() && crate::workspace::language_for(path_ref) == "text" {
+                        matched = document
+                            .patch_source_lines()
+                            .filter(|(s, line, _)| *s == side && *line <= 5)
+                            .find_map(|(_, _, text)| {
+                                resources
+                                    .for_modeline_line(text)
+                                    .filter(|(id, _)| *id != "text")
+                                    .map(|(_, syntax)| syntax)
+                            });
+                    }
+                    if let Some(syntax) = matched {
                         document = document
                             .with_syntax_line_limit(64 * 1024)
                             .with_side_language(side, syntax);

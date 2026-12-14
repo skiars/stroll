@@ -909,30 +909,32 @@ impl Workspace {
                     display: resources.display_name_for_id(builtin),
                 };
             }
-            if eff.extension().is_some() {
+        }
+        if eff.is_none_or(|path| path.extension().is_none()) {
+            let first_line = first_line_of(source);
+            if let Some((id, syntax)) = resources.for_first_line(&first_line) {
                 return DetectedLanguage {
-                    id: "text".to_owned(),
-                    editor_language: "text".to_owned(),
-                    syntax: SharedString::from("text"),
-                    display: SharedString::from("Plain Text"),
+                    id: id.to_owned(),
+                    editor_language: id.to_owned(),
+                    syntax,
+                    display: resources.display_name_for_id(id),
+                };
+            }
+            if let Some(shebang) = gpui_component::highlighter::shebang_language(&first_line) {
+                return DetectedLanguage {
+                    id: shebang.to_owned(),
+                    editor_language: shebang.to_owned(),
+                    syntax: resources.syntax_for_language(shebang),
+                    display: resources.display_name_for_id(shebang),
                 };
             }
         }
-        let first_line = first_line_of(source);
-        if let Some((id, syntax)) = resources.for_first_line(&first_line) {
+        if let Some((id, syntax)) = resources.for_modeline_source(source) {
             return DetectedLanguage {
                 id: id.to_owned(),
                 editor_language: id.to_owned(),
                 syntax,
                 display: resources.display_name_for_id(id),
-            };
-        }
-        if let Some(shebang) = gpui_component::highlighter::shebang_language(&first_line) {
-            return DetectedLanguage {
-                id: shebang.to_owned(),
-                editor_language: shebang.to_owned(),
-                syntax: resources.syntax_for_language(shebang),
-                display: resources.display_name_for_id(shebang),
             };
         }
         DetectedLanguage {
@@ -1076,10 +1078,13 @@ impl Workspace {
             .file_wraps
             .get(path)
             .copied()
-            .unwrap_or(if large_file {
-                false
-            } else {
-                self.config.current().editor.soft_wrap
+            .unwrap_or_else(|| {
+                !large_file
+                    && self
+                        .config
+                        .current()
+                        .editor
+                        .effective_soft_wrap(&detected_id)
             });
         let line_numbers = self.config.current().editor.line_numbers;
         let vim_mode = self.config.current().keyboard.vim_mode;
@@ -1102,6 +1107,11 @@ impl Workspace {
             ..
         } = buffer;
         let committed_invalid_utf8 = document.take_editor_invalid_utf8();
+        let resolved_indent = crate::indentation::resolve_indentation(
+            &self.config.current().editor,
+            &detected_id,
+            &text,
+        );
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .progressive_wrap()
@@ -1112,6 +1122,7 @@ impl Workspace {
                 .folding(!large_file)
                 .soft_wrap(wrap)
                 .line_number(line_numbers)
+                .tab_size(resolved_indent.tab)
                 .default_file_text_with_longest(text, longest_row, max_line_bytes)
         });
         if !large_file {
@@ -1238,6 +1249,8 @@ impl Workspace {
                 sync_revision: 0,
                 wrap,
                 line_numbers,
+                indentation_override: None,
+                indentation_source: resolved_indent.source,
                 git,
                 conflict,
                 restore_position,
@@ -1625,18 +1638,26 @@ pub(super) fn initial_shebang_lsp_language(
     path: &Path,
     text: &Rope,
 ) -> Option<String> {
-    if path.extension().is_some() || language_for(path) != "text" {
+    if language_for(path) != "text" {
         return None;
     }
     let resources = crate::language::resources::LanguageResources::for_file(repo, path);
     if resources.for_path(path).is_some() {
         return None;
     }
-    let first_line = first_line_of(text);
-    if let Some((id, _)) = resources.for_first_line(&first_line) {
-        return Some(id.to_owned());
+    if path.extension().is_none() {
+        let first_line = first_line_of(text);
+        if let Some((id, _)) = resources.for_first_line(&first_line) {
+            return Some(id.to_owned());
+        }
+        if let Some(language) = gpui_component::highlighter::shebang_language(&first_line) {
+            return Some(language.to_owned());
+        }
     }
-    gpui_component::highlighter::shebang_language(&first_line).map(str::to_owned)
+    resources
+        .for_modeline_source(text)
+        .filter(|(id, _)| *id != "text")
+        .map(|(id, _)| id.to_owned())
 }
 
 pub(crate) fn language_for_source(path: &Path, source: &Rope) -> &'static str {
@@ -1650,10 +1671,11 @@ pub(crate) fn language_for_source(path: &Path, source: &Rope) -> &'static str {
     {
         return language;
     }
-    "text"
+    crate::language::resources::LanguageResources::builtin_for_modeline_source(source)
+        .unwrap_or("text")
 }
 
-pub(super) fn language_for(path: &Path) -> &'static str {
+pub(crate) fn language_for(path: &Path) -> &'static str {
     if docs::is_markdown(path) {
         return "markdown";
     }

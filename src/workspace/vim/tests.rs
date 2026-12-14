@@ -2697,13 +2697,26 @@ fn vim_gv_reselects_the_edited_range_with_its_original_direction() -> anyhow::Re
         );
 
         reset_editor(visual, workspace, "one\ntwo\nend");
+        let indent = visual.update(|_, cx| {
+            " ".repeat(
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .tab_width(),
+            )
+        });
+        let wrapped_selection = format!("(\n{indent}one\n{indent}two\n)\n");
+        let wrapped_buffer = format!("{wrapped_selection}end");
         assert_source(
             visual,
             workspace,
             "shift-v j shift-s ) g v",
-            &["(\n  one\n  two\n)\n"],
+            &[&wrapped_selection],
             (3, 0),
-            "(\n  one\n  two\n)\nend",
+            &wrapped_buffer,
         );
     })
 }
@@ -4491,4 +4504,223 @@ fn status_bar_file_path_interactions_and_leader_overlay() -> anyhow::Result<()> 
             draw(visual);
         }
     })
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_indentation_options_retab_completions_and_soft_tab_delete() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository(
+        "main.rs",
+        "\ta\tb\n\tc\td\n    e\tf\n",
+        &[],
+        |visual, workspace| {
+            let tab_settings = |visual: &mut VisualTestContext| {
+                visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .unwrap()
+                        .editor
+                        .read(cx)
+                        .tab_settings()
+                })
+            };
+            let buffer_text = |visual: &mut VisualTestContext| {
+                visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .unwrap()
+                        .editor
+                        .read(cx)
+                        .text()
+                        .to_string()
+                })
+            };
+
+            // 1. :set ts=4 / sw=2 / noet / et! / queries / invalid values
+            run_ex(visual, ":set ts=4");
+            assert_eq!(tab_settings(visual).tab_size, 4);
+            run_ex(visual, ":set ts?");
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert_eq!(msg, "  tabstop=4");
+
+            run_ex(visual, ":set sw=2");
+            assert_eq!(tab_settings(visual).tab_size, 2);
+            run_ex(visual, ":set sw?");
+            assert_eq!(latest_toast(visual, workspace).unwrap().1, "  shiftwidth=2");
+
+            run_ex(visual, ":set noet");
+            assert!(tab_settings(visual).hard_tabs);
+            run_ex(visual, ":set et?");
+            assert_eq!(latest_toast(visual, workspace).unwrap().1, "noexpandtab");
+
+            run_ex(visual, ":set et!");
+            assert!(!tab_settings(visual).hard_tabs);
+            run_ex(visual, ":set et?");
+            assert_eq!(latest_toast(visual, workspace).unwrap().1, "  expandtab");
+
+            run_ex(visual, ":setlocal ts=4");
+            assert_eq!(tab_settings(visual).tab_size, 4);
+
+            for bad in [":set ts=0", ":set ts=no", ":retab 99"] {
+                run_ex(visual, bad);
+                let (kind, _) = latest_toast(visual, workspace).unwrap();
+                assert!(matches!(kind, NotificationType::Error), "{bad}");
+            }
+
+            // 2. :retab (leading tabs only) and undo atomicity
+            run_ex(visual, ":retab");
+            assert_eq!(buffer_text(visual), "    a\tb\n    c\td\n    e\tf\n");
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                assert_eq!(file.editor.read(cx).selection_endpoints().count(), 1);
+            });
+            assert_source(
+                visual,
+                workspace,
+                "u",
+                &[],
+                (0, 0),
+                "\ta\tb\n\tc\td\n    e\tf\n",
+            );
+
+            // 3. :retab! converts inline tabs too, and :set noet + :retab! converts spaces back to tabs
+            run_ex(visual, ":retab!");
+            assert_eq!(buffer_text(visual), "    a   b\n    c   d\n    e   f\n");
+            run_ex(visual, ":set noet");
+            run_ex(visual, ":retab!");
+            assert_eq!(buffer_text(visual), "\ta\tb\n\tc\td\n\te\tf\n");
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                assert_eq!(file.editor.read(cx).selection_endpoints().count(), 1);
+            });
+
+            // Undo :retab! atomically
+            visual.simulate_keystrokes("u");
+            draw(visual);
+            assert_eq!(buffer_text(visual), "    a   b\n    c   d\n    e   f\n");
+
+            // 4. Visual range :'<,'>retab and line range :1,2retab 2
+            run_ex(visual, ":set et ts=4");
+            reset_editor(visual, workspace, "\ta\n\tb\n\tc\n");
+            visual.simulate_keystrokes("g g shift-v j escape");
+            draw(visual);
+            run_ex(visual, ":'<,'>retab");
+            assert_eq!(buffer_text(visual), "    a\n    b\n\tc\n");
+            visual.simulate_keystrokes("u");
+            draw(visual);
+            assert_eq!(buffer_text(visual), "\ta\n\tb\n\tc\n");
+
+            run_ex(visual, ":1,2retab 2");
+            assert_eq!(buffer_text(visual), "    a\n    b\n\tc\n");
+            assert_eq!(tab_settings(visual).tab_size, 2);
+
+            // Re-indenting from 2-column tabs after :set ts=2 expands \t to 2 spaces
+            run_ex(visual, ":3retab");
+            assert_eq!(buffer_text(visual), "    a\n    b\n  c\n");
+
+            // 5. Ex completions for :retab and :set ts/sw/et/noet
+            visual.simulate_input(":ret");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+            visual.simulate_keystrokes("tab");
+            draw(visual);
+            assert!(visual.debug_bounds("status-vim-command: :retab").is_some());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            for (typed, expected_selector) in [
+                (":set ts", "status-vim-command: :set ts="),
+                (":set sw", "status-vim-command: :set sw="),
+                (":set et", "status-vim-command: :set et"),
+                (":set noet", "status-vim-command: :set noet"),
+            ] {
+                visual.simulate_input(typed);
+                draw(visual);
+                assert!(
+                    visual.debug_bounds("vim-ex-completion").is_some(),
+                    "{typed}"
+                );
+                visual.simulate_keystrokes("tab");
+                draw(visual);
+                assert!(
+                    visual.debug_bounds(expected_selector).is_some(),
+                    "typed={typed}, expected={expected_selector}"
+                );
+                visual.simulate_keystrokes("escape");
+                draw(visual);
+            }
+
+            // 6. Insert Backspace soft-tab delete in repository mode
+            run_ex(visual, ":set et ts=4");
+            reset_editor(visual, workspace, "        fn main() {}\n");
+            visual.simulate_keystrokes("0 8 l i backspace");
+            draw(visual);
+            assert_eq!(buffer_text(visual), "    fn main() {}\n");
+            visual.simulate_keystrokes("backspace");
+            draw(visual);
+            assert_eq!(buffer_text(visual), "fn main() {}\n");
+            visual.simulate_keystrokes("escape u");
+            draw(visual);
+            assert_eq!(buffer_text(visual), "        fn main() {}\n");
+        },
+    )?;
+
+    // 7. Insert Ctrl-H and Backspace soft-tab delete in standalone code file
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("standalone.rs");
+    let config = fixture.path().join("config.toml");
+    fs::write(&path, "        fn main() {}\n")?;
+    fs::write(
+        &config,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )?;
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(config));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let handle = app.update(|cx| {
+        Workspace::open_standalone_files(store, config, vec![path], None, None, true, cx)
+    })?;
+    let workspace = app.update_window(handle, |root, _, cx| {
+        root.downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap()
+    })?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    draw(&mut visual);
+    let standalone_text = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .unwrap()
+                .editor
+                .read(cx)
+                .text()
+                .to_string()
+        })
+    };
+    run_ex(&mut visual, ":set et ts=4");
+    visual.simulate_keystrokes("0 8 l i ctrl-h");
+    draw(&mut visual);
+    assert_eq!(standalone_text(&mut visual), "    fn main() {}\n");
+    visual.simulate_keystrokes("ctrl-h");
+    draw(&mut visual);
+    assert_eq!(standalone_text(&mut visual), "fn main() {}\n");
+    visual.simulate_keystrokes("escape u");
+    draw(&mut visual);
+    assert_eq!(standalone_text(&mut visual), "        fn main() {}\n");
+    Ok(())
 }

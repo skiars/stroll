@@ -16,7 +16,7 @@ use gpui::SharedString;
 use gpui_component::{
     highlighter::LanguageRegistry,
     input::{
-        AutoClosingPair, BracketPair, IndentationRules, SyntaxContext,
+        AutoClosingPair, BracketPair, IndentationRules, Rope, RopeExt, SyntaxContext,
         language_config::LanguageConfig,
     },
 };
@@ -430,6 +430,53 @@ impl LanguageResources {
         Some((language.id.as_str(), syntax))
     }
 
+    pub(crate) fn builtin_for_modeline_source(source: &Rope) -> Option<&'static str> {
+        scan_modeline_source(
+            source,
+            gpui_component::highlighter::resolve_builtin_modeline,
+        )
+    }
+
+    pub(crate) fn for_modeline_line(&self, line: &str) -> Option<(&str, SharedString)> {
+        gpui_component::highlighter::modeline_token(line)
+            .and_then(|token| self.resolve_modeline_token(token))
+    }
+
+    pub(crate) fn for_modeline_source(&self, source: &Rope) -> Option<(&str, SharedString)> {
+        scan_modeline_source(source, |token| self.resolve_modeline_token(token))
+    }
+
+    fn resolve_modeline_token(&self, token: &str) -> Option<(&str, SharedString)> {
+        let trimmed = strip_mode_suffix(token.trim());
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(custom) = self.match_custom_modeline(trimmed) {
+            return Some(custom);
+        }
+        if trimmed.contains('.') {
+            for segment in trimmed.split('.') {
+                if let Some(custom) = self.match_custom_modeline(segment) {
+                    return Some(custom);
+                }
+            }
+        }
+        let id = gpui_component::highlighter::resolve_builtin_modeline(trimmed)?;
+        Some((id, self.syntax_for_language(id)))
+    }
+
+    fn match_custom_modeline(&self, candidate: &str) -> Option<(&str, SharedString)> {
+        self.languages.iter().find_map(|language| {
+            let syntax = self.names.get(&language.id)?;
+            let matches = language.id.eq_ignore_ascii_case(candidate)
+                || language
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.trim().eq_ignore_ascii_case(candidate));
+            matches.then(|| (language.id.as_str(), syntax.clone()))
+        })
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn display_name_for_first_line(&self, first_line: &str) -> Option<SharedString> {
         let language = self.match_first_line(first_line)?;
@@ -810,6 +857,67 @@ fn read_repo(repo: &Repository, path: &Path, size: usize) -> Result<Vec<u8>> {
 
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.contains(['/', '\\', '\0'])
+}
+
+const MAX_MODELINE_LINE_LEN: usize = 512;
+
+fn strip_mode_suffix(value: &str) -> &str {
+    if value.len() > 5 && value[value.len() - 5..].eq_ignore_ascii_case("-mode") {
+        &value[..value.len() - 5]
+    } else {
+        value
+    }
+}
+
+fn effective_line_count(source: &Rope) -> usize {
+    if source.len() == 0 {
+        return 0;
+    }
+    let lines = source.lines_len();
+    if lines > 1 && source.slice_line(lines - 1).len() == 0 {
+        lines - 1
+    } else {
+        lines
+    }
+}
+
+fn capped_line_prefix(source: &Rope, row: usize) -> Option<String> {
+    let line = source.slice_line(row);
+    if line.len() > MAX_MODELINE_LINE_LEN {
+        return None;
+    }
+    Some(line.to_string())
+}
+
+fn scan_modeline_source<T>(source: &Rope, mut resolve: impl FnMut(&str) -> Option<T>) -> Option<T> {
+    let effective_lines = effective_line_count(source);
+    if effective_lines == 0 {
+        return None;
+    }
+    let top_end = effective_lines.min(5);
+    for row in 0..top_end {
+        if let Some(line) = capped_line_prefix(source, row)
+            && let Some(token) = gpui_component::highlighter::modeline_token(&line)
+            && let Some(resolved) = resolve(token)
+        {
+            return Some(resolved);
+        }
+    }
+    let bottom_start = effective_lines.saturating_sub(5).max(top_end);
+    for row in bottom_start..effective_lines {
+        if let Some(line) = capped_line_prefix(source, row)
+            && let Some(token) = gpui_component::highlighter::modeline_token(&line)
+            && let Some(resolved) = resolve(token)
+        {
+            return Some(resolved);
+        }
+    }
+    let footer_start = effective_lines.saturating_sub(15);
+    let footer_lines: Vec<String> = (footer_start..effective_lines)
+        .map(|row| capped_line_prefix(source, row).unwrap_or_default())
+        .collect();
+    let footer_refs: Vec<&str> = footer_lines.iter().map(String::as_str).collect();
+    gpui_component::highlighter::emacs_local_variables_mode(&footer_refs).and_then(resolve)
 }
 
 fn builtin_search_aliases(id: &str) -> &'static [&'static str] {
@@ -1797,22 +1905,33 @@ while header := reader.read(4):
             ("Cargo.lock", "toml"),
             ("Pipfile", "toml"),
             ("poetry.lock", "toml"),
+            ("uv.lock", "toml"),
+            ("pdm.lock", "toml"),
             (".clang-format", "yaml"),
             (".clang-tidy", "yaml"),
+            (".clangd", "yaml"),
             (".yamllint", "yaml"),
+            (".ansible-lint", "yaml"),
+            ("/home/user/.kube/config", "yaml"),
+            ("/home/user/.cargo/config", "toml"),
             ("flake.lock", "json"),
+            ("composer.lock", "json"),
             (".eslintrc", "jsonc"),
             (".babelrc", "jsonc"),
             (".prettierrc", "jsonc"),
+            ("bun.lock", "jsonc"),
             (".gitconfig", "ini"),
             (".gitmodules", "ini"),
             (".editorconfig", "ini"),
+            (".hgrc", "ini"),
+            (".flake8", "ini"),
             ("app.service", "ini"),
             ("php.ini", "ini"),
             ("/home/user/.aws/credentials", "ini"),
             ("repo/.git/config", "ini"),
             (".env", "dotenv"),
             (".env.local", "dotenv"),
+            (".flaskenv", "dotenv"),
             ("app.properties", "dotenv"),
             ("os-release", "dotenv"),
             ("nginx.conf", "conf"),
@@ -1822,9 +1941,15 @@ while header := reader.read(4):
             ("fstab", "conf"),
             ("tmux.conf", "conf"),
             ("custom.conf", "conf"),
+            (".gdbinit", "conf"),
+            ("CODEOWNERS", "conf"),
             (".gitignore", "ignore"),
             (".dockerignore", "ignore"),
+            (".clang-format-ignore", "ignore"),
             ("repo/.git/info/exclude", "ignore"),
+            ("BUILD.bazel", "python"),
+            ("rules.bzl", "python"),
+            ("SConstruct", "python"),
             ("changes.diff", "diff"),
             ("fix.patch", "diff"),
             ("Web.config", "xml"),
@@ -2073,6 +2198,84 @@ def fence_lean4 : Prop := sorry
         }
         assert!(highlights_keyword("lean4", source, "theorem"));
         assert!(highlights_keyword("markdown", md, "theorem"));
+        Ok(())
+    }
+
+    #[test]
+    fn modeline_source_resolves_top_bottom_footer_and_custom_grammars() -> Result<()> {
+        builtin::register_grammars();
+        let home = tempfile::tempdir()?;
+        let ext = home.path().join("language-packs/example");
+        std::fs::create_dir_all(ext.join("syntaxes"))?;
+        std::fs::write(
+            ext.join("package.json"),
+            json!({
+                "contributes": {
+                    "languages": [{
+                        "id": "example",
+                        "aliases": ["Example Lang", "exlang"],
+                        "extensions": [".example"]
+                    }],
+                    "grammars": [{
+                        "language": "example",
+                        "scopeName": "source.example",
+                        "path": "./syntaxes/example.tmLanguage.json"
+                    }]
+                }
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            ext.join("syntaxes/example.tmLanguage.json"),
+            json!({
+                "name": "Example",
+                "scopeName": "source.example",
+                "patterns": []
+            })
+            .to_string(),
+        )?;
+
+        let resources = LanguageResources::load_with_home(None, Some(home.path()));
+
+        let top_vim =
+            Rope::from("# comment\n# vim: set ft=yaml et:\nCompileFlags:\n  Add: [-Wall]\n");
+        assert_eq!(
+            resources.for_modeline_source(&top_vim),
+            Some(("yaml", SharedString::from("yaml")))
+        );
+
+        let top_emacs = Rope::from("# -*- mode: toml -*-\nkey = 'value'\n");
+        assert_eq!(
+            resources.for_modeline_source(&top_emacs),
+            Some(("toml", SharedString::from("toml")))
+        );
+
+        let bottom_vim = Rope::from(format!("{}# vim: ft=python\n", "line\n".repeat(12)));
+        assert_eq!(
+            resources.for_modeline_source(&bottom_vim),
+            Some(("python", SharedString::from("python")))
+        );
+
+        let footer_emacs = Rope::from(format!(
+            "{}# Local Variables:\n# mode: yaml\n# End:\n",
+            "line\n".repeat(12)
+        ));
+        assert_eq!(
+            resources.for_modeline_source(&footer_emacs),
+            Some(("yaml", SharedString::from("yaml")))
+        );
+
+        let custom_alias = Rope::from("# vim: ft=exlang\n");
+        let custom_syntax = resources.names.get("example").unwrap().clone();
+        assert_eq!(
+            resources.for_modeline_source(&custom_alias),
+            Some(("example", custom_syntax))
+        );
+
+        let coding_only = Rope::from("# -*- coding: utf-8 -*-\nhello\n");
+        assert_eq!(resources.for_modeline_source(&coding_only), None);
+        let plain = Rope::from("just plain text\nwithout any modeline\n");
+        assert_eq!(resources.for_modeline_source(&plain), None);
         Ok(())
     }
 }

@@ -972,6 +972,182 @@ fn fold_candidates_survive_edits_while_the_highlighter_reparses(cx: &mut TestApp
     assert!(!is_candidate(visual, 0));
 }
 
+#[gpui::test]
+fn fold_icon_is_centered_in_gutter_slot_and_clamped_to_line_height(cx: &mut TestAppContext) {
+    use gpui::relative;
+    use std::time::Duration;
+
+    const SOURCE: &str = "fn main() {\n    let number = 1;\n    println!(\"{number}\");\n}\n";
+
+    struct SizedEditorView {
+        editor: Entity<EditorState>,
+        font_size: f32,
+        line_height: f32,
+    }
+
+    impl Render for SizedEditorView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            Editor::new(&self.editor)
+                .text_size(px(self.font_size))
+                .line_height(relative(self.line_height))
+                .appearance(false)
+                .bordered(false)
+                .size_full()
+        }
+    }
+
+    let check_case = |font_size: f32,
+                      line_height_ratio: f32,
+                      expected_button: f32,
+                      test_clicks: bool| {
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            gpui_platform::current_platform(true).text_system(),
+        );
+        let mut editor = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            gpui_component::init(cx);
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .language("rust")
+                    .folding(true)
+                    .default_value(SOURCE);
+                state.ensure_highlighter_factory(
+                    gpui_component::highlighter::input_highlighter_factory(),
+                );
+                state.prepare_language(window, cx);
+                state
+            });
+            editor = Some(state.clone());
+            let root = cx.new(|_| SizedEditorView {
+                editor: state,
+                font_size,
+                line_height: line_height_ratio,
+            });
+            Root::new(root, window, cx)
+        });
+        let editor = editor.unwrap();
+        visual.simulate_resize(size(px(400.), px(240.)));
+        visual.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                editor.set_selected_range(0..0, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        draw(visual);
+
+        let (caret_bounds, line_height) = visual
+            .update(|_, cx| editor.read(cx).cursor_layout())
+            .expect("editor should have cursor layout");
+        let slot = visual
+            .debug_bounds("fold-slot-0")
+            .expect("fold slot 0 should be painted");
+        let icon = visual
+            .debug_bounds("fold-icon-0")
+            .expect("fold icon 0 should be painted");
+
+        assert!(
+            (f32::from(slot.size.width) - 24.).abs() < 0.5,
+            "fold slot width should span the full 24 px channel, got {:?}",
+            slot.size.width
+        );
+        assert!(
+            (f32::from(slot.size.height) - f32::from(line_height)).abs() < 0.5,
+            "fold slot height {:?} should match line height {:?}",
+            slot.size.height,
+            line_height
+        );
+        assert!(
+            (f32::from(slot.right()) - f32::from(caret_bounds.left())).abs() < 1.5,
+            "fold slot right {:?} should meet code start {:?}",
+            slot.right(),
+            caret_bounds.left()
+        );
+        assert!(
+            (f32::from(icon.size.width) - expected_button).abs() < 0.5
+                && (f32::from(icon.size.height) - expected_button).abs() < 0.5,
+            "fold button size {:?} should be {expected_button} px for line height {:?}",
+            icon.size,
+            line_height
+        );
+        assert!(
+            f32::from(icon.size.height) <= f32::from(line_height) + 0.01,
+            "fold button height {:?} must not exceed 1.0x line height {:?}",
+            icon.size.height,
+            line_height
+        );
+        let left_margin = f32::from(icon.left() - slot.left());
+        let right_margin = f32::from(slot.right() - icon.right());
+        assert!(
+            (left_margin - right_margin).abs() < 0.5,
+            "fold button should be horizontally centered in slot: left={left_margin}, right={right_margin}"
+        );
+        assert!(
+            (f32::from(icon.center().y - slot.center().y)).abs() < 0.5,
+            "fold button should be vertically centered in slot: icon_y={:?}, slot_y={:?}",
+            icon.center().y,
+            slot.center().y
+        );
+
+        if test_clicks {
+            let is_folded = |visual: &mut VisualTestContext| {
+                visual.update(|_, cx| editor.read(cx).display_map().is_folded_at(0))
+            };
+            assert!(!is_folded(visual));
+
+            // Click inside the outer left margin of the 24 px slot.
+            visual.simulate_mouse_down(
+                point(slot.left() + px(1.5), slot.center().y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            visual.simulate_mouse_up(
+                point(slot.left() + px(1.5), slot.center().y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            draw(visual);
+            assert!(
+                is_folded(visual),
+                "clicking left edge of fold slot should fold"
+            );
+
+            // Click inside the outer right margin of the 24 px slot.
+            visual.simulate_mouse_down(
+                point(slot.right() - px(1.5), slot.center().y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            visual.simulate_mouse_up(
+                point(slot.right() - px(1.5), slot.center().y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            draw(visual);
+            assert!(
+                !is_folded(visual),
+                "clicking right edge of fold slot should unfold"
+            );
+
+            // Click the button center itself.
+            visual.simulate_mouse_down(icon.center(), MouseButton::Left, Modifiers::none());
+            visual.simulate_mouse_up(icon.center(), MouseButton::Left, Modifiers::none());
+            draw(visual);
+            assert!(is_folded(visual), "clicking fold icon center should fold");
+        }
+    };
+
+    let _ = cx;
+    check_case(13.5, 1.5, 18., true);
+    check_case(12., 1.0, 12., false);
+    check_case(15., 1.0, 15., false);
+    check_case(24., 1.5, 18., false);
+}
+
 fn selections(visual: &mut VisualTestContext, editor: &Entity<EditorState>) -> Vec<(usize, usize)> {
     visual.update(|_, cx| editor.read(cx).selection_endpoints().collect())
 }

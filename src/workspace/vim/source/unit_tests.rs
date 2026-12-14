@@ -9,7 +9,8 @@ use gpui_component::{
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range as LspRange};
 
 use super::{
-    Action, ExAction, Mode, SetOptionOp, Source, SubstituteCommand, advance_file_command,
+    Action, ExAction, ExLineAddress, ExLineRange, Mode, SetOptionOp, Source, SubstituteCommand,
+    advance_file_command,
     edits::{compute_substitute_edits, increment_number_in_slice},
     motion::{first_non_blank, last_non_blank, last_row, motion, text_object},
     parse_ex_command,
@@ -1077,7 +1078,7 @@ fn ex_command_parsing_covers_all_commands_and_options() {
             SetOptionOp::FileTypeSet("py".into()),
             SetOptionOp::FileTypeSet("bash".into()),
             SetOptionOp::FileTypeSet("".into()),
-            SetOptionOp::Unknown("ts=no".into()),
+            SetOptionOp::InvalidOptionValue("E521: Number required after =: ts=no".into()),
             SetOptionOp::FileTypeQuery,
             SetOptionOp::FileTypeQuery,
             SetOptionOp::Wrap(Some(true)),
@@ -1132,5 +1133,199 @@ fn ex_command_parsing_covers_all_commands_and_options() {
     assert_eq!(
         advance_file_command(&mut pending, &enter, None),
         Some(Action::RenameFile(long_name))
+    );
+}
+
+#[test]
+fn parses_ex_indentation_options_and_retab_commands() {
+    assert_eq!(
+        parse_ex_command(
+            ":set ts=4 ts:2 tabstop=8 tabstop:16 ts? tabstop? ts tabstop sw=4 sw:2 shiftwidth=1 shiftwidth:12 sw? shiftwidth? sw shiftwidth et expandtab noet noexpandtab et! expandtab! invet invexpandtab et? expandtab?"
+        ),
+        ExAction::Workspace(Action::SetOption(vec![
+            SetOptionOp::TabStopSet(4),
+            SetOptionOp::TabStopSet(2),
+            SetOptionOp::TabStopSet(8),
+            SetOptionOp::TabStopSet(16),
+            SetOptionOp::TabStopQuery,
+            SetOptionOp::TabStopQuery,
+            SetOptionOp::TabStopQuery,
+            SetOptionOp::TabStopQuery,
+            SetOptionOp::ShiftWidthSet(4),
+            SetOptionOp::ShiftWidthSet(2),
+            SetOptionOp::ShiftWidthSet(1),
+            SetOptionOp::ShiftWidthSet(12),
+            SetOptionOp::ShiftWidthQuery,
+            SetOptionOp::ShiftWidthQuery,
+            SetOptionOp::ShiftWidthQuery,
+            SetOptionOp::ShiftWidthQuery,
+            SetOptionOp::ExpandTab(Some(true)),
+            SetOptionOp::ExpandTab(Some(true)),
+            SetOptionOp::ExpandTab(Some(false)),
+            SetOptionOp::ExpandTab(Some(false)),
+            SetOptionOp::ExpandTab(None),
+            SetOptionOp::ExpandTab(None),
+            SetOptionOp::ExpandTab(None),
+            SetOptionOp::ExpandTab(None),
+            SetOptionOp::ExpandTabQuery,
+            SetOptionOp::ExpandTabQuery,
+        ]))
+    );
+
+    for invalid in ["ts=no", "ts=0", "ts=17", "ts=", "sw=0", "sw=99", "sw=-2"] {
+        let ExAction::Workspace(Action::SetOption(ops)) =
+            parse_ex_command(&format!(":set {invalid}"))
+        else {
+            panic!("expected SetOption for {invalid}");
+        };
+        assert!(
+            matches!(ops.as_slice(), [SetOptionOp::InvalidOptionValue(_)]),
+            "expected InvalidOptionValue for {invalid}, got {ops:?}"
+        );
+    }
+
+    assert_eq!(
+        parse_ex_command(":retab"),
+        ExAction::Workspace(Action::Retab {
+            range: None,
+            bang: false,
+            tab_size: None,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":ret"),
+        ExAction::Workspace(Action::Retab {
+            range: None,
+            bang: false,
+            tab_size: None,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":retab!"),
+        ExAction::Workspace(Action::Retab {
+            range: None,
+            bang: true,
+            tab_size: None,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":ret! 2"),
+        ExAction::Workspace(Action::Retab {
+            range: None,
+            bang: true,
+            tab_size: Some(2),
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":%retab 4"),
+        ExAction::Workspace(Action::Retab {
+            range: Some(ExLineRange::All),
+            bang: false,
+            tab_size: Some(4),
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":'<,'>retab! 4"),
+        ExAction::Workspace(Action::Retab {
+            range: Some(ExLineRange::Span(
+                ExLineAddress::VisualStart,
+                ExLineAddress::VisualEnd,
+            )),
+            bang: true,
+            tab_size: Some(4),
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":1,3retab"),
+        ExAction::Workspace(Action::Retab {
+            range: Some(ExLineRange::Span(
+                ExLineAddress::Line(1),
+                ExLineAddress::Line(3),
+            )),
+            bang: false,
+            tab_size: None,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":.,$retab!"),
+        ExAction::Workspace(Action::Retab {
+            range: Some(ExLineRange::Span(
+                ExLineAddress::Current,
+                ExLineAddress::Last,
+            )),
+            bang: true,
+            tab_size: None,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":2retab"),
+        ExAction::Workspace(Action::Retab {
+            range: Some(ExLineRange::Single(ExLineAddress::Line(2))),
+            bang: false,
+            tab_size: None,
+        })
+    );
+
+    for bad in [":retab 0", ":retab 17", ":retab abc", ":retab 4 2"] {
+        assert!(
+            matches!(
+                parse_ex_command(bad),
+                ExAction::Workspace(Action::CommandError(_))
+            ),
+            "expected CommandError for {bad}"
+        );
+    }
+    assert_eq!(
+        parse_ex_command(":1,retab"),
+        ExAction::Workspace(Action::UnknownCommand("1,retab".into()))
+    );
+}
+
+#[test]
+fn insert_ctrl_h_uses_soft_tab_backspace_range() {
+    with_source(
+        "      foo\n\t\tbar\n",
+        Some("rust"),
+        |visual, editor, source| {
+            visual.update(|_, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_tab_size(
+                        TabSize {
+                            tab_size: 4,
+                            hard_tabs: false,
+                        },
+                        cx,
+                    );
+                });
+            });
+
+            // Six spaces -> Ctrl-H removes 2 spaces back to column 4, then 4 spaces back to column 0.
+            feed(visual, editor, source, "6 l i ctrl-h");
+            assert_eq!(state_text(visual, editor), "    foo\n\t\tbar\n");
+            assert_eq!(caret_pos(visual, editor), (0, 4));
+
+            feed(visual, editor, source, "ctrl-h");
+            assert_eq!(state_text(visual, editor), "foo\n\t\tbar\n");
+            assert_eq!(caret_pos(visual, editor), (0, 0));
+
+            // After non-whitespace on the same line, Ctrl-H deletes only one char.
+            feed(visual, editor, source, "escape l i ctrl-h escape");
+            assert_eq!(state_text(visual, editor), "oo\n\t\tbar\n");
+
+            // With hard_tabs = true, Ctrl-H deletes a single literal tab.
+            visual.update(|_, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_tab_size(
+                        TabSize {
+                            tab_size: 4,
+                            hard_tabs: true,
+                        },
+                        cx,
+                    );
+                });
+            });
+            feed(visual, editor, source, "j l l i ctrl-h escape");
+            assert_eq!(state_text(visual, editor), "oo\n\tbar\n");
+        },
     );
 }

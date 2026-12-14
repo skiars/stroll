@@ -16,8 +16,8 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
-    button::ButtonVariants,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    button::{ButtonCustomVariant, ButtonVariants},
     h_flex,
     popover::Popover,
     progress::ProgressCircle,
@@ -44,7 +44,7 @@ use crate::{
 
 use super::{
     OpenFile, Palette, Workspace, action_button, baseline_aligned, compact_icon_button, icon,
-    language_for, quiet_button, status_button,
+    language_for, quiet_button, status_button, toast,
 };
 
 const DIAGNOSTIC_SETTLE_DELAY: Duration = Duration::from_millis(300);
@@ -267,7 +267,7 @@ pub(super) struct ServerProject {
 impl ServerProject {
     pub(super) fn newline_server(&self) -> Option<NewlineServer> {
         match self.language_id.as_ref() {
-            "c" | "cpp" => Some(NewlineServer::OnType),
+            "c" | "cpp" | "objective-c" | "objective-cpp" => Some(NewlineServer::OnType),
             "rust" => Some(NewlineServer::RustAnalyzer),
             _ => None,
         }
@@ -692,6 +692,53 @@ impl Workspace {
         ))
     }
 
+    fn server_launch_options(
+        &self,
+        key: &ServerKey,
+        managed: Option<&Installed>,
+    ) -> crate::lsp::ServerOptions {
+        let lsp_config_path = std::env::var_os("STROLL_LSP_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| crate::language::language_home().map(|root| root.join("lsp.json")));
+        self.server_launch_options_with_lsp_config(key, managed, lsp_config_path.as_deref())
+    }
+
+    fn server_launch_options_with_lsp_config(
+        &self,
+        key: &ServerKey,
+        managed: Option<&Installed>,
+        lsp_config_path: Option<&Path>,
+    ) -> crate::lsp::ServerOptions {
+        let mut options = match &key.server {
+            ServiceServer::Builtin(server) => server.lsp_options(),
+            ServiceServer::External(server) => server.server.lsp_options(),
+            ServiceServer::Worktree(server) => server.0.entry.server.lsp_options(),
+        };
+        if managed.is_some_and(|tools| tools.bundle == Bundle::Yaml) {
+            // YAML registers its formatter dynamically only after refreshing SchemaStore.
+            options.dynamic_formatting = false;
+        }
+        let builtin = match &key.server {
+            ServiceServer::Builtin(server) => Some(*server),
+            ServiceServer::Worktree(server) => server.0.builtin,
+            ServiceServer::External(_) => None,
+        };
+        if builtin == Some(LanguageServer::Tombi)
+            && !key.remote
+            && let Some(notification) =
+                crate::config_schema::tombi_schema_notification(self.config.path().ok(), &key.root)
+        {
+            options.startup_notifications.push(notification);
+        }
+        if builtin == Some(LanguageServer::Json) {
+            options.workspace = Some(crate::config_schema::merge_json_schemas(
+                options.workspace.take(),
+                lsp_config_path,
+            ));
+        }
+        options
+    }
+
     fn launch_language_service(
         &mut self,
         key: &ServerKey,
@@ -711,18 +758,7 @@ impl Workspace {
                 _ = stopped.recv_blocking();
             }
         };
-        let mut options = match &key.server {
-            ServiceServer::Builtin(server) => server.lsp_options(),
-            ServiceServer::External(server) => server.server.lsp_options(),
-            ServiceServer::Worktree(server) => server.0.entry.server.lsp_options(),
-        };
-        if managed
-            .as_ref()
-            .is_some_and(|tools| tools.bundle == Bundle::Yaml)
-        {
-            // YAML registers its formatter dynamically only after refreshing SchemaStore.
-            options.dynamic_formatting = false;
-        }
+        let options = self.server_launch_options(key, managed.as_ref());
         let start = (|| {
             if key.remote {
                 let (ssh, mut launch) = self.remote_lsp_launch(key)?;
@@ -1426,12 +1462,7 @@ impl Workspace {
         )
     }
 
-    pub(super) fn language_service_status(
-        &self,
-        label_size: Pixels,
-        colors: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn language_service_overview(&self, cx: &App) -> (ServiceSignal, String) {
         let mut counts = [0; ServiceSignal::PRIORITY.len()];
         for key in self.language_service_keys() {
             let status = self.language_service_state(Some(key), cx);
@@ -1461,6 +1492,40 @@ impl Workspace {
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
+        (signal, summary)
+    }
+
+    fn language_service_control_state(&self, key: &ServerKey, cx: &App) -> ServiceControlState {
+        let status = self.language_service_state(Some(key), cx);
+        let service = self.lsp.language_servers.get(key);
+        let controllable = self.can_start_language_service(key)
+            && !matches!(
+                service,
+                Some(LanguageService::Checking { .. } | LanguageService::Setup(_))
+            )
+            && status.controls();
+        let running = status == ServiceStatus::Ready;
+        let starting = status == ServiceStatus::Starting;
+        let start_disabled = !controllable || status.pending();
+        let stop_disabled = !controllable
+            || !matches!(service, Some(LanguageService::Session { .. }))
+            || !matches!(status, ServiceStatus::Starting | ServiceStatus::Ready);
+        ServiceControlState {
+            controllable,
+            running,
+            starting,
+            start_disabled,
+            stop_disabled,
+        }
+    }
+
+    pub(super) fn language_service_status(
+        &self,
+        label_size: Pixels,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (signal, summary) = self.language_service_overview(cx);
         let tooltip = t!("lsp.tooltip", status = summary).into_owned();
         let (glyph, color) = signal.style(colors, cx);
         let workspace = cx.weak_entity();
@@ -1541,7 +1606,7 @@ impl Workspace {
         let keys = self.language_service_keys();
         let panel = v_flex()
             .debug_selector(|| "language-service-panel".into())
-            .w(px(352.).min((viewport.width - px(42.)).max(px(0.))))
+            .w(px(344.).min((viewport.width - px(42.)).max(px(0.))))
             .gap_1()
             .text_size(px(12.));
         let body_height = (viewport.height - px(102.)).max(px(0.)).min(px(420.));
@@ -1584,10 +1649,11 @@ impl Workspace {
                 .map(|key| {
                     let program = self.language_service_program(key);
                     let name = service_name(&program).to_owned();
-                    (key, name, self.language_service_memory(key))
+                    let control = self.language_service_control_state(key, cx);
+                    (key, name, self.language_service_memory(key), control)
                 })
                 .collect();
-            services.sort_by(|(left, left_name, _), (right, right_name, _)| {
+            services.sort_by(|(left, left_name, _, _), (right, right_name, _, _)| {
                 left_name
                     .cmp(right_name)
                     .then_with(|| left.root.cmp(&right.root))
@@ -1595,7 +1661,26 @@ impl Workspace {
                     .then_with(|| left.remote.cmp(&right.remote))
             });
 
-            let total = total_memory(services.iter().filter_map(|(_, _, sample)| *sample));
+            let mut any_controllable = false;
+            let mut any_running_or_starting = false;
+            let mut restartable_keys = Vec::new();
+            let mut stoppable_keys = Vec::new();
+            for (key, _, _, control) in &services {
+                if control.controllable {
+                    any_controllable = true;
+                    if control.running || control.starting {
+                        any_running_or_starting = true;
+                    }
+                    if !control.start_disabled {
+                        restartable_keys.push((*key).clone());
+                    }
+                    if !control.stop_disabled {
+                        stoppable_keys.push((*key).clone());
+                    }
+                }
+            }
+
+            let total = total_memory(services.iter().filter_map(|(_, _, sample, _)| *sample));
             let count = services.len();
             let count_label = if count == 1 {
                 t!("lsp.service_count_one", count = count)
@@ -1608,17 +1693,118 @@ impl Workspace {
             } else {
                 t!("lsp.disabled")
             };
+            let list_height = if any_controllable {
+                (body_height - px(36.)).max(px(0.))
+            } else {
+                body_height
+            };
             let rows = v_flex()
                 .id("language-service-list")
                 .when(services.is_empty(), |rows| {
                     rows.child(div().py_2().text_color(colors.muted).child(empty))
                 })
-                .children(services.into_iter().map(|(key, name, memory)| {
-                    self.language_service_row(key, name, memory, &workspace, &focus, colors, cx)
+                .children(services.into_iter().map(|(key, name, memory, control)| {
+                    self.language_service_row(
+                        key, name, memory, control, &workspace, &focus, colors, cx,
+                    )
                 }))
                 .children(self.worktree_language_controls(workspace.clone(), colors))
-                .max_h(body_height)
+                .max_h(list_height)
                 .overflow_y_popup_scrollbar();
+            let footer = any_controllable.then(|| {
+                let (signal, overview_summary) = self.language_service_overview(cx);
+                let (glyph, signal_color) = signal.style(colors, cx);
+                let restart_all_disabled = restartable_keys.is_empty();
+                let stop_all_disabled = stoppable_keys.is_empty();
+                let restart_all_color = action_icon_color(
+                    restart_all_disabled,
+                    if any_running_or_starting {
+                        colors.accent
+                    } else {
+                        cx.theme().success
+                    },
+                    colors,
+                );
+                let stop_all_color = action_icon_color(stop_all_disabled, colors.danger, colors);
+                let restart_workspace = workspace.clone();
+                let stop_workspace = workspace.clone();
+                h_flex()
+                    .debug_selector(|| "language-service-footer".into())
+                    .mt_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(colors.border.opacity(0.75))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_1p5()
+                            .items_center()
+                            .when(matches!(signal, ServiceSignal::Busy), |row| {
+                                row.child(Spinner::new().with_size(px(11.)).color(signal_color))
+                            })
+                            .when(!matches!(signal, ServiceSignal::Busy), |row| {
+                                row.child(icon(glyph, signal_color, 11.))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child(overview_summary),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                action_button("language-service-restart-all")
+                                    .debug_selector(|| "language-service-restart-all".into())
+                                    .small()
+                                    .secondary()
+                                    .disabled(restart_all_disabled)
+                                    .icon(lsp_restart_icon(
+                                        any_running_or_starting,
+                                        restart_all_color,
+                                        12.,
+                                    ))
+                                    .label(if any_running_or_starting {
+                                        t!("lsp.restart_all")
+                                    } else {
+                                        t!("lsp.start_all")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        _ = restart_workspace.update(cx, |this, cx| {
+                                            for key in &restartable_keys {
+                                                this.control_language_service(key, true, cx);
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(
+                                action_button("language-service-stop-all")
+                                    .debug_selector(|| "language-service-stop-all".into())
+                                    .small()
+                                    .custom(tinted_ghost_variant(colors.danger, colors.ink, cx))
+                                    .disabled(stop_all_disabled)
+                                    .icon(lsp_stop_icon(stop_all_color, 12.))
+                                    .label(t!("lsp.stop_all"))
+                                    .on_click(move |_, _, cx| {
+                                        _ = stop_workspace.update(cx, |this, cx| {
+                                            for key in &stoppable_keys {
+                                                this.control_language_service(key, false, cx);
+                                            }
+                                        });
+                                    }),
+                            ),
+                    )
+            });
             panel
                 .child(
                     h_flex()
@@ -1651,6 +1837,7 @@ impl Workspace {
                         ),
                 )
                 .child(rows)
+                .children(footer)
         }
     }
 
@@ -1687,6 +1874,7 @@ impl Workspace {
         key: &ServerKey,
         name: String,
         memory: Option<ProcessMemory>,
+        control: ServiceControlState,
         workspace: &WeakEntity<Self>,
         focus: &FocusHandle,
         colors: Palette,
@@ -1722,7 +1910,8 @@ impl Workspace {
             .and_then(|repo| repo.ssh.as_ref())
             .filter(|_| key.remote);
         let root = paths::display(&key.root);
-        let selector = format!("language-service-row:{}:{root}", key.server_id());
+        let server_id = key.server_id();
+        let selector = format!("language-service-row:{server_id}:{root}");
         let short_root = self
             .repository
             .as_ref()
@@ -1745,94 +1934,191 @@ impl Workspace {
             accessibility_label.push_str(" · ");
             accessibility_label.push_str(&t!("lsp.current_file"));
         }
-        let key = key.clone();
-        let workspace = workspace.clone();
-        let focus = focus.clone();
-        quiet_button(row_id)
+
+        let detail_key = key.clone();
+        let detail_workspace = workspace.clone();
+        let detail_focus = focus.clone();
+        let open_detail: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+            _ = detail_workspace.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.lsp.lsp_panel {
+                    panel.selected = Some(detail_key.clone());
+                    detail_focus.focus(window, cx);
+                    cx.notify();
+                }
+            });
+        });
+
+        let restart_tint = if control.running {
+            colors.accent
+        } else {
+            cx.theme().success
+        };
+        let restart_color = action_icon_color(control.start_disabled, restart_tint, colors);
+        let stop_color = action_icon_color(control.stop_disabled, colors.danger, colors);
+        let restart_tooltip: SharedString = if control.running {
+            t!("lsp.restart_server", server = &name).into_owned().into()
+        } else {
+            t!("lsp.start_server", server = &name).into_owned().into()
+        };
+        let stop_tooltip: SharedString = t!("lsp.stop_server", server = &name).into_owned().into();
+        let restart_selector = format!("language-service-row-restart:{server_id}:{root}");
+        let stop_selector = format!("language-service-row-stop:{server_id}:{root}");
+        let restart_key = key.clone();
+        let stop_key = key.clone();
+        let restart_workspace = workspace.clone();
+        let stop_workspace = workspace.clone();
+
+        h_flex()
             .w_full()
             .h(px(40.))
             .px(px(4.))
-            .accessibility_label(accessibility_label)
-            .debug_selector(move || selector.clone())
+            .gap(px(2.))
+            .rounded(px(5.))
+            .items_center()
+            .hover(|s| s.bg(colors.hover))
             .child(
-                h_flex()
-                    .w_full()
+                quiet_button(row_id)
+                    .custom(transparent_row_variant(colors.ink, cx))
+                    .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .child(icon(glyph, color, 13.))
+                    .h_full()
+                    .px_0()
+                    .accessibility_label(accessibility_label)
+                    .debug_selector(move || selector.clone())
                     .child(
-                        v_flex()
+                        h_flex()
+                            .w_full()
                             .min_w_0()
-                            .flex_1()
+                            .gap_2()
+                            .child(icon(glyph, color, 13.))
                             .child(
-                                h_flex()
+                                v_flex()
                                     .min_w_0()
-                                    .gap_2()
+                                    .flex_1()
                                     .child(
-                                        div()
+                                        h_flex()
                                             .min_w_0()
-                                            .truncate()
-                                            .font_semibold()
-                                            .text_color(colors.ink)
-                                            .child(name),
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_semibold()
+                                                    .text_color(colors.ink)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(colors.muted)
+                                                    .debug_selector({
+                                                        let memory = memory.clone();
+                                                        move || {
+                                                            format!("language-service-row-memory: {memory}")
+                                                        }
+                                                    })
+                                                    .child(memory),
+                                            ),
                                     )
                                     .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(colors.muted)
-                                            .debug_selector({
-                                                let memory = memory.clone();
-                                                move || {
-                                                    format!("language-service-row-memory: {memory}")
-                                                }
-                                            })
-                                            .child(memory),
+                                        h_flex()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .text_size(px(11.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(colors.muted)
+                                                    .child(location),
+                                            )
+                                            .when(current, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(colors.accent)
+                                                        .debug_selector(|| {
+                                                            "language-service-current".into()
+                                                        })
+                                                        .child(t!("lsp.current_file")),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
-                                h_flex()
+                                div()
                                     .min_w_0()
-                                    .gap_1()
-                                    .text_size(px(11.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(colors.muted)
-                                            .child(location),
-                                    )
-                                    .when(current, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_color(colors.accent)
-                                                .debug_selector(|| {
-                                                    "language-service-current".into()
-                                                })
-                                                .child(t!("lsp.current_file")),
-                                        )
-                                    }),
+                                    .max_w(relative(0.32))
+                                    .truncate()
+                                    .text_color(color)
+                                    .child(state),
                             ),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(relative(0.32))
-                            .truncate()
-                            .text_color(color)
-                            .child(state),
-                    )
-                    .child(icon(IconName::ChevronRight, colors.muted, 12.)),
+                    .on_click({
+                        let open_detail = open_detail.clone();
+                        move |_, window, cx| open_detail(window, cx)
+                    }),
             )
-            .on_click(move |_, window, cx| {
-                _ = workspace.update(cx, |this, cx| {
-                    if let Some(panel) = &mut this.lsp.lsp_panel {
-                        panel.selected = Some(key.clone());
-                        focus.focus(window, cx);
-                        cx.notify();
-                    }
-                });
+            .when(control.controllable, |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(px(2.))
+                        .items_center()
+                        .child(
+                            action_button(("language-service-row-restart", row_id))
+                                .custom(tinted_ghost_variant(restart_tint, colors.ink, cx))
+                                .with_size(px(22.))
+                                .size(px(22.))
+                                .p_0()
+                                .rounded(px(5.))
+                                .icon_size(px(12.))
+                                .disabled(control.start_disabled)
+                                .icon(lsp_restart_icon(control.running, restart_color, 12.))
+                                .accessibility_label(restart_tooltip.clone())
+                                .tooltip(restart_tooltip)
+                                .debug_selector(move || restart_selector.clone())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    _ = restart_workspace.update(cx, |this, cx| {
+                                        this.control_language_service(&restart_key, true, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            action_button(("language-service-row-stop", row_id))
+                                .custom(tinted_ghost_variant(colors.danger, colors.ink, cx))
+                                .with_size(px(22.))
+                                .size(px(22.))
+                                .p_0()
+                                .rounded(px(5.))
+                                .icon_size(px(12.))
+                                .disabled(control.stop_disabled)
+                                .icon(lsp_stop_icon(stop_color, 12.))
+                                .accessibility_label(stop_tooltip.clone())
+                                .tooltip(stop_tooltip)
+                                .debug_selector(move || stop_selector.clone())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    _ = stop_workspace.update(cx, |this, cx| {
+                                        this.control_language_service(&stop_key, false, cx);
+                                    });
+                                }),
+                        ),
+                )
             })
+            .child(
+                div()
+                    .id(("language-service-row-chevron", row_id))
+                    .flex_shrink_0()
+                    .h_full()
+                    .pl(px(2.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(icon(IconName::ChevronRight, colors.muted, 12.))
+                    .on_click(move |_, window, cx| open_detail(window, cx)),
+            )
     }
 
     fn language_service_detail(
@@ -1843,6 +2129,7 @@ impl Workspace {
         cx: &App,
     ) -> Div {
         let status = self.language_service_state(Some(key), cx);
+        let control = self.language_service_control_state(key, cx);
         let service = self.lsp.language_servers.get(key);
         let setup = match service {
             Some(LanguageService::Setup(setup)) => Some(setup),
@@ -1858,10 +2145,6 @@ impl Workspace {
                 .or_else(|| managed.map(|tool| tool.version.clone())),
             _ => setup.map(|setup| setup.version().to_owned()),
         };
-        let running = status == ServiceStatus::Ready;
-        let stop_disabled = !matches!(service, Some(LanguageService::Session { .. }))
-            || !matches!(status, ServiceStatus::Starting | ServiceStatus::Ready);
-        let start_disabled = status.pending();
         let memory = memory_label(self.language_service_memory(key).map(|sample| sample.bytes));
         let program = self.language_service_program(key);
         let name = service_name(&program).to_owned();
@@ -1869,6 +2152,7 @@ impl Workspace {
             || program.clone(),
             |version| format!("{program} · {version}"),
         );
+        let root_display = paths::display(&key.root);
         let ssh = self
             .repository
             .as_ref()
@@ -1877,54 +2161,111 @@ impl Workspace {
         let progress = service
             .and_then(LanguageService::client)
             .and_then(Client::progress);
+        let status_label = status.label();
+        let last_error_text = if let Some(setup) = setup {
+            setup.error(cx)
+        } else if let ServiceStatus::Failed(error) = &status {
+            Some(error.clone())
+        } else {
+            None
+        };
+        let copy_info_text = format_service_info(ServiceInfoSnapshot {
+            name: &name,
+            version: version.as_deref(),
+            program: &program,
+            status: status_label.as_ref(),
+            memory: &memory,
+            root: &root_display,
+            ssh_host: ssh.map(|ssh| ssh.target().host.as_str()),
+            last_error: last_error_text.as_deref(),
+        });
+
         let mut panel = v_flex()
             .gap_2()
             .child(
                 h_flex()
                     .min_w_0()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
-                        div()
+                        h_flex()
                             .min_w_0()
-                            .truncate()
-                            .font_semibold()
-                            .text_size(px(14.))
-                            .debug_selector(move || {
-                                format!("language-service-server: {service_label}")
-                            })
-                            .child(name.clone()),
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .when(version.is_some(), |el| {
+                                        el.flex_shrink_0().max_w(relative(0.65))
+                                    })
+                                    .truncate()
+                                    .font_semibold()
+                                    .text_size(px(14.))
+                                    .text_color(colors.ink)
+                                    .debug_selector(move || {
+                                        format!("language-service-server: {service_label}")
+                                    })
+                                    .child(name.clone()),
+                            )
+                            .when_some(version, |title, version| {
+                                let full_version = version.clone();
+                                title.child(
+                                    div()
+                                        .id("language-service-version")
+                                        .debug_selector(|| "language-service-version".into())
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(colors.muted)
+                                        .managed_tooltip(move |window, cx| {
+                                            Tooltip::new(full_version.clone()).build(window, cx)
+                                        })
+                                        .child(version),
+                                )
+                            }),
                     )
                     .child(
-                        div()
-                            .id("language-service-memory")
-                            .flex_shrink_0()
-                            .text_color(colors.muted)
-                            .debug_selector(|| "language-service-memory".into())
-                            .managed_tooltip(|window, cx| {
-                                Tooltip::new(t!("lsp.memory_rss_hint").into_owned())
-                                    .build(window, cx)
-                            })
-                            .child(memory),
+                        compact_icon_button(
+                            "copy-language-service-info",
+                            IconName::Copy,
+                            t!("lsp.copy_info"),
+                        )
+                        .flex_shrink_0()
+                        .debug_selector(|| "copy-language-service-info".into())
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy_info_text.clone(),
+                            ));
+                            toast::info(window, cx, t!("messages.copied"));
+                        }),
                     ),
             )
             .when(program != name, |panel| {
                 panel.child(service_detail(t!("lsp.server"), program, colors))
             })
-            .child(service_detail(t!("lsp.status"), status.label(), colors))
-            .child(service_detail(
-                t!("lsp.project_root"),
-                paths::display(&key.root),
+            .child(service_detail(t!("lsp.status"), status_label, colors))
+            .child(service_detail_columns(
+                div().child(t!("lsp.memory_rss")),
+                h_flex().child(
+                    div()
+                        .id("language-service-memory")
+                        .debug_selector(|| "language-service-memory".into())
+                        .managed_tooltip(|window, cx| {
+                            Tooltip::new(t!("lsp.memory_rss_hint").into_owned()).build(window, cx)
+                        })
+                        .child(memory),
+                ),
                 colors,
             ))
+            .child(service_detail(t!("lsp.project_root"), root_display, colors))
             .when_some(ssh, |panel, ssh| {
                 panel.child(service_detail(
                     t!("common.ssh_host"),
                     ssh.target().host.clone(),
                     colors,
                 ))
-            })
-            .when_some(version, |panel, version| {
-                panel.child(service_detail(t!("lsp.version"), version, colors))
             })
             .when_some(progress, |panel, progress| {
                 let label = progress_label(&progress);
@@ -1987,6 +2328,13 @@ impl Workspace {
         } else if status.controls() {
             let stop_workspace = workspace.clone();
             let stop_key = key.clone();
+            let start_tint = if control.running {
+                colors.accent
+            } else {
+                cx.theme().success
+            };
+            let start_icon_color = action_icon_color(control.start_disabled, start_tint, colors);
+            let stop_icon_color = action_icon_color(control.stop_disabled, colors.danger, colors);
             panel = panel
                 .when_some(
                     match status {
@@ -2000,10 +2348,12 @@ impl Workspace {
                         .gap_2()
                         .child(
                             action_button("start-language-service")
+                                .debug_selector(|| "start-language-service".into())
                                 .small()
                                 .secondary()
-                                .disabled(start_disabled)
-                                .label(if running {
+                                .disabled(control.start_disabled)
+                                .icon(lsp_restart_icon(control.running, start_icon_color, 12.))
+                                .label(if control.running {
                                     t!("lsp.restart")
                                 } else {
                                     t!("lsp.start")
@@ -2019,8 +2369,9 @@ impl Workspace {
                             action_button("stop-language-service")
                                 .debug_selector(|| "stop-language-service".into())
                                 .small()
-                                .ghost()
-                                .disabled(stop_disabled)
+                                .custom(tinted_ghost_variant(colors.danger, colors.ink, cx))
+                                .disabled(control.stop_disabled)
+                                .icon(lsp_stop_icon(stop_icon_color, 12.))
                                 .label(t!("lsp.stop"))
                                 .tooltip(t!("lsp.shared_server"))
                                 .on_click(move |_, _, cx| {
@@ -2033,6 +2384,86 @@ impl Workspace {
         }
         panel
     }
+}
+
+#[derive(Clone, Copy)]
+struct ServiceControlState {
+    controllable: bool,
+    running: bool,
+    starting: bool,
+    start_disabled: bool,
+    stop_disabled: bool,
+}
+
+struct ServiceInfoSnapshot<'a> {
+    name: &'a str,
+    version: Option<&'a str>,
+    program: &'a str,
+    status: &'a str,
+    memory: &'a str,
+    root: &'a str,
+    ssh_host: Option<&'a str>,
+    last_error: Option<&'a str>,
+}
+
+fn format_service_info(info: ServiceInfoSnapshot<'_>) -> String {
+    let mut lines = Vec::with_capacity(7);
+    let title = match info.version {
+        Some(version) => format!("{} {version}", info.name),
+        None => info.name.to_owned(),
+    };
+    lines.push(title);
+    if info.program != info.name {
+        lines.push(format!("{}: {}", t!("lsp.server"), info.program));
+    }
+    lines.push(format!("{}: {}", t!("lsp.status"), info.status));
+    lines.push(format!("{}: {}", t!("lsp.memory_rss"), info.memory));
+    lines.push(format!("{}: {}", t!("lsp.project_root"), info.root));
+    if let Some(host) = info.ssh_host {
+        lines.push(format!("{}: {host}", t!("common.ssh_host")));
+    }
+    if let Some(error) = info.last_error {
+        lines.push(format!("{}: {error}", t!("lsp.last_error")));
+    }
+    lines.join("\n")
+}
+
+fn lsp_stop_icon(color: Hsla, size: f32) -> Icon {
+    Icon::default()
+        .data(include_bytes!("icons/lsp-stop.svg").as_slice())
+        .text_color(color)
+        .with_size(px(size))
+}
+
+fn lsp_restart_icon(running: bool, color: Hsla, size: f32) -> Icon {
+    icon(
+        if running {
+            IconName::RefreshCw
+        } else {
+            IconName::Play
+        },
+        color,
+        size,
+    )
+}
+
+fn action_icon_color(disabled: bool, enabled_color: Hsla, colors: Palette) -> Hsla {
+    if disabled {
+        colors.muted.opacity(0.4)
+    } else {
+        enabled_color
+    }
+}
+
+fn tinted_ghost_variant(tint: Hsla, foreground: Hsla, cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .foreground(foreground)
+        .hover(tint.opacity(0.14))
+        .active(tint.opacity(0.22))
+}
+
+fn transparent_row_variant(foreground: Hsla, cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx).foreground(foreground)
 }
 
 fn service_name(program: &str) -> &str {
@@ -2121,7 +2552,7 @@ fn service_detail_columns(label: Div, value: Div, colors: Palette) -> Div {
     h_flex()
         .items_start()
         .gap_3()
-        .child(label.w(px(84.)).flex_shrink_0().text_color(colors.muted))
+        .child(label.w(px(90.)).flex_shrink_0().text_color(colors.muted))
         .child(value.min_w_0().flex_1())
 }
 
@@ -2142,13 +2573,63 @@ mod memory_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{LanguageServer, Palette, ServerProject, ServiceServer, external, last_error};
+    use super::{
+        LanguageServer, Palette, ServerProject, ServiceInfoSnapshot, ServiceServer, external,
+        format_service_info, last_error,
+    };
     use gpui::{
         Context, IntoElement, Modifiers, ParentElement as _, Render, Styled, TestAppContext,
         TestDispatcher, Window, div, point, px,
     };
     use gpui_component::ThemeMode;
+    use rust_i18n::t;
     use std::path::Path;
+
+    #[test]
+    fn formats_language_service_info_for_clipboard() {
+        let info = format_service_info(ServiceInfoSnapshot {
+            name: "rust-analyzer",
+            version: Some("0.3.2345"),
+            program: "/usr/local/bin/rust-analyzer",
+            status: "Ready",
+            memory: "184 MB",
+            root: "/repo/crate",
+            ssh_host: Some("dev-box"),
+            last_error: Some("Timed out"),
+        });
+        assert_eq!(
+            info,
+            format!(
+                "rust-analyzer 0.3.2345\n{}: /usr/local/bin/rust-analyzer\n{}: Ready\n{}: 184 MB\n{}: /repo/crate\n{}: dev-box\n{}: Timed out",
+                t!("lsp.server"),
+                t!("lsp.status"),
+                t!("lsp.memory_rss"),
+                t!("lsp.project_root"),
+                t!("common.ssh_host"),
+                t!("lsp.last_error"),
+            )
+        );
+
+        let minimal = format_service_info(ServiceInfoSnapshot {
+            name: "clangd",
+            version: None,
+            program: "clangd",
+            status: "Stopped",
+            memory: "—",
+            root: "/repo",
+            ssh_host: None,
+            last_error: None,
+        });
+        assert_eq!(
+            minimal,
+            format!(
+                "clangd\n{}: Stopped\n{}: —\n{}: /repo",
+                t!("lsp.status"),
+                t!("lsp.memory_rss"),
+                t!("lsp.project_root"),
+            )
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2665,6 +3146,145 @@ while header := reader.read(4):
             )
             .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn newline_server_handles_objc_and_tombi_json_launch_options_include_schemas()
+    -> anyhow::Result<()> {
+        use super::*;
+        use crate::{
+            config::ConfigFile,
+            language::worktree::{CONFIG_PATH, WorktreeLsp},
+            repository::Store,
+            session::WorkspaceView,
+        };
+        use gpui_component::Root;
+
+        for lang in ["c", "cpp", "objective-c", "objective-cpp"] {
+            let project = ServerProject {
+                key: ServerKey {
+                    server: ServiceServer::Builtin(LanguageServer::Clangd),
+                    root: PathBuf::from("/repo"),
+                    remote: false,
+                },
+                language_id: lang.into(),
+            };
+            assert!(matches!(
+                project.newline_server(),
+                Some(NewlineServer::OnType)
+            ));
+        }
+
+        let fixture = tempfile::tempdir()?;
+        let config_dir = fixture.path().join("cfg");
+        std::fs::create_dir(&config_dir)?;
+        let config_path = config_dir.join("config.toml");
+        std::fs::write(&config_path, "[lsp]\nenabled = false\n")?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let lsp_config = fixture.path().join("lsp.json");
+        std::fs::write(
+            &lsp_config,
+            r#"{"json":{"schemas":[{"fileMatch":["custom.json"],"schema":{"type":"object"}}]}}"#,
+        )?;
+        let worktree_dir = fixture.path().join("worktree");
+        std::fs::create_dir(&worktree_dir)?;
+        std::fs::write(
+            worktree_dir.join(CONFIG_PATH),
+            r#"{"lsp":[{"id":"json","command":"vscode-json-language-server --stdio"}]}"#,
+        )?;
+        let worktree_lsp = WorktreeLsp::load(&worktree_dir, |server| {
+            (std::process::Command::new(server.id()), false)
+        })?;
+        let worktree_server = worktree_lsp.entry("json").unwrap().clone();
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let _ = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+
+        workspace.update(&mut app, |ws, _| {
+            let tombi_local = ServerKey {
+                server: ServiceServer::Builtin(LanguageServer::Tombi),
+                root: config_dir.clone(),
+                remote: false,
+            };
+            let tombi_opts =
+                ws.server_launch_options_with_lsp_config(&tombi_local, None, Some(&lsp_config));
+            assert!(
+                tombi_opts
+                    .startup_notifications
+                    .iter()
+                    .any(|(method, _)| method == "tombi/associateSchema"),
+                "local tombi should receive schema notification"
+            );
+
+            let tombi_remote = ServerKey {
+                server: ServiceServer::Builtin(LanguageServer::Tombi),
+                root: config_dir.clone(),
+                remote: true,
+            };
+            let tombi_remote_opts =
+                ws.server_launch_options_with_lsp_config(&tombi_remote, None, Some(&lsp_config));
+            assert!(tombi_remote_opts.startup_notifications.is_empty());
+
+            let json_key = ServerKey {
+                server: ServiceServer::Builtin(LanguageServer::Json),
+                root: config_dir.clone(),
+                remote: false,
+            };
+            let custom_lsp = fixture.path().join("custom-lsp.json");
+            let json_opts =
+                ws.server_launch_options_with_lsp_config(&json_key, None, Some(&custom_lsp));
+            let schemas = json_opts
+                .workspace
+                .as_ref()
+                .and_then(|v| v.get("json"))
+                .and_then(|v| v.get("schemas"))
+                .and_then(|v| v.as_array())
+                .expect("json.schemas merged into workspace settings");
+            assert!(schemas.iter().any(|entry| {
+                entry.get("url")
+                    == Some(&serde_json::json!("stroll://schemas/worktree.schema.json"))
+            }));
+            assert!(schemas.iter().any(|entry| {
+                entry.get("url") == Some(&serde_json::json!("stroll://schemas/lsp.schema.json"))
+                    && entry
+                        .get("fileMatch")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|matches| {
+                            matches
+                                .iter()
+                                .any(|v| v.as_str() == Some("**/custom-lsp.json"))
+                        })
+            }));
+
+            let worktree_json = ServerKey {
+                server: ServiceServer::Worktree(WorktreeTarget(Arc::new(worktree_server))),
+                root: config_dir.clone(),
+                remote: false,
+            };
+            let wt_opts =
+                ws.server_launch_options_with_lsp_config(&worktree_json, None, Some(&custom_lsp));
+            assert!(
+                wt_opts
+                    .workspace
+                    .as_ref()
+                    .and_then(|v| v.pointer("/json/schemas"))
+                    .is_some()
+            );
+        });
         Ok(())
     }
 }

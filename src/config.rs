@@ -27,6 +27,7 @@ pub(crate) const UI_SCALE_DEFAULT: u16 = 100;
 pub(crate) const UI_SCALE_MIN: u16 = 50;
 pub(crate) const UI_SCALE_MAX: u16 = 250;
 pub(crate) const EDITOR_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 1.0..=3.0;
+pub(crate) const EDITOR_TAB_SIZE_RANGE: std::ops::RangeInclusive<usize> = 1..=16;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -264,6 +265,19 @@ impl Default for Docs {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct LanguageEditorSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hard_tabs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detect_indentation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_wrap: Option<bool>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct Editor {
@@ -276,6 +290,11 @@ pub(crate) struct Editor {
     pub inlay_hints: bool,
     pub selection_highlight: bool,
     pub rainbow_brackets: bool,
+    pub tab_size: usize,
+    pub hard_tabs: bool,
+    pub detect_indentation: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<String, LanguageEditorSettings>,
 }
 
 impl Default for Editor {
@@ -290,7 +309,38 @@ impl Default for Editor {
             inlay_hints: false,
             selection_highlight: true,
             rainbow_brackets: false,
+            tab_size: 4,
+            hard_tabs: false,
+            detect_indentation: true,
+            languages: BTreeMap::new(),
         }
+    }
+}
+
+impl Editor {
+    /// Returns per-language editor overrides, preferring an exact key match
+    /// and falling back to an ASCII case-insensitive match.
+    pub(crate) fn language_settings(&self, language: &str) -> Option<&LanguageEditorSettings> {
+        self.languages.get(language).or_else(|| {
+            self.languages
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(language))
+                .map(|(_, settings)| settings)
+        })
+    }
+
+    /// Returns whether soft wrap is enabled for `language`.
+    pub(crate) fn effective_soft_wrap(&self, language: &str) -> bool {
+        self.language_settings(language)
+            .and_then(|settings| settings.soft_wrap)
+            .unwrap_or(self.soft_wrap)
+    }
+
+    /// Returns whether indentation auto-detection is enabled for `language`.
+    pub(crate) fn effective_detect_indentation(&self, language: &str) -> bool {
+        self.language_settings(language)
+            .and_then(|settings| settings.detect_indentation)
+            .unwrap_or(self.detect_indentation)
     }
 }
 
@@ -466,6 +516,30 @@ impl Config {
                 max = EDITOR_LINE_HEIGHT_RANGE.end()
             )
         );
+        ensure!(
+            EDITOR_TAB_SIZE_RANGE.contains(&self.editor.tab_size),
+            t!(
+                "config.tab_size_range",
+                min = EDITOR_TAB_SIZE_RANGE.start(),
+                max = EDITOR_TAB_SIZE_RANGE.end()
+            )
+        );
+        for (lang, settings) in &self.editor.languages {
+            ensure!(
+                !lang.trim().is_empty(),
+                "editor.languages keys must not be empty"
+            );
+            if let Some(size) = settings.tab_size {
+                ensure!(
+                    EDITOR_TAB_SIZE_RANGE.contains(&size),
+                    t!(
+                        "config.tab_size_range",
+                        min = EDITOR_TAB_SIZE_RANGE.start(),
+                        max = EDITOR_TAB_SIZE_RANGE.end()
+                    )
+                );
+            }
+        }
         for (key, family) in [
             ("appearance.ui_font_family", &self.appearance.ui_font_family),
             (
@@ -759,10 +833,11 @@ fn patch_table(target: &mut dyn TableLike, old: &dyn TableLike, new: &dyn TableL
     }
     for (key, value) in new.iter() {
         let old_value = old.get(key);
-        if let (Some(old), Some(new)) = (
-            old_value.and_then(Item::as_table_like),
-            value.as_table_like(),
-        ) {
+        if let Some(new) = value.as_table_like() {
+            let empty_old = Table::new();
+            let old = old_value
+                .and_then(Item::as_table_like)
+                .unwrap_or(&empty_old);
             let mut empty = Table::new();
             empty.set_implicit(true);
             if let Some(table) = target.get_mut(key).and_then(Item::as_table_like_mut) {
@@ -1146,5 +1221,99 @@ mod tests {
         let reloaded = ConfigFile::load(Some(path));
         assert!(reloaded.current().editor.rainbow_brackets);
         Ok(())
+    }
+
+    #[test]
+    fn editor_indentation_and_language_settings_round_trip_and_validate() -> Result<()> {
+        let defaults = Config::default();
+        assert_eq!(defaults.editor.tab_size, 4);
+        assert!(!defaults.editor.hard_tabs);
+        assert!(defaults.editor.detect_indentation);
+        assert!(defaults.editor.languages.is_empty());
+
+        for size in [0, 17] {
+            let source = format!("[editor]\ntab_size = {size}\n");
+            assert!(decode(source.as_bytes()).is_err(), "{size}");
+            let lang_source = format!("[editor.languages.rust]\ntab_size = {size}\n");
+            assert!(decode(lang_source.as_bytes()).is_err(), "{size}");
+        }
+        assert!(decode(b"[editor.languages.\"   \"]\ntab_size = 2\n").is_err());
+
+        for size in [1, 16] {
+            let source = format!("[editor]\ntab_size = {size}\n");
+            assert_eq!(decode(source.as_bytes())?.editor.tab_size, size);
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "# Indent config\nversion = 1\n\n[editor]\ntab_size = 2 # global\n\n[editor.languages.python]\ntab_size = 4 # keep python comment\nhard_tabs = false\n",
+        )?;
+        let mut file = ConfigFile::load(Some(path.clone()));
+        assert!(file.load_error.is_none());
+        let mut config = file.current().clone();
+        assert_eq!(config.editor.tab_size, 2);
+        assert_eq!(
+            config.editor.language_settings("PYTHON"),
+            Some(&LanguageEditorSettings {
+                tab_size: Some(4),
+                hard_tabs: Some(false),
+                detect_indentation: None,
+                soft_wrap: None,
+            })
+        );
+
+        config.editor.hard_tabs = true;
+        config.editor.detect_indentation = false;
+        config.editor.languages.insert(
+            "go".into(),
+            LanguageEditorSettings {
+                tab_size: Some(4),
+                hard_tabs: Some(true),
+                detect_indentation: Some(true),
+                soft_wrap: Some(false),
+            },
+        );
+        file.save(config.clone())?;
+
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("tab_size = 4 # keep python comment"));
+        assert!(saved.contains("hard_tabs = true"));
+        assert!(saved.contains("detect_indentation = false"));
+        assert!(saved.contains("[editor.languages.go]"));
+        assert_eq!(ConfigFile::load(Some(path)).current(), &config);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_language_helpers_respect_case_and_global_fallbacks() {
+        let mut editor = Editor::default();
+        editor.soft_wrap = true;
+        editor.detect_indentation = true;
+        editor.languages.insert(
+            "Markdown".into(),
+            LanguageEditorSettings {
+                soft_wrap: Some(false),
+                detect_indentation: Some(false),
+                ..Default::default()
+            },
+        );
+        editor.languages.insert(
+            "rust".into(),
+            LanguageEditorSettings {
+                tab_size: Some(4),
+                ..Default::default()
+            },
+        );
+
+        assert!(!editor.effective_soft_wrap("markdown"));
+        assert!(!editor.effective_soft_wrap("Markdown"));
+        assert!(editor.effective_soft_wrap("rust"));
+        assert!(editor.effective_soft_wrap("unknown"));
+
+        assert!(!editor.effective_detect_indentation("markdown"));
+        assert!(editor.effective_detect_indentation("rust"));
+        assert!(editor.effective_detect_indentation("unknown"));
     }
 }

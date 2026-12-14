@@ -98,10 +98,10 @@ pub(crate) use document_translation::TranslationView;
 use file_open::EDITOR_JUMP_CONTEXT_LINES;
 pub(in crate::workspace) use file_open::{
     DiffSource, FileBuffer, FileOpen, ReviewBufferCallback, SourcePosition, associated_highlight,
-    file_name, flash_editor_range, format_binary_size, initial_shebang_lsp_language, language_for,
-    preview_click, reveal_editor_range, source_highlighter_factory,
+    file_name, flash_editor_range, format_binary_size, initial_shebang_lsp_language, preview_click,
+    reveal_editor_range, source_highlighter_factory,
 };
-pub(crate) use file_open::{first_line_of, language_for_source};
+pub(crate) use file_open::{first_line_of, language_for, language_for_source};
 pub use lean_infoview::{PinLeanGoal, RestartLeanFile, ToggleLeanInfoView};
 pub(in crate::workspace) use repository_lifecycle::RECENT_REPOSITORY_LIMIT;
 pub use theme::apply_theme;
@@ -285,6 +285,8 @@ pub(in crate::workspace) struct OpenFile {
     pub(in crate::workspace) sync_revision: u64,
     pub(in crate::workspace) wrap: bool,
     pub(in crate::workspace) line_numbers: bool,
+    pub(in crate::workspace) indentation_override: Option<gpui_component::input::TabSize>,
+    pub(in crate::workspace) indentation_source: crate::indentation::IndentationSource,
     pub(in crate::workspace) git: editor_git::EditorGit,
     pub(in crate::workspace) conflict: conflict_editor::ConflictBufferState,
     pub(in crate::workspace) restore_position: Option<FilePosition>,

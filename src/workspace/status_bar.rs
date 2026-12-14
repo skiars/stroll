@@ -326,6 +326,12 @@ impl Workspace {
                         .child(
                             h_flex()
                                 .gap(px(4.))
+                                .child(self.status_indentation_button(
+                                    file,
+                                    status_size,
+                                    cx,
+                                    colors,
+                                ))
                                 .child(
                                     baseline_aligned(cx, status_size, status_size, line_ending)
                                         .debug_selector(|| {
@@ -630,6 +636,122 @@ impl Workspace {
         )
     }
 
+    pub(super) fn status_indentation_button(
+        &self,
+        file: &OpenFile,
+        status_size: f32,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> impl IntoElement {
+        let tab = file.editor.read(cx).tab_settings();
+        let label = if tab.hard_tabs {
+            t!("status.indent_tabs", count = tab.tab_size).into_owned()
+        } else {
+            t!("status.indent_spaces", count = tab.tab_size).into_owned()
+        };
+        let source_tooltip = match file.indentation_source {
+            crate::indentation::IndentationSource::Manual => t!("status.indent_source_manual"),
+            crate::indentation::IndentationSource::Detected => t!("status.indent_source_detected"),
+            crate::indentation::IndentationSource::LanguageConfig => {
+                t!("status.indent_source_language_config")
+            }
+            crate::indentation::IndentationSource::LanguageDefault => {
+                t!("status.indent_source_language_default")
+            }
+            crate::indentation::IndentationSource::GlobalDefault => {
+                t!("status.indent_source_global_default")
+            }
+        };
+        let path = file.path.clone();
+        let locked = self.file_editor_locked(file) || !file.editor.read(cx).is_editable();
+        let workspace = cx.weak_entity();
+        let debug_label = label.clone();
+
+        quiet_button("status-file-indentation")
+            .with_size(px(status_size + 4.))
+            .h(STATUS_BUTTON_HEIGHT)
+            .px(px(4.))
+            .py_0()
+            .font_normal()
+            .text_color(colors.muted)
+            .debug_selector(move || format!("status-file-indentation: {debug_label}"))
+            .tooltip(source_tooltip)
+            .child(baseline_aligned(cx, status_size, status_size, label))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                for (hard_tabs, item_label) in [
+                    (false, t!("status.indent_using_spaces")),
+                    (true, t!("status.indent_using_tabs")),
+                ] {
+                    let workspace = workspace.clone();
+                    let path = path.clone();
+                    let next_tab = gpui_component::input::TabSize {
+                        tab_size: tab.tab_size,
+                        hard_tabs,
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(item_label)
+                            .checked(tab.hard_tabs == hard_tabs)
+                            .on_click(move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.set_file_indentation(&path, next_tab, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator();
+                for width in [2usize, 4, 8] {
+                    let workspace = workspace.clone();
+                    let path = path.clone();
+                    let next_tab = gpui_component::input::TabSize {
+                        tab_size: width,
+                        hard_tabs: tab.hard_tabs,
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("status.indent_width", count = width))
+                            .checked(tab.tab_size == width)
+                            .on_click(move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.set_file_indentation(&path, next_tab, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator().item({
+                    let workspace = workspace.clone();
+                    let path = path.clone();
+                    PopupMenuItem::new(t!("status.detect_indentation")).on_click(
+                        move |_, window, cx| {
+                            _ = workspace.update(cx, |this, cx| {
+                                this.reset_file_indentation(&path, window, cx);
+                            });
+                        },
+                    )
+                });
+                menu = menu.separator();
+                for (hard_tabs, item_label) in [
+                    (false, t!("status.convert_to_spaces")),
+                    (true, t!("status.convert_to_tabs")),
+                ] {
+                    let workspace = workspace.clone();
+                    let path = path.clone();
+                    let next_tab = gpui_component::input::TabSize {
+                        tab_size: tab.tab_size,
+                        hard_tabs,
+                    };
+                    menu = menu.item(PopupMenuItem::new(item_label).disabled(locked).on_click(
+                        move |_, window, cx| {
+                            _ = workspace.update(cx, |this, cx| {
+                                this.convert_file_indentation(
+                                    &path, next_tab, None, false, window, cx,
+                                );
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+    }
+
     pub(super) fn status_wrap_button(
         &self,
         file: &OpenFile,
@@ -701,5 +823,152 @@ impl Workspace {
                 }
                 menu
             })
+    }
+}
+
+#[cfg(test)]
+mod indentation_tests {
+    use super::*;
+    use crate::{
+        config::ConfigFile,
+        indentation::IndentationSource,
+        repository::{Location, Store},
+    };
+    use gpui::{TestAppContext, TestDispatcher};
+    use gpui_component::Root;
+    use std::process::Command;
+
+    #[::core::prelude::v1::test]
+    fn status_bar_indentation_indicator_and_menu_actions() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        std::fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        std::fs::write(root.join("script.py"), "def f():\n  return 1\n")?;
+        let config_path = fixture.path().join("config.toml");
+        std::fs::write(&config_path, "[lsp]\nenabled = false\n")?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("script.py")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(visual);
+
+        let expected: &'static str = Box::leak(
+            format!(
+                "status-file-indentation: {}",
+                t!("status.indent_spaces", count = 2)
+            )
+            .into_boxed_str(),
+        );
+        let button_bounds = visual
+            .debug_bounds(expected)
+            .expect("status bar indentation button rendered");
+        visual.simulate_click(button_bounds.center(), Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+
+        // Menu items:
+        // 0: Indent Using Spaces
+        // 1: Indent Using Tabs
+        // (sep)
+        // 2: Tab Width: 2
+        // 3: Tab Width: 4
+        // 4: Tab Width: 8
+        // (sep)
+        // 5: Detect Indentation from Content
+        // (sep)
+        // 6: Convert Indentation to Spaces
+        // 7: Convert Indentation to Tabs
+        // Click "Indent Using Tabs" (second item -> down, down, enter).
+        visual.simulate_keystrokes("down down enter");
+        draw(visual);
+        let expected_tabs: &'static str = Box::leak(
+            format!(
+                "status-file-indentation: {}",
+                t!("status.indent_tabs", count = 2)
+            )
+            .into_boxed_str(),
+        );
+        assert!(visual.debug_bounds(expected_tabs).is_some());
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            let tab = file.editor.read(cx).tab_settings();
+            assert_eq!((tab.tab_size, tab.hard_tabs), (2, true));
+            assert_eq!(file.indentation_source, IndentationSource::Manual);
+        });
+
+        // Re-open menu and trigger "Convert Indentation to Tabs" (last item, index 7).
+        let button_bounds = visual.debug_bounds(expected_tabs).unwrap();
+        visual.simulate_click(button_bounds.center(), Modifiers::none());
+        draw(visual);
+        visual.simulate_keystrokes("down down down down down down down down enter");
+        draw(visual);
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            assert_eq!(
+                file.editor.read(cx).text().to_string(),
+                "def f():\n\treturn 1\n"
+            );
+            assert_eq!(
+                file.editor
+                    .read(cx)
+                    .selection_endpoints()
+                    .collect::<Vec<_>>(),
+                vec![(0, 0)]
+            );
+        });
+
+        // Re-open menu and trigger "Detect Indentation from Content" (item index 5).
+        let button_bounds = visual.debug_bounds(expected_tabs).unwrap();
+        visual.simulate_click(button_bounds.center(), Modifiers::none());
+        draw(visual);
+        visual.simulate_keystrokes("down down down down down down enter");
+        draw(visual);
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            assert_eq!(file.indentation_source, IndentationSource::Detected);
+            assert!(file.editor.read(cx).tab_settings().hard_tabs);
+        });
+
+        Ok(())
     }
 }

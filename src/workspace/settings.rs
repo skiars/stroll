@@ -30,8 +30,8 @@ use super::{
 use crate::{
     config::{
         CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout, EDITOR_LINE_HEIGHT_RANGE,
-        FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT,
-        UI_SCALE_MAX, UI_SCALE_MIN,
+        EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX,
+        UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN,
     },
     language::CommandSource,
     locale::Language,
@@ -757,13 +757,11 @@ impl Workspace {
         {
             panel.update(cx, |_, cx| cx.notify());
         }
-        if previous.editor.soft_wrap != config.editor.soft_wrap {
-            for (path, file) in &mut self.files {
-                if !self.session.file_wraps.contains_key(path) {
-                    file.apply_wrap(config.editor.soft_wrap, window, cx);
-                }
-            }
-        }
+        let wrap_or_indent_changed = previous.editor.soft_wrap != config.editor.soft_wrap
+            || previous.editor.tab_size != config.editor.tab_size
+            || previous.editor.hard_tabs != config.editor.hard_tabs
+            || previous.editor.detect_indentation != config.editor.detect_indentation
+            || previous.editor.languages != config.editor.languages;
         if previous.editor.line_numbers != config.editor.line_numbers {
             for file in self.files.values_mut() {
                 file.line_numbers = config.editor.line_numbers;
@@ -819,6 +817,15 @@ impl Workspace {
                 self.apply_appearance(window, cx);
             }
             cx.refresh_windows();
+        }
+        if wrap_or_indent_changed {
+            let paths: Vec<std::path::PathBuf> = self.files.keys().cloned().collect();
+            for path in paths {
+                self.recompute_file_indentation_and_wrap(&path, window, cx);
+            }
+            if let Some(panel) = self.git.clone() {
+                panel.update(cx, |panel, cx| panel.sync_source_indentation(None, cx));
+            }
         }
         cx.notify();
     }
@@ -1545,6 +1552,23 @@ impl SettingsPage {
                 self.switch(default.editor.soft_wrap, |c| &mut c.editor.soft_wrap),
             ),
             setting_item(
+                t!("settings.tab_size"),
+                self.tab_size_field(default.editor.tab_size),
+            )
+            .description(t!("settings.tab_size_description").into_owned()),
+            setting_item(
+                t!("settings.hard_tabs"),
+                self.switch(default.editor.hard_tabs, |c| &mut c.editor.hard_tabs),
+            )
+            .description(t!("settings.hard_tabs_description").into_owned()),
+            setting_item(
+                t!("settings.detect_indentation"),
+                self.switch(default.editor.detect_indentation, |c| {
+                    &mut c.editor.detect_indentation
+                }),
+            )
+            .description(t!("settings.detect_indentation_description").into_owned()),
+            setting_item(
                 t!("settings.inlay_hints"),
                 self.switch(default.editor.inlay_hints, |c| &mut c.editor.inlay_hints),
             )
@@ -2058,6 +2082,26 @@ impl SettingsPage {
             write,
         )
         .default_value(default)
+    }
+
+    fn tab_size_field(&self, default: usize) -> SettingField<f64> {
+        let (read, write) = self.field(|config| &mut config.editor.tab_size);
+        SettingField::number_input(
+            NumberFieldOptions {
+                min: *EDITOR_TAB_SIZE_RANGE.start() as f64,
+                max: *EDITOR_TAB_SIZE_RANGE.end() as f64,
+                step: 1.,
+            },
+            move |cx| read(cx) as f64,
+            move |value, cx| {
+                write(
+                    (value.round() as usize)
+                        .clamp(*EDITOR_TAB_SIZE_RANGE.start(), *EDITOR_TAB_SIZE_RANGE.end()),
+                    cx,
+                )
+            },
+        )
+        .default_value(default as f64)
     }
 
     fn ui_scale_field(&self) -> SettingField<f64> {

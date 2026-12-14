@@ -95,7 +95,8 @@ const BOTTOM_MARGIN_ROWS: usize = 3;
 const CARET_HEIGHT_FRACTION: f32 = 0.85;
 pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
-const FOLD_ICON_WIDTH: Pixels = px(14.);
+const FOLD_BUTTON_MAX_SIZE: Pixels = px(18.);
+const FOLD_ICON_GLYPH_SIZE: Pixels = px(14.);
 const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
 /// Space between the gutter decoration strip and the line numbers.
 const GUTTER_DECORATION_GAP: Pixels = px(4.);
@@ -3685,13 +3686,15 @@ impl<M: InputModeKind> TextElement<M> {
 
     /// Layout fold icon hitboxes during prepaint phase.
     ///
-    /// This creates hitboxes for the fold icon area, positioned to the right of line numbers.
-    /// Icons are created and prepainted here to avoid panics.
+    /// This creates hitboxes for the fold icon area, positioned in the channel
+    /// between line numbers and code text. Icons are created and prepainted here
+    /// to avoid panics.
     fn layout_fold_icons(
         &self,
         origin_x: Pixels,
         bounds: &Bounds<Pixels>,
         last_layout: &LastLayout,
+        ghost_rows: Option<(usize, Pixels)>,
         window: &mut Window,
         cx: &mut App,
     ) -> FoldIconLayout {
@@ -3723,8 +3726,9 @@ impl<M: InputModeKind> TextElement<M> {
             }
 
             let mut infos = Vec::with_capacity(last_layout.visible_buffer_lines.len());
+            let mut ghost_offset = px(0.);
             for (ix, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
-                let offset_y = last_layout.line_top(ix);
+                let offset_y = last_layout.line_top(ix) + ghost_offset;
                 if state.display_map.is_fold_candidate(buffer_line) {
                     let is_folded = state.display_map.is_folded_at(buffer_line);
                     infos.push(FoldInfo {
@@ -3734,29 +3738,30 @@ impl<M: InputModeKind> TextElement<M> {
                         offset_y,
                     });
                 }
+                if let Some((row, height)) = ghost_rows
+                    && row == buffer_line
+                {
+                    ghost_offset += height;
+                }
             }
 
             infos
         }; // state is dropped here
 
-        // Second pass: create and prepaint icons
+        // Second pass: create and prepaint icons centered in the full channel
+        // between line numbers and code text.
         let line_height = last_layout.line_height;
-        let line_number_width =
-            last_layout.line_number_width - LINE_NUMBER_RIGHT_MARGIN - FOLD_ICON_HITBOX_WIDTH;
-        let icon_relative_pos = point(
-            (FOLD_ICON_HITBOX_WIDTH - FOLD_ICON_WIDTH).half(),
-            (line_height - FOLD_ICON_WIDTH).half(),
-        );
+        let slot_width = FOLD_ICON_HITBOX_WIDTH + LINE_NUMBER_RIGHT_MARGIN;
+        let slot_x = origin_x + last_layout.line_number_width - slot_width;
+        let button_size = FOLD_BUTTON_MAX_SIZE.min(line_height).max(px(0.));
+        let icon_size = FOLD_ICON_GLYPH_SIZE.min(button_size);
 
         for (ix, info) in fold_infos.iter().enumerate() {
-            // Position fold icon to the right of line numbers.
+            // Position fold slot between line numbers and code text.
             // Use origin_x (unscrolled) so icons stay fixed in the gutter during horizontal scroll.
-            let fold_icon_bounds = Bounds::new(
-                point(
-                    origin_x + icon_relative_pos.x + line_number_width,
-                    bounds.origin.y + icon_relative_pos.y + info.offset_y,
-                ),
-                size(FOLD_ICON_HITBOX_WIDTH, line_height),
+            let fold_slot_bounds = Bounds::new(
+                point(slot_x, bounds.origin.y + info.offset_y),
+                size(slot_width, line_height),
             );
 
             // Create and prepaint icon
@@ -3766,37 +3771,50 @@ impl<M: InputModeKind> TextElement<M> {
                 .editor_style
                 .fold_icon_renderer
                 .as_ref()
-                .map(|render| render(ix, info.is_folded))
+                .map(|render| render(ix, info.is_folded, button_size, icon_size))
                 .unwrap_or_else(|| {
                     let (path, svg) = if info.is_folded {
                         ("input-fold-chevron-right", FOLD_CHEVRON_RIGHT_SVG)
                     } else {
                         ("input-fold-chevron-down", FOLD_CHEVRON_DOWN_SVG)
                     };
-                    gpui::canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, cx| {
-                            let color = window.text_style().color;
-                            let _ = window.paint_svg(
-                                bounds,
-                                path.into(),
-                                Some(svg),
-                                gpui::TransformationMatrix::default(),
-                                color,
-                                cx,
-                            );
-                        },
-                    )
-                    .size(FOLD_ICON_WIDTH)
-                    .into_any_element()
+                    gpui::div()
+                        .size(button_size)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    let color = window.text_style().color;
+                                    let _ = window.paint_svg(
+                                        bounds,
+                                        path.into(),
+                                        Some(svg),
+                                        gpui::TransformationMatrix::default(),
+                                        color,
+                                        cx,
+                                    );
+                                },
+                            )
+                            .size(icon_size),
+                        )
+                        .into_any_element()
                 });
+            let buffer_line = info.buffer_line;
             let mut icon = gpui::div()
                 .id(("fold", ix))
-                .size(FOLD_ICON_WIDTH)
+                .debug_selector(move || format!("fold-slot-{buffer_line}"))
+                .w(slot_width)
+                .h(line_height)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
                 .child(child)
                 .on_mouse_down(MouseButton::Left, {
                     let state = self.state.clone();
-                    let buffer_line = info.buffer_line;
                     move |_, _: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
 
@@ -3809,8 +3827,8 @@ impl<M: InputModeKind> TextElement<M> {
                 .into_any_element();
 
             icon.prepaint_as_root(
-                fold_icon_bounds.origin,
-                fold_icon_bounds.size.into(),
+                fold_slot_bounds.origin,
+                fold_slot_bounds.size.into(),
                 window,
                 cx,
             );
@@ -6477,8 +6495,16 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 cursor_scroll_offset,
                 state,
             )));
-        let fold_icon_layout =
-            self.layout_fold_icons(original_x, &bounds, &last_layout, window, cx);
+        let fold_icon_layout = self.layout_fold_icons(
+            original_x,
+            &bounds,
+            &last_layout,
+            current_row
+                .filter(|_| !ghost_lines.is_empty())
+                .map(|row| (row, ghost_lines_height)),
+            window,
+            cx,
+        );
         let folded_lines = self.layout_folded_lines(
             original_x,
             &bounds,

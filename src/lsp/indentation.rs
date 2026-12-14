@@ -78,10 +78,11 @@ impl Document {
         text: Rope,
         newline: Newline,
         server: NewlineServer,
+        tab: gpui_component::input::TabSize,
     ) -> impl Future<Output = Result<Option<String>>> + use<> {
         let (query, source) = match server {
             NewlineServer::OnType => (
-                Query::IndentOnType(lsp_position(&text, newline.caret)),
+                Query::IndentOnType(lsp_position(&text, newline.caret), tab),
                 text.clone(),
             ),
             NewlineServer::RustAnalyzer => {

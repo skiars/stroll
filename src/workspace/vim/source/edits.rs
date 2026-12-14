@@ -721,11 +721,13 @@ impl Source {
         if at == 0 {
             return;
         }
-        let prev = previous(editor.text(), at);
-        let range = prev..at;
+        let range = editor
+            .soft_tab_backspace_range(at)
+            .unwrap_or_else(|| previous(editor.text(), at)..at);
+        let next_cursor = range.start;
         if self.allows_edit(std::slice::from_ref(&range), cx) {
             self.apply_edits(editor, &[(range, String::new())], window, cx);
-            editor.set_selected_range(prev..prev, cx);
+            editor.set_selected_range(next_cursor..next_cursor, cx);
         }
     }
 

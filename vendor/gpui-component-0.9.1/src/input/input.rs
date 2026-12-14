@@ -630,8 +630,9 @@ impl RenderOnce for Input {
                 } else {
                     cx.theme().highlight_theme.style.editor_gutter_background
                 },
-                fold_icon_renderer: Some(Rc::new(|ix, is_folded| {
+                fold_icon_renderer: Some(Rc::new(|ix, is_folded, button_size, icon_size| {
                     Button::new(("fold-icon", ix))
+                        .debug_selector(move || format!("fold-icon-{ix}"))
                         .ghost()
                         .icon(if is_folded {
                             IconName::ChevronRight
@@ -640,7 +641,8 @@ impl RenderOnce for Input {
                         })
                         .xsmall()
                         .rounded(ButtonRounded::Small)
-                        .size(px(14.))
+                        .size(button_size)
+                        .icon_size(icon_size)
                         .selected(is_folded)
                         .into_any_element()
                 })),

@@ -234,7 +234,17 @@ fn syntax_spans(
             {
                 language.into()
             } else {
-                detected_language(path)
+                let detected = detected_language(path);
+                if detected.as_str() == "text" {
+                    lines
+                        .iter()
+                        .take_while(|line| line.line_number() <= 5)
+                        .find_map(|line| crate::highlighter::modeline_language(line.text()))
+                        .map(crate::highlighter::language_name)
+                        .unwrap_or(detected)
+                } else {
+                    detected
+                }
             }
         }
         (None, None) => return per_line,
@@ -378,26 +388,38 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
         (_, Some(".git" | "git"), "config") => return "ini".into(),
         (Some(".git"), Some("info"), "exclude") => return "ignore".into(),
         (_, Some(".aws"), "config" | "credentials") => return "ini".into(),
+        (_, Some(".kube"), "config") => return "yaml".into(),
+        (_, Some(".cargo"), "config" | "credentials") => return "toml".into(),
         _ => {}
     }
     let language = match name.as_str() {
         "makefile" | "gnumakefile" => "make",
         "cmakelists.txt" => "cmake",
-        "cargo.lock" | "pipfile" | "poetry.lock" => "toml",
-        ".clang-format" | ".clang-tidy" | ".yamllint" => "yaml",
-        ".eslintrc" | ".babelrc" | ".prettierrc" | "flake.lock" => "json",
+        "cargo.lock" | "pipfile" | "poetry.lock" | "uv.lock" | "pdm.lock" | "gopkg.lock" => "toml",
+        ".clang-format" | ".clang-tidy" | ".clangd" | ".yamllint" | ".ansible-lint" | ".gemrc"
+        | ".condarc" => "yaml",
+        ".eslintrc" | ".babelrc" | ".prettierrc" | "flake.lock" | ".watchmanconfig"
+        | ".firebaserc" | ".bowerrc" | ".markdownlintrc" | "composer.lock" | "pipfile.lock"
+        | "bun.lock" | ".jshintrc" | ".swcrc" | ".parcelrc" | ".stylelintrc" | ".nycrc" => "json",
         ".gitconfig" | ".gitmodules" | ".editorconfig" | "php.ini" | "my.cnf" | "smb.conf"
-        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" => "ini",
+        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" | ".hgrc" | "hgrc" | ".flake8"
+        | ".pylintrc" | "pylintrc" | ".coveragerc" | ".pycodestyle" => "ini",
         ".env" | "os-release" | "lsb-release" | "machine-info" | "locale.conf"
-        | "vconsole.conf" | "environment" => "dotenv",
+        | "vconsole.conf" | "environment" | ".flaskenv" => "dotenv",
         "ssh_config" | "sshd_config" | "nginx.conf" | "haproxy.cfg" | "tmux.conf"
         | ".tmux.conf" | "resolv.conf" | "hosts" | "hosts.allow" | "hosts.deny" | "fstab"
         | "crypttab" | "crontab" | "sudoers" | "nsswitch.conf" | "limits.conf"
         | "logrotate.conf" | "ld.so.conf" | "sysctl.conf" | ".npmrc" | ".yarnrc" | ".curlrc"
         | ".wgetrc" | ".inputrc" | ".screenrc" | ".nanorc" | ".dircolors" | "xresources"
-        | ".xresources" => "conf",
+        | ".xresources" | ".gitattributes" | ".gdbinit" | ".lldbinit" | ".ripgreprc"
+        | "codeowners" => "conf",
         ".gitignore" | ".dockerignore" | ".ignore" | ".rgignore" | ".fdignore" | ".npmignore"
-        | ".eslintignore" | ".prettierignore" | ".hgignore" => "ignore",
+        | ".eslintignore" | ".prettierignore" | ".hgignore" | ".clang-format-ignore"
+        | ".agignore" | ".stylelintignore" | ".helmignore" | ".terraformignore"
+        | ".gcloudignore" | ".vercelignore" | ".cursorignore" | ".vscodeignore"
+        | ".bzrignore" | ".cvsignore" | ".p4ignore" | ".stignore" => "ignore",
+        "sconstruct" | "sconscript" | "wscript" | "build.bazel" | "workspace.bazel"
+        | "module.bazel" | "tiltfile" => "python",
         _ if name.starts_with(".env.") => "dotenv",
         _ => match name.rsplit_once('.').map(|(_, extension)| extension) {
             Some("jsx" | "mjs" | "cjs") => "javascript",
@@ -408,6 +430,7 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
             Some("markdown" | "mdown" | "mkd") => "markdown",
             Some("gql") => "graphql",
             Some("exs") => "elixir",
+            Some("bzl") => "python",
             Some(
                 "ini" | "cfg" | "inf" | "reg" | "desktop" | "directory" | "flatpakref" | "service"
                 | "socket" | "timer" | "mount" | "automount" | "swap" | "target" | "path" | "slice"
@@ -449,9 +472,17 @@ mod tests {
             ("build/CMakeLists.txt", "cmake"),
             ("build/Makefile", "make"),
             ("Cargo.lock", "toml"),
+            ("uv.lock", "toml"),
             (".clang-format", "yaml"),
+            (".clangd", "yaml"),
+            ("/home/user/.kube/config", "yaml"),
+            ("/home/user/.cargo/config", "toml"),
+            ("BUILD.bazel", "python"),
+            ("rules.bzl", "python"),
             (".prettierrc", "json"),
+            ("bun.lock", "json"),
             (".zshrc", "bash"),
+            (".direnvrc", "bash"),
             ("/home/user/.ssh/config", "conf"),
             ("repo/.git/config", "ini"),
             ("repo/.git/info/exclude", "ignore"),
@@ -504,6 +535,28 @@ mod tests {
         for side in [DiffSide::Original, DiffSide::Modified] {
             let line = &file.lines(side)[1];
             let spans = presentation.syntax_highlights(line, side, 1, theme.as_ref());
+            assert!(
+                spans.iter().any(
+                    |(range, style)| *range == (0..3) && Some(*style) == theme.style("keyword")
+                )
+            );
+        }
+    }
+
+    #[cfg(feature = "tree-sitter-python")]
+    #[test]
+    fn python_diff_detects_modeline_from_top_lines() {
+        let file = DiffFile::parse(
+            "--- a/config.custom\n+++ b/config.custom\n@@ -1,3 +1,3 @@\n # header comment\n # vim: set ft=python:\n-def old(): pass\n+def new(): pass\n",
+        )
+        .unwrap()
+        .remove(0);
+        let presentation =
+            FilePresentation::prepare(&file, OPTIONS, &mut SyntaxHighlighters::default(), None);
+        let theme = crate::highlighter::HighlightTheme::default_dark();
+        for side in [DiffSide::Original, DiffSide::Modified] {
+            let line = &file.lines(side)[2];
+            let spans = presentation.syntax_highlights(line, side, 2, theme.as_ref());
             assert!(
                 spans.iter().any(
                     |(range, style)| *range == (0..3) && Some(*style) == theme.style("keyword")

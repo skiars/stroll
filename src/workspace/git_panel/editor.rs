@@ -17,7 +17,8 @@ use gpui_component::{
     diff::{DiffEditorRow, DiffSide},
     input::{
         DefinitionProvider, Editor, HUNK_TOOLBAR_HEIGHT, HoverProvider, InlayHint, InputEdit,
-        InputEditsEvent, Rope, RopeExt, TextDecoration, TextDecorationCollection, hovered_hunk_top,
+        InputEditsEvent, Rope, RopeExt, TabSize, TextDecoration, TextDecorationCollection,
+        hovered_hunk_top,
     },
     native_menu::NativeMenu,
 };
@@ -650,10 +651,40 @@ impl DefinitionProvider for ProjectedLanguageFeatures {
     }
 }
 
+pub(in crate::workspace::git_panel) fn resolve_tab_size(
+    workspace: Option<&Entity<Workspace>>,
+    path: &Path,
+    text: &Rope,
+    cx: &App,
+) -> TabSize {
+    if let Some(workspace) = workspace {
+        let ws = workspace.read(cx);
+        if let Some(file) = ws.files.get(path) {
+            return file.editor.read(cx).tab_settings();
+        }
+        let lang = ws.auto_detected_language_id(path, text);
+        return crate::indentation::resolve_indentation(&ws.config.current().editor, &lang, text)
+            .tab;
+    }
+    let lang = crate::workspace::language_for_source(path, text);
+    crate::indentation::resolve_indentation(&crate::config::Editor::default(), lang, text).tab
+}
+
+fn same_tab_size(a: TabSize, b: TabSize) -> bool {
+    a.tab_size == b.tab_size && a.hard_tabs == b.hard_tabs
+}
+
+fn set_editor_tab_size(editor: &Entity<EditorState>, tab: TabSize, cx: &mut App) {
+    if !same_tab_size(editor.read(cx).tab_settings(), tab) {
+        editor.update(cx, |editor, cx| editor.set_tab_size(tab, cx));
+    }
+}
+
 pub(super) fn snapshot_editor(
     text: Rope,
     language: &'static str,
     syntax_override: Option<SharedString>,
+    tab_size: TabSize,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<EditorState> {
@@ -661,6 +692,7 @@ pub(super) fn snapshot_editor(
         let mut editor = EditorState::new(window, cx)
             .language(syntax_override.unwrap_or_else(|| language.into()))
             .folding(false)
+            .tab_size(tab_size)
             .default_file_text(text);
         editor.lsp_mut().hover_provider =
             Some(Rc::new(crate::symbols::LocalSymbols(language.into())));
@@ -1852,6 +1884,7 @@ impl ReviewEditor {
                 editor.set_soft_wrap(panel.layout.wrap, window, cx)
             });
         }
+        panel.sync_projected_tab_size(cx);
         if std::mem::take(&mut panel.editor.scroll_to_top) {
             panel.editor.navigation_row = target;
             panel.editor.navigation_source = None;
@@ -3762,6 +3795,107 @@ impl GitPanel {
         } else {
             self.replay_worktree_history(undo, window, cx);
         }
+    }
+
+    pub(in crate::workspace::git_panel) fn resolve_tab_size_for_path(
+        &self,
+        path: &Path,
+        text: &Rope,
+        cx: &App,
+    ) -> TabSize {
+        let workspace = self.workspace.upgrade();
+        resolve_tab_size(workspace.as_ref(), path, text, cx)
+    }
+
+    fn projected_tab_size(&self, cx: &App) -> Option<TabSize> {
+        let workspace = self.workspace.upgrade();
+        if let Some(ix) = self.active_file(cx)
+            && let Some(review) = &self.review
+        {
+            let file_path = Path::new(&review.detail.files[ix].path);
+            if let Some(ws) = workspace.as_ref().map(|ws| ws.read(cx))
+                && let Some(file) = ws.files.get(file_path)
+            {
+                return Some(file.editor.read(cx).tab_settings());
+            }
+            if let Some(sources) = review.sources.get(&ix)
+                && let Some(snap) = sources
+                    .get(&(
+                        review.detail.files[ix].path.clone().into(),
+                        DiffSide::Modified,
+                    ))
+                    .or_else(|| {
+                        sources.get(&(
+                            review.detail.files[ix].path.clone().into(),
+                            DiffSide::Original,
+                        ))
+                    })
+                    .or_else(|| sources.values().next())
+            {
+                return Some(snap.editor.read(cx).tab_settings());
+            }
+            if let Some(ws) = workspace.as_ref().map(|ws| ws.read(cx)) {
+                let empty = Rope::new();
+                let lang = ws.auto_detected_language_id(file_path, &empty);
+                return Some(
+                    crate::indentation::resolve_indentation(
+                        &ws.config.current().editor,
+                        &lang,
+                        &empty,
+                    )
+                    .tab,
+                );
+            }
+        }
+        workspace.map(|ws| {
+            let editor = &ws.read(cx).config.current().editor;
+            TabSize {
+                tab_size: editor.tab_size.max(1),
+                hard_tabs: editor.hard_tabs,
+            }
+        })
+    }
+
+    fn sync_projected_tab_size(&self, cx: &mut App) {
+        if let Some(tab) = self.projected_tab_size(cx) {
+            for column in [&self.editor.original, &self.editor.modified] {
+                set_editor_tab_size(&column.editor, tab, cx);
+            }
+        }
+    }
+
+    /// Syncs tab-stop settings on snapshot and projected diff editors from open buffers or config.
+    pub(in crate::workspace) fn sync_source_indentation(
+        &mut self,
+        path: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(review) = &self.review {
+            for ((key_path, _), snap) in review.sources.values().flatten() {
+                let snap_path = snap
+                    .worktree_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(key_path.as_str()));
+                if path.is_none_or(|target| {
+                    target == snap_path || target == Path::new(key_path.as_str())
+                }) {
+                    let text = snap.editor.read(cx).text().clone();
+                    let tab = self.resolve_tab_size_for_path(snap_path, &text, cx);
+                    set_editor_tab_size(&snap.editor, tab, cx);
+                }
+            }
+        }
+        if let Some(snapshot) = &self.snapshot
+            && let Some(editor) = &snapshot.editor
+        {
+            let snap_path = Path::new(&snapshot.detail.files[snapshot.file].path);
+            if path.is_none_or(|target| target == snap_path) {
+                let text = editor.read(cx).text().clone();
+                let tab = self.resolve_tab_size_for_path(snap_path, &text, cx);
+                set_editor_tab_size(editor, tab, cx);
+            }
+        }
+        self.sync_projected_tab_size(cx);
     }
 
     pub(super) fn preload_working_buffers(&self, window: &mut Window, cx: &mut Context<Self>) {
