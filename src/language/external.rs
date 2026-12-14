@@ -53,11 +53,11 @@ impl ExternalCommand {
 #[cfg(feature = "desktop")]
 impl ExternalCommand {
     pub(crate) fn lsp_options(&self) -> crate::lsp::ServerOptions {
-        crate::lsp::ServerOptions {
-            initialization: self.initialization_options.clone(),
-            workspace: self.workspace_settings.clone(),
-            dynamic_formatting: true,
-        }
+        crate::lsp::ServerOptions::new(
+            self.initialization_options.clone(),
+            self.workspace_settings.clone(),
+            true,
+        )
     }
 }
 

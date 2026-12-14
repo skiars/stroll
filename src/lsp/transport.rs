@@ -43,7 +43,7 @@ impl Transport {
         let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
         let stderr = child.stderr.take().expect("piped stderr");
-        let (outgoing, messages) = mpsc::sync_channel::<Value>(16);
+        let (outgoing, messages) = mpsc::sync_channel::<Value>(256);
         let transport = Self {
             child,
             local_process,
@@ -107,7 +107,7 @@ impl Transport {
 
     pub(super) fn send(&self, message: Value) -> Result<()> {
         self.output
-            .try_send(message)
+            .send(message)
             .context("The LSP output queue is unavailable")
     }
     pub(super) fn try_send(&self, message: Value) -> Result<bool> {

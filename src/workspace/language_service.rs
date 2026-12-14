@@ -773,7 +773,7 @@ impl Workspace {
                                                 server.bundle().is_none(),
                                                 "Managed language tools have not been installed"
                                             );
-                                            Ok(command)
+                                            Ok(server.default_command_for_root(&project))
                                         }
                                     }
                                     _ => Ok(command),
@@ -1141,26 +1141,40 @@ impl Workspace {
                 let path = path.to_owned();
                 cx.spawn(async move |workspace, cx| {
                     while refresh.recv().await.is_ok() {
-                        let Ok(inlay_refresh) = editor.update(cx, |editor, cx| {
-                            let text = editor.text().clone();
-                            let (semantic_refresh, inlay_refresh, diagnostics) =
-                                document.take_updates(&text);
-                            if let Some(diagnostics) = diagnostics {
-                                DiagnosticSettler::apply_or_defer(
-                                    &diagnostic_settler,
-                                    editor,
-                                    &text,
-                                    diagnostics,
-                                    cx,
-                                );
-                            }
-                            if semantic_refresh {
-                                editor.refresh(cx);
-                            }
-                            inlay_refresh
-                        }) else {
+                        let Ok((inlay_refresh, progress, diagnostics_updated)) =
+                            editor.update(cx, |editor, cx| {
+                                let text = editor.text().clone();
+                                let (semantic_refresh, inlay_refresh, diagnostics) =
+                                    document.take_updates(&text);
+                                let progress = document.take_lean_progress();
+                                let diagnostics_updated = diagnostics.is_some();
+                                if let Some(diagnostics) = diagnostics {
+                                    DiagnosticSettler::apply_or_defer(
+                                        &diagnostic_settler,
+                                        editor,
+                                        &text,
+                                        diagnostics,
+                                        cx,
+                                    );
+                                }
+                                if semantic_refresh {
+                                    editor.refresh(cx);
+                                }
+                                (inlay_refresh, progress, diagnostics_updated)
+                            })
+                        else {
                             break;
                         };
+                        if progress.is_some() || diagnostics_updated {
+                            _ = workspace.update(cx, |this, cx| {
+                                this.on_lean_document_updated(
+                                    &path,
+                                    progress,
+                                    diagnostics_updated,
+                                    cx,
+                                );
+                            });
+                        }
                         if inlay_refresh {
                             cx.update(|cx| inlay_hints.refresh(cx));
                             if let Ok(Some(panel)) =
@@ -1180,6 +1194,14 @@ impl Workspace {
                 panel.invalidate_source_inlay_hints(path, cx);
                 panel.schedule_snapshot_alignment(cx);
             });
+        }
+        if self.tabs.active() == Some(path)
+            && self.is_lean_file(path)
+            && let Some(file) = self.files.get(path)
+            && file.language_server.is_some()
+        {
+            let editor = file.editor.clone();
+            self.refresh_lean_infoview(&editor, true, cx);
         }
     }
 
@@ -1649,7 +1671,10 @@ impl Workspace {
                 {
                     server.name().to_owned()
                 } else {
-                    server.local_display_name(&self.lsp.startup_lsp.server(*server).command)
+                    server.local_display_name_for_root(
+                        &self.lsp.startup_lsp.server(*server).command,
+                        &key.root,
+                    )
                 }
             }
             ServiceServer::External(server) => server.server.command.clone(),
@@ -2344,6 +2369,7 @@ builtin_all = [
     ("tombi", {".toml": "toml"}, "Tombi"),
     ("yaml", {".yaml": "yaml"}, "Yaml"),
     ("marksman", {".md": "markdown"}, "Marksman"),
+    ("lean4", {".lean": "lean4"}, "Lean"),
 ]
 
 def match_entry(entry, file_name, lang):

@@ -119,6 +119,7 @@ pub(super) fn file_type_icon(
         "json" | "jsonc" => glyph(IconName::Braces, 0x926100, 0xf9bd50),
         "toml" => mark(include_bytes!("file_icons/toml.svg"), 0xaa3135, 0xf17b7d),
         "yaml" => glyph(IconName::FileCog, 0xaa3135, 0xf17b7d),
+        "lean4" | "lean" => mark(include_bytes!("file_icons/lean.svg"), 0x3949ab, 0x8c9eff),
         "ini" | "conf" | "dotenv" | "ignore" => glyph(IconName::FileCog, 0x4e6480, 0x92aecf),
         "diff" => glyph(IconName::FileDiff, 0x4e6480, 0x92aecf),
         "text" if association.is_none() && resources.is_source_file(path) => {
@@ -226,7 +227,8 @@ fn file_icons_render_at_tree_and_tab_sizes() -> anyhow::Result<()> {
             let wasm = render("module.wasm")?;
             let binary = render("payload.bin")?;
             let python = render("app.py")?;
-            let icons = [&text, &wasm, &binary, &python];
+            let lean = render("Main.lean")?;
+            let icons = [&text, &wasm, &binary, &python, &lean];
             for (index, icon) in icons.iter().enumerate() {
                 assert!(icon.pixels().any(|pixel| pixel != icon.get_pixel(0, 0)));
                 assert!(!icons[..index].contains(icon));

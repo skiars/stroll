@@ -1,0 +1,143 @@
+{
+  "name": "lean4",
+  "scopeName": "source.lean4",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#attributes" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.documentation.lean4",
+          "begin": "/-[-!]",
+          "end": "-/",
+          "patterns": [
+            { "include": "#blockComment" }
+          ]
+        },
+        { "include": "#blockComment" },
+        {
+          "name": "comment.line.double-dash.lean4",
+          "match": "--.*$"
+        }
+      ]
+    },
+    "blockComment": {
+      "name": "comment.block.lean4",
+      "begin": "/-",
+      "end": "-/",
+      "patterns": [
+        { "include": "#blockComment" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.lean4",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.lean4",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.lean4",
+      "match": "(?<![\\p{L}\\p{N}_'])'(?:\\\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\\\\r\\n])'"
+    },
+    "attributes": {
+      "name": "meta.attribute.lean4",
+      "begin": "@\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": { "name": "entity.other.attribute-name.lean4" }
+      },
+      "endCaptures": {
+        "0": { "name": "entity.other.attribute-name.lean4" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        {
+          "name": "entity.other.attribute-name.lean4",
+          "match": "[A-Za-z_][A-Za-z0-9_.'?!]*"
+        }
+      ]
+    },
+    "numbers": {
+      "name": "constant.numeric.lean4",
+      "match": "(?<![\\p{L}\\p{N}_'])(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d[\\d_]*)?)(?![\\p{L}\\p{N}_'])"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.command.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.])#(?:check_failure|check|eval|print|reduce|guard_msgs|where|synth|exit)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "name": "keyword.control.sorry.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:sorry|admit)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "name": "storage.modifier.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:private|protected|noncomputable|partial|unsafe)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "match": "(?<![\\p{L}\\p{N}_.'])(structure|class|inductive|coinductive)(?![\\p{L}\\p{N}_'])(?:\\s+([\\p{L}_][\\p{L}\\p{N}_.'?!]*))?",
+          "captures": {
+            "1": { "name": "keyword.declaration.lean4" },
+            "2": { "name": "entity.name.type.lean4" }
+          }
+        },
+        {
+          "match": "(?<![\\p{L}\\p{N}_.'])(theorem|lemma|def|abbrev|instance|axiom|opaque)(?![\\p{L}\\p{N}_'])(?:\\s+([\\p{L}_][\\p{L}\\p{N}_.'?!]*))?",
+          "captures": {
+            "1": { "name": "keyword.declaration.lean4" },
+            "2": { "name": "entity.name.function.lean4" }
+          }
+        },
+        {
+          "name": "keyword.declaration.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:example|macro_rules|macro|syntax|elab|infixl|infixr|infix|prefix|postfix|notation|declare_syntax_cat)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "name": "keyword.other.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:import|export|open|namespace|section|end|variable|universe|set_option|attribute|mutual|deriving)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "name": "keyword.control.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:by|have|let|show|suffices|calc|match|nomatch|with|if|then|else|for|in|do|return|fun|forall|where|extending|only|using|generalizing)(?![\\p{L}\\p{N}_'])"
+        },
+        {
+          "name": "keyword.control.lean4",
+          "match": "[λ∀∃·]"
+        },
+        {
+          "name": "keyword.control.tactic.lean4",
+          "match": "(?<![\\p{L}\\p{N}_.'])(?:intros|intro|apply|exact|refine|rewrite|rw|dsimp|simpa|simp|unfold|ring|linarith|omega|aesop|cases|by_cases|induction|rcases|obtain|constructor|split|change|funext|ext|congr|decide|norm_num|assumption|contradiction|trivial|rfl|subst|revert|generalize|clear|rename_i|repeat|try|first|all_goals|any_goals|focus|done)(?![\\p{L}\\p{N}_'])"
+        }
+      ]
+    },
+    "types": {
+      "name": "support.type.lean4",
+      "match": "(?<![\\p{L}\\p{N}_.'])(?:Type|Sort|Prop|Nat|Int|Bool|String|Char|List|Array|Option|Unit|Empty|True|False)(?![\\p{L}\\p{N}_'])"
+    },
+    "constants": {
+      "name": "constant.language.boolean.lean4",
+      "match": "(?<![\\p{L}\\p{N}_.'])(?:true|false)(?![\\p{L}\\p{N}_'])"
+    },
+    "operators": {
+      "name": "keyword.operator.lean4",
+      "match": ":=|=>|->|<-|<=|>=|!=|&&|\\|\\||::|\\+\\+|<\\|>|>>=|<\\$>|\\*>|<\\*>|[→←↔⊢⟨⟩∧∨¬≤≥≠∈∉⊆∪∩∘×+\\-*/%=<>!]"
+    }
+  }
+}

@@ -762,6 +762,7 @@ impl Workspace {
             self.file_information.remove(&replaced);
             self.remove_image_tab(&replaced, window);
             self.forget_editor_preview(&replaced);
+            self.forget_lean_infoview(&replaced);
         }
         self.finish_tab_selection_with_options(
             previous.as_deref(),
@@ -1453,17 +1454,22 @@ impl Workspace {
             file.revision += 1;
             file.pending_draft = true;
             let path = path.clone();
+            let revision = file.revision;
+            let editor = editor.clone();
             if let Some(resync_path) = resync {
                 self.sync_document_paths(vec![resync_path], window, cx);
             }
             self.schedule_draft_write(window, cx);
             self.refresh_auto_language(&path, true, window, cx);
+            self.on_lean_file_edited(&path, revision);
+            self.refresh_lean_infoview(&editor, false, cx);
             cx.notify();
             return;
         }
         file.git.clear_hunk(&editor, cx);
         file.revision += 1;
         file.pending_draft = true;
+        let revision = file.revision;
         let changed_local_doc = path.is_absolute()
             && self
                 .doc
@@ -1501,6 +1507,8 @@ impl Workspace {
         }
         self.schedule_draft_write(window, cx);
         self.refresh_auto_language(&path, true, window, cx);
+        self.on_lean_file_edited(&path, revision);
+        self.refresh_lean_infoview(&editor, false, cx);
         cx.notify();
     }
 
@@ -1672,6 +1680,7 @@ pub(super) fn language_for(path: &Path) -> &'static str {
         ) => "cpp",
         Some("css") => "css",
         Some("html" | "htm") => "html",
+        Some("lean") => "lean4",
         _ => {
             crate::language::resources::LanguageResources::builtin_for_path(path).unwrap_or("text")
         }

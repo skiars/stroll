@@ -3,6 +3,7 @@ mod clangd;
 mod completion;
 mod editor;
 mod indentation;
+pub(crate) mod lean;
 mod process_memory;
 mod transport;
 
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use futures_channel::oneshot;
 use gpui_component::input::{Rope, RopeExt};
 use lsp_types::{
@@ -50,6 +51,7 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const DOCUMENT_FORMATTING: &str = "textDocument/formatting";
 const WORKSPACE_CONFIGURATION_CHANGED: &str = "workspace/didChangeConfiguration";
+const WATCHED_FILES_CHANGED: &str = "workspace/didChangeWatchedFiles";
 const COMMAND_EDIT_CAPTURED: &str = "The editor will handle the text changes";
 const DIAGNOSTIC_DEBOUNCE: Duration = Duration::from_millis(150);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
@@ -125,15 +127,29 @@ pub(crate) struct ServerOptions {
     pub initialization: Value,
     pub workspace: Option<Value>,
     pub dynamic_formatting: bool,
+    pub initialize_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl ServerOptions {
+    pub(crate) fn new(
+        initialization: Value,
+        workspace: Option<Value>,
+        dynamic_formatting: bool,
+    ) -> Self {
+        Self {
+            initialization,
+            workspace,
+            dynamic_formatting,
+            initialize_timeout: INITIALIZE_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
 }
 
 impl From<Value> for ServerOptions {
     fn from(initialization: Value) -> Self {
-        Self {
-            initialization,
-            workspace: None,
-            dynamic_formatting: true,
-        }
+        Self::new(initialization, None, true)
     }
 }
 
@@ -401,6 +417,8 @@ struct DocumentUpdates {
     diagnostics: Option<(Rope, Vec<Diagnostic>)>,
     semantic_refresh: bool,
     inlay_refresh: bool,
+    lean_progress: Vec<lean::FileProgressProcessingInfo>,
+    lean_progress_changed: bool,
 }
 
 pub struct Document {
@@ -438,6 +456,23 @@ impl Document {
             std::mem::take(&mut updates.inlay_refresh),
             diagnostics,
         )
+    }
+
+    pub(crate) fn take_lean_progress(&self) -> Option<Vec<lean::FileProgressProcessingInfo>> {
+        let mut updates = self.updates.lock().unwrap();
+        std::mem::take(&mut updates.lean_progress_changed).then(|| updates.lean_progress.clone())
+    }
+
+    pub(crate) fn restart(&self, text: Rope) {
+        _ = self
+            .client
+            .0
+            .events
+            .send(Event::Restart(self.key.clone(), text));
+    }
+
+    pub(crate) fn uri(&self) -> &str {
+        &self.key.uri
     }
 
     pub(crate) fn changed(&self, text: Rope) {
@@ -672,6 +707,15 @@ enum Query {
     Format(FormattingOptions),
     IndentOnType(Position),
     RustOnEnter(Position, Rope),
+    LeanPlainGoal(Position),
+    LeanPlainTermGoal(Position),
+    LeanRpcConnect,
+    LeanRpcCall {
+        session_id: String,
+        position: Position,
+        method: String,
+        params: Value,
+    },
 }
 
 #[derive(Default)]
@@ -703,6 +747,16 @@ enum Event {
         text: Rope,
         reply: Reply,
     },
+    LeanRpcKeepAlive {
+        document: DocumentId,
+        session_id: String,
+    },
+    LeanRpcRelease {
+        document: DocumentId,
+        session_id: String,
+        refs: Vec<lean::RpcRef>,
+    },
+    Restart(DocumentId, Rope),
     Incoming(Value),
     Disconnected(anyhow::Error),
     Stop,
@@ -715,6 +769,7 @@ struct OpenDocument {
     version: i32,
     synced_version: Arc<AtomicI32>,
     diagnostics: Vec<Diagnostic>,
+    lean_progress: Vec<lean::FileProgressProcessingInfo>,
     refresh: async_channel::Sender<()>,
     updates: SharedDocumentUpdates,
     pull_due: Option<Instant>,
@@ -728,6 +783,14 @@ impl OpenDocument {
             self.updates.lock().unwrap().diagnostics = Some((self.text.clone(), diagnostics));
             _ = self.refresh.try_send(());
         }
+    }
+
+    fn update_lean_progress(&mut self, processing: Vec<lean::FileProgressProcessingInfo>) {
+        self.lean_progress.clone_from(&processing);
+        let mut updates = self.updates.lock().unwrap();
+        updates.lean_progress = processing;
+        updates.lean_progress_changed = true;
+        _ = self.refresh.try_send(());
     }
 }
 
@@ -881,7 +944,7 @@ impl Session {
                 }
             }
         }))?;
-        let deadline = Instant::now() + INITIALIZE_TIMEOUT;
+        let deadline = Instant::now() + self.options.initialize_timeout;
         let mut deferred = Vec::new();
         let version = loop {
             match self
@@ -968,6 +1031,7 @@ impl Session {
                 let (open_close, _) = self.sync_options();
                 if open_close {
                     if self.documents.contains_key(&uri) {
+                        self.clear_lean_progress(&uri);
                         self.notify(
                             "textDocument/didClose",
                             json!({ "textDocument": { "uri": uri } }),
@@ -986,6 +1050,7 @@ impl Session {
                         version: 1,
                         synced_version,
                         diagnostics: Vec::new(),
+                        lean_progress: Vec::new(),
                         refresh,
                         updates,
                         pull_due,
@@ -1009,6 +1074,7 @@ impl Session {
                     .is_some_and(|open| open.id == document.id)
                 {
                     self.documents.remove(&document.uri);
+                    self.clear_lean_progress(&document.uri);
                     if self.sync_options().0 {
                         self.notify(
                             "textDocument/didClose",
@@ -1062,6 +1128,80 @@ impl Session {
             } => {
                 if !reply.is_canceled() {
                     self.query(document, query, text, reply)?;
+                }
+            }
+            Event::LeanRpcKeepAlive {
+                document,
+                session_id,
+            } => {
+                if self
+                    .documents
+                    .get(&document.uri)
+                    .is_some_and(|open| open.id == document.id)
+                {
+                    self.notify(
+                        "$/lean/rpc/keepAlive",
+                        json!({ "uri": document.uri, "sessionId": session_id }),
+                    )?;
+                }
+            }
+            Event::LeanRpcRelease {
+                document,
+                session_id,
+                refs,
+            } => {
+                if !refs.is_empty()
+                    && self
+                        .documents
+                        .get(&document.uri)
+                        .is_some_and(|open| open.id == document.id)
+                {
+                    self.notify(
+                        "$/lean/rpc/release",
+                        json!({ "uri": document.uri, "sessionId": session_id, "refs": refs }),
+                    )?;
+                }
+            }
+            Event::Restart(document, text) => {
+                let pull_due = self.diagnostic_deadline();
+                if let Some((language, refresh)) = self
+                    .documents
+                    .get_mut(&document.uri)
+                    .filter(|open| open.id == document.id)
+                    .map(|open| {
+                        open.version = 1;
+                        open.synced_version.store(1, Ordering::Release);
+                        open.text = text.clone();
+                        open.diagnostics.clear();
+                        open.lean_progress.clear();
+                        open.pull_due = pull_due;
+                        open.pull_request = None;
+                        {
+                            let mut updates = open.updates.lock().unwrap();
+                            updates.diagnostics = Some((text.clone(), Vec::new()));
+                            updates.lean_progress.clear();
+                            updates.lean_progress_changed = true;
+                        }
+                        (open.language.clone(), open.refresh.clone())
+                    })
+                {
+                    self.clear_lean_progress(&document.uri);
+                    self.notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": document.uri } }),
+                    )?;
+                    self.notify(
+                        "textDocument/didOpen",
+                        json!({
+                            "textDocument": {
+                                "uri": document.uri,
+                                "languageId": language,
+                                "version": 1,
+                                "text": text.to_string(),
+                            }
+                        }),
+                    )?;
+                    _ = refresh.try_send(());
                 }
             }
             Event::Incoming(message) => self.incoming(message)?,
@@ -1148,7 +1288,16 @@ impl Session {
             _ = reply.send(Ok(Response::default()));
             return Ok(());
         }
-        if matches!(query, Query::Tokens(_) | Query::InlayHints(_)) && reply.is_canceled() {
+        if matches!(
+            query,
+            Query::Tokens(_)
+                | Query::InlayHints(_)
+                | Query::LeanPlainGoal(_)
+                | Query::LeanPlainTermGoal(_)
+                | Query::LeanRpcConnect
+                | Query::LeanRpcCall { .. }
+        ) && reply.is_canceled()
+        {
             return Ok(());
         }
         let supported = match &query {
@@ -1433,6 +1582,33 @@ impl Session {
                 });
                 (method, options.map(|options| options.legend.clone()))
             }
+            Query::LeanPlainGoal(position) => {
+                params["position"] = json!(position);
+                (Some("$/lean/plainGoal"), None)
+            }
+            Query::LeanPlainTermGoal(position) => {
+                params["position"] = json!(position);
+                (Some("$/lean/plainTermGoal"), None)
+            }
+            Query::LeanRpcConnect => {
+                params = json!({ "uri": document.uri });
+                (Some("$/lean/rpc/connect"), None)
+            }
+            Query::LeanRpcCall {
+                session_id,
+                position,
+                method,
+                params: rpc_params,
+            } => {
+                params = json!({
+                    "textDocument": { "uri": document.uri },
+                    "position": position,
+                    "sessionId": session_id,
+                    "method": method,
+                    "params": rpc_params,
+                });
+                (Some("$/lean/rpc/call"), None)
+            }
             _ => (None, None),
         };
         if let Some(method) = method {
@@ -1455,7 +1631,7 @@ impl Session {
             self.pending.insert(
                 id,
                 Pending {
-                    deadline: Instant::now() + REQUEST_TIMEOUT,
+                    deadline: Instant::now() + self.options.request_timeout,
                     kind: PendingKind::Query {
                         reply,
                         legend,
@@ -1523,7 +1699,12 @@ impl Session {
             let registrations = params
                 .registrations
                 .into_iter()
-                .filter(|registration| registration.method != WORKSPACE_CONFIGURATION_CHANGED)
+                .filter(|registration| {
+                    !matches!(
+                        registration.method.as_str(),
+                        WORKSPACE_CONFIGURATION_CHANGED | WATCHED_FILES_CHANGED
+                    )
+                })
                 .map(|registration| {
                     ensure!(
                         registration.method == DOCUMENT_FORMATTING,
@@ -1544,7 +1725,7 @@ impl Session {
             ensure!(
                 params.unregisterations.iter().all(|item| matches!(
                     item.method.as_str(),
-                    DOCUMENT_FORMATTING | WORKSPACE_CONFIGURATION_CHANGED
+                    DOCUMENT_FORMATTING | WORKSPACE_CONFIGURATION_CHANGED | WATCHED_FILES_CHANGED
                 )),
                 "Unsupported registration method"
             );
@@ -1608,6 +1789,19 @@ impl Session {
             } else if method == "$/progress" {
                 if let Ok(params) = serde_json::from_value(message["params"].clone()) {
                     self.update_progress(params);
+                }
+            } else if method == "$/lean/fileProgress"
+                && let Ok(params) = serde_json::from_value::<lean::LeanFileProgressParams>(
+                    message["params"].clone(),
+                )
+            {
+                let uri = params.text_document.uri;
+                let processing = params.processing;
+                if self.documents.contains_key(&uri) {
+                    self.update_lean_progress(&uri, &processing);
+                    if let Some(document) = self.documents.get_mut(&uri) {
+                        document.update_lean_progress(processing);
+                    }
                 }
             } else if method == "textDocument/publishDiagnostics"
                 && let Ok(params) =
@@ -1755,6 +1949,36 @@ impl Session {
         _ = self.changed.try_send(());
     }
 
+    fn update_lean_progress(&self, uri: &str, processing: &[lean::FileProgressProcessingInfo]) {
+        let Some(summary) = lean::format_progress_summary(processing) else {
+            self.clear_lean_progress(uri);
+            return;
+        };
+        let token = ProgressToken::String(format!("lean-progress:{uri}"));
+        let mut tasks = self.progress.lock().unwrap();
+        let index = tasks.iter().position(|(existing, _)| existing == &token);
+        let progress = ServerProgress {
+            title: "Lean".into(),
+            message: Some(summary),
+            percentage: None,
+        };
+        if let Some(index) = index {
+            tasks[index].1 = progress;
+        } else {
+            tasks.push((token, progress));
+        }
+        _ = self.changed.try_send(());
+    }
+
+    fn clear_lean_progress(&self, uri: &str) {
+        let token = ProgressToken::String(format!("lean-progress:{uri}"));
+        let mut tasks = self.progress.lock().unwrap();
+        if let Some(index) = tasks.iter().position(|(existing, _)| existing == &token) {
+            tasks.remove(index);
+            _ = self.changed.try_send(());
+        }
+    }
+
     fn diagnostic_deadline(&self) -> Option<Instant> {
         self.capabilities
             .diagnostic_provider
@@ -1794,7 +2018,7 @@ impl Session {
             self.pending.insert(
                 id,
                 Pending {
-                    deadline: now + REQUEST_TIMEOUT,
+                    deadline: now + self.options.request_timeout,
                     kind: PendingKind::Diagnostics {
                         document: DocumentId {
                             uri: uri.clone(),
@@ -1881,12 +2105,28 @@ impl Session {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LspRpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for LspRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LSP: {}", self.message)
+    }
+}
+
+impl std::error::Error for LspRpcError {}
+
 fn response_value(message: &Value) -> Result<Value> {
     if let Some(error) = message.get("error") {
-        bail!(
-            "LSP: {}",
-            error["message"].as_str().unwrap_or("Request failed")
-        );
+        let code = error["code"].as_i64().unwrap_or(0);
+        let message = error["message"]
+            .as_str()
+            .unwrap_or("Request failed")
+            .to_owned();
+        return Err(LspRpcError { code, message }.into());
     }
     Ok(message["result"].clone())
 }
@@ -2081,7 +2321,7 @@ print("Unexpected startup output")
                     },
                     async {
                         _ = timed_out.recv().await;
-                        bail!("missing {mode} diagnostics");
+                        anyhow::bail!("missing {mode} diagnostics");
                     },
                 ))
             };

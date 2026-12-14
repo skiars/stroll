@@ -333,32 +333,14 @@ impl LanguageResources {
         if textmate.languages.is_empty() {
             return;
         }
-        let palette: HashMap<_, _> = SCOPE_STYLES
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, name))| !name.is_empty())
-            .map(|(index, &(_, name))| {
-                (
-                    giallo::Color::from_hex(&format!("#{:06x}", index + 1)).unwrap(),
-                    SharedString::new_static(name),
-                )
-            })
-            .collect();
-        let rules: Vec<_> = SCOPE_STYLES.iter().enumerate().map(|(index, &(scope, _))| {
-            json!({"scope": scope, "settings": {"foreground": format!("#{:06x}", index + 1)}})
-        }).collect();
-
-        let theme = json!({"name": "stroll", "colors": {"editor.foreground": "#000000", "editor.background": "#ffffff"}, "tokenColors": rules});
-        if let Err(error) = textmate
-            .registry
-            .add_theme_from_bytes(theme.to_string().as_bytes())
-        {
-            eprintln!("Could not initialize TextMate scopes: {error}");
-            return;
-        }
-        textmate.registry.link_grammars();
+        let palette = match init_textmate_registry(&mut textmate.registry) {
+            Ok(palette) => palette,
+            Err(error) => {
+                eprintln!("Could not initialize TextMate scopes: {error}");
+                return;
+            }
+        };
         let registry = Arc::new(textmate.registry);
-        let palette = Arc::new(palette);
         for (language, (name, is_source)) in textmate.languages {
             let key = self.register_name(&language);
             let tokenizer = textmate_tokens::Tokenizer {
@@ -524,6 +506,7 @@ impl LanguageResources {
             return display.to_owned().into();
         }
         match id {
+            "lean4" => "Lean 4".into(),
             "ini" => "INI".into(),
             "dotenv" => "Dotenv".into(),
             "conf" => "Config".into(),
@@ -545,7 +528,7 @@ impl LanguageResources {
         );
         for name in LanguageRegistry::singleton().languages() {
             let id = name.as_ref();
-            if id.starts_with("stroll-language-") {
+            if id.starts_with("stroll-language-") || id == "lean" {
                 continue;
             }
             by_id
@@ -579,6 +562,7 @@ impl LanguageResources {
             "less",
             "scss",
             "vue",
+            "lean4",
             "ini",
             "dotenv",
             "conf",
@@ -760,12 +744,13 @@ impl TextMate {
     }
 }
 
-const SCOPE_STYLES: &[(&str, &str)] = &[
+pub(super) const SCOPE_STYLES: &[(&str, &str)] = &[
     ("comment", "comment"),
     ("comment.block.documentation", "comment.doc"),
     ("string", "string"),
     ("constant.numeric", "number"),
     ("constant.language", "constant"),
+    ("keyword.control.sorry", "lean.sorry"),
     ("keyword", "keyword"),
     ("keyword.operator", "operator"),
     ("storage", "keyword"),
@@ -773,6 +758,7 @@ const SCOPE_STYLES: &[(&str, &str)] = &[
     ("entity.name.type", "type"),
     ("entity.name.function", "function"),
     ("entity.name.function.member", "function.method"),
+    ("entity.other.attribute-name", "attribute"),
     ("variable", "variable"),
     ("variable.other.property", "property"),
     ("entity.name.namespace", "namespace"),
@@ -781,6 +767,37 @@ const SCOPE_STYLES: &[(&str, &str)] = &[
     ("meta.interpolation", ""),
     ("invalid", ""),
 ];
+
+pub(super) fn init_textmate_registry(
+    registry: &mut giallo::Registry,
+) -> std::result::Result<Arc<HashMap<giallo::Color, SharedString>>, giallo::Error> {
+    let palette = SCOPE_STYLES
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, name))| !name.is_empty())
+        .map(|(index, &(_, name))| {
+            (
+                giallo::Color::from_hex(&format!("#{:06x}", index + 1)).unwrap(),
+                SharedString::new_static(name),
+            )
+        })
+        .collect();
+    let rules: Vec<_> = SCOPE_STYLES
+        .iter()
+        .enumerate()
+        .map(|(index, &(scope, _))| {
+            json!({"scope": scope, "settings": {"foreground": format!("#{:06x}", index + 1)}})
+        })
+        .collect();
+    let theme = json!({
+        "name": "stroll",
+        "colors": {"editor.foreground": "#000000", "editor.background": "#ffffff"},
+        "tokenColors": rules,
+    });
+    registry.add_theme_from_bytes(theme.to_string().as_bytes())?;
+    registry.link_grammars();
+    Ok(Arc::new(palette))
+}
 
 fn read_repo(repo: &Repository, path: &Path, size: usize) -> Result<Vec<u8>> {
     if repo.ssh.is_none() {
@@ -797,6 +814,7 @@ fn valid_name(value: &str) -> bool {
 
 fn builtin_search_aliases(id: &str) -> &'static [&'static str] {
     match id {
+        "lean4" => &["lean"],
         "ini" => &["dosini", "systemd", "gitconfig", "editorconfig", "cfg"],
         "dotenv" => &["env", "properties"],
         "conf" => &["config", "nginx", "ssh", "tmux"],
@@ -1909,6 +1927,152 @@ export PORT=8080
             .context("override syntax")?;
         assert!(overridden.is_textmate_syntax(&syntax));
         assert!(highlights_keyword(&syntax, "customkw value\n", "customkw"));
+        Ok(())
+    }
+
+    #[test]
+    fn lean4_highlights_source_markdown_fences_and_picker_options() -> Result<()> {
+        builtin::register_grammars();
+        let resources = LanguageResources::default();
+        assert_eq!(
+            resources.for_path(Path::new("Proof.lean")).as_deref(),
+            Some("lean4")
+        );
+        assert_eq!(resources.display_name_for_id("lean4"), "Lean 4");
+
+        let available = resources.available_languages();
+        let lean_options: Vec<_> = available.iter().filter(|opt| opt.id == "lean4").collect();
+        assert_eq!(lean_options.len(), 1);
+        assert_eq!(lean_options[0].label, "Lean 4");
+        assert!(lean_options[0].aliases.iter().any(|alias| alias == "lean"));
+        assert!(available.iter().all(|opt| opt.id != "lean"));
+
+        let source = r#"/-- Doc comment -/
+/- outer /- inner -/ after_inner -/
+-- line comment
+import Std
+open Nat
+namespace Demo
+@[simp]
+theorem add_demo (n : Nat) : ∀ m : Nat, n + m = m + n := by
+  intro m
+  · simpa only [Nat.add_comm] using m
+  unfold Nat.add
+  by_cases h : m = 0
+  · split
+    · change m = 0
+    · nomatch h
+  rw [Nat.add_comm]
+  sorry
+def helper (x' : Bool) : Prop :=
+  let f := λ y => y
+  let c := 'a'
+  let s := "ok\n"
+  let k := 42
+  x' = true ∧ True
+lemma todo_lemma : ∃ x : Nat, x = 0 := by
+  generalizing k
+  admit
+#check helper
+end Demo
+"#;
+        struct Capture<'a>(&'a str);
+        impl HighlightStyleResolver for Capture<'_> {
+            fn style(&self, name: &str) -> Option<HighlightStyle> {
+                (name == self.0).then_some(HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let mut syntax = SyntaxHighlighter::new("lean4");
+        assert!(syntax.update(None, &Rope::from(source), None));
+        let has_capture =
+            |highlighter: &SyntaxHighlighter, text: &str, needle: &str, capture: &str| {
+                let start = text.find(needle).unwrap();
+                let range = start..start + needle.len();
+                highlighter
+                    .styles(&range, &Capture(capture))
+                    .iter()
+                    .any(|(span, _)| span.start <= range.start && span.end >= range.end)
+            };
+
+        for (needle, capture) in [
+            ("Doc comment", "comment.doc"),
+            ("after_inner", "comment"),
+            ("line comment", "comment"),
+            ("import", "keyword"),
+            ("open", "keyword"),
+            ("namespace", "keyword"),
+            ("simp", "attribute"),
+            ("theorem", "keyword"),
+            ("add_demo", "function"),
+            ("Nat", "type"),
+            ("∀", "keyword"),
+            (":=", "operator"),
+            ("by", "keyword"),
+            ("intro", "keyword"),
+            ("·", "keyword"),
+            ("simpa", "keyword"),
+            ("only", "keyword"),
+            ("using", "keyword"),
+            ("unfold", "keyword"),
+            ("by_cases", "keyword"),
+            ("split", "keyword"),
+            ("change", "keyword"),
+            ("nomatch", "keyword"),
+            ("generalizing", "keyword"),
+            ("rw", "keyword"),
+            ("sorry", "lean.sorry"),
+            ("def", "keyword"),
+            ("Prop", "type"),
+            ("λ", "keyword"),
+            ("=>", "operator"),
+            ("'a'", "string"),
+            ("ok", "string"),
+            ("42", "number"),
+            ("∧", "operator"),
+            ("lemma", "keyword"),
+            ("∃", "keyword"),
+            ("admit", "lean.sorry"),
+            ("#check", "keyword"),
+            ("end", "keyword"),
+        ] {
+            assert!(
+                has_capture(&syntax, source, needle, capture),
+                "missing {capture} for {needle}"
+            );
+        }
+
+        let md = "\
+```lean
+theorem fence_lean : Nat := by
+  rfl
+```
+
+```lean4
+/- block -/
+def fence_lean4 : Prop := sorry
+```
+";
+        let mut md_highlighter = SyntaxHighlighter::new("markdown");
+        assert!(md_highlighter.update(None, &Rope::from(md), None));
+        for (needle, capture) in [
+            ("theorem", "keyword"),
+            ("rfl", "keyword"),
+            ("block", "comment"),
+            ("def", "keyword"),
+            ("Prop", "type"),
+            ("sorry", "lean.sorry"),
+        ] {
+            assert!(
+                has_capture(&md_highlighter, md, needle, capture),
+                "missing {capture} for {needle} in markdown fence"
+            );
+        }
+        assert!(highlights_keyword("lean4", source, "theorem"));
+        assert!(highlights_keyword("markdown", md, "theorem"));
         Ok(())
     }
 }

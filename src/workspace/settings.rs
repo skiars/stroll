@@ -1680,6 +1680,7 @@ impl SettingsPage {
             (LanguageServer::Marksman, "Markdown", |c| {
                 &mut c.lsp.marksman.command
             }),
+            (LanguageServer::Lean, "Lean 4", |c| &mut c.lsp.lean.command),
         ] {
             let (command, source) = server
                 .local_command(startup_lsp.map_or("", |lsp| &lsp.server(server).command))

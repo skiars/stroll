@@ -62,7 +62,9 @@ macro_rules! session_fields {
             terminal,
             commit_draft,
             editor_markdown_split,
-            editor_svg_split
+            editor_svg_split,
+            lean_infoview_open,
+            lean_infoview_split
         )
     };
 }

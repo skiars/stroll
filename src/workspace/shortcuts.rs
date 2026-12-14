@@ -11,9 +11,10 @@ use super::{
     CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
     CompleteSuggestion, FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences,
     FormatDocument, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath, NextTab,
-    OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PreviousRepositoryPath,
-    PreviousTab, QuitApp, SaveFile, SaveFileAs, SelectLanguage, SwitchWorkspaceView,
-    ToggleSettings, ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal,
+    PreviousRepositoryPath, PreviousTab, QuitApp, RestartLeanFile, SaveFile, SaveFileAs,
+    SelectLanguage, SwitchWorkspaceView, ToggleLeanInfoView, ToggleSettings, ToggleTerminal,
+    ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -381,6 +382,24 @@ fn rules() -> Vec<Rule> {
         "editor.signature",
         "secondary-shift-space",
         ShowSignatureHelp,
+        Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "lean.toggle_infoview",
+        "alt-shift-i",
+        ToggleLeanInfoView,
+        Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "lean.pin_goal",
+        "alt-shift-p",
+        PinLeanGoal,
+        Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "lean.restart_file",
+        "alt-shift-r",
+        RestartLeanFile,
         Some(SOURCE_EDITOR)
     );
     bind!(

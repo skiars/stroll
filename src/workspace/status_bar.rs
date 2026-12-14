@@ -172,6 +172,10 @@ impl Workspace {
                 },
             )
             .when_some(
+                self.status_lean_infoview_button(path, status_size, cx, colors),
+                |bar, button| bar.child(button),
+            )
+            .when_some(
                 self.status_conflict_indicator(colors, cx),
                 |bar, indicator| bar.child(indicator),
             )
@@ -583,6 +587,47 @@ impl Workspace {
                     el.into_any_element()
                 }
             })
+    }
+
+    fn status_lean_infoview_button(
+        &self,
+        path: Option<&Path>,
+        status_size: f32,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<impl IntoElement> {
+        let active_is_lean = path.is_some_and(|p| self.is_lean_file(p));
+        let pin_count = self.lean_infoview.pins.len();
+        if self.tabs.active().is_none() || (!active_is_lean && pin_count == 0) {
+            return None;
+        }
+        let open = path.is_some_and(|p| self.lean_infoview_visible(p, cx));
+        let label = shortcuts::hint(
+            t!("lean_infoview.title").as_ref(),
+            "lean.toggle_infoview",
+            cx,
+        );
+        let text = if pin_count > 0 {
+            format!("InfoView ({pin_count})")
+        } else {
+            "InfoView".to_owned()
+        };
+        Some(
+            status_button("status-lean-infoview")
+                .debug_selector(|| "status-lean-infoview".into())
+                .label_size(px(status_size))
+                .toggled(open)
+                .icon(
+                    Icon::new(IconName::PanelRight)
+                        .size(px(12.))
+                        .text_color(if open { colors.accent } else { colors.muted }),
+                )
+                .label(text)
+                .tooltip(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_lean_infoview(cx);
+                })),
+        )
     }
 
     pub(super) fn status_wrap_button(

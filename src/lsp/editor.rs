@@ -46,6 +46,7 @@ pub(crate) const SEMANTIC_ROLES: &[&str] = &[
     "function.macro",
     "keyword.modifier",
     "keyword.self",
+    "lean.sorry",
 ];
 
 pub(crate) const DECLARATION: u32 = 1;
@@ -114,6 +115,7 @@ pub(super) const TOKEN_TYPES: &[&str] = &[
     "bitwise",
     "comparison",
     "logical",
+    "leanSorryLike",
 ];
 
 pub(super) const TOKEN_MODIFIERS: &[&str] = &[
@@ -436,6 +438,7 @@ fn theme_style(token: SemanticToken, legend: &SemanticTokensLegend) -> Option<u3
             "punctuation"
         }
         "arithmetic" | "bitwise" | "comparison" | "logical" => "operator",
+        "leanSorryLike" => "lean.sorry",
         name => name,
     };
     let flags = [
@@ -599,5 +602,36 @@ mod tests {
         );
         assert_eq!(value.token_type % SEMANTIC_VARIANTS, READONLY);
         assert_eq!(editor_position(&text, Position::new(0, 1)), None);
+    }
+
+    #[test]
+    fn translates_lean_sorry_like_semantic_token() {
+        let text = Rope::from("theorem demo : True := by sorry");
+        let legend = SemanticTokensLegend {
+            token_types: vec![SemanticTokenType::new("leanSorryLike")],
+            token_modifiers: Vec::new(),
+        };
+        let tokens = SemanticTokens {
+            result_id: None,
+            data: vec![SemanticToken {
+                delta_line: 0,
+                delta_start: 26,
+                length: 5,
+                token_type: 0,
+                token_modifiers_bitset: 0,
+            }],
+        };
+        let result = translate_tokens(&text, tokens, &legend);
+        assert_eq!(result.data.len(), 1);
+        let sorry = result.data[0];
+        assert_eq!(
+            (sorry.delta_line, sorry.delta_start, sorry.length),
+            (0, 26, 5)
+        );
+        assert_eq!(
+            SEMANTIC_ROLES[(sorry.token_type / SEMANTIC_VARIANTS) as usize],
+            "lean.sorry"
+        );
+        assert_eq!(sorry.token_type % SEMANTIC_VARIANTS, 0);
     }
 }

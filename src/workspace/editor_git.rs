@@ -448,6 +448,7 @@ impl Workspace {
                 );
             }
             this.refresh_caret_hints(&editor, false, window, cx);
+            this.refresh_lean_infoview(&editor, false, cx);
             this.refresh_selection_highlight(&editor, window, cx);
             if this.view == WorkspaceView::Editor
                 && this.active_file().is_some_and(|file| {

@@ -31,6 +31,7 @@ pub enum LanguageServer {
     Tombi,
     Yaml,
     Marksman,
+    Lean,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -103,6 +104,7 @@ impl LanguageServer {
             Self::Tombi => "tombi",
             Self::Yaml => "yaml-language-server",
             Self::Marksman => "marksman",
+            Self::Lean => "lake",
         }
     }
 
@@ -110,11 +112,12 @@ impl LanguageServer {
         match self {
             Self::Json => "json",
             Self::Yaml => "yaml",
+            Self::Lean => "lean4",
             _ => self.name(),
         }
     }
 
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Rust,
         Self::Clangd,
         Self::TypeScript,
@@ -125,6 +128,7 @@ impl LanguageServer {
         Self::Tombi,
         Self::Yaml,
         Self::Marksman,
+        Self::Lean,
     ];
 
     pub(crate) fn languages(self) -> &'static [(&'static str, &'static str)] {
@@ -160,6 +164,7 @@ impl LanguageServer {
             Self::Tombi => &[(".toml", "toml")],
             Self::Yaml => &[(".yaml", "yaml"), (".yml", "yaml")],
             Self::Marksman => &[(".md", "markdown"), (".markdown", "markdown")],
+            Self::Lean => &[(".lean", "lean4")],
         }
     }
 
@@ -201,10 +206,14 @@ impl LanguageServer {
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn local_display_name(self, configured: &str) -> String {
-        let (command, _) = self
+    pub(crate) fn local_display_name_for_root(self, configured: &str, root: &Path) -> String {
+        let (command, source) = self
             .local_command(configured)
             .expect("startup LSP configuration was validated");
+        let command = match source {
+            CommandSource::Path => self.default_command_for_root(root),
+            _ => command,
+        };
         command.get_program().to_string_lossy().into_owned()
     }
 
@@ -220,6 +229,7 @@ impl LanguageServer {
             Self::Tombi => "STROLL_TOMBI_LSP",
             Self::Yaml => "STROLL_YAML_LSP",
             Self::Marksman => "STROLL_MARKSMAN",
+            Self::Lean => "STROLL_LEAN_LSP",
         })
     }
 
@@ -233,6 +243,18 @@ impl LanguageServer {
         if self == Self::TypeScript {
             let mut command = crate::process::background(executable);
             command.arg("--stdio");
+            command
+        } else if self == Self::Lean {
+            let args: &[&str] = match Path::new(&executable)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+            {
+                Some(stem) if stem.eq_ignore_ascii_case("lake") => &["serve"],
+                Some(stem) if stem.eq_ignore_ascii_case("lean") => &["--server"],
+                _ => self.default_arguments(),
+            };
+            let mut command = crate::process::background(executable);
+            command.args(args);
             command
         } else {
             self.command_for(executable)
@@ -248,12 +270,25 @@ impl LanguageServer {
         }
     }
 
+    pub(crate) fn default_command_for_root(self, root: &Path) -> Command {
+        if self == Self::Lean {
+            if root.join("lakefile.toml").is_file() || root.join("lakefile.lean").is_file() {
+                return self.command_for("lake".into());
+            }
+            let mut command = crate::process::background("lean");
+            command.arg("--server");
+            return command;
+        }
+        self.default_command()
+    }
+
     pub(crate) fn default_arguments(self) -> &'static [&'static str] {
         match self {
             Self::TypeScript => &["--lsp", "--stdio"],
             Self::Html | Self::Json | Self::Yaml | Self::Vue => &["--stdio"],
             Self::Tombi => &["lsp"],
             Self::Marksman => &["server"],
+            Self::Lean => &["serve"],
             _ => &[],
         }
     }
@@ -264,11 +299,16 @@ impl LanguageServer {
 
     #[cfg(feature = "desktop")]
     pub(crate) fn lsp_options(self) -> crate::lsp::ServerOptions {
-        crate::lsp::ServerOptions {
-            initialization: self.initialization_options(),
-            workspace: self.workspace_settings(),
-            dynamic_formatting: true,
+        let mut options = crate::lsp::ServerOptions::new(
+            self.initialization_options(),
+            self.workspace_settings(),
+            true,
+        );
+        if self == Self::Lean {
+            options.initialize_timeout = std::time::Duration::from_secs(30);
+            options.request_timeout = std::time::Duration::from_secs(30);
         }
+        options
     }
 
     pub fn project_root(self, repository: &Path, file: &Path) -> PathBuf {
@@ -283,6 +323,7 @@ impl LanguageServer {
             Self::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
             Self::Python => &["pyproject.toml", "setup.py"],
             Self::Marksman => &[".marksman.toml"],
+            Self::Lean => &["lakefile.toml", "lakefile.lean", "lean-toolchain"],
             Self::Vue => unreachable!(),
         };
         // Let rust-analyzer discover the whole Cargo workspace. For other servers,
@@ -457,5 +498,108 @@ mod tests {
         ] {
             assert!(parse_command_line(invalid).is_none(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn lean_resolves_project_markers_and_selects_lake_or_lean_server() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let pkg_toml = root.join("pkg_toml");
+        let pkg_lean = root.join("pkg_lean");
+        let pkg_toolchain = root.join("pkg_toolchain");
+        let standalone = root.join("standalone");
+        for dir in [&pkg_toml, &pkg_lean, &pkg_toolchain, &standalone] {
+            std::fs::create_dir_all(dir.join("src"))?;
+        }
+        std::fs::write(pkg_toml.join("lakefile.toml"), "")?;
+        std::fs::write(pkg_lean.join("lakefile.lean"), "")?;
+        std::fs::write(
+            pkg_toolchain.join("lean-toolchain"),
+            "leanprover/lean4:v4.14.0\n",
+        )?;
+
+        for (file, expected_root) in [
+            ("pkg_toml/src/Main.lean", &pkg_toml),
+            ("pkg_lean/src/Main.lean", &pkg_lean),
+            ("pkg_toolchain/src/Main.lean", &pkg_toolchain),
+            ("standalone/src/Main.lean", &root.to_path_buf()),
+        ] {
+            let path = Path::new(file);
+            let project = BuiltinProject::resolve(root, path, &[], None).unwrap();
+            assert_eq!(project.server, LanguageServer::Lean);
+            assert_eq!(project.language_id, "lean4");
+            assert_eq!(project.root, *expected_root);
+            assert!(BuiltinProject::resolve(root, path, &[LanguageServer::Lean], None).is_none());
+        }
+
+        let cmd_args = |cmd: &Command| -> (String, Vec<String>) {
+            (
+                cmd.get_program().to_string_lossy().into_owned(),
+                cmd.get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.default_command_for_root(&pkg_toml)),
+            ("lake".into(), vec!["serve".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.default_command_for_root(&pkg_lean)),
+            ("lake".into(), vec!["serve".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.default_command_for_root(&pkg_toolchain)),
+            ("lean".into(), vec!["--server".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.default_command_for_root(root)),
+            ("lean".into(), vec!["--server".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.environment_command("/opt/bin/lake".into())),
+            ("/opt/bin/lake".into(), vec!["serve".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.environment_command("/opt/bin/lean".into())),
+            ("/opt/bin/lean".into(), vec!["--server".into()])
+        );
+        assert_eq!(
+            cmd_args(&LanguageServer::Lean.environment_command("/opt/bin/lean-wrapper".into())),
+            ("/opt/bin/lean-wrapper".into(), vec!["serve".into()])
+        );
+        let lean_options = LanguageServer::Lean.lsp_options();
+        assert_eq!(
+            lean_options.initialize_timeout,
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            lean_options.request_timeout,
+            std::time::Duration::from_secs(30)
+        );
+        if std::env::var_os("STROLL_LEAN_LSP").is_none() {
+            assert_eq!(
+                LanguageServer::Lean.local_display_name_for_root("", &pkg_toml),
+                "lake"
+            );
+            assert_eq!(
+                LanguageServer::Lean.local_display_name_for_root("", root),
+                "lean"
+            );
+            assert_eq!(
+                LanguageServer::Lean.local_display_name_for_root("/custom/lean-lsp", root),
+                "/custom/lean-lsp"
+            );
+        }
+        let rust_options = LanguageServer::Rust.lsp_options();
+        assert_eq!(
+            rust_options.initialize_timeout,
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            rust_options.request_timeout,
+            std::time::Duration::from_secs(4)
+        );
+        Ok(())
     }
 }

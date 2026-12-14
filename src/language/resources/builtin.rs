@@ -1,17 +1,20 @@
 use std::{
     path::{Component, Path},
-    sync::Once,
+    sync::{Arc, Once},
 };
 
 use gpui_component::{
-    highlighter::{GrammarConfig, LanguageRegistry},
+    highlighter::{GrammarConfig, IncrementalLanguageTokenizer, LanguageRegistry},
     input::{
         AutoClosingPair, BracketPair, IndentationRules, SyntaxContext,
         language_config::LanguageConfig,
     },
 };
 
-use super::config_lexer::{self, ConfigKind};
+use super::{
+    config_lexer::{self, ConfigKind},
+    init_textmate_registry, textmate_tokens,
+};
 
 pub(super) fn for_path(path: &Path) -> Option<&'static str> {
     let filename = path.file_name()?.to_str()?.to_ascii_lowercase();
@@ -84,6 +87,7 @@ pub(super) fn for_path(path: &Path) -> Option<&'static str> {
         "env" | "properties" | "sysctl" => Some("dotenv"),
         "conf" | "cnf" => Some("conf"),
         "diff" | "patch" => Some("diff"),
+        "lean" => Some("lean4"),
         _ => None,
     }
 }
@@ -174,16 +178,60 @@ pub(super) fn register_grammars() {
             registry.register(id, &GrammarConfig::plain(id));
             registry.register_incremental_tokenizer(id, config_lexer::tokenizer(kind));
         }
+        let mut lean_registry = giallo::Registry::default();
+        lean_registry
+            .add_grammar_from_bytes(include_bytes!("lean4.tmLanguage.json"))
+            .expect("valid built-in Lean 4 TextMate grammar");
+        let palette =
+            init_textmate_registry(&mut lean_registry).expect("valid built-in TextMate scopes");
+        let tokenizer = textmate_tokens::Tokenizer {
+            registry: Arc::new(lean_registry),
+            grammar: "lean4".into(),
+            palette,
+        };
+        let lean_tokenize: IncrementalLanguageTokenizer =
+            Arc::new(move |source, previous, cancelled| {
+                tokenizer.tokenize(source, previous, cancelled)
+            });
+        for id in ["lean4", "lean"] {
+            registry.register(id, &GrammarConfig::plain(id));
+            registry.register_incremental_tokenizer(id, lean_tokenize.clone());
+        }
     });
 }
 
 pub(super) fn install(cx: &mut gpui::App) {
     register_grammars();
     gpui_component::input::set_language_config("vue", vue_editing(), cx);
+    gpui_component::input::set_language_config("lean4", lean4_editing(), cx);
     let hash_config = hash_comment_editing();
     for id in ["ini", "dotenv", "conf", "ignore"] {
         gpui_component::input::set_language_config(id, hash_config.clone(), cx);
     }
+}
+
+fn lean4_editing() -> LanguageConfig {
+    LanguageConfig::default()
+        .line_comment("--")
+        .brackets([
+            BracketPair::new("(", ")"),
+            BracketPair::new("{", "}"),
+            BracketPair::new("[", "]"),
+            BracketPair::new("⟨", "⟩"),
+            BracketPair::new("«", "»"),
+        ])
+        .auto_closing_pairs(
+            [
+                AutoClosingPair::new("(", ")"),
+                AutoClosingPair::new("[", "]"),
+                AutoClosingPair::new("{", "}"),
+                AutoClosingPair::new("⟨", "⟩"),
+                AutoClosingPair::new("«", "»"),
+                AutoClosingPair::new("\"", "\""),
+            ]
+            .into_iter()
+            .map(|pair| pair.not_in([SyntaxContext::String, SyntaxContext::Comment])),
+        )
 }
 
 fn hash_comment_editing() -> LanguageConfig {

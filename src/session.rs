@@ -56,6 +56,10 @@ pub(crate) struct WorktreeSession {
     pub editor_markdown_split: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_svg_split: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lean_infoview_open: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lean_infoview_split: Option<f32>,
     pub source_history: SourceHistory,
     pub document: Option<PathBuf>,
     pub documents: BTreeMap<PathBuf, DocumentPosition>,
@@ -349,4 +353,30 @@ pub(crate) struct StandaloneSession {
     pub editor_markdown_split: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_svg_split: Option<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorktreeSession;
+
+    #[test]
+    fn worktree_session_lean_infoview_fields_are_optional_and_backward_compatible() {
+        let legacy: WorktreeSession = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.lean_infoview_open, None);
+        assert_eq!(legacy.lean_infoview_split, None);
+
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("lean_infoview_open"));
+        assert!(!serialized.contains("lean_infoview_split"));
+
+        let session = WorktreeSession {
+            lean_infoview_open: Some(false),
+            lean_infoview_split: Some(0.55),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: WorktreeSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.lean_infoview_open, Some(false));
+        assert_eq!(restored.lean_infoview_split, Some(0.55));
+    }
 }

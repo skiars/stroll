@@ -365,6 +365,7 @@ pub(crate) struct Lsp {
     pub tombi: Server,
     pub yaml: Server,
     pub marksman: Server,
+    pub lean: Server,
 }
 
 impl Default for Lsp {
@@ -381,6 +382,7 @@ impl Default for Lsp {
             tombi: Server::default(),
             yaml: Server::default(),
             marksman: Server::default(),
+            lean: Server::default(),
         }
     }
 }
@@ -398,6 +400,7 @@ impl Lsp {
             LanguageServer::Tombi => &self.tombi,
             LanguageServer::Yaml => &self.yaml,
             LanguageServer::Marksman => &self.marksman,
+            LanguageServer::Lean => &self.lean,
         }
     }
 }
@@ -506,6 +509,7 @@ impl Config {
             ("lsp.tombi.command", &self.lsp.tombi.command),
             ("lsp.yaml.command", &self.lsp.yaml.command),
             ("lsp.marksman.command", &self.lsp.marksman.command),
+            ("lsp.lean.command", &self.lsp.lean.command),
         ] {
             ensure!(
                 command.is_empty() || parse_command_line(command).is_some(),

@@ -31,7 +31,7 @@ impl SettingsPage {
                 t!("shortcut.scope.app"),
                 &["app.", "workspace.", "view.", "window.", "file."][..],
             ),
-            (t!("shortcut.scope.editor"), &["editor."]),
+            (t!("shortcut.scope.editor"), &["editor.", "lean."]),
             (t!("shortcut.scope.tree"), &["tree.", "locator."]),
             (t!("shortcut.group.preview"), &["large_file.", "image."]),
             (t!("shortcut.scope.git"), &["git."]),

@@ -710,6 +710,8 @@ impl Workspace {
             session.editor_previews = std::mem::take(&mut self.session.editor_previews);
             session.editor_markdown_split = self.session.editor_markdown_split;
             session.editor_svg_split = self.session.editor_svg_split;
+            session.lean_infoview_open = self.session.lean_infoview_open;
+            session.lean_infoview_split = self.session.lean_infoview_split;
         }
         session.source_history.normalize();
         self.source_caret = None;
@@ -735,6 +737,7 @@ impl Workspace {
             image.release(window);
         }
         self.editor_previews = EditorPreviews::default();
+        self.forget_all_lean_infoview();
         self.document_translation = Default::default();
         self.audio_preview.stop();
         self.review_loads.clear();

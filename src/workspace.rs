@@ -39,6 +39,7 @@ mod language_actions;
 mod language_picker;
 mod language_service;
 mod large_file;
+mod lean_infoview;
 mod line_alignment;
 mod locator;
 mod markdown_editing;
@@ -101,6 +102,7 @@ pub(in crate::workspace) use file_open::{
     preview_click, reveal_editor_range, source_highlighter_factory,
 };
 pub(crate) use file_open::{first_line_of, language_for_source};
+pub use lean_infoview::{PinLeanGoal, RestartLeanFile, ToggleLeanInfoView};
 pub(in crate::workspace) use repository_lifecycle::RECENT_REPOSITORY_LIMIT;
 pub use theme::apply_theme;
 pub(crate) use theme::{Palette, ui_code_font};
@@ -695,6 +697,7 @@ pub struct Workspace {
     pub(in crate::workspace) image_ui: ImagePreviewState,
     pub(in crate::workspace) images: HashMap<PathBuf, image_tab::ImageTab>,
     pub(in crate::workspace) editor_previews: EditorPreviews,
+    pub(in crate::workspace) lean_infoview: lean_infoview::LeanInfoViewState,
     pub(in crate::workspace) document_translation: document_translation::DocumentTranslation,
     pub(in crate::workspace) audio_preview: audio_preview::AudioPreview,
     pub(in crate::workspace) review_loads: HashMap<PathBuf, Vec<ReviewBufferCallback>>,
@@ -893,6 +896,7 @@ impl Workspace {
             image_ui: ImagePreviewState::new(cx),
             images: HashMap::new(),
             editor_previews: EditorPreviews::default(),
+            lean_infoview: lean_infoview::LeanInfoViewState::default(),
             document_translation: Default::default(),
             audio_preview: audio_preview::AudioPreview::default(),
             review_loads: HashMap::new(),
@@ -1571,6 +1575,7 @@ impl Workspace {
                 })
                 .child({
                     let body = self.editor_tab_body(path, source, cx, colors);
+                    let body = self.with_lean_infoview(path, body, window, cx, colors);
                     if is_conflicted {
                         v_flex()
                             .flex_1()
@@ -1872,6 +1877,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
             self.editor_previews.split_drag = None;
+            self.lean_infoview.split_drag = None;
         }
         self.sync_editor_preview_menu();
         self.refresh_active_editor_preview(window, cx);
@@ -2045,10 +2051,16 @@ impl Render for Workspace {
                 }
             }))
             .capture_any_mouse_down(cx.listener(Self::source_mouse_down))
-            .capture_any_mouse_up(cx.listener(Self::finish_editor_preview_resize))
+            .capture_any_mouse_up(cx.listener(|this, event, window, cx| {
+                this.finish_editor_preview_resize(event, window, cx);
+                this.finish_lean_infoview_resize(event, window, cx);
+            }))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(Self::finish_editor_preview_resize),
+                cx.listener(|this, event, window, cx| {
+                    this.finish_editor_preview_resize(event, window, cx);
+                    this.finish_lean_infoview_resize(event, window, cx);
+                }),
             )
             .when(self.view == WorkspaceView::Editor && !switching, |view| {
                 view.on_action(cx.listener(|this, _: &FindNextMatch, window, cx| {
@@ -2059,6 +2071,9 @@ impl Render for Workspace {
                 }))
                 .on_action(cx.listener(Self::find_references))
                 .on_action(cx.listener(Self::format_document))
+                .on_action(cx.listener(Self::toggle_lean_infoview_action))
+                .on_action(cx.listener(Self::pin_lean_goal_action))
+                .on_action(cx.listener(Self::restart_lean_file_action))
                 .on_action(cx.listener(Self::close_active_tab))
                 .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                     this.cycle_tabs(true, window, cx);

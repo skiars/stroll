@@ -823,6 +823,10 @@ fn syntax_style(
         "punctuation.special.markdown_heading".into(),
         json!({ "color": colors.function, "font_weight": 700 }),
     );
+    additional.insert(
+        "lean.sorry".into(),
+        json!({ "color": colors.warning, "font_weight": 600 }),
+    );
     if semantics {
         let surface = hsla(&colors.surface);
         let active_line =
@@ -853,6 +857,7 @@ fn syntax_style(
                 "operator" | "punctuation" => &colors.text,
                 // Keep the grammar's flow, modifier and literal colors for generic LSP keywords.
                 "keyword" | "keyword.self" => &colors.keyword,
+                "lean.sorry" => &colors.warning,
                 _ => unreachable!("unknown semantic role {role}"),
             };
             let underline = match role {
@@ -1040,7 +1045,7 @@ fn semantic_style(
     let declaration = flags & DECLARATION != 0;
     let deprecated = flags & DEPRECATED != 0;
     let weight = match role {
-        "function.macro" => 600,
+        "function.macro" | "lean.sorry" => 600,
         "type" | "enum" | "type.interface" | "function" | "function.method" if declaration => 500,
         _ => 400,
     };
@@ -1056,6 +1061,10 @@ fn semantic_style(
     }
     if deprecated {
         style["strikethrough"] = json!({ "thickness": 1.0 });
+    } else if role == "lean.sorry" {
+        style["underline"] = json!({
+            "color": foreground, "thickness": 1.0, "wavy": true,
+        });
     } else if let Some((color, pattern)) = underline
         && (role == "function.method" || (declaration && flags & READONLY != 0))
     {
@@ -1480,6 +1489,12 @@ mod tests {
                             );
                         }
                     }
+                    let sorry = highlight.style("lean.sorry.lsp.0").unwrap();
+                    assert_eq!(sorry.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+                    assert!(sorry.underline.is_some_and(|u| u.wavy));
+                    let sorry_tm = highlight.style("lean.sorry").unwrap();
+                    assert_eq!(sorry_tm.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+                    assert!(sorry_tm.color.is_some());
                 }
             }
         }

@@ -1483,7 +1483,7 @@ pub fn serve_lsp(options: &str) -> Result<()> {
                     server.bundle().is_none(),
                     "Managed language tools have not been installed"
                 );
-                server.default_command()
+                server.default_command_for_root(&options.project)
             };
             command.current_dir(&options.project);
             if let Some(environment) = &environment {

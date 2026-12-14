@@ -1255,15 +1255,22 @@ impl Workspace {
             }
             self.watch_editor_git(window, cx);
         }
-        if let Some(active_path) = self.tabs.active().map(Path::to_owned)
-            && conflict_editor::session_entry(
+        if let Some(active_path) = self.tabs.active().map(Path::to_owned) {
+            if conflict_editor::session_entry(
                 self.conflict_session.as_ref(),
                 self.repository.as_deref(),
                 &active_path,
             )
             .is_some()
-        {
-            self.ensure_conflict_file_data(&active_path, window, cx);
+            {
+                self.ensure_conflict_file_data(&active_path, window, cx);
+            }
+            if self.is_lean_file(&active_path)
+                && let Some(file) = self.files.get(&active_path)
+            {
+                let editor = file.editor.clone();
+                self.refresh_lean_infoview(&editor, changed, cx);
+            }
         }
         cx.notify();
     }
@@ -1500,6 +1507,7 @@ impl Workspace {
         self.file_information.remove(path);
         self.remove_image_tab(path, window);
         self.forget_editor_preview(path);
+        self.forget_lean_infoview(path);
     }
 
     pub(super) fn confirm_tab_close(
