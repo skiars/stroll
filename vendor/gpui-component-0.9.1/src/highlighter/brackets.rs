@@ -30,6 +30,8 @@ pub(crate) fn supports_rainbow_brackets(language: &str) -> bool {
         && !language.eq_ignore_ascii_case("plaintext")
         && !language.eq_ignore_ascii_case("markdown")
         && !language.eq_ignore_ascii_case("markdown_inline")
+        && !language.eq_ignore_ascii_case("diff")
+        && !language.eq_ignore_ascii_case("ignore")
 }
 
 #[inline]

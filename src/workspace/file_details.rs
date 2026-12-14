@@ -79,7 +79,13 @@ impl EditorLoad {
         } else {
             match repo {
                 Some(repo) => buffer.with_project(repo, path),
-                None => (buffer, ServerProject::for_local_file(path, None)),
+                None => {
+                    let language = initial_shebang_lsp_language(None, path, &buffer.text);
+                    (
+                        buffer,
+                        ServerProject::for_local_file(path, language.as_deref()),
+                    )
+                }
             }
         };
         Ok(Self::Text(buffer, project))

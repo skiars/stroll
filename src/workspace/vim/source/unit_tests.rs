@@ -9,7 +9,7 @@ use gpui_component::{
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range as LspRange};
 
 use super::{
-    Action, ExAction, Mode, Source, SubstituteCommand,
+    Action, ExAction, Mode, SetOptionOp, Source, SubstituteCommand, advance_file_command,
     edits::{compute_substitute_edits, increment_number_in_slice},
     motion::{first_non_blank, last_non_blank, last_row, motion, text_object},
     parse_ex_command,
@@ -821,4 +821,270 @@ fn registers_marks_macros_search_cgn_diagnostics_and_ex() {
         );
         assert_eq!(state_text(visual, editor), "omega\nbeta\nomega\n");
     });
+}
+
+#[test]
+fn ex_command_parsing_covers_all_commands_and_options() {
+    assert_eq!(parse_ex_command(":"), ExAction::Workspace(Action::Handled));
+    assert_eq!(
+        parse_ex_command(":   "),
+        ExAction::Workspace(Action::Handled)
+    );
+    assert_eq!(parse_ex_command(":$"), ExAction::GoToLine(None));
+    assert_eq!(parse_ex_command(":123"), ExAction::GoToLine(Some(123)));
+    assert_eq!(parse_ex_command(":noh"), ExAction::ClearSearch);
+    assert_eq!(parse_ex_command(":nohl"), ExAction::ClearSearch);
+    assert_eq!(parse_ex_command(":nohlsearch"), ExAction::ClearSearch);
+
+    for cmd in [":f", ":fi", ":fil", ":file", ":f!"] {
+        assert_eq!(parse_ex_command(cmd), ExAction::Workspace(Action::FileInfo));
+    }
+    assert_eq!(
+        parse_ex_command(":f   dir/my\\ file.rs  "),
+        ExAction::Workspace(Action::RenameFile("dir/my file.rs".into()))
+    );
+    assert_eq!(
+        parse_ex_command(":file next.txt"),
+        ExAction::Workspace(Action::RenameFile("next.txt".into()))
+    );
+
+    assert_eq!(parse_ex_command(":w"), ExAction::Workspace(Action::Save));
+    assert_eq!(
+        parse_ex_command(":write"),
+        ExAction::Workspace(Action::Save)
+    );
+    assert_eq!(
+        parse_ex_command(":w!"),
+        ExAction::Workspace(Action::SaveForce)
+    );
+    assert_eq!(
+        parse_ex_command(":write!"),
+        ExAction::Workspace(Action::SaveForce)
+    );
+    assert_eq!(
+        parse_ex_command(":w out\\ 1.txt"),
+        ExAction::Workspace(Action::SaveAs {
+            path: "out 1.txt".into(),
+            force: false,
+            saveas: false,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":write! out.txt"),
+        ExAction::Workspace(Action::SaveAs {
+            path: "out.txt".into(),
+            force: true,
+            saveas: false,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":sav copy.txt"),
+        ExAction::Workspace(Action::SaveAs {
+            path: "copy.txt".into(),
+            force: false,
+            saveas: true,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":saveas! copy\\ 2.txt"),
+        ExAction::Workspace(Action::SaveAs {
+            path: "copy 2.txt".into(),
+            force: true,
+            saveas: true,
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":sav"),
+        ExAction::Workspace(Action::UnknownCommand("sav".into()))
+    );
+
+    for cmd in [":wq", ":x", ":xit"] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::SaveAndClose)
+        );
+    }
+    for cmd in [":wq!", ":x!", ":xit!"] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::SaveAndCloseForce)
+        );
+    }
+    assert_eq!(
+        parse_ex_command(":wa"),
+        ExAction::Workspace(Action::SaveAll)
+    );
+    assert_eq!(
+        parse_ex_command(":wall"),
+        ExAction::Workspace(Action::SaveAll)
+    );
+    for cmd in [":q", ":quit", ":bd", ":bdelete"] {
+        assert_eq!(parse_ex_command(cmd), ExAction::Workspace(Action::Close));
+    }
+    for cmd in [":q!", ":quit!", ":bd!", ":bdelete!"] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::ForceClose)
+        );
+    }
+    assert_eq!(
+        parse_ex_command(":qa"),
+        ExAction::Workspace(Action::CloseAll)
+    );
+    assert_eq!(
+        parse_ex_command(":qall"),
+        ExAction::Workspace(Action::CloseAll)
+    );
+    assert_eq!(
+        parse_ex_command(":qa!"),
+        ExAction::Workspace(Action::ForceCloseAll)
+    );
+    assert_eq!(
+        parse_ex_command(":qall!"),
+        ExAction::Workspace(Action::ForceCloseAll)
+    );
+    for cmd in [":wqa", ":xa", ":wqall", ":xall"] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::SaveAndCloseAll)
+        );
+    }
+    assert_eq!(
+        parse_ex_command(":bn"),
+        ExAction::Workspace(Action::Tab(true))
+    );
+    assert_eq!(
+        parse_ex_command(":bnext"),
+        ExAction::Workspace(Action::Tab(true))
+    );
+    assert_eq!(
+        parse_ex_command(":bp"),
+        ExAction::Workspace(Action::Tab(false))
+    );
+    assert_eq!(
+        parse_ex_command(":bprev"),
+        ExAction::Workspace(Action::Tab(false))
+    );
+    assert_eq!(
+        parse_ex_command(":bprevious"),
+        ExAction::Workspace(Action::Tab(false))
+    );
+
+    assert_eq!(
+        parse_ex_command(":e"),
+        ExAction::Workspace(Action::Edit {
+            path: None,
+            force: false
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":edit!"),
+        ExAction::Workspace(Action::Edit {
+            path: None,
+            force: true
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":e a\\ b.rs"),
+        ExAction::Workspace(Action::Edit {
+            path: Some("a b.rs".into()),
+            force: false
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":edit! c.rs"),
+        ExAction::Workspace(Action::Edit {
+            path: Some("c.rs".into()),
+            force: true
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":ene"),
+        ExAction::Workspace(Action::EditNew)
+    );
+    assert_eq!(
+        parse_ex_command(":enew"),
+        ExAction::Workspace(Action::EditNew)
+    );
+
+    assert_eq!(
+        parse_ex_command(":setf python"),
+        ExAction::Workspace(Action::SetFileType {
+            language: "python".into(),
+            force: false
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":setfiletype! rust"),
+        ExAction::Workspace(Action::SetFileType {
+            language: "rust".into(),
+            force: true
+        })
+    );
+
+    assert_eq!(
+        parse_ex_command(
+            ":set ft=rust filetype=py ft:bash filetype: ts=no ft? filetype? wrap nowrap wrap! invwrap wrap? nu number nonu nonumber nu! number! invnu invnumber nu? number?"
+        ),
+        ExAction::Workspace(Action::SetOption(vec![
+            SetOptionOp::FileTypeSet("rust".into()),
+            SetOptionOp::FileTypeSet("py".into()),
+            SetOptionOp::FileTypeSet("bash".into()),
+            SetOptionOp::FileTypeSet("".into()),
+            SetOptionOp::Unknown("ts=no".into()),
+            SetOptionOp::FileTypeQuery,
+            SetOptionOp::FileTypeQuery,
+            SetOptionOp::Wrap(Some(true)),
+            SetOptionOp::Wrap(Some(false)),
+            SetOptionOp::Wrap(None),
+            SetOptionOp::Wrap(None),
+            SetOptionOp::WrapQuery,
+            SetOptionOp::LineNumbers(Some(true)),
+            SetOptionOp::LineNumbers(Some(true)),
+            SetOptionOp::LineNumbers(Some(false)),
+            SetOptionOp::LineNumbers(Some(false)),
+            SetOptionOp::LineNumbers(None),
+            SetOptionOp::LineNumbers(None),
+            SetOptionOp::LineNumbers(None),
+            SetOptionOp::LineNumbers(None),
+            SetOptionOp::LineNumbersQuery,
+            SetOptionOp::LineNumbersQuery,
+        ]))
+    );
+    assert_eq!(
+        parse_ex_command(":setlocal ft="),
+        ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
+            String::new()
+        )]))
+    );
+    assert_eq!(
+        parse_ex_command(":se wrap?"),
+        ExAction::Workspace(Action::SetOption(vec![SetOptionOp::WrapQuery]))
+    );
+    assert_eq!(
+        parse_ex_command(":foobar arg"),
+        ExAction::Workspace(Action::UnknownCommand("foobar arg".into()))
+    );
+
+    // Ex command cap is 256 bytes (up from 64).
+    let mut pending = ":".to_owned();
+    let long_name = "a".repeat(120);
+    for ch in format!("f {long_name}").chars() {
+        let stroke = Keystroke {
+            key: ch.to_string(),
+            key_char: Some(ch.to_string()),
+            modifiers: Modifiers::none(),
+        };
+        assert_eq!(advance_file_command(&mut pending, &stroke, Some(ch)), None);
+    }
+    assert_eq!(pending.len(), 123);
+    let enter = Keystroke {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: Modifiers::none(),
+    };
+    assert_eq!(
+        advance_file_command(&mut pending, &enter, None),
+        Some(Action::RenameFile(long_name))
+    );
 }

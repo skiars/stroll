@@ -1509,27 +1509,41 @@ impl Workspace {
                 file.pending_draft = true;
                 file.path = target.clone();
                 if file.language_override.is_none() {
-                    self.source_resources(&target).configure_editor(&target, cx);
-                    let old_syntax = self.source_syntax_override(&path, language_for(&path));
-                    let new_syntax = self.source_syntax_override(&target, language_for(&target));
-                    let syntax_changed = old_syntax != new_syntax;
-                    file.editor.update(cx, |editor, cx| {
-                        let language = self.source_language(&target, editor.text());
-                        let language_changed = editor.language_name() != language;
-                        if language_changed {
-                            editor.set_highlighter(language, cx);
-                        }
-                        if syntax_changed {
-                            editor.set_highlighter_factory(
-                                source_highlighter_factory(new_syntax),
-                                cx,
-                            );
-                            editor.apply_highlighter_fold_candidates(Vec::new(), cx);
-                        }
-                        if syntax_changed || language_changed {
-                            editor.prepare_language(window, cx);
-                        }
-                    });
+                    let detected = self.detect_language(&target, &file.committed);
+                    let next_id: SharedString = detected.id.clone().into();
+                    let next_editor_lang: SharedString = detected.editor_language.clone().into();
+                    let next_syntax = (detected.syntax.as_ref()
+                        != detected.editor_language.as_str())
+                    .then_some(detected.syntax);
+                    let language_changed = file.detected_language != next_id;
+                    file.detected_language = next_id.clone();
+                    file._shebang_lsp_task = Task::ready(());
+                    if !file.large_file {
+                        self.source_resources(&target)
+                            .configure_editor_for_id(&detected.id, cx);
+                        let is_md = next_id == "markdown" || docs::is_markdown(&target);
+                        file.editor.update(cx, |editor, cx| {
+                            if is_md {
+                                if let Some(handler) = markdown_editing::newline_edit_handler() {
+                                    editor.set_newline_edit_handler(handler);
+                                }
+                            } else {
+                                editor.set_newline_edit_handler(|_, _| None);
+                            }
+                            let editor_lang_changed = editor.language_name() != next_editor_lang;
+                            if editor_lang_changed {
+                                editor.set_highlighter(next_editor_lang, cx);
+                            }
+                            if language_changed || editor_lang_changed {
+                                editor.set_highlighter_factory(
+                                    source_highlighter_factory(next_syntax),
+                                    cx,
+                                );
+                                editor.apply_highlighter_fold_candidates(Vec::new(), cx);
+                                editor.prepare_language(window, cx);
+                            }
+                        });
+                    }
                 }
                 self.files.insert(target.clone(), file);
                 self.resolve_file_language_service(&target, cx);

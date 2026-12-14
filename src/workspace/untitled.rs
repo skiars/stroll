@@ -413,11 +413,15 @@ impl Workspace {
                     this.bind_untitled_path(&source, &path, document, saved, window, cx)
                 }) {
                     Ok(()) => {
-                        if close_after && this.tab_bar.confirming_close {
-                            if this.tab_is_dirty(&path) {
-                                this.confirm_tab_close(path, window, cx);
-                            } else {
-                                this.finish_tab_close(&path, window, cx);
+                        if close_after {
+                            if this.tab_bar.confirming_close {
+                                if this.tab_is_dirty(&path) {
+                                    this.confirm_tab_close(path, window, cx);
+                                } else {
+                                    this.finish_tab_close(&path, window, cx);
+                                }
+                            } else if !this.tab_is_dirty(&path) {
+                                this.close_tabs(vec![path], window, cx);
                             }
                         }
                     }
@@ -435,7 +439,7 @@ impl Workspace {
         .detach();
     }
 
-    fn bind_untitled_path(
+    pub(super) fn bind_untitled_path(
         &mut self,
         source: &Path,
         path: &Path,
@@ -508,7 +512,7 @@ impl Workspace {
     }
 }
 
-fn untitled_destination(
+pub(super) fn untitled_destination(
     repo: Option<&Repository>,
     dest: PathBuf,
     is_bound: bool,

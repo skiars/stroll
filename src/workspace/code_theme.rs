@@ -616,6 +616,7 @@ struct Colors {
     bracket_1: String,
     bracket_2: String,
     bracket_3: String,
+    diff_plus: String,
 }
 
 fn colors(
@@ -691,6 +692,7 @@ fn colors(
         bracket_1: color(bracket_1),
         bracket_2: color(bracket_2),
         bracket_3: color(bracket_3),
+        diff_plus: color(if dark { "#6fd8a8" } else { "#1a7f37" }),
         surface,
         block_surface,
     }
@@ -807,6 +809,8 @@ fn syntax_style(
         ("constant.builtin", &colors.literal),
         ("constant.builtin.boolean", &colors.literal),
         ("constant.builtin.number", &colors.number),
+        ("string.diff.plus", &colors.diff_plus),
+        ("constant.diff.minus", &colors.error),
         ("escape", &colors.string),
     ] {
         additional.insert(name.into(), color(value));
@@ -1524,6 +1528,30 @@ mod tests {
         assert_eq!(surface(CodeTheme::Prism, ThemeMode::Light), hsla("#ffffff"));
         assert_eq!(surface(CodeTheme::Neon, ThemeMode::Dark), hsla("#081629"));
         assert_eq!(surface(CodeTheme::Paper, ThemeMode::Light), hsla("#fbf7ef"));
+    }
+
+    #[test]
+    fn diff_captures_resolve_distinct_contrast_fitted_colors() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let app = app_backgrounds(mode)
+                .iter()
+                .map(|background| hsla(background))
+                .collect::<Vec<_>>();
+            for theme in CodeTheme::ALL {
+                let highlight = highlight_theme(theme, CodeContrast::Standard, mode, &app, false);
+                let plus = highlight.style("string.diff.plus").and_then(|s| s.color);
+                let minus = highlight.style("constant.diff.minus").and_then(|s| s.color);
+                assert!(
+                    plus.is_some(),
+                    "{theme:?} {mode:?} missing string.diff.plus"
+                );
+                assert!(
+                    minus.is_some(),
+                    "{theme:?} {mode:?} missing constant.diff.minus"
+                );
+                assert_ne!(plus, minus, "{theme:?} {mode:?} diff plus/minus collided");
+            }
+        }
     }
 
     #[test]

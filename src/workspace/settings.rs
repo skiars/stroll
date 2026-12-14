@@ -649,6 +649,7 @@ impl Workspace {
         }
         if previous.files != config.files {
             let associations = &self.config.file_associations;
+            let mut updated_detected = Vec::new();
             for (path, file) in &self.files {
                 if file.language_override.is_some() {
                     continue;
@@ -663,11 +664,20 @@ impl Workspace {
                     .map(|(_, syntax)| syntax)
                     .or(scoped);
                 if previous != next {
+                    updated_detected.push((
+                        path.clone(),
+                        SharedString::from(self.auto_detected_language_id(path, &file.committed)),
+                    ));
                     file.editor.update(cx, |editor, cx| {
                         editor.set_highlighter_factory(source_highlighter_factory(next), cx);
                         editor.apply_highlighter_fold_candidates(Vec::new(), cx);
                         editor.prepare_language(window, cx);
                     });
+                }
+            }
+            for (path, detected) in updated_detected {
+                if let Some(file) = self.files.get_mut(&path) {
+                    file.detected_language = detected;
                 }
             }
             if let Some(panel) = &self.git {
@@ -755,7 +765,8 @@ impl Workspace {
             }
         }
         if previous.editor.line_numbers != config.editor.line_numbers {
-            for file in self.files.values() {
+            for file in self.files.values_mut() {
+                file.line_numbers = config.editor.line_numbers;
                 file.editor.update(cx, |editor, cx| {
                     editor.set_line_number(config.editor.line_numbers, window, cx)
                 });

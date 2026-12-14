@@ -873,14 +873,30 @@ impl Workspace {
             .collect()
     }
 
+    pub(super) fn effective_lsp_language(&self, path: &Path, file: &OpenFile) -> Option<String> {
+        if file.language_override.is_some() {
+            return file.language_override.clone();
+        }
+        if file.detected_language != "text"
+            && language_for(path) == "text"
+            && self.source_resources(path).for_path(path).is_none()
+        {
+            return Some(file.detected_language.to_string());
+        }
+        None
+    }
+
     pub(super) fn resolve_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let file = self.files.get_mut(path).unwrap();
+        let Some(file) = self.files.get(path) else {
+            return;
+        };
         if file.large_file {
             return;
         }
+        let language = self.effective_lsp_language(path, file);
+        let file = self.files.get_mut(path).unwrap();
         file._lsp_resolve = Task::ready(());
         let editor = file.editor.downgrade();
-        let language = file.language_override.clone();
         file.server_project = None;
         self.connect_file_to_language_service(path, cx);
 
@@ -991,15 +1007,15 @@ impl Workspace {
         });
         let language: SharedString = file
             .language_override
-            .as_deref()
-            .unwrap_or_else(|| language_for(path))
-            .into();
+            .clone()
+            .map(SharedString::from)
+            .unwrap_or_else(|| file.detected_language.clone());
         let is_markdown = self.is_effective_markdown(path);
         let completion_activation = if is_markdown {
             CompletionActivation::Link
         } else if file.language_override.as_ref().map_or_else(
             || {
-                !matches!(language.as_ref(), "text" | "plaintext")
+                self.source_resources(path).is_source_language(&language)
                     || self.source_resources(path).is_source_file(path)
             },
             |_| self.source_resources(path).is_source_language(&language),

@@ -725,17 +725,39 @@ pub(super) fn scope_diff_document(
         ]
         .map(|(side, path)| (side, path.cloned()))
         {
-            if let Some(path) = path
-                && let Some(language) = workspace.path_highlight_override(Path::new(path.as_ref()))
-            {
-                let resources = workspace.source_resources(Path::new(path.as_ref()));
-                if language == "markdown"
-                    || resources.scoped_syntax("markdown").as_ref() == Some(&language)
-                    || resources.is_textmate_syntax(&language)
-                {
-                    document = document.with_syntax_line_limit(64 * 1024);
+            if let Some(path) = path {
+                let path_ref = Path::new(path.as_ref());
+                let resources = workspace.source_resources(path_ref);
+                if let Some(language) = workspace.path_highlight_override(path_ref) {
+                    if language == "markdown"
+                        || resources.scoped_syntax("markdown").as_ref() == Some(&language)
+                        || resources.is_textmate_syntax(&language)
+                    {
+                        document = document.with_syntax_line_limit(64 * 1024);
+                    }
+                    document = document.with_side_language(side, language);
+                } else if path_ref.extension().is_none() && resources.for_path(path_ref).is_none() {
+                    let first_line = document
+                        .patch_source_lines()
+                        .find(|(s, line, _)| *line == 1 && *s == side)
+                        .or_else(|| {
+                            (side == DiffSide::Original)
+                                .then(|| {
+                                    document
+                                        .patch_source_lines()
+                                        .find(|(s, line, _)| *line == 1 && *s == DiffSide::Modified)
+                                })
+                                .flatten()
+                        })
+                        .map(|(_, _, line)| line);
+                    if let Some(first_line) = first_line
+                        && let Some((_, syntax)) = resources.for_first_line(first_line)
+                    {
+                        document = document
+                            .with_syntax_line_limit(64 * 1024)
+                            .with_side_language(side, syntax);
+                    }
                 }
-                document = document.with_side_language(side, language);
             }
         }
     }

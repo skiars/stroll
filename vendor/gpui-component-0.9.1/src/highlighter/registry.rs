@@ -670,7 +670,18 @@ impl LanguageRegistry {
     }
 
     pub(crate) fn tokenizer(&self, name: &str) -> Option<RegisteredTokenizer> {
-        self.tokenizers.lock().unwrap().get(name).cloned()
+        let tokenizers = self.tokenizers.lock().unwrap();
+        if let Some(tokenizer) = tokenizers.get(name) {
+            return Some(tokenizer.clone());
+        }
+        if name.starts_with("stroll-language-") {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        tokenizers.get(lower.as_str()).cloned().or_else(|| {
+            let canonical = super::language_name(&lower);
+            tokenizers.get(canonical.as_ref()).cloned()
+        })
     }
 
     /// Registers a named Markdown grammar with document-scoped code fence aliases.

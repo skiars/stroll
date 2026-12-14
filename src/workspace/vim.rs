@@ -1,3 +1,4 @@
+mod ex;
 mod go;
 pub(super) mod source;
 
@@ -586,7 +587,7 @@ impl Workspace {
                         || (control
                             && matches!(
                                 key.key.as_str(),
-                                "v" | "d" | "u" | "b" | "f" | "r" | "a" | "x" | "e" | "y"
+                                "v" | "d" | "u" | "b" | "f" | "r" | "a" | "x" | "e" | "y" | "g"
                             ))
                         || (is_replace && plain_key(key).is_some())));
             if should_dispatch {
@@ -875,13 +876,15 @@ impl Workspace {
                 let Some(focus) = window.focused(cx) else {
                     return false;
                 };
-                let focus_out = cx.on_focus_out(&focus, window, |this, _, _, _| {
+                let focus_out = cx.on_focus_out(&focus, window, |this, _, _, cx| {
                     this.vim.preview_command = None;
+                    cx.notify();
                 });
                 self.vim.preview_command = Some(PreviewCommand {
                     pending: ":".into(),
                     _focus_out: focus_out,
                 });
+                cx.notify();
             }
             _ => return false,
         }
@@ -902,6 +905,7 @@ impl Workspace {
         }
         if key.key == "escape" && !key.modifiers.modified() {
             self.vim.preview_command = None;
+            cx.notify();
             return true;
         }
         let plain = plain_key(key);
@@ -909,18 +913,29 @@ impl Workspace {
             && (key.modifiers.modified() || !matches!(key.key.as_str(), "enter" | "backspace"))
         {
             self.vim.preview_command = None;
+            cx.notify();
             return false;
         }
         if let Some(action) = source::advance_file_command(&mut command.pending, key, plain) {
             self.vim.preview_command = None;
-            if !matches!(action, source::Action::Save | source::Action::SaveAndClose)
-                || self.active_file().is_some()
+            if !matches!(
+                action,
+                source::Action::Save
+                    | source::Action::SaveForce
+                    | source::Action::SaveAndClose
+                    | source::Action::SaveAndCloseForce
+                    | source::Action::SaveAs { .. }
+                    | source::Action::RenameFile(_)
+                    | source::Action::SetOption(_)
+                    | source::Action::SetFileType { .. }
+            ) || self.active_file().is_some()
             {
                 self.vim_source_action(action, window, cx);
             }
         } else if command.pending.is_empty() {
             self.vim.preview_command = None;
         }
+        cx.notify();
         true
     }
 
@@ -1765,6 +1780,20 @@ impl Workspace {
             )
     }
 
+    pub(super) fn active_vim_ex_command(&self, window: &Window, cx: &App) -> Option<&str> {
+        if !self.config.current().keyboard.vim_mode {
+            return None;
+        }
+        if let Some(preview) = &self.vim.preview_command
+            && preview.pending.starts_with(':')
+        {
+            return Some(preview.pending.as_str());
+        }
+        self.vim_source(window, cx)
+            .map(|file| file.vim.pending())
+            .filter(|pending| pending.starts_with(':'))
+    }
+
     pub(super) fn vim_status(
         &self,
         file: Option<&OpenFile>,
@@ -1780,7 +1809,9 @@ impl Workspace {
             return (group.pl(STATUS_ITEM_GAP).child(button), toggle_width);
         }
 
-        let pending = if let Some(hint) = &self.vim.hint {
+        let pending = if self.active_vim_ex_command(window, cx).is_some() {
+            String::new()
+        } else if let Some(hint) = &self.vim.hint {
             hint.kind.display(&hint.prefix, SPACE)
         } else if let Some(file) = self.vim_source(window, cx) {
             file.vim.pending().to_owned()

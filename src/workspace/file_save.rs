@@ -189,16 +189,7 @@ impl Workspace {
     }
 
     pub(super) fn auto_detected_language_id(&self, path: &Path, source: &Rope) -> String {
-        if untitled::is_untitled(path) {
-            return "text".to_owned();
-        }
-        if let Some((id, _)) = self.associated_highlight(path) {
-            return id.to_owned();
-        }
-        if let Some(id) = self.source_resources(path).for_path(path) {
-            return id.to_string();
-        }
-        language_for_source(path, source).to_owned()
+        self.detect_language(path, source).id
     }
 
     pub(super) fn auto_detected_language_display(
@@ -206,34 +197,16 @@ impl Workspace {
         path: &Path,
         source: &Rope,
     ) -> SharedString {
-        if untitled::is_untitled(path) {
-            return "Plain Text".into();
-        }
-        if let Some((id, _)) = self.associated_highlight(path) {
-            return SharedString::from(id.to_owned());
-        }
-        if let Some(name) = self.source_resources(path).display_name_for_path(path) {
-            return name;
-        }
-        self.source_resources(path)
-            .display_name_for_id(language_for_source(path, source))
+        self.detect_language(path, source).display
     }
 
     pub(super) fn effective_language_display(&self, file: &OpenFile) -> SharedString {
         let path = &file.path;
+        let resources = self.source_resources(self.effective_detection_path(path).unwrap_or(path));
         if let Some(override_id) = &file.language_override {
-            return self.source_resources(path).display_name_for_id(override_id);
+            return resources.display_name_for_id(override_id);
         }
-        if untitled::is_untitled(path) {
-            return "Plain Text".into();
-        }
-        self.associated_highlight(path)
-            .map(|(id, _)| SharedString::from(id.to_owned()))
-            .or_else(|| self.source_resources(path).display_name_for_path(path))
-            .unwrap_or_else(|| {
-                self.source_resources(path)
-                    .display_name_for_id(language_for(path))
-            })
+        resources.display_name_for_id(&file.detected_language)
     }
 
     pub(super) fn is_effective_markdown(&self, path: &Path) -> bool {
@@ -244,7 +217,8 @@ impl Workspace {
         {
             return override_id == "markdown";
         }
-        !untitled::is_untitled(path) && docs::is_markdown(path)
+        self.effective_detection_path(path)
+            .is_some_and(docs::is_markdown)
     }
 
     pub(super) fn preview_kind_for(&self, path: &Path) -> Option<editor_preview::PreviewKind> {
@@ -259,10 +233,8 @@ impl Workspace {
                 _ => None,
             };
         }
-        if untitled::is_untitled(path) {
-            return None;
-        }
-        editor_preview::PreviewKind::for_path(path)
+        self.effective_detection_path(path)
+            .and_then(editor_preview::PreviewKind::for_path)
     }
 
     pub(super) fn set_file_language(
@@ -276,29 +248,40 @@ impl Workspace {
             return;
         };
         let language_changed = file.language_override != language_override;
+        let detected = language_override
+            .is_none()
+            .then(|| self.detect_language(path, file.editor.read(cx).text()));
         let target_id = match &language_override {
             Some(id) => id.clone(),
-            None => self.auto_detected_language_id(path, file.editor.read(cx).text()),
+            None => detected.as_ref().unwrap().id.clone(),
         };
-        let resources = self.source_resources(path);
+        let editor_language = match &language_override {
+            Some(id) => id.clone(),
+            None => detected.as_ref().unwrap().editor_language.clone(),
+        };
+        let eff = self.effective_detection_path(path).unwrap_or(path);
+        let resources = self.source_resources(eff);
+        resources.configure_editor_for_id(&target_id, cx);
         let syntax = if language_override.is_some() {
-            resources.configure_editor_for_id(&target_id, cx);
             Some(resources.syntax_for_language(&target_id))
         } else {
-            if !untitled::is_untitled(path) {
-                resources.configure_editor(path, cx);
-            }
-            if untitled::is_untitled(path) {
-                Some(SharedString::from("text"))
-            } else {
-                self.source_syntax_override(path, &target_id)
-            }
+            let detected = detected.as_ref().unwrap();
+            (detected.syntax.as_ref() != detected.editor_language.as_str())
+                .then(|| detected.syntax.clone())
         };
         let is_md = language_override.as_deref().map_or_else(
-            || !untitled::is_untitled(path) && docs::is_markdown(path),
+            || {
+                target_id == "markdown"
+                    || self
+                        .effective_detection_path(path)
+                        .is_some_and(docs::is_markdown)
+            },
             |id| id == "markdown",
         );
         let editor = file.editor.clone();
+        let detected_for_auto = language_override
+            .is_none()
+            .then(|| SharedString::from(target_id));
         editor.update(cx, |editor, cx| {
             if is_md {
                 if let Some(handler) = markdown_editing::newline_edit_handler() {
@@ -308,16 +291,91 @@ impl Workspace {
                 editor.set_newline_edit_handler(|_, _| None);
             }
             editor.set_highlighter_factory(source_highlighter_factory(syntax), cx);
-            editor.set_highlighter(target_id, cx);
+            editor.set_highlighter(editor_language, cx);
             editor.apply_highlighter_fold_candidates(Vec::new(), cx);
+            editor.prepare_language(window, cx);
         });
         if let Some(file) = self.files.get_mut(path) {
             file.language_override = language_override;
+            if let Some(detected) = detected_for_auto {
+                file.detected_language = detected;
+            }
+            file._shebang_lsp_task = Task::ready(());
         }
         if language_changed {
             self.resolve_file_language_service(path, cx);
         }
         self.refresh_active_editor_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_auto_language(
+        &mut self,
+        path: &Path,
+        debounce_lsp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(path) else {
+            return;
+        };
+        if file.large_file || file.language_override.is_some() {
+            return;
+        }
+        let detected = self.detect_language(path, &file.committed);
+        if detected.id == file.detected_language.as_ref() {
+            return;
+        }
+        let eff = self.effective_detection_path(path).unwrap_or(path);
+        let resources = self.source_resources(eff);
+        resources.configure_editor_for_id(&detected.id, cx);
+        let syntax = (detected.syntax.as_ref() != detected.editor_language.as_str())
+            .then(|| detected.syntax.clone());
+        let is_md = detected.id == "markdown"
+            || self
+                .effective_detection_path(path)
+                .is_some_and(docs::is_markdown);
+        let editor = file.editor.clone();
+        let next_id_shared: SharedString = detected.id.into();
+        let editor_language: SharedString = detected.editor_language.into();
+        if let Some(file) = self.files.get_mut(path) {
+            file.detected_language = next_id_shared;
+        }
+        editor.update(cx, |editor, cx| {
+            if is_md {
+                if let Some(handler) = markdown_editing::newline_edit_handler() {
+                    editor.set_newline_edit_handler(handler);
+                }
+            } else {
+                editor.set_newline_edit_handler(|_, _| None);
+            }
+            editor.set_highlighter_factory(source_highlighter_factory(syntax), cx);
+            editor.set_highlighter(editor_language, cx);
+            editor.apply_highlighter_fold_candidates(Vec::new(), cx);
+            editor.prepare_language(window, cx);
+        });
+        self.refresh_active_editor_preview(window, cx);
+        if !untitled::is_untitled(path) {
+            if debounce_lsp {
+                let target = path.to_owned();
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    _ = this.update(cx, |this, cx| {
+                        this.resolve_file_language_service(&target, cx);
+                    });
+                });
+                if let Some(file) = self.files.get_mut(path) {
+                    file._shebang_lsp_task = task;
+                }
+            } else {
+                if let Some(file) = self.files.get_mut(path) {
+                    file._shebang_lsp_task = Task::ready(());
+                }
+                self.resolve_file_language_service(path, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -967,6 +1025,7 @@ impl Workspace {
                     }
                 };
                 file.apply_synced_document(disk, reload, reload_large, window, cx);
+                this.refresh_auto_language(&target, false, window, cx);
                 this.queue_drafts(window, cx);
                 if this.standalone_state.standalone
                     && this

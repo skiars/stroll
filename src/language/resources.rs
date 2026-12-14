@@ -1,4 +1,5 @@
 mod builtin;
+mod config_lexer;
 mod textmate_tokens;
 
 use std::{
@@ -48,7 +49,7 @@ struct Contributions {
 }
 
 #[derive(Deserialize)]
-struct Language {
+pub(crate) struct Language {
     id: String,
     #[serde(default)]
     extensions: Vec<String>,
@@ -56,7 +57,11 @@ struct Language {
     filenames: Vec<String>,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default, rename = "firstLine")]
+    first_line: Option<String>,
     configuration: Option<PathBuf>,
+    #[serde(skip)]
+    first_line_regex: Option<regex::Regex>,
     #[serde(skip)]
     editing: Option<LanguageConfig>,
 }
@@ -260,6 +265,13 @@ impl LanguageResources {
         for entry in contributions.languages.into_iter().take(MAX_CONTRIBUTIONS) {
             let language = (|| -> Result<_> {
                 let mut language: Language = serde_json::from_value(entry)?;
+                if let Some(pattern) = language
+                    .first_line
+                    .as_deref()
+                    .filter(|pattern| pattern.len() <= 1000)
+                {
+                    language.first_line_regex = regex::Regex::new(pattern).ok();
+                }
                 if let Some(path) = &language.configuration {
                     let configuration = read(path, JSON_LIMIT)
                         .and_then(|bytes| decode::<EditorConfiguration>(&bytes))?;
@@ -411,6 +423,44 @@ impl LanguageResources {
             .or_else(|| Self::builtin_for_path(path).map(Into::into))
     }
 
+    pub(crate) fn for_path_with_id(&self, path: &Path) -> Option<(&str, SharedString)> {
+        if let Some((language, name)) = self.matched_grammar(path) {
+            return Some((language.id.as_str(), name.clone()));
+        }
+        Self::builtin_for_path(path).map(|id| (id, SharedString::from(id)))
+    }
+
+    pub(crate) fn match_first_line(&self, first_line: &str) -> Option<&Language> {
+        let line = first_line
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(['\r', '\n']);
+        self.languages.iter().find(|language| {
+            language
+                .first_line_regex
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(line))
+        })
+    }
+
+    pub(crate) fn for_first_line(&self, first_line: &str) -> Option<(&str, SharedString)> {
+        let language = self.match_first_line(first_line)?;
+        let syntax = self.names.get(&language.id)?.clone();
+        Some((language.id.as_str(), syntax))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn display_name_for_first_line(&self, first_line: &str) -> Option<SharedString> {
+        let language = self.match_first_line(first_line)?;
+        self.names.get(&language.id)?;
+        let display_name = language
+            .aliases
+            .iter()
+            .map(|alias| alias.trim())
+            .find(|alias| !alias.is_empty())
+            .unwrap_or(&language.id);
+        Some(display_name.to_owned().into())
+    }
+
     pub(crate) fn syntax_for_id(&self, id: &str) -> Option<SharedString> {
         self.names
             .get(id)
@@ -447,21 +497,13 @@ impl LanguageResources {
         }
     }
 
-    pub(crate) fn configure_editor(&self, path: &Path, cx: &mut gpui::App) {
-        let Some(language) = self.match_path(path) else {
-            return;
-        };
-        if let (Some(key), Some(editing)) = (self.names.get(&language.id), &language.editing) {
-            gpui_component::input::set_language_config(key, editing.clone(), cx);
-        }
-    }
-
     pub(crate) fn configure_editor_for_id(&self, id: &str, cx: &mut gpui::App) {
         let Some(language) = self.languages.iter().find(|language| language.id == id) else {
             return;
         };
         if let (Some(key), Some(editing)) = (self.names.get(&language.id), &language.editing) {
             gpui_component::input::set_language_config(key, editing.clone(), cx);
+            gpui_component::input::set_language_config(&language.id, editing.clone(), cx);
         }
     }
 
@@ -481,7 +523,14 @@ impl LanguageResources {
                 .unwrap_or(&language.id);
             return display.to_owned().into();
         }
-        id.to_owned().into()
+        match id {
+            "ini" => "INI".into(),
+            "dotenv" => "Dotenv".into(),
+            "conf" => "Config".into(),
+            "ignore" => "Ignore".into(),
+            "diff" => "Diff".into(),
+            _ => id.to_owned().into(),
+        }
     }
 
     pub(crate) fn available_languages(&self) -> Vec<LanguageOption> {
@@ -503,7 +552,7 @@ impl LanguageResources {
                 .entry(id.to_owned())
                 .or_insert_with(|| LanguageOption {
                     id: id.to_owned(),
-                    label: SharedString::from(id.to_owned()),
+                    label: self.display_name_for_id(id),
                     aliases: Vec::new(),
                 });
         }
@@ -530,18 +579,23 @@ impl LanguageResources {
             "less",
             "scss",
             "vue",
+            "ini",
+            "dotenv",
+            "conf",
+            "ignore",
+            "diff",
         ] {
-            by_id
+            let aliases = builtin_search_aliases(id);
+            let option = by_id
                 .entry(id.to_owned())
                 .or_insert_with(|| LanguageOption {
                     id: id.to_owned(),
-                    label: if id == "svg" {
-                        "SVG".into()
-                    } else {
-                        SharedString::from(id)
-                    },
+                    label: self.display_name_for_id(id),
                     aliases: Vec::new(),
                 });
+            if option.aliases.is_empty() && !aliases.is_empty() {
+                option.aliases = aliases.iter().map(|&alias| alias.to_owned()).collect();
+            }
         }
         let mut seen_custom = HashSet::new();
         for language in &self.languages {
@@ -739,6 +793,17 @@ fn read_repo(repo: &Repository, path: &Path, size: usize) -> Result<Vec<u8>> {
 
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.contains(['/', '\\', '\0'])
+}
+
+fn builtin_search_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "ini" => &["dosini", "systemd", "gitconfig", "editorconfig", "cfg"],
+        "dotenv" => &["env", "properties"],
+        "conf" => &["config", "nginx", "ssh", "tmux"],
+        "ignore" => &["gitignore", "dockerignore"],
+        "diff" => &["patch"],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
@@ -1549,6 +1614,301 @@ while header := reader.read(4):
         let resources = LanguageResources::load_with_home(Some(&repo), Some(&local_home));
         assert!(resources.for_path(Path::new("file.out")).is_none());
         assert!(resources.for_path(Path::new("file.loc")).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn textmate_first_line_matches_and_ignores_invalid_or_oversized_patterns() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path();
+        let pack_dir = home.join("language-packs/first-line");
+        std::fs::create_dir_all(&pack_dir)?;
+        let oversized = "a".repeat(1001);
+        std::fs::write(
+            pack_dir.join("package.json"),
+            json!({
+                "contributes": {
+                    "languages": [
+                        {
+                            "id": "rubyscript",
+                            "aliases": ["Ruby Script"],
+                            "firstLine": "^#!.*\\bruby\\b"
+                        },
+                        {
+                            "id": "brokenregex",
+                            "aliases": ["Broken"],
+                            "firstLine": "[unclosed"
+                        },
+                        {
+                            "id": "toolong",
+                            "aliases": ["Too Long"],
+                            "firstLine": oversized
+                        },
+                        {
+                            "id": "nogrammar",
+                            "aliases": ["No Grammar"],
+                            "firstLine": "^#!.*\\bnogrammar\\b"
+                        }
+                    ],
+                    "grammars": [
+                        {
+                            "language": "rubyscript",
+                            "scopeName": "source.rubyscript",
+                            "path": "./grammar.tmLanguage.json"
+                        },
+                        {
+                            "language": "brokenregex",
+                            "scopeName": "source.brokenregex",
+                            "path": "./grammar.tmLanguage.json"
+                        },
+                        {
+                            "language": "toolong",
+                            "scopeName": "source.toolong",
+                            "path": "./grammar.tmLanguage.json"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            pack_dir.join("grammar.tmLanguage.json"),
+            json!({
+                "scopeName": "source.rubyscript",
+                "patterns": [{
+                    "name": "keyword.control.rubyscript",
+                    "match": "\\bdef\\b"
+                }]
+            })
+            .to_string(),
+        )?;
+
+        // Also test a distinct grammar file for the invalid/oversized packs so their grammars load.
+        let extra_pack = home.join("language-packs/extra-first-line");
+        std::fs::create_dir_all(&extra_pack)?;
+        std::fs::write(
+            extra_pack.join("package.json"),
+            json!({
+                "contributes": {
+                    "languages": [
+                        {
+                            "id": "fallbackid",
+                            "firstLine": "^#\\s*-\\*-\\s*fallbackid\\s*-\\*-"
+                        }
+                    ],
+                    "grammars": [
+                        {
+                            "language": "fallbackid",
+                            "scopeName": "source.fallbackid",
+                            "path": "./grammar.tmLanguage.json"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            extra_pack.join("grammar.tmLanguage.json"),
+            json!({
+                "scopeName": "source.fallbackid",
+                "patterns": []
+            })
+            .to_string(),
+        )?;
+
+        let resources = LanguageResources::load_with_home(None, Some(home));
+
+        let line = "\u{feff}#!/usr/bin/env ruby\r\n";
+        assert_eq!(
+            resources
+                .match_first_line(line)
+                .map(|lang| lang.id.as_str()),
+            Some("rubyscript")
+        );
+        let (id, syntax) = resources
+            .for_first_line(line)
+            .context("firstLine should resolve syntax key")?;
+        assert_eq!(id, "rubyscript");
+        assert!(resources.is_textmate_syntax(&syntax));
+        assert_eq!(
+            resources.display_name_for_first_line(line).as_deref(),
+            Some("Ruby Script")
+        );
+        assert!(highlights_keyword(&syntax, "def greet\nend\n", "def"));
+
+        assert_eq!(
+            resources
+                .for_first_line("# -*- fallbackid -*-")
+                .map(|(id, _)| id),
+            Some("fallbackid")
+        );
+        assert_eq!(
+            resources
+                .display_name_for_first_line("# -*- fallbackid -*-")
+                .as_deref(),
+            Some("fallbackid")
+        );
+
+        assert!(
+            resources
+                .match_first_line("#!/usr/bin/env nogrammar")
+                .is_some()
+        );
+        assert!(
+            resources
+                .for_first_line("#!/usr/bin/env nogrammar")
+                .is_none()
+        );
+        assert!(
+            resources
+                .display_name_for_first_line("#!/usr/bin/env nogrammar")
+                .is_none()
+        );
+
+        assert!(resources.for_first_line("[unclosed").is_none());
+        assert!(resources.for_first_line(&oversized).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn linux_config_and_diff_paths_and_markdown_fences_highlight_with_overrides() -> Result<()> {
+        builtin::register_grammars();
+        let default_resources = LanguageResources::default();
+
+        for (file, expected) in [
+            ("Cargo.lock", "toml"),
+            ("Pipfile", "toml"),
+            ("poetry.lock", "toml"),
+            (".clang-format", "yaml"),
+            (".clang-tidy", "yaml"),
+            (".yamllint", "yaml"),
+            ("flake.lock", "json"),
+            (".eslintrc", "jsonc"),
+            (".babelrc", "jsonc"),
+            (".prettierrc", "jsonc"),
+            (".gitconfig", "ini"),
+            (".gitmodules", "ini"),
+            (".editorconfig", "ini"),
+            ("app.service", "ini"),
+            ("php.ini", "ini"),
+            ("/home/user/.aws/credentials", "ini"),
+            ("repo/.git/config", "ini"),
+            (".env", "dotenv"),
+            (".env.local", "dotenv"),
+            ("app.properties", "dotenv"),
+            ("os-release", "dotenv"),
+            ("nginx.conf", "conf"),
+            ("/home/user/.ssh/config", "conf"),
+            ("ssh_config", "conf"),
+            ("hosts", "conf"),
+            ("fstab", "conf"),
+            ("tmux.conf", "conf"),
+            ("custom.conf", "conf"),
+            (".gitignore", "ignore"),
+            (".dockerignore", "ignore"),
+            ("repo/.git/info/exclude", "ignore"),
+            ("changes.diff", "diff"),
+            ("fix.patch", "diff"),
+            ("Web.config", "xml"),
+            ("app.config", "xml"),
+            ("App.exe.config", "xml"),
+        ] {
+            assert_eq!(
+                default_resources.for_path(Path::new(file)).as_deref(),
+                Some(expected),
+                "{file}"
+            );
+        }
+        for file in ["config", "settings.config"] {
+            assert!(
+                default_resources.for_path(Path::new(file)).is_none(),
+                "{file}"
+            );
+        }
+
+        let available = default_resources.available_languages();
+        for (id, label, alias) in [
+            ("ini", "INI", "dosini"),
+            ("dotenv", "Dotenv", "env"),
+            ("conf", "Config", "ssh"),
+            ("ignore", "Ignore", "gitignore"),
+            ("diff", "Diff", "patch"),
+        ] {
+            let opt = available
+                .iter()
+                .find(|opt| opt.id == id)
+                .with_context(|| format!("missing language option {id}"))?;
+            assert_eq!(opt.label.as_ref(), label);
+            assert!(opt.aliases.iter().any(|item| item == alias), "{opt:?}");
+        }
+
+        let theme = HighlightTheme::default_dark();
+        let md = "\
+```diff
+--- a/app.conf
++++ b/app.conf
+@@ -1 +1 @@
+-old
++new
+```
+
+```patch
++added line
+```
+
+```ini
+[Unit]
+Description=Test
+```
+
+```conf
+listen 443;
+```
+
+```dotenv
+export PORT=8080
+```
+
+```gitignore
+!keep/*.log
+```
+";
+        let mut md_highlighter = SyntaxHighlighter::new("markdown");
+        assert!(md_highlighter.update(None, &Rope::from(md), None));
+        let has_style = |needle: &str, capture: &str| {
+            let start = md.find(needle).unwrap();
+            let range = start..start + needle.len();
+            md_highlighter
+                .styles(&range, theme.as_ref())
+                .iter()
+                .any(|(span, style)| {
+                    span.start <= range.start
+                        && span.end >= range.end
+                        && Some(*style) == theme.style(capture)
+                })
+        };
+        assert!(has_style("--- a/app.conf", "title"));
+        assert!(has_style("-old", "constant.diff.minus"));
+        assert!(has_style("+new", "string.diff.plus"));
+        assert!(has_style("+added line", "string.diff.plus"));
+        assert!(has_style("Unit", "title"));
+        assert!(has_style("Description", "property"));
+        assert!(has_style("listen", "keyword"));
+        assert!(has_style("443", "number"));
+        assert!(has_style("export", "keyword"));
+        assert!(has_style("PORT", "property"));
+        assert!(has_style("*", "attribute"));
+
+        // TextMate language packs override built-in ini/conf grammars cleanly.
+        let fixture = tempfile::tempdir()?;
+        let pack = fixture.path().join("language-packs").join("ini-override");
+        write_test_pack(&pack, "ini", ".ini", "Custom INI", "customkw")?;
+        let overridden = LanguageResources::load_with_home(None, Some(fixture.path()));
+        let syntax = overridden
+            .for_path(Path::new("settings.ini"))
+            .context("override syntax")?;
+        assert!(overridden.is_textmate_syntax(&syntax));
+        assert!(highlights_keyword(&syntax, "customkw value\n", "customkw"));
         Ok(())
     }
 }

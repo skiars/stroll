@@ -156,7 +156,8 @@ impl FileBuffer {
         path: &Path,
     ) -> (Self, Option<ServerProject>) {
         let config = repo.worktree_lsp.read().unwrap().clone();
-        let project = ServerProject::with_config(repo, path, &config, None);
+        let language = initial_shebang_lsp_language(Some(repo), path, &self.text);
+        let project = ServerProject::with_config(repo, path, &config, language.as_deref());
         self.lsp_config = Some(config);
         (self, project)
     }
@@ -855,10 +856,94 @@ impl Workspace {
         crate::language::resources::LanguageResources::for_file(self.repository.as_deref(), path)
     }
 
+    pub(super) fn effective_detection_path<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        if untitled::is_untitled(path) {
+            self.standalone_state
+                .untitled_destinations
+                .get(path)
+                .map(PathBuf::as_path)
+        } else {
+            Some(path)
+        }
+    }
+
+    pub(super) fn detect_language(&self, path: &Path, source: &Rope) -> DetectedLanguage {
+        let eff = self.effective_detection_path(path);
+        let resources = self.source_resources(eff.unwrap_or(path));
+        let base = self.detect_base_language(eff, resources, source);
+        if let Some(eff) = eff
+            && let Some((id, syntax)) = self.associated_highlight(eff)
+        {
+            return DetectedLanguage {
+                id: id.to_owned(),
+                editor_language: base.id,
+                syntax,
+                display: resources.display_name_for_id(id),
+            };
+        }
+        base
+    }
+
+    fn detect_base_language(
+        &self,
+        eff: Option<&Path>,
+        resources: &crate::language::resources::LanguageResources,
+        source: &Rope,
+    ) -> DetectedLanguage {
+        if let Some(eff) = eff {
+            if let Some((id, syntax)) = resources.for_path_with_id(eff) {
+                return DetectedLanguage {
+                    id: id.to_owned(),
+                    editor_language: id.to_owned(),
+                    syntax,
+                    display: resources.display_name_for_id(id),
+                };
+            }
+            let builtin = language_for(eff);
+            if builtin != "text" {
+                return DetectedLanguage {
+                    id: builtin.to_owned(),
+                    editor_language: builtin.to_owned(),
+                    syntax: resources.syntax_for_language(builtin),
+                    display: resources.display_name_for_id(builtin),
+                };
+            }
+            if eff.extension().is_some() {
+                return DetectedLanguage {
+                    id: "text".to_owned(),
+                    editor_language: "text".to_owned(),
+                    syntax: SharedString::from("text"),
+                    display: SharedString::from("Plain Text"),
+                };
+            }
+        }
+        let first_line = first_line_of(source);
+        if let Some((id, syntax)) = resources.for_first_line(&first_line) {
+            return DetectedLanguage {
+                id: id.to_owned(),
+                editor_language: id.to_owned(),
+                syntax,
+                display: resources.display_name_for_id(id),
+            };
+        }
+        if let Some(shebang) = gpui_component::highlighter::shebang_language(&first_line) {
+            return DetectedLanguage {
+                id: shebang.to_owned(),
+                editor_language: shebang.to_owned(),
+                syntax: resources.syntax_for_language(shebang),
+                display: resources.display_name_for_id(shebang),
+            };
+        }
+        DetectedLanguage {
+            id: "text".to_owned(),
+            editor_language: "text".to_owned(),
+            syntax: SharedString::from("text"),
+            display: SharedString::from("Plain Text"),
+        }
+    }
+
     pub(super) fn source_language(&self, path: &Path, source: &Rope) -> SharedString {
-        self.source_resources(path)
-            .for_path(path)
-            .unwrap_or_else(|| language_for_source(path, source).into())
+        self.detect_language(path, source).syntax
     }
 
     pub(super) fn associated_highlight(&self, path: &Path) -> Option<(&str, SharedString)> {
@@ -878,16 +963,6 @@ impl Workspace {
                 (language != "text")
                     .then(|| self.source_resources(path).syntax_for_language(language))
             })
-    }
-
-    pub(super) fn source_syntax_override(
-        &self,
-        path: &Path,
-        language: &str,
-    ) -> Option<SharedString> {
-        self.associated_highlight(path)
-            .map(|(_, syntax)| syntax)
-            .or_else(|| self.source_resources(path).scoped_syntax(language))
     }
 
     pub(super) fn install_large_file(
@@ -958,20 +1033,31 @@ impl Workspace {
         let use_syntax = !large_file
             || (lexical_kind.is_none()
                 && buffer.text.len() <= crate::repository::MAX_FILE_BYTES as usize);
-        let language = if untitled::is_untitled(path) {
-            SharedString::from("text")
-        } else if let Some(kind) = lexical_kind {
+        let detected = lexical_kind
+            .is_none()
+            .then(|| self.detect_language(path, &buffer.text));
+        let detected_id: SharedString = if let Some(kind) = lexical_kind {
             SharedString::from(kind.language_id())
         } else {
-            self.source_language(path, &buffer.text)
+            SharedString::from(detected.as_ref().unwrap().id.clone())
         };
-        let syntax = if untitled::is_untitled(path) || !use_syntax {
+        let editor_language: SharedString = if let Some(kind) = lexical_kind {
+            SharedString::from(kind.language_id())
+        } else {
+            SharedString::from(detected.as_ref().unwrap().editor_language.clone())
+        };
+        let syntax = if !use_syntax {
             None
         } else {
-            self.source_syntax_override(path, &language)
+            detected.as_ref().and_then(|detected| {
+                (detected.syntax.as_ref() != detected.editor_language.as_str())
+                    .then(|| detected.syntax.clone())
+            })
         };
-        if !untitled::is_untitled(path) && !large_file {
-            self.source_resources(path).configure_editor(path, cx);
+        if !large_file {
+            let eff = self.effective_detection_path(path).unwrap_or(path);
+            self.source_resources(eff)
+                .configure_editor_for_id(&detected_id, cx);
         }
         if self.standalone_state.standalone && !untitled::is_untitled(path) {
             match self.store.standalone_session(path) {
@@ -1021,7 +1107,7 @@ impl Workspace {
                 .line_clipboard()
                 .line_commands()
                 .navigable_overview_ruler()
-                .language(language)
+                .language(editor_language)
                 .folding(!large_file)
                 .soft_wrap(wrap)
                 .line_number(line_numbers)
@@ -1036,7 +1122,10 @@ impl Workspace {
             editor.set_file_invalid_utf8(committed_invalid_utf8.clone(), cx);
             editor.set_modal_editing(vim_mode, cx);
             if !large_file
-                && docs::is_markdown(path)
+                && (detected_id == "markdown"
+                    || self
+                        .effective_detection_path(path)
+                        .is_some_and(docs::is_markdown))
                 && let Some(handler) = markdown_editing::newline_edit_handler()
             {
                 editor.set_newline_edit_handler(handler);
@@ -1115,6 +1204,8 @@ impl Workspace {
                 document,
                 editor,
                 language_override: None,
+                detected_language: detected_id,
+                _shebang_lsp_task: Task::ready(()),
                 committed,
                 committed_invalid_utf8,
                 saved,
@@ -1145,6 +1236,7 @@ impl Workspace {
                 missing,
                 sync_revision: 0,
                 wrap,
+                line_numbers,
                 git,
                 conflict,
                 restore_position,
@@ -1360,10 +1452,12 @@ impl Workspace {
             file.dirty = file.has_unsaved_changes();
             file.revision += 1;
             file.pending_draft = true;
-            if let Some(path) = resync {
-                self.sync_document_paths(vec![path], window, cx);
+            let path = path.clone();
+            if let Some(resync_path) = resync {
+                self.sync_document_paths(vec![resync_path], window, cx);
             }
             self.schedule_draft_write(window, cx);
+            self.refresh_auto_language(&path, true, window, cx);
             cx.notify();
             return;
         }
@@ -1406,6 +1500,7 @@ impl Workspace {
             self.sync_document_paths(vec![path], window, cx);
         }
         self.schedule_draft_write(window, cx);
+        self.refresh_auto_language(&path, true, window, cx);
         cx.notify();
     }
 
@@ -1499,23 +1594,55 @@ pub(super) fn source_highlighter_factory(
     }
 }
 
-pub(crate) fn language_for_source(path: &Path, source: &Rope) -> &'static str {
-    if docs::is_markdown(path) {
-        return "markdown";
-    }
-    let first_line: String = source
+pub(super) struct DetectedLanguage {
+    pub(super) id: String,
+    pub(super) editor_language: String,
+    pub(super) syntax: SharedString,
+    pub(super) display: SharedString,
+}
+
+pub(crate) fn first_line_of(source: &Rope) -> String {
+    let raw: String = source
         .chars()
         .take(256)
         .take_while(|&ch| ch != '\n')
         .collect();
-    if gpui_component::highlighter::is_bash_source(
-        file_name(path),
-        Some(first_line.trim_start_matches('\u{feff}')),
-    ) {
-        "bash"
-    } else {
-        language_for(path)
+    raw.trim_start_matches('\u{feff}')
+        .trim_end_matches('\r')
+        .to_owned()
+}
+
+pub(super) fn initial_shebang_lsp_language(
+    repo: Option<&Repository>,
+    path: &Path,
+    text: &Rope,
+) -> Option<String> {
+    if path.extension().is_some() || language_for(path) != "text" {
+        return None;
     }
+    let resources = crate::language::resources::LanguageResources::for_file(repo, path);
+    if resources.for_path(path).is_some() {
+        return None;
+    }
+    let first_line = first_line_of(text);
+    if let Some((id, _)) = resources.for_first_line(&first_line) {
+        return Some(id.to_owned());
+    }
+    gpui_component::highlighter::shebang_language(&first_line).map(str::to_owned)
+}
+
+pub(crate) fn language_for_source(path: &Path, source: &Rope) -> &'static str {
+    let by_path = language_for(path);
+    if by_path != "text" {
+        return by_path;
+    }
+    if path.extension().is_none()
+        && let Some(language) =
+            gpui_component::highlighter::shebang_language(&first_line_of(source))
+    {
+        return language;
+    }
+    "text"
 }
 
 pub(super) fn language_for(path: &Path) -> &'static str {

@@ -15,29 +15,38 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let refresh =
-            |editor: &Entity<EditorState>, path: &Path, window: &mut Window, cx: &mut App| {
-                let resources = crate::language::resources::LanguageResources::for_file(repo, path);
-                let language =
-                    crate::workspace::associated_highlight(associations, resources, path)
-                        .map(|(_, syntax)| syntax)
-                        .or_else(|| resources.for_path(path))
-                        .unwrap_or_else(|| {
-                            resources.syntax_for_language(crate::workspace::language_for_source(
-                                path,
-                                editor.read(cx).text(),
-                            ))
-                        });
-                if editor.read(cx).language_name() != language {
-                    editor.update(cx, |editor, cx| {
-                        editor.set_highlighter(language, cx);
-                        editor.ensure_highlighter_factory(
-                            gpui_component::highlighter::input_highlighter_factory(),
-                        );
-                        editor.prepare_language(window, cx);
-                    });
-                }
-            };
+        let refresh = |editor: &Entity<EditorState>,
+                       path: &Path,
+                       window: &mut Window,
+                       cx: &mut App| {
+            let resources = crate::language::resources::LanguageResources::for_file(repo, path);
+            let text = editor.read(cx).text();
+            let language = crate::workspace::associated_highlight(associations, resources, path)
+                .map(|(_, syntax)| syntax)
+                .or_else(|| resources.for_path(path))
+                .or_else(|| {
+                    path.extension()
+                        .is_none()
+                        .then(|| {
+                            resources
+                                .for_first_line(&crate::workspace::first_line_of(text))
+                                .map(|(_, syntax)| syntax)
+                        })
+                        .flatten()
+                })
+                .unwrap_or_else(|| {
+                    resources.syntax_for_language(crate::workspace::language_for_source(path, text))
+                });
+            if editor.read(cx).language_name() != language {
+                editor.update(cx, |editor, cx| {
+                    editor.set_highlighter(language, cx);
+                    editor.ensure_highlighter_factory(
+                        gpui_component::highlighter::input_highlighter_factory(),
+                    );
+                    editor.prepare_language(window, cx);
+                });
+            }
+        };
         // Projected diffs take their syntax from these snapshots and the live source editors.
         // Refresh them without replacing the diff documents or their expanded context.
         if let Some(review) = &self.review {
@@ -1343,20 +1352,42 @@ impl GitPanel {
                             let file = &review.detail.files[ix];
                             let worktree_path =
                                 snapshot_worktree_path(&review.detail.comparison, file, key.1);
+                            let snap_path = snapshot_path(file, key.1);
+                            let first_line = crate::workspace::first_line_of(&text);
+                            let selected = workspace.as_ref().and_then(|workspace| {
+                                let workspace = workspace.read(cx);
+                                workspace.path_highlight_override(snap_path).or_else(|| {
+                                    let resources = workspace.source_resources(snap_path);
+                                    (snap_path.extension().is_none()
+                                        && resources.for_path(snap_path).is_none())
+                                    .then(|| {
+                                        resources
+                                            .for_first_line(&first_line)
+                                            .map(|(_, syntax)| syntax)
+                                    })
+                                    .flatten()
+                                })
+                            });
                             let document = &mut review.documents[ix];
-                            if language == "bash" && !editors.contains_key(&key) {
-                                *document = scope_diff_document(
-                                    document.clone().with_side_language(key.1, language.into()),
-                                    &this.workspace,
-                                    cx,
-                                );
+                            if (language != "text" || selected.is_some())
+                                && snap_path.extension().is_none()
+                                && !editors.contains_key(&key)
+                            {
+                                let side_lang = selected.clone().unwrap_or_else(|| language.into());
+                                let mut updated = document
+                                    .clone()
+                                    .with_side_language(key.1, side_lang.clone());
+                                if let Some(workspace) = workspace.as_ref()
+                                    && workspace
+                                        .read(cx)
+                                        .source_resources(snap_path)
+                                        .is_textmate_syntax(&side_lang)
+                                {
+                                    updated = updated.with_syntax_line_limit(64 * 1024);
+                                }
+                                *document = scope_diff_document(updated, &this.workspace, cx);
                                 replacements.push(document.clone());
                             }
-                            let selected = workspace.as_ref().and_then(|workspace| {
-                                workspace
-                                    .read(cx)
-                                    .path_highlight_override(snapshot_path(file, key.1))
-                            });
                             editors.entry(key).or_insert_with(|| {
                                 let editor = super::super::editor::snapshot_editor(
                                     text, language, selected, window, cx,
@@ -1659,11 +1690,21 @@ impl GitPanel {
                                 worktree_path.as_deref().unwrap_or(&edit_path),
                                 &source,
                             );
+                            let snap_path = snapshot_path(&detail.files[ix], DiffSide::Original);
+                            let first_line = crate::workspace::first_line_of(&source);
                             let selected = this.workspace.upgrade().and_then(|workspace| {
-                                workspace.read(cx).path_highlight_override(snapshot_path(
-                                    &detail.files[ix],
-                                    DiffSide::Original,
-                                ))
+                                let workspace = workspace.read(cx);
+                                workspace.path_highlight_override(snap_path).or_else(|| {
+                                    let resources = workspace.source_resources(snap_path);
+                                    (snap_path.extension().is_none()
+                                        && resources.for_path(snap_path).is_none())
+                                    .then(|| {
+                                        resources
+                                            .for_first_line(&first_line)
+                                            .map(|(_, syntax)| syntax)
+                                    })
+                                    .flatten()
+                                })
                             });
                             super::super::editor::SnapshotEditor::new(
                                 super::super::editor::snapshot_editor(

@@ -375,9 +375,93 @@ fn bash_files_detect_language_and_use_tree_sitter() {
     }
     assert_eq!(
         language_for_source(Path::new("run"), &Rope::from("#!/bin/zsh")),
+        "bash"
+    );
+    assert_eq!(
+        language_for_source(
+            Path::new("run"),
+            &Rope::from("#!/usr/bin/env nonexistent-interp")
+        ),
         "text"
     );
+    for (line, expected) in [
+        ("#!/usr/bin/env python3\nprint('hi')\n", "python"),
+        ("#!/usr/bin/env node\nconsole.log(1)\n", "javascript"),
+        ("#!/usr/bin/env tsx\nconst x: number = 1\n", "typescript"),
+        ("#!/usr/bin/env deno\nconst x: number = 1\n", "typescript"),
+        ("#!/usr/bin/env -S uv run --script\nprint(1)\n", "python"),
+        (
+            "#!/usr/bin/env -S cargo +nightly -Zscript\nfn main() {}\n",
+            "rust",
+        ),
+        ("#!/usr/bin/env -S KEY=1 python3.12\nprint(1)\n", "python"),
+        ("#!/usr/bin/env cmake -P\nmessage(STATUS \"hi\")\n", "cmake"),
+    ] {
+        assert_eq!(
+            language_for_source(Path::new("run"), &Rope::from(line)),
+            expected,
+            "{line:?}"
+        );
+    }
     assert_eq!(language_for_source(Path::new("run.txt"), &rope), "text");
+}
+
+#[test]
+fn shebang_language_and_diff_detect_multiple_interpreters() {
+    use gpui_component::highlighter::shebang_language;
+
+    for (line, expected) in [
+        ("#!/bin/sh", Some("bash")),
+        ("#!/bin/zsh", Some("bash")),
+        ("#!/usr/bin/env -S uv run --script", Some("python")),
+        ("#!/usr/bin/env -S KEY=1 python3.12", Some("python")),
+        ("#!/usr/bin/env node", Some("javascript")),
+        ("#!/usr/bin/env tsx", Some("typescript")),
+        ("#!/usr/bin/env deno", Some("typescript")),
+        ("#!/usr/bin/env -S cargo +nightly -Zscript", Some("rust")),
+        ("#!/usr/bin/env cmake -P", Some("cmake")),
+        ("#!/usr/bin/env nonexistent-interp", None),
+    ] {
+        assert_eq!(shebang_language(line), expected, "{line:?}");
+    }
+}
+
+#[gpui::test]
+fn python_shebang_diff_highlights_extensionless_script(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Entity, Render, Styled as _, UnderlineStyle, Window, px};
+    use gpui_component::{
+        Root, Theme,
+        diff::{Diff, DiffFile, DiffState},
+    };
+
+    struct DiffOnly(Entity<DiffState>);
+    impl Render for DiffOnly {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            Diff::new(&self.0).size_full()
+        }
+    }
+
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let mut theme = (*HighlightTheme::default_dark()).clone();
+        theme.style.syntax.keyword.as_mut().unwrap().underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        });
+        Theme::global_mut(cx).highlight_theme = std::sync::Arc::new(theme);
+        let patch = "--- a/tool\n+++ b/tool\n@@ -1,2 +1,2 @@\n #!/usr/bin/env python3\n-def old(): pass\n+def new(): pass\n";
+        let diff = cx.new(|cx| DiffState::new(DiffFile::parse(patch).unwrap(), cx));
+        Root::new(cx.new(|_| DiffOnly(diff)), window, cx)
+    });
+    for _ in 0..5 {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let underlines = visual.update(|window, _| window.painted_underlines());
+    assert!(
+        !underlines.is_empty(),
+        "expected Python keyword underlines in extensionless diff"
+    );
 }
 
 #[test]
@@ -1291,6 +1375,553 @@ mod layout_tests {
         assert!(visual.debug_bounds("inline-app-menu-bar").is_none());
         assert!(visual.debug_bounds("repository-menu-lists").is_some());
         assert!(visual.debug_bounds("open-local-file-menu").is_none());
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn shebang_dynamic_switching_and_overrides_in_extensionless_and_untitled_files() -> Result<()> {
+        use crate::workspace::app_coordinator::AppCoordinator;
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let repo = root.join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let pack_dir = root.join("firstline-pack");
+        fs::create_dir_all(&pack_dir)?;
+        fs::write(
+            pack_dir.join("package.json"),
+            serde_json::json!({
+                "contributes": {
+                    "languages": [{
+                        "id": "example",
+                        "extensions": [".example"],
+                        "aliases": ["Example Language"],
+                        "firstLine": "^#!.*\\bexample\\b",
+                        "configuration": "./language-configuration.json"
+                    }],
+                    "grammars": [{
+                        "language": "example",
+                        "scopeName": "source.example",
+                        "path": "./example.tmLanguage.json"
+                    }]
+                }
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            pack_dir.join("language-configuration.json"),
+            r##"{"comments":{"lineComment":"#"}}"##,
+        )?;
+        fs::write(
+            pack_dir.join("example.tmLanguage.json"),
+            include_str!("../../tests/fixtures/textmate/example.tmLanguage.json"),
+        )?;
+        fs::write(
+            repo.join(".stroll.json"),
+            serde_json::json!({"languageExtensionPaths": [pack_dir]}).to_string(),
+        )?;
+        let script_path = repo.join("script");
+        fs::write(&script_path, "#!/usr/bin/env python3\nprint('hi')\n")?;
+
+        let store = Arc::new(Store::new(root.join("state"))?);
+        let config = ConfigFile::load(Some(root.join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+        });
+
+        let draw = |app: &mut TestAppContext, handle: gpui::AnyWindowHandle| {
+            app.run_until_parked();
+            _ = app.update_window(handle, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        let workspace_entity = |app: &mut TestAppContext, handle: gpui::AnyWindowHandle| {
+            app.update_window(handle, |root_view, _, cx| {
+                root_view
+                    .downcast::<Root>()
+                    .unwrap()
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .unwrap()
+            })
+            .unwrap()
+        };
+
+        let repo_handle = app.update(|cx| {
+            AppCoordinator::open_repository_window(
+                Some(Location {
+                    root: repo.clone(),
+                    file: Some(PathBuf::from("script")),
+                }),
+                Some(WorkspaceView::Editor),
+                false,
+                false,
+                cx,
+            )
+        })?;
+        draw(&mut app, repo_handle);
+        let repo_ws = workspace_entity(&mut app, repo_handle);
+        let rel_script = PathBuf::from("script");
+
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "python");
+            assert_eq!(ws.effective_language_display(file), "python");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "python");
+            assert_eq!(
+                ws.effective_lsp_language(&rel_script, file).as_deref(),
+                Some("python")
+            );
+        });
+
+        let replace_text = |app: &mut TestAppContext,
+                            handle: gpui::AnyWindowHandle,
+                            ws: &Entity<Workspace>,
+                            path: &Path,
+                            text: &str| {
+            _ = app.update_window(handle, |_, window, cx| {
+                ws.update(cx, |this, cx| {
+                    let editor = this.files[path].editor.clone();
+                    editor.update(cx, |editor, cx| {
+                        editor.select_all(window, cx);
+                        editor.replace(text, window, cx);
+                    });
+                });
+            });
+            draw(app, handle);
+        };
+
+        // Dynamic switch on edit: python -> javascript -> TextMate firstLine -> text.
+        replace_text(
+            &mut app,
+            repo_handle,
+            &repo_ws,
+            &rel_script,
+            "#!/usr/bin/env node\nconsole.log(1)\n",
+        );
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "javascript");
+            assert_eq!(ws.effective_language_display(file), "javascript");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "javascript");
+            assert_eq!(
+                ws.effective_lsp_language(&rel_script, file).as_deref(),
+                Some("javascript")
+            );
+        });
+
+        replace_text(
+            &mut app,
+            repo_handle,
+            &repo_ws,
+            &rel_script,
+            "#!/usr/bin/env example\n# comment\n",
+        );
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "example");
+            assert_eq!(ws.effective_language_display(file), "Example Language");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "example");
+            assert_eq!(
+                ws.effective_lsp_language(&rel_script, file).as_deref(),
+                Some("example")
+            );
+        });
+
+        replace_text(&mut app, repo_handle, &repo_ws, &rel_script, "plain text\n");
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "text");
+            assert_eq!(ws.effective_language_display(file), "Plain Text");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "text");
+            assert_eq!(ws.effective_lsp_language(&rel_script, file), None);
+        });
+
+        // Manual language_override takes precedence over shebang edits.
+        app.update_window(repo_handle, |_, window, cx| {
+            repo_ws.update(cx, |this, cx| {
+                this.set_file_language(&rel_script, Some("rust".into()), window, cx);
+            });
+        })?;
+        draw(&mut app, repo_handle);
+        replace_text(
+            &mut app,
+            repo_handle,
+            &repo_ws,
+            &rel_script,
+            "#!/usr/bin/env python3\nprint('still overridden')\n",
+        );
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("rust"));
+            assert_eq!(ws.effective_language_display(file), "rust");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "rust");
+        });
+
+        // Reverting to Auto Detect re-enables shebang detection.
+        app.update_window(repo_handle, |_, window, cx| {
+            repo_ws.update(cx, |this, cx| {
+                this.set_file_language(&rel_script, None, window, cx);
+            });
+        })?;
+        draw(&mut app, repo_handle);
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.language_override, None);
+            assert_eq!(file.detected_language.as_ref(), "python");
+            assert_eq!(ws.effective_language_display(file), "python");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "python");
+        });
+
+        // Disk reload changing shebang updates detected language.
+        fs::write(&script_path, "#!/bin/bash\necho reloaded\n")?;
+        app.update_window(repo_handle, |_, window, cx| {
+            repo_ws.update(cx, |this, cx| {
+                this.reload_from_disk(&rel_script, window, cx);
+            });
+        })?;
+        draw(&mut app, repo_handle);
+        app.update(|cx| {
+            let ws = repo_ws.read(cx);
+            let file = ws.files.get(&rel_script).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "bash");
+            assert_eq!(ws.effective_language_display(file), "bash");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "bash");
+        });
+
+        // Untitled file dynamic shebang switching.
+        let untitled_handle = app.update(|cx| AppCoordinator::open_new_file(false, cx))?;
+        draw(&mut app, untitled_handle);
+        let untitled_ws = workspace_entity(&mut app, untitled_handle);
+        let untitled_path =
+            app.update(|cx| untitled_ws.read(cx).tabs.active().unwrap().to_path_buf());
+        app.update(|cx| {
+            let ws = untitled_ws.read(cx);
+            let file = ws.files.get(&untitled_path).unwrap();
+            assert_eq!(ws.effective_language_display(file), "Plain Text");
+        });
+
+        replace_text(
+            &mut app,
+            untitled_handle,
+            &untitled_ws,
+            &untitled_path,
+            "#!/usr/bin/env -S uv run --script\nprint(1)\n",
+        );
+        app.update(|cx| {
+            let ws = untitled_ws.read(cx);
+            let file = ws.files.get(&untitled_path).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "python");
+            assert_eq!(ws.effective_language_display(file), "python");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "python");
+        });
+
+        replace_text(
+            &mut app,
+            untitled_handle,
+            &untitled_ws,
+            &untitled_path,
+            "#!/usr/bin/env deno\nconst x: number = 1;\n",
+        );
+        app.update(|cx| {
+            let ws = untitled_ws.read(cx);
+            let file = ws.files.get(&untitled_path).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "typescript");
+            assert_eq!(ws.effective_language_display(file), "typescript");
+        });
+
+        replace_text(&mut app, untitled_handle, &untitled_ws, &untitled_path, "");
+        app.update(|cx| {
+            let ws = untitled_ws.read(cx);
+            let file = ws.files.get(&untitled_path).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "text");
+            assert_eq!(ws.effective_language_display(file), "Plain Text");
+        });
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn linux_config_and_diff_integrate_editor_preview_vim_and_associations() -> anyhow::Result<()> {
+        use super::*;
+        use crate::workspace::app_coordinator::AppCoordinator;
+        use gpui::Keystroke;
+        use gpui_component::diff::{Diff, DiffFile, DiffState};
+        use gpui_component::text::{TextView, TextViewState, TextViewStyle};
+        use std::fs;
+        use std::process::Command;
+
+        let root_dir = tempfile::tempdir()?;
+        let root = root_dir.path().canonicalize()?;
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".ssh"))?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let conf_rel = PathBuf::from("nginx.conf");
+        fs::write(repo.join(&conf_rel), "listen 443;\n")?;
+        fs::write(repo.join(".ssh/config"), "Host prod\n    Port 2222\n")?;
+        fs::write(repo.join("Cargo.lock"), "version = 4\n")?;
+        fs::write(repo.join(".zshrc"), "export PATH=/usr/local/bin:$PATH\n")?;
+        fs::write(
+            repo.join("README.md"),
+            "```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n```\n",
+        )?;
+
+        let config_path = root.join("config.toml");
+        let store = Arc::new(Store::new(root.join("state"))?);
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+        });
+
+        let handle = cx.update(|cx| {
+            AppCoordinator::open_repository_window(
+                Some(Location {
+                    root: repo.clone(),
+                    file: Some(conf_rel.clone()),
+                }),
+                Some(WorkspaceView::Editor),
+                false,
+                false,
+                cx,
+            )
+        })?;
+        let draw = |app: &mut TestAppContext, handle: gpui::AnyWindowHandle| {
+            app.run_until_parked();
+            _ = app.update_window(handle, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(&mut cx, handle);
+
+        let ws_entity = cx
+            .update_window(handle, |root_view, _, cx| {
+                root_view
+                    .downcast::<Root>()
+                    .unwrap()
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .unwrap()
+            })
+            .unwrap();
+
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let file = ws.files.get(&conf_rel).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "conf");
+            assert_eq!(ws.effective_language_display(file), "Config");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "conf");
+            assert_eq!(language_for(Path::new(".zshrc")), "bash");
+            assert_eq!(language_for(Path::new("Cargo.lock")), "toml");
+            assert_eq!(language_for(Path::new(".ssh/config")), "conf");
+        });
+
+        // Line comment (`#`) works for built-in conf language.
+        _ = cx.update_window(handle, |_, window, cx| {
+            ws_entity.update(cx, |ws, cx| {
+                let editor = ws.files.get(&conf_rel).unwrap().editor.clone();
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+            });
+            window.dispatch_keystroke(Keystroke::parse("ctrl-/").unwrap(), cx);
+        });
+        draw(&mut cx, handle);
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let text = ws
+                .files
+                .get(&conf_rel)
+                .unwrap()
+                .editor
+                .read(cx)
+                .text()
+                .to_string();
+            assert!(text.starts_with("# listen 443;"), "{text:?}");
+        });
+
+        // Vim `:set ft=` aliases switch languages cleanly.
+        _ = cx.update_window(handle, |_, window, cx| {
+            ws_entity.update(cx, |ws, cx| {
+                ws.toggle_vim_mode(window, cx);
+                let editor = ws.files.get(&conf_rel).unwrap().editor.clone();
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+            });
+        });
+        draw(&mut cx, handle);
+        let run_ex = |app: &mut TestAppContext, cmd: &str| {
+            let mut visual = gpui::VisualTestContext::from_window(handle, app);
+            visual.simulate_input(cmd);
+            visual.run_until_parked();
+            _ = visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            _ = visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        run_ex(&mut cx, ":set ft=dosini");
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let file = ws.files.get(&conf_rel).unwrap();
+            assert_eq!(ws.effective_language_display(file), "INI");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "ini");
+        });
+
+        run_ex(&mut cx, ":set ft=patch");
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let file = ws.files.get(&conf_rel).unwrap();
+            assert_eq!(ws.effective_language_display(file), "Diff");
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "diff");
+        });
+
+        run_ex(&mut cx, ":set ft=auto");
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let file = ws.files.get(&conf_rel).unwrap();
+            assert_eq!(ws.effective_language_display(file), "Config");
+        });
+
+        // [files.associations] overrides built-in conf detection.
+        fs::write(
+            &config_path,
+            "[files.associations]\n\"*.conf\" = \"toml\"\n",
+        )?;
+        _ = cx.update_window(handle, |_, window, cx| {
+            let reloaded = ConfigFile::load(Some(config_path.clone()));
+            ws_entity.update(cx, |ws, cx| {
+                let prev = std::mem::replace(&mut ws.config, reloaded);
+                ws.apply_config(&prev, window, cx);
+            });
+        });
+        draw(&mut cx, handle);
+        cx.update(|cx| {
+            let ws = ws_entity.read(cx);
+            let file = ws.files.get(&conf_rel).unwrap();
+            assert_eq!(file.detected_language.as_ref(), "toml");
+            assert_eq!(ws.effective_language_display(file), "toml");
+            // Associations swap syntax highlighting while keeping base editing language.
+            assert_eq!(file.editor.read(cx).language_name().as_ref(), "conf");
+        });
+
+        // DiffState and TextViewState::markdown paint conf and diff/ini blocks.
+        let patch =
+            "--- a/etc/nginx.conf\n+++ b/etc/nginx.conf\n@@ -1 +1 @@\n-listen 80;\n+listen 443;\n";
+        let diff_file = DiffFile::parse(patch)?.remove(0);
+        assert_eq!(diff_file.language().as_str(), "conf");
+        let paint_handle = cx.update(|cx| {
+            let mut theme = (*HighlightTheme::default_dark()).clone();
+            let underline = gpui::UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            };
+            theme.style.syntax.keyword.as_mut().unwrap().underline = Some(underline);
+            theme.style.syntax.title.as_mut().unwrap().underline = Some(underline);
+            let mut plus_style = theme.style.syntax.string.unwrap();
+            plus_style.underline = Some(underline);
+            theme
+                .style
+                .syntax
+                .additional
+                .insert("string.diff.plus".into(), plus_style);
+            let theme = Arc::new(theme);
+            gpui_component::Theme::global_mut(cx).highlight_theme = theme.clone();
+
+            struct PaintProbe {
+                diff: Entity<DiffState>,
+                markdown: Entity<TextViewState>,
+                theme: Arc<HighlightTheme>,
+            }
+            impl Render for PaintProbe {
+                fn render(
+                    &mut self,
+                    _: &mut Window,
+                    _: &mut Context<Self>,
+                ) -> impl gpui::IntoElement {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(div().h(px(120.)).child(Diff::new(&self.diff)))
+                        .child(TextView::new(&self.markdown).style(TextViewStyle {
+                            highlight_theme: self.theme.clone(),
+                            ..Default::default()
+                        }))
+                }
+            }
+
+            cx.open_window(Default::default(), |window, cx| {
+                let diff = cx.new(|cx| DiffState::new([diff_file], cx));
+                let markdown = cx.new(|cx| {
+                    TextViewState::markdown(
+                        "```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n```\n\n```ini\n[Unit]\nDescription=Ok\n```\n",
+                        cx,
+                    )
+                });
+                let view = cx.new(|_| PaintProbe {
+                    diff,
+                    markdown,
+                    theme,
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+        })?;
+        for _ in 0..5 {
+            draw(&mut cx, paint_handle.into());
+        }
+        cx.update_window(paint_handle.into(), |_, window, _| {
+            let ys: Vec<f32> = window
+                .painted_underlines()
+                .into_iter()
+                .map(|line| line.bounds.origin.y.0 / window.scale_factor())
+                .collect();
+            assert!(
+                ys.iter().any(|&y| (0.0..120.0).contains(&y)),
+                "expected diff paint underlines in 0..120: {ys:?}"
+            );
+            assert!(
+                ys.iter().any(|&y| (120.0..500.0).contains(&y)),
+                "expected markdown diff/ini paint underlines in 120..500: {ys:?}"
+            );
+        })?;
         Ok(())
     }
 }

@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Once};
+use std::{
+    path::{Component, Path},
+    sync::Once,
+};
 
 use gpui_component::{
     highlighter::{GrammarConfig, LanguageRegistry},
@@ -7,6 +10,8 @@ use gpui_component::{
         language_config::LanguageConfig,
     },
 };
+
+use super::config_lexer::{self, ConfigKind};
 
 pub(super) fn for_path(path: &Path) -> Option<&'static str> {
     let filename = path.file_name()?.to_str()?.to_ascii_lowercase();
@@ -22,26 +27,83 @@ pub(super) fn for_path(path: &Path) -> Option<&'static str> {
     ) {
         return Some("xml");
     }
+    if let Some((_, ext)) = filename.rsplit_once('.') {
+        match ext {
+            "dtd" | "ent" => return Some("dtd"),
+            "ant" | "application" | "appxmanifest" | "ascx" | "atom" | "axml" | "bpmn"
+            | "collada" | "cpt" | "csl" | "csproj" | "dae" | "dita" | "ditamap" | "djxml"
+            | "dtml" | "fb2" | "fodg" | "fodp" | "fods" | "fodt" | "fsproj" | "fxml" | "glade"
+            | "gpx" | "iml" | "isml" | "jats" | "jmx" | "kml" | "launch" | "manifest"
+            | "mathml" | "menu" | "mxml" | "nuspec" | "opf" | "opml" | "osm" | "owl" | "plist"
+            | "proj" | "props" | "pt" | "pubxml" | "qrc" | "rbxlx" | "rbxmx" | "rdf" | "resx"
+            | "rng" | "rss" | "sch" | "shproj" | "sitemap" | "slnx" | "storyboard" | "svg"
+            | "targets" | "tld" | "tmx" | "ui" | "vbproj" | "vcxproj" | "wixproj" | "wsdl"
+            | "wxi" | "wxl" | "wxs" | "xaml" | "xbl" | "xht" | "xhtml" | "xib" | "xlf"
+            | "xliff" | "xml" | "xoml" | "xpage" | "xpdl" | "xsd" | "xsl" | "xslt" | "xspf"
+            | "xul" => return Some("xml"),
+            "config" if filename.ends_with(".exe.config") || filename.ends_with(".dll.config") => {
+                return Some("xml");
+            }
+            "filters" if filename.ends_with(".vcxproj.filters") => return Some("xml"),
+            "user" if filename.ends_with(".csproj.user") || filename.ends_with(".pubxml.user") => {
+                return Some("xml");
+            }
+            "vue" if path.extension().is_some_and(|extension| extension == "vue") => {
+                return Some("vue");
+            }
+            _ => {}
+        }
+    }
+    if let Some(language) = match_tail_components(path) {
+        return Some(language);
+    }
+    match filename.as_str() {
+        "cargo.lock" | "pipfile" | "poetry.lock" => return Some("toml"),
+        ".clang-format" | ".clang-tidy" | ".yamllint" => return Some("yaml"),
+        "flake.lock" => return Some("json"),
+        ".eslintrc" | ".babelrc" | ".prettierrc" => return Some("jsonc"),
+        ".gitconfig" | ".gitmodules" | ".editorconfig" | "php.ini" | "my.cnf" | "smb.conf"
+        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" => return Some("ini"),
+        ".env" | "os-release" | "lsb-release" | "machine-info" | "locale.conf"
+        | "vconsole.conf" | "environment" => return Some("dotenv"),
+        "ssh_config" | "sshd_config" | "nginx.conf" | "haproxy.cfg" | "tmux.conf"
+        | ".tmux.conf" | "resolv.conf" | "hosts" | "hosts.allow" | "hosts.deny" | "fstab"
+        | "crypttab" | "crontab" | "sudoers" | "nsswitch.conf" | "limits.conf"
+        | "logrotate.conf" | "ld.so.conf" | "sysctl.conf" | ".npmrc" | ".yarnrc" | ".curlrc"
+        | ".wgetrc" | ".inputrc" | ".screenrc" | ".nanorc" | ".dircolors" | "xresources"
+        | ".xresources" => return Some("conf"),
+        ".gitignore" | ".dockerignore" | ".ignore" | ".rgignore" | ".fdignore" | ".npmignore"
+        | ".eslintignore" | ".prettierignore" | ".hgignore" => return Some("ignore"),
+        _ if filename.starts_with(".env.") => return Some("dotenv"),
+        _ => {}
+    }
     match filename.rsplit_once('.')?.1 {
-        "dtd" | "ent" => Some("dtd"),
-        "ant" | "application" | "appxmanifest" | "ascx" | "atom" | "axml" | "bpmn" | "collada"
-        | "cpt" | "csl" | "csproj" | "dae" | "dita" | "ditamap" | "djxml" | "dtml" | "fb2"
-        | "fodg" | "fodp" | "fods" | "fodt" | "fsproj" | "fxml" | "glade" | "gpx" | "iml"
-        | "isml" | "jats" | "jmx" | "kml" | "launch" | "manifest" | "mathml" | "menu" | "mxml"
-        | "nuspec" | "opf" | "opml" | "osm" | "owl" | "plist" | "proj" | "props" | "pt"
-        | "pubxml" | "qrc" | "rbxlx" | "rbxmx" | "rdf" | "resx" | "rng" | "rss" | "sch"
-        | "shproj" | "sitemap" | "slnx" | "storyboard" | "svg" | "targets" | "tld" | "tmx"
-        | "ui" | "vbproj" | "vcxproj" | "wixproj" | "wsdl" | "wxi" | "wxl" | "wxs" | "xaml"
-        | "xbl" | "xht" | "xhtml" | "xib" | "xlf" | "xliff" | "xml" | "xoml" | "xpage" | "xpdl"
-        | "xsd" | "xsl" | "xslt" | "xspf" | "xul" => Some("xml"),
-        "config" if filename.ends_with(".exe.config") || filename.ends_with(".dll.config") => {
-            Some("xml")
-        }
-        "filters" if filename.ends_with(".vcxproj.filters") => Some("xml"),
-        "user" if filename.ends_with(".csproj.user") || filename.ends_with(".pubxml.user") => {
-            Some("xml")
-        }
-        "vue" if path.extension().is_some_and(|extension| extension == "vue") => Some("vue"),
+        "ini" | "cfg" | "inf" | "reg" | "desktop" | "directory" | "flatpakref" | "service"
+        | "socket" | "timer" | "mount" | "automount" | "swap" | "target" | "path" | "slice"
+        | "scope" | "network" | "netdev" | "link" | "dnssd" | "nspawn" => Some("ini"),
+        "env" | "properties" | "sysctl" => Some("dotenv"),
+        "conf" | "cnf" => Some("conf"),
+        "diff" | "patch" => Some("diff"),
+        _ => None,
+    }
+}
+
+fn match_tail_components(path: &Path) -> Option<&'static str> {
+    let mut parts = path
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(name) => name.to_str().map(str::to_ascii_lowercase),
+            _ => None,
+        });
+    let file = parts.next()?;
+    let parent = parts.next();
+    let grandparent = parts.next();
+    match (grandparent.as_deref(), parent.as_deref(), file.as_str()) {
+        (_, Some(".ssh" | "ssh"), "config") => Some("conf"),
+        (_, Some(".git" | "git"), "config") => Some("ini"),
+        (Some(".git"), Some("info"), "exclude") => Some("ignore"),
+        (_, Some(".aws"), "config" | "credentials") => Some("ini"),
         _ => None,
     }
 }
@@ -102,12 +164,42 @@ pub(super) fn register_grammars() {
                 &GrammarConfig::new(name, language.into(), vec![], highlights, "", ""),
             );
         }
+        for (id, kind) in [
+            ("ini", ConfigKind::Ini),
+            ("dotenv", ConfigKind::Dotenv),
+            ("conf", ConfigKind::Conf),
+            ("ignore", ConfigKind::Ignore),
+            ("diff", ConfigKind::Diff),
+        ] {
+            registry.register(id, &GrammarConfig::plain(id));
+            registry.register_incremental_tokenizer(id, config_lexer::tokenizer(kind));
+        }
     });
 }
 
 pub(super) fn install(cx: &mut gpui::App) {
     register_grammars();
     gpui_component::input::set_language_config("vue", vue_editing(), cx);
+    let hash_config = hash_comment_editing();
+    for id in ["ini", "dotenv", "conf", "ignore"] {
+        gpui_component::input::set_language_config(id, hash_config.clone(), cx);
+    }
+}
+
+fn hash_comment_editing() -> LanguageConfig {
+    let mut config = LanguageConfig::default().line_comment("#");
+    config.brackets.extend([
+        BracketPair::new("[", "]"),
+        BracketPair::new("{", "}"),
+        BracketPair::new("(", ")"),
+    ]);
+    config.auto_closing_pairs.as_mut().unwrap().extend([
+        AutoClosingPair::new("\"", "\"").not_in([SyntaxContext::String, SyntaxContext::Comment]),
+        AutoClosingPair::new("'", "'").not_in([SyntaxContext::String, SyntaxContext::Comment]),
+        AutoClosingPair::new("[", "]").not_in([SyntaxContext::String, SyntaxContext::Comment]),
+        AutoClosingPair::new("{", "}").not_in([SyntaxContext::String, SyntaxContext::Comment]),
+    ]);
+    config
 }
 
 fn vue_editing() -> LanguageConfig {

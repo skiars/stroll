@@ -52,7 +52,7 @@ impl Workspace {
                 (
                     file.path.clone(),
                     file.editor.entity_id(),
-                    file.language_override.clone(),
+                    self.effective_lsp_language(&file.path, file),
                 )
             })
             .collect();
@@ -119,7 +119,7 @@ impl Workspace {
                                 .get(&path)
                                 .is_some_and(|file| {
                                     file.editor.entity_id() == editor
-                                        && file.language_override == language
+                                        && this.effective_lsp_language(&path, file) == language
                                 })
                                 .then_some((path, project))
                         })

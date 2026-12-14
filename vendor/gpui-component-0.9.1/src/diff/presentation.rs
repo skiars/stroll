@@ -225,11 +225,14 @@ fn syntax_spans(
         (Some(language), _) => language.clone(),
         (None, Some(path)) => {
             let first_line = lines.first().filter(|line| line.line_number() == 1);
-            if crate::highlighter::is_bash_source(
-                path.rsplit(['/', '\\']).next().unwrap_or_default(),
-                first_line.map(|line| line.text().trim_start_matches('\u{feff}')),
-            ) {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if crate::highlighter::is_bash_source(name, None) {
                 "bash".into()
+            } else if std::path::Path::new(name).extension().is_none()
+                && let Some(language) =
+                    first_line.and_then(|line| crate::highlighter::shebang_language(line.text()))
+            {
+                language.into()
             } else {
                 detected_language(path)
             }
@@ -360,13 +363,42 @@ fn push_run(runs: &mut Vec<Range<u32>>, range: Range<usize>, text: &str, unit: D
 /// File paths may come from another platform. Only the final component
 /// determines the language; dots in a directory are not extensions.
 pub(crate) fn detected_language(path: &str) -> SharedString {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    let mut parts = path
+        .rsplit(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_ascii_lowercase());
+    let name = parts.next().unwrap_or_default();
+    let parent = parts.next();
+    let grandparent = parts.next();
     if crate::highlighter::is_bash_source(&name, None) {
         return "bash".into();
+    }
+    match (grandparent.as_deref(), parent.as_deref(), name.as_str()) {
+        (_, Some(".ssh" | "ssh"), "config") => return "conf".into(),
+        (_, Some(".git" | "git"), "config") => return "ini".into(),
+        (Some(".git"), Some("info"), "exclude") => return "ignore".into(),
+        (_, Some(".aws"), "config" | "credentials") => return "ini".into(),
+        _ => {}
     }
     let language = match name.as_str() {
         "makefile" | "gnumakefile" => "make",
         "cmakelists.txt" => "cmake",
+        "cargo.lock" | "pipfile" | "poetry.lock" => "toml",
+        ".clang-format" | ".clang-tidy" | ".yamllint" => "yaml",
+        ".eslintrc" | ".babelrc" | ".prettierrc" | "flake.lock" => "json",
+        ".gitconfig" | ".gitmodules" | ".editorconfig" | "php.ini" | "my.cnf" | "smb.conf"
+        | "pacman.conf" | "pip.conf" | "pypirc" | ".pypirc" => "ini",
+        ".env" | "os-release" | "lsb-release" | "machine-info" | "locale.conf"
+        | "vconsole.conf" | "environment" => "dotenv",
+        "ssh_config" | "sshd_config" | "nginx.conf" | "haproxy.cfg" | "tmux.conf"
+        | ".tmux.conf" | "resolv.conf" | "hosts" | "hosts.allow" | "hosts.deny" | "fstab"
+        | "crypttab" | "crontab" | "sudoers" | "nsswitch.conf" | "limits.conf"
+        | "logrotate.conf" | "ld.so.conf" | "sysctl.conf" | ".npmrc" | ".yarnrc" | ".curlrc"
+        | ".wgetrc" | ".inputrc" | ".screenrc" | ".nanorc" | ".dircolors" | "xresources"
+        | ".xresources" => "conf",
+        ".gitignore" | ".dockerignore" | ".ignore" | ".rgignore" | ".fdignore" | ".npmignore"
+        | ".eslintignore" | ".prettierignore" | ".hgignore" => "ignore",
+        _ if name.starts_with(".env.") => "dotenv",
         _ => match name.rsplit_once('.').map(|(_, extension)| extension) {
             Some("jsx" | "mjs" | "cjs") => "javascript",
             Some("mts" | "cts") => "typescript",
@@ -377,12 +409,20 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
             Some("gql") => "graphql",
             Some("exs") => "elixir",
             Some(
-                extension @ ("astro" | "c" | "cmake" | "cs" | "cpp" | "css" | "scss" | "diff"
-                | "ejs" | "ex" | "erb" | "go" | "graphql" | "html" | "java" | "js"
-                | "json" | "jsonc" | "kt" | "kts" | "lua" | "md" | "mdx" | "php"
-                | "php3" | "php4" | "php5" | "phtml" | "proto" | "py" | "pyi" | "rb"
-                | "rs" | "scala" | "sql" | "svelte" | "swift" | "toml" | "tsx" | "ts"
-                | "yaml" | "yml" | "zig"),
+                "ini" | "cfg" | "inf" | "reg" | "desktop" | "directory" | "flatpakref" | "service"
+                | "socket" | "timer" | "mount" | "automount" | "swap" | "target" | "path" | "slice"
+                | "scope" | "network" | "netdev" | "link" | "dnssd" | "nspawn",
+            ) => "ini",
+            Some("env" | "properties" | "sysctl") => "dotenv",
+            Some("conf" | "cnf") => "conf",
+            Some("diff" | "patch") => "diff",
+            Some(
+                extension @ ("astro" | "c" | "cmake" | "cs" | "cpp" | "css" | "scss" | "ejs" | "ex"
+                | "erb" | "go" | "graphql" | "html" | "java" | "js" | "json" | "jsonc"
+                | "kt" | "kts" | "lua" | "md" | "mdx" | "php" | "php3" | "php4"
+                | "php5" | "phtml" | "proto" | "py" | "pyi" | "rb" | "rs" | "scala"
+                | "sql" | "svelte" | "swift" | "toml" | "tsx" | "ts" | "yaml" | "yml"
+                | "zig"),
             ) => extension,
             _ => "text",
         },
@@ -408,11 +448,22 @@ mod tests {
             ("C:\\src\\lib.hpp", "cpp"),
             ("build/CMakeLists.txt", "cmake"),
             ("build/Makefile", "make"),
+            ("Cargo.lock", "toml"),
+            (".clang-format", "yaml"),
+            (".prettierrc", "json"),
+            (".zshrc", "bash"),
+            ("/home/user/.ssh/config", "conf"),
+            ("repo/.git/config", "ini"),
+            ("repo/.git/info/exclude", "ignore"),
+            ("etc/nginx.conf", "conf"),
+            ("systemd/app.service", "ini"),
+            (".env.local", "dotenv"),
+            ("changes.patch", "diff"),
             ("directory.rs/README", "text"),
             ("ts", "text"),
             ("notes.unknown", "text"),
         ] {
-            assert_eq!(detected_language(name).as_str(), language);
+            assert_eq!(detected_language(name).as_str(), language, "{name}");
         }
         let file = DiffFile::parse("--- a/notes\n+++ b/notes\n@@ -1 +1 @@\n-a\n+b\n")
             .unwrap()
@@ -436,6 +487,26 @@ mod tests {
             assert!(
                 spans.iter().any(
                     |(range, style)| *range == (0..2) && Some(*style) == theme.style("keyword")
+                )
+            );
+        }
+    }
+
+    #[cfg(feature = "tree-sitter-python")]
+    #[test]
+    fn python_diff_detects_an_extensionless_script_from_line_one() {
+        let file = DiffFile::parse(
+            "--- a/tool\n+++ b/tool\n@@ -1,2 +1,2 @@\n #!/usr/bin/env python3\n-def old(): pass\n+def new(): pass\n",
+        ).unwrap().remove(0);
+        let presentation =
+            FilePresentation::prepare(&file, OPTIONS, &mut SyntaxHighlighters::default(), None);
+        let theme = crate::highlighter::HighlightTheme::default_dark();
+        for side in [DiffSide::Original, DiffSide::Modified] {
+            let line = &file.lines(side)[1];
+            let spans = presentation.syntax_highlights(line, side, 1, theme.as_ref());
+            assert!(
+                spans.iter().any(
+                    |(range, style)| *range == (0..3) && Some(*style) == theme.style("keyword")
                 )
             );
         }

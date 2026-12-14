@@ -73,7 +73,18 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum SetOptionOp {
+    FileTypeSet(String),
+    FileTypeQuery,
+    Wrap(Option<bool>),
+    WrapQuery,
+    LineNumbers(Option<bool>),
+    LineNumbersQuery,
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::workspace) enum Action {
     Handled,
     Comment,
@@ -84,12 +95,33 @@ pub(in crate::workspace) enum Action {
     ClosePrevious,
     ForceClose,
     Save,
+    SaveForce,
+    SaveAs {
+        path: String,
+        force: bool,
+        saveas: bool,
+    },
     SaveAndClose,
+    SaveAndCloseForce,
     SaveAll,
     CloseAll,
+    ForceCloseAll,
     SaveAndCloseAll,
     Tab(bool),
     Hunk(bool),
+    FileInfo,
+    RenameFile(String),
+    Edit {
+        path: Option<String>,
+        force: bool,
+    },
+    EditNew,
+    SetOption(Vec<SetOptionOp>),
+    SetFileType {
+        language: String,
+        force: bool,
+    },
+    UnknownCommand(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,30 +143,135 @@ pub(super) struct SubstituteCommand {
 
 pub(super) fn parse_ex_command(raw: &str) -> ExAction {
     let cmd = raw.strip_prefix(':').unwrap_or(raw).trim();
-    match cmd {
-        "w" => return ExAction::Workspace(Action::Save),
-        "q" => return ExAction::Workspace(Action::Close),
-        "q!" => return ExAction::Workspace(Action::ForceClose),
-        "wq" | "x" => return ExAction::Workspace(Action::SaveAndClose),
-        "wa" => return ExAction::Workspace(Action::SaveAll),
-        "qa" => return ExAction::Workspace(Action::CloseAll),
-        "wqa" | "xa" => return ExAction::Workspace(Action::SaveAndCloseAll),
-        "bn" | "bnext" => return ExAction::Workspace(Action::Tab(true)),
-        "bp" | "bprev" | "bprevious" => return ExAction::Workspace(Action::Tab(false)),
-        "bd" | "bdelete" => return ExAction::Workspace(Action::Close),
-        "noh" | "nohl" | "nohlsearch" => return ExAction::ClearSearch,
-        "$" => return ExAction::GoToLine(None),
-        _ => {}
+    if cmd.is_empty() {
+        return ExAction::Workspace(Action::Handled);
     }
-    if !cmd.is_empty() && cmd.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(line_num) = cmd.parse::<usize>() {
-            return ExAction::GoToLine(Some(line_num));
-        }
+    if cmd == "$" {
+        return ExAction::GoToLine(None);
+    }
+    if cmd.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(line_num) = cmd.parse::<usize>()
+    {
+        return ExAction::GoToLine(Some(line_num));
     }
     if let Some(sub) = parse_substitute(cmd) {
         return ExAction::Substitute(sub);
     }
-    ExAction::Workspace(Action::Handled)
+
+    let (head, raw_arg) = match cmd.find(char::is_whitespace) {
+        Some(idx) => (&cmd[..idx], cmd[idx..].trim_start()),
+        None => (cmd, ""),
+    };
+    let (name, force) = match head.strip_suffix('!') {
+        Some(name) => (name, true),
+        None => (head, false),
+    };
+    let arg = parse_ex_arg(raw_arg);
+
+    match (name, force, arg) {
+        ("noh" | "nohl" | "nohlsearch", false, None) => ExAction::ClearSearch,
+        ("f" | "fi" | "fil" | "file", _, None) => ExAction::Workspace(Action::FileInfo),
+        ("f" | "fi" | "fil" | "file", _, Some(path)) => {
+            ExAction::Workspace(Action::RenameFile(path))
+        }
+        ("w" | "write", false, None) => ExAction::Workspace(Action::Save),
+        ("w" | "write", true, None) => ExAction::Workspace(Action::SaveForce),
+        ("w" | "write", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
+            path,
+            force,
+            saveas: false,
+        }),
+        ("sav" | "saveas", force, Some(path)) => ExAction::Workspace(Action::SaveAs {
+            path,
+            force,
+            saveas: true,
+        }),
+        ("sav" | "saveas", _, None) => ExAction::Workspace(Action::UnknownCommand(cmd.to_owned())),
+        ("wq" | "x" | "xit", false, None) => ExAction::Workspace(Action::SaveAndClose),
+        ("wq" | "x" | "xit", true, None) => ExAction::Workspace(Action::SaveAndCloseForce),
+        ("wa" | "wall", false, None) => ExAction::Workspace(Action::SaveAll),
+        ("q" | "quit", false, None) => ExAction::Workspace(Action::Close),
+        ("q" | "quit", true, None) => ExAction::Workspace(Action::ForceClose),
+        ("qa" | "qall", false, None) => ExAction::Workspace(Action::CloseAll),
+        ("qa" | "qall", true, None) => ExAction::Workspace(Action::ForceCloseAll),
+        ("wqa" | "xa" | "wqall" | "xall", false, None) => {
+            ExAction::Workspace(Action::SaveAndCloseAll)
+        }
+        ("bd" | "bdelete", false, None) => ExAction::Workspace(Action::Close),
+        ("bd" | "bdelete", true, None) => ExAction::Workspace(Action::ForceClose),
+        ("bn" | "bnext", false, None) => ExAction::Workspace(Action::Tab(true)),
+        ("bp" | "bprev" | "bprevious", false, None) => ExAction::Workspace(Action::Tab(false)),
+        ("e" | "edit", force, path) => ExAction::Workspace(Action::Edit { path, force }),
+        ("ene" | "enew", false, None) => ExAction::Workspace(Action::EditNew),
+        ("setf" | "setfiletype", force, opt_arg) => ExAction::Workspace(Action::SetFileType {
+            language: opt_arg.unwrap_or_default(),
+            force,
+        }),
+        ("se" | "set" | "setl" | "setlocal", false, _) => {
+            ExAction::Workspace(Action::SetOption(parse_set_options(raw_arg)))
+        }
+        _ => ExAction::Workspace(Action::UnknownCommand(cmd.to_owned())),
+    }
+}
+
+fn parse_ex_arg(raw_arg: &str) -> Option<String> {
+    if raw_arg.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw_arg.len());
+    let mut chars = raw_arg.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(' ') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn parse_set_options(raw_arg: &str) -> Vec<SetOptionOp> {
+    raw_arg
+        .split_whitespace()
+        .map(|token| {
+            if let Some(value) = token
+                .strip_prefix("ft=")
+                .or_else(|| token.strip_prefix("filetype="))
+                .or_else(|| token.strip_prefix("ft:"))
+                .or_else(|| token.strip_prefix("filetype:"))
+            {
+                SetOptionOp::FileTypeSet(value.to_owned())
+            } else if matches!(token, "ft?" | "filetype?") {
+                SetOptionOp::FileTypeQuery
+            } else {
+                match token {
+                    "wrap" => SetOptionOp::Wrap(Some(true)),
+                    "nowrap" => SetOptionOp::Wrap(Some(false)),
+                    "wrap!" | "invwrap" => SetOptionOp::Wrap(None),
+                    "wrap?" => SetOptionOp::WrapQuery,
+                    "nu" | "number" => SetOptionOp::LineNumbers(Some(true)),
+                    "nonu" | "nonumber" => SetOptionOp::LineNumbers(Some(false)),
+                    "nu!" | "number!" | "invnu" | "invnumber" => SetOptionOp::LineNumbers(None),
+                    "nu?" | "number?" => SetOptionOp::LineNumbersQuery,
+                    _ => SetOptionOp::Unknown(token.to_owned()),
+                }
+            }
+        })
+        .collect()
 }
 
 fn parse_substitute(cmd: &str) -> Option<SubstituteCommand> {
@@ -214,7 +351,7 @@ pub(super) fn advance_file_command(
         }
         _ => {
             if let Some(key) = key
-                && pending.len() < 64
+                && pending.len() < 256
             {
                 pending.push(key);
             }
@@ -864,6 +1001,11 @@ impl Source {
         let navigation = !stroke.modifiers.modified();
         let (_, pending_rest) = split_count_and_register(&self.pending);
 
+        if control && stroke.key == "g" && pending_rest.is_empty() {
+            self.clear_pending();
+            return Some(Action::FileInfo);
+        }
+
         if control && matches!(stroke.key.as_str(), "a" | "x") {
             let delta = if stroke.key == "a" { 1i64 } else { -1i64 };
             let (count, rest) = count_prefix(&self.pending);
@@ -1038,7 +1180,7 @@ impl Source {
                 self.ex_visual = None;
             }
         } else if let Some(key) = key
-            && self.pending.len() < 64
+            && self.pending.len() < 256
         {
             self.pending.push(key);
         }
@@ -2822,11 +2964,7 @@ impl Workspace {
                 }
             }
             Action::Close => self.close_active_tab(&super::super::CloseTab, window, cx),
-            Action::ForceClose => {
-                if let Some(path) = self.tabs.active().map(std::path::Path::to_owned) {
-                    self.remove_tab(&path, window, cx);
-                }
-            }
+            Action::ForceClose => self.vim_force_close(window, cx),
             Action::ClosePrevious => {
                 if let Some(path) = self.tabs.active().map(std::path::Path::to_owned) {
                     let previous = self
@@ -2839,43 +2977,40 @@ impl Workspace {
                 }
             }
             Action::Save => self.save(&super::super::SaveFile, window, cx),
-            Action::SaveAndClose => {
-                if let Some(path) = self.tabs.active().map(std::path::Path::to_owned) {
-                    self.start_save(path, true, window, cx);
-                }
-            }
-            Action::SaveAll => {
-                let paths = self.tabs.paths().to_vec();
-                for path in paths {
-                    if self
-                        .files
-                        .get(&path)
-                        .is_some_and(|file| file.saved != file.committed)
-                    {
-                        self.start_save(path, false, window, cx);
-                    }
-                }
-            }
+            Action::SaveForce => self.vim_save_force(window, cx),
+            Action::SaveAs {
+                path,
+                force,
+                saveas,
+            } => self.vim_save_as(path, force, saveas, window, cx),
+            Action::SaveAndClose => self.vim_save_and_close(false, window, cx),
+            Action::SaveAndCloseForce => self.vim_save_and_close(true, window, cx),
+            Action::SaveAll => self.vim_save_all(window, cx),
             Action::CloseAll => {
                 let paths = self.tabs.paths().to_vec();
                 self.close_tabs(paths, window, cx);
             }
-            Action::SaveAndCloseAll => {
-                let paths = self.tabs.paths().to_vec();
-                for path in paths {
-                    if self
-                        .files
-                        .get(&path)
-                        .is_some_and(|file| file.saved != file.committed)
-                    {
-                        self.start_save(path, true, window, cx);
-                    } else {
-                        self.close_tabs(vec![path], window, cx);
-                    }
-                }
-            }
+            Action::ForceCloseAll => self.vim_force_close_all(window, cx),
+            Action::SaveAndCloseAll => self.vim_save_and_close_all(window, cx),
             Action::Tab(next) => self.cycle_tabs(next, window, cx),
             Action::Hunk(next) => self.vim_navigate_editor_hunk(next, window, cx),
+            Action::FileInfo => self.vim_file_info(window, cx),
+            Action::RenameFile(path) => self.vim_rename_buffer(path, window, cx),
+            Action::Edit { path, force } => self.vim_edit(path, force, window, cx),
+            Action::EditNew => {
+                self.create_untitled_tab(window, cx);
+            }
+            Action::SetOption(ops) => self.vim_set_options(ops, window, cx),
+            Action::SetFileType { language, force } => {
+                self.vim_set_filetype(language, force, window, cx)
+            }
+            Action::UnknownCommand(cmd) => {
+                super::super::toast::error(
+                    window,
+                    cx,
+                    format!("E492: Not an editor command: {cmd}"),
+                );
+            }
         }
     }
 }

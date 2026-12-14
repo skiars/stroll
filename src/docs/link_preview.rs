@@ -27,7 +27,7 @@ use crate::{
     },
     resource_cache::ResourceCache,
     workspace::{
-        Workspace,
+        Workspace, first_line_of,
         image_preview::{THUMBNAIL_SIZE, decode_preview, display_size},
         language_for_source,
     },
@@ -175,10 +175,21 @@ impl LinkPreviewSource {
         } else {
             Document::decode(bytes()?)?.text
         };
+        let rope = Rope::from_str(&text);
         let resources = LanguageResources::for_file(self.repository.as_deref(), &path);
         let language = resources
             .for_path(&path)
-            .unwrap_or_else(|| language_for_source(&path, &Rope::from_str(&text)).into());
+            .or_else(|| {
+                path.extension()
+                    .is_none()
+                    .then(|| {
+                        resources
+                            .for_first_line(&first_line_of(&rope))
+                            .map(|(_, syntax)| syntax)
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| language_for_source(&path, &rope).into());
         let target_line = if let Some(fragment) = fragment {
             let line = match fragment.split_once(',') {
                 Some((line, _)) => single_line_fragment(line),

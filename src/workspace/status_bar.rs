@@ -22,6 +22,7 @@ impl Workspace {
             || self.active_file_information().is_some()
             || large_view.is_some();
         let (vim_status, vim_min_width) = self.vim_status(file, window, cx, colors, status_size);
+        let ex_command = self.active_vim_ex_command(window, cx).map(str::to_owned);
         let left = h_flex()
             .h_full()
             .flex_1()
@@ -31,17 +32,44 @@ impl Workspace {
             .gap_3()
             .children(self.measure_vim_status(cx, status_size))
             .child(vim_status)
-            .when_some(path, |bar, path| {
-                let label = if self.standalone_state.standalone && path.is_absolute() {
-                    paths::display_from_home(path, self.standalone_state.standalone_home.as_deref())
-                } else {
-                    self.display_file_path(path)
-                };
-                bar.child(
-                    baseline_aligned(cx, status_size, status_size, div().truncate().child(label))
+            .map(|bar| {
+                if let Some(ex_cmd) = ex_command {
+                    let mono = cx.theme().mono_font_family.clone();
+                    bar.child(
+                        baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            div().truncate().child(ex_cmd.clone()),
+                        )
                         .min_w_0()
-                        .debug_selector(|| "status-file-path".into()),
-                )
+                        .flex_1()
+                        .font_family(mono)
+                        .text_color(colors.ink)
+                        .debug_selector(move || format!("status-vim-command: {ex_cmd}")),
+                    )
+                } else {
+                    bar.when_some(path, |bar, path| {
+                        let label = if self.standalone_state.standalone && path.is_absolute() {
+                            paths::display_from_home(
+                                path,
+                                self.standalone_state.standalone_home.as_deref(),
+                            )
+                        } else {
+                            self.display_file_path(path)
+                        };
+                        bar.child(
+                            baseline_aligned(
+                                cx,
+                                status_size,
+                                status_size,
+                                div().truncate().child(label),
+                            )
+                            .min_w_0()
+                            .debug_selector(|| "status-file-path".into()),
+                        )
+                    })
+                }
             })
             .children(
                 file.and_then(|file| self.language_service_progress(file, status_size, colors, cx)),

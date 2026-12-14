@@ -1750,6 +1750,7 @@ impl Workspace {
                     return Vec::new();
                 }
                 let mut changed = false;
+                let mut synced_paths = Vec::new();
                 let mut retry = Vec::new();
                 for (path, editor_id, baseline, revision, disk, reload, reload_large, recovered) in
                     documents
@@ -1875,6 +1876,7 @@ impl Workspace {
                             window,
                             cx,
                         );
+                        synced_paths.push(path.clone());
                     }
                     changed = true;
                     if let Some(panel) = &this.git {
@@ -1882,6 +1884,9 @@ impl Workspace {
                     }
                 }
                 if changed {
+                    for path in synced_paths {
+                        this.refresh_auto_language(&path, false, window, cx);
+                    }
                     this.queue_drafts(window, cx);
                     this.sync_all_conflict_decorations(cx);
                     if this.view == WorkspaceView::Editor {

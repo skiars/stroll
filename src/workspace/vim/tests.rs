@@ -3719,3 +3719,502 @@ fn vim_replace_ctrl_bracket_and_escape_dismiss_overlays_in_one_press() -> anyhow
         });
     })
 }
+
+fn latest_toast(
+    visual: &mut VisualTestContext,
+    workspace: &Entity<Workspace>,
+) -> Option<(gpui_component::notification::NotificationType, String)> {
+    visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .messages
+            .read(cx)
+            .latest()
+            .map(|(kind, text)| (kind, text.to_owned()))
+    })
+}
+
+fn run_ex(visual: &mut VisualTestContext, command: &str) {
+    visual.simulate_input(command);
+    draw(visual);
+    visual.simulate_keystrokes("enter");
+    draw(visual);
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_file_info_ctrl_g_status_command_and_unknown_error() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository(
+        "notes.txt",
+        "alpha\nbeta\ngamma\n",
+        &[],
+        |visual, workspace| {
+            // Ex command-line replaces status-file-path with status-vim-command while typing.
+            assert!(visual.debug_bounds("status-file-path").is_some());
+            visual.simulate_input(":f");
+            draw(visual);
+            assert!(visual.debug_bounds("status-file-path").is_none());
+            assert!(visual.debug_bounds("status-vim-command: :f").is_some());
+            assert!(visual.debug_bounds("status-vim-pending: ").is_some());
+
+            // Enter executes :f -> info toast and restores status-file-path.
+            visual.simulate_keystrokes("enter");
+            draw(visual);
+            assert!(visual.debug_bounds("status-file-path").is_some());
+            assert!(visual.debug_bounds("status-vim-command: :f").is_none());
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert!(msg.contains("\"notes.txt\""), "msg={msg}");
+            assert!(msg.contains("4 lines"), "msg={msg}");
+            assert!(msg.contains("Ln 1, Col 1"), "msg={msg}");
+
+            // Move down and press Ctrl+g in Normal mode.
+            visual.simulate_keystrokes("j l ctrl-g");
+            draw(visual);
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert!(msg.contains("Ln 2, Col 2"), "msg={msg}");
+
+            // Unknown Ex command produces E492 error toast.
+            run_ex(visual, ":boguscmd");
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Error));
+            assert!(
+                msg.contains("E492: Not an editor command: boguscmd"),
+                "msg={msg}"
+            );
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow::Result<()> {
+    with_vim_repository("orig.txt", "original body\n", &[], |visual, workspace| {
+        let root =
+            visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+
+        // Rename saved file via :f new_copy.txt -> original stays untouched on disk, buffer becomes dirty untitled bound to new_copy.txt.
+        run_ex(visual, ":f new_copy.txt");
+        assert_eq!(
+            fs::read_to_string(root.join("orig.txt")).unwrap(),
+            "original body\n"
+        );
+        assert!(!root.join("new_copy.txt").exists());
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let active = ws.tabs.active().unwrap();
+            assert!(crate::workspace::untitled::is_untitled(active));
+            assert!(ws.tab_is_dirty(active));
+            assert_eq!(
+                ws.standalone_state.untitled_destinations.get(active),
+                Some(&root.join("new_copy.txt"))
+            );
+            assert_eq!(
+                ws.files[active].editor.read(cx).text().to_string(),
+                "original body\n"
+            );
+        });
+
+        // :w writes new_copy.txt and binds the tab to it.
+        run_ex(visual, ":w");
+        assert_eq!(
+            fs::read_to_string(root.join("new_copy.txt")).unwrap(),
+            "original body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("orig.txt")).unwrap(),
+            "original body\n"
+        );
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tabs.active(), Some(Path::new("new_copy.txt")));
+            assert!(!ws.tab_is_dirty(Path::new("new_copy.txt")));
+        });
+
+        // :enew creates an untitled tab; :f renamed_draft.txt binds it, and :wq saves and closes it.
+        run_ex(visual, ":enew");
+        visual.simulate_input("i");
+        visual.simulate_input("draft line");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        run_ex(visual, ":f renamed_draft.txt");
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let active = ws.tabs.active().unwrap();
+            assert!(crate::workspace::untitled::is_untitled(active));
+            assert_eq!(
+                ws.standalone_state.untitled_destinations.get(active),
+                Some(&root.join("renamed_draft.txt"))
+            );
+        });
+        run_ex(visual, ":wq");
+        assert_eq!(
+            fs::read_to_string(root.join("renamed_draft.txt")).unwrap(),
+            "draft line"
+        );
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.tabs.index(Path::new("renamed_draft.txt")).is_none());
+        });
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_write_copy_saveas_edit_and_close_commands() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository(
+        "main.txt",
+        "initial\n",
+        &[("other.txt", "other\n")],
+        |visual, workspace| {
+            let root =
+                visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+
+            // :w copy.txt writes to disk without switching the active tab.
+            run_ex(visual, ":w copy.txt");
+            assert_eq!(
+                fs::read_to_string(root.join("copy.txt")).unwrap(),
+                "initial\n"
+            );
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace.read(cx).tabs.active(),
+                    Some(Path::new("main.txt"))
+                );
+            });
+
+            // :w copy.txt without ! refuses with E13.
+            run_ex(visual, ":w copy.txt");
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Error));
+            assert!(msg.contains("E13:"), "msg={msg}");
+
+            // :sav saved_as.txt writes and opens the new tab.
+            run_ex(visual, ":sav saved_as.txt");
+            assert_eq!(
+                fs::read_to_string(root.join("saved_as.txt")).unwrap(),
+                "initial\n"
+            );
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace.read(cx).tabs.active(),
+                    Some(Path::new("saved_as.txt"))
+                );
+            });
+
+            // Make buffer dirty, :e fails with E37, :e! reloads from disk.
+            visual.simulate_input("i");
+            visual.simulate_input("dirty ");
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+            run_ex(visual, ":e");
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Error));
+            assert!(msg.contains("E37:"), "msg={msg}");
+
+            run_ex(visual, ":e!");
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let text = ws.active_file().unwrap().editor.read(cx).text().to_string();
+                assert_eq!(text, "initial\n");
+            });
+
+            // :e existing.txt opens other.txt; :e missing.txt opens named draft with [New] toast.
+            run_ex(visual, ":e other.txt");
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace.read(cx).tabs.active(),
+                    Some(Path::new("other.txt"))
+                );
+            });
+            run_ex(visual, ":e missing.txt");
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let active = ws.tabs.active().unwrap();
+                assert!(crate::workspace::untitled::is_untitled(active));
+                assert_eq!(
+                    ws.standalone_state.untitled_destinations.get(active),
+                    Some(&root.join("missing.txt"))
+                );
+            });
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert!(msg.contains("[New]"), "msg={msg}");
+
+            // :bd! force-closes active dirty draft without dialog.
+            visual.simulate_input("i");
+            visual.simulate_input("x");
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+            let before_count = visual.update(|_, cx| workspace.read(cx).tabs.paths().len());
+            run_ex(visual, ":bd!");
+            visual.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert_eq!(workspace.read(cx).tabs.paths().len(), before_count - 1);
+            });
+
+            // :qa! closes all open tabs (even dirty ones) without dialog.
+            visual.simulate_input("i");
+            visual.simulate_input("dirty ");
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+            run_ex(visual, ":qa!");
+            visual.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert!(workspace.read(cx).tabs.paths().is_empty());
+            });
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_set_and_setf_options() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository("plain.txt", "hello\n", &[], |visual, workspace| {
+        // :set ft? initially text
+        run_ex(visual, ":set ft?");
+        let (kind, msg) = latest_toast(visual, workspace).unwrap();
+        assert!(matches!(kind, NotificationType::Info));
+        assert_eq!(msg, "  filetype=text");
+
+        // :setf python sets filetype because effective is "text"
+        run_ex(visual, ":setf python");
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("python"));
+        });
+
+        // :setf rust (without !) is a no-op because effective is already python
+        run_ex(visual, ":setf rust");
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("python"));
+        });
+
+        // :setf! rust overrides existing filetype
+        run_ex(visual, ":setf! rust");
+        run_ex(visual, ":set ft?");
+        let (_, msg) = latest_toast(visual, workspace).unwrap();
+        assert_eq!(msg, "  filetype=rust");
+
+        // :set ft= resets to auto-detect (text for .txt)
+        run_ex(visual, ":set ft=");
+        visual.update(|_, cx| {
+            let file = workspace.read(cx).active_file().unwrap();
+            assert_eq!(file.language_override, None);
+        });
+        run_ex(visual, ":set ft?");
+        let (_, msg) = latest_toast(visual, workspace).unwrap();
+        assert_eq!(msg, "  filetype=text");
+
+        // :set wrap / nowrap / wrap! / wrap?
+        run_ex(visual, ":set nowrap");
+        run_ex(visual, ":set wrap?");
+        assert_eq!(latest_toast(visual, workspace).unwrap().1, "nowrap");
+        run_ex(visual, ":set wrap!");
+        run_ex(visual, ":set wrap?");
+        assert_eq!(latest_toast(visual, workspace).unwrap().1, "  wrap");
+        run_ex(visual, ":set nowrap");
+        run_ex(visual, ":set wrap");
+        visual.update(|_, cx| {
+            assert!(workspace.read(cx).active_file().unwrap().wrap);
+        });
+
+        // :set nu / nonu / nu! / nu?
+        run_ex(visual, ":set nonu");
+        run_ex(visual, ":set nu?");
+        assert_eq!(latest_toast(visual, workspace).unwrap().1, "nonumber");
+        run_ex(visual, ":set nu!");
+        run_ex(visual, ":set nu?");
+        assert_eq!(latest_toast(visual, workspace).unwrap().1, "  number");
+        run_ex(visual, ":set nonumber");
+        visual.update(|_, cx| {
+            assert!(!workspace.read(cx).active_file().unwrap().line_numbers);
+        });
+        run_ex(visual, ":set number");
+        visual.update(|_, cx| {
+            assert!(workspace.read(cx).active_file().unwrap().line_numbers);
+        });
+
+        // Unknown option -> E518 error
+        run_ex(visual, ":set nopeopt");
+        let (kind, msg) = latest_toast(visual, workspace).unwrap();
+        assert!(matches!(kind, NotificationType::Error));
+        assert!(msg.contains("E518: Unknown option: nopeopt"), "msg={msg}");
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_preview_commands_and_force_overwrite() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository(
+        "program",
+        "\0binary",
+        &[("target.txt", "old target\n"), ("src.txt", "new content\n")],
+        |visual, workspace| {
+            let root =
+                visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+            let binary = Path::new("program");
+            wait_for_preview_key_state(visual, |window, cx| {
+                let this = workspace.read(cx);
+                this.active_file_information()
+                    .is_some_and(|(path, _)| path == binary)
+                    && this.file_information_focus.is_focused(window)
+            });
+
+            // Preview pane Ex command renders status-vim-command and runs :f -> [readonly].
+            visual.simulate_keystrokes(": f");
+            draw(visual);
+            assert!(visual.debug_bounds("status-vim-command: :f").is_some());
+            visual.simulate_keystrokes("enter");
+            draw(visual);
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert!(msg.contains("\"program\" [readonly]"), "msg={msg}");
+
+            // Unknown command from preview pane shows E492.
+            visual.simulate_keystrokes(": n o t a c o m m a n d enter");
+            draw(visual);
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Error));
+            assert!(
+                msg.contains("E492: Not an editor command: notacommand"),
+                "msg={msg}"
+            );
+
+            // :enew from preview pane opens a new untitled editor tab.
+            visual.simulate_keystrokes(": e n e w enter");
+            draw(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(crate::workspace::untitled::is_untitled(
+                    ws.tabs.active().unwrap()
+                ));
+            });
+
+            // :e src.txt -> :f target.txt -> :w! overwrites target.txt on disk and binds tab.
+            run_ex(visual, ":e src.txt");
+            run_ex(visual, ":f target.txt");
+            run_ex(visual, ":w!");
+            assert_eq!(
+                fs::read_to_string(root.join("target.txt")).unwrap(),
+                "new content\n"
+            );
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.tabs.active(), Some(Path::new("target.txt")));
+                assert!(!ws.tab_is_dirty(Path::new("target.txt")));
+            });
+
+            // Return to preview pane and :q! closes it.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(binary.to_owned(), false, window, cx);
+                });
+            });
+            wait_for_preview_key_state(visual, |window, cx| {
+                let this = workspace.read(cx);
+                this.active_file_information()
+                    .is_some_and(|(path, _)| path == binary)
+                    && this.file_information_focus.is_focused(window)
+            });
+            visual.simulate_keystrokes(": q ! enter");
+            draw(visual);
+            visual.update(|_, cx| {
+                assert!(workspace.read(cx).tabs.index(binary).is_none());
+            });
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn shebang_dynamic_switching_integrates_with_vim_ex_commands() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository("seed.txt", "seed\n", &[], |visual, workspace| {
+        let root =
+            visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+
+        // 1. Open an untitled buffer with :enew and type a Python shebang.
+        run_ex(visual, ":enew");
+        visual.simulate_keystrokes("i");
+        visual.simulate_input("#!/usr/bin/env python3\nprint('hi')\n");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let file = ws.active_file().unwrap();
+            assert!(crate::workspace::untitled::is_untitled(&file.path));
+            assert_eq!(file.detected_language.as_ref(), "python");
+            assert_eq!(ws.effective_language_display(file), "python");
+            assert_eq!(file.editor.read(cx).language_name(), "python");
+        });
+
+        // 2. :f reports [No Name] [Modified] [New] with line info.
+        run_ex(visual, ":f");
+        let (kind, msg) = latest_toast(visual, workspace).unwrap();
+        assert!(matches!(kind, NotificationType::Info));
+        assert!(msg.contains("\"[No Name]\""), "msg={msg}");
+        assert!(msg.contains("[Modified]"), "msg={msg}");
+        assert!(msg.contains("[New]"), "msg={msg}");
+
+        // 3. :set ft=bash overrides to bash; editing the shebang does not override manual choice.
+        run_ex(visual, ":set ft=bash");
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let file = ws.active_file().unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("bash"));
+            assert_eq!(ws.effective_language_display(file), "bash");
+            assert_eq!(file.editor.read(cx).language_name(), "bash");
+        });
+        visual.simulate_keystrokes("g g 0 c $");
+        visual.simulate_input("#!/usr/bin/env node");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let file = ws.active_file().unwrap();
+            assert_eq!(file.language_override.as_deref(), Some("bash"));
+            assert_eq!(ws.effective_language_display(file), "bash");
+        });
+
+        // Change shebang back to python3 and reset with :set ft= to restore shebang detection.
+        visual.simulate_keystrokes("g g 0 c $");
+        visual.simulate_input("#!/usr/bin/env python3");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        run_ex(visual, ":set ft=");
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let file = ws.active_file().unwrap();
+            assert_eq!(file.language_override, None);
+            assert_eq!(file.detected_language.as_ref(), "python");
+            assert_eq!(ws.effective_language_display(file), "python");
+            assert_eq!(file.editor.read(cx).language_name(), "python");
+        });
+
+        // 4. :f tool.rs rebinds destination and switches detected language to rust.
+        run_ex(visual, ":f tool.rs");
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let file = ws.active_file().unwrap();
+            assert_eq!(file.detected_language.as_ref(), "rust");
+            assert_eq!(ws.effective_language_display(file), "rust");
+            assert_eq!(file.editor.read(cx).language_name(), "rust");
+        });
+        assert!(!root.join("tool.rs").exists());
+
+        // 5. :w writes tool.rs to disk.
+        run_ex(visual, ":w");
+        assert!(root.join("tool.rs").is_file());
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tabs.active(), Some(Path::new("tool.rs")));
+            assert!(!ws.tab_is_dirty(Path::new("tool.rs")));
+        });
+    })
+}

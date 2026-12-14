@@ -1041,7 +1041,9 @@ impl SyntaxHighlighter {
                 .map(|capture| capture.node.range())
                 .collect::<Vec<_>>();
 
-            if data.code_languages.is_some()
+            let allow_tokenizer =
+                data.code_languages.is_some() || !raw_language_name.starts_with("stroll-language-");
+            if allow_tokenizer
                 && !combined
                 && let [range] = ranges.as_slice()
                 && let Some(tokenizer) = LanguageRegistry::singleton().tokenizer(&raw_language_name)

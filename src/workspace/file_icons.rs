@@ -119,6 +119,8 @@ pub(super) fn file_type_icon(
         "json" | "jsonc" => glyph(IconName::Braces, 0x926100, 0xf9bd50),
         "toml" => mark(include_bytes!("file_icons/toml.svg"), 0xaa3135, 0xf17b7d),
         "yaml" => glyph(IconName::FileCog, 0xaa3135, 0xf17b7d),
+        "ini" | "conf" | "dotenv" | "ignore" => glyph(IconName::FileCog, 0x4e6480, 0x92aecf),
+        "diff" => glyph(IconName::FileDiff, 0x4e6480, 0x92aecf),
         "text" if association.is_none() && resources.is_source_file(path) => {
             icon(IconName::FileCode, colors.muted, size)
         }

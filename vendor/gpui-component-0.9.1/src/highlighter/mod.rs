@@ -3,7 +3,7 @@ pub use gpui_base::input::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,
     DiagnosticSummary, DiagnosticTag, RelatedInformation,
 };
-pub use language_name::is_bash_source;
+pub use language_name::{is_bash_source, shebang_language};
 pub(crate) use language_name::language_name;
 
 mod diagnostic_styles;

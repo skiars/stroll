@@ -284,6 +284,13 @@ impl Messages {
             .upgrade()
     }
 
+    #[cfg(test)]
+    pub(in crate::workspace) fn latest(&self) -> Option<(NotificationType, &str)> {
+        self.entries
+            .back()
+            .map(|entry| (entry.message.kind, entry.message.text.as_ref()))
+    }
+
     fn copy_message(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
             return;

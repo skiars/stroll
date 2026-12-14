@@ -94,12 +94,12 @@ pub(crate) use chrome::{
 pub(crate) use document_translation::TranslationView;
 #[cfg(test)]
 use file_open::EDITOR_JUMP_CONTEXT_LINES;
-pub(crate) use file_open::language_for_source;
 pub(in crate::workspace) use file_open::{
     DiffSource, FileBuffer, FileOpen, ReviewBufferCallback, SourcePosition, associated_highlight,
-    file_name, flash_editor_range, format_binary_size, language_for, preview_click,
-    reveal_editor_range, source_highlighter_factory,
+    file_name, flash_editor_range, format_binary_size, initial_shebang_lsp_language, language_for,
+    preview_click, reveal_editor_range, source_highlighter_factory,
 };
+pub(crate) use file_open::{first_line_of, language_for_source};
 pub(in crate::workspace) use repository_lifecycle::RECENT_REPOSITORY_LIMIT;
 pub use theme::apply_theme;
 pub(crate) use theme::{Palette, ui_code_font};
@@ -248,6 +248,8 @@ pub(in crate::workspace) struct OpenFile {
     pub(in crate::workspace) document: Document,
     pub(in crate::workspace) editor: Entity<EditorState>,
     pub(in crate::workspace) language_override: Option<String>,
+    pub(in crate::workspace) detected_language: SharedString,
+    pub(in crate::workspace) _shebang_lsp_task: Task<()>,
     pub(in crate::workspace) committed: Rope,
     pub(in crate::workspace) committed_invalid_utf8: Arc<Vec<InvalidUtf8>>,
     pub(in crate::workspace) saved: Rope,
@@ -278,6 +280,7 @@ pub(in crate::workspace) struct OpenFile {
     pub(in crate::workspace) missing: bool,
     pub(in crate::workspace) sync_revision: u64,
     pub(in crate::workspace) wrap: bool,
+    pub(in crate::workspace) line_numbers: bool,
     pub(in crate::workspace) git: editor_git::EditorGit,
     pub(in crate::workspace) conflict: conflict_editor::ConflictBufferState,
     pub(in crate::workspace) restore_position: Option<FilePosition>,
