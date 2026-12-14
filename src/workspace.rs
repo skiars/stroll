@@ -1925,6 +1925,7 @@ impl Render for Workspace {
         let picker_opacity = self.repository_ui.picker_opacity(window, cx);
         let locator_overlay = self.locator_overlay(window, cx);
         let vim_overlay = self.vim_overlay(window, cx);
+        let vim_ex_overlay = self.vim_ex_completion_overlay(window, cx);
         let switching = self.repository_overlay_open();
         let mut key_context = KeyContext::default();
         if !switching {
@@ -2038,7 +2039,11 @@ impl Render for Workspace {
                     this.vim_escape(window, cx);
                 }),
             )
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.cancel_vim_keys(cx)))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if !this.vim.ex_completion_contains(event.position) {
+                    this.cancel_vim_keys(cx);
+                }
+            }))
             .capture_any_mouse_down(cx.listener(Self::source_mouse_down))
             .capture_any_mouse_up(cx.listener(Self::finish_editor_preview_resize))
             .on_mouse_up_out(
@@ -2128,6 +2133,7 @@ impl Render for Workspace {
             })
             .when_some(locator_overlay, |view, overlay| view.child(overlay))
             .when_some(vim_overlay, |view, overlay| view.child(overlay))
+            .when_some(vim_ex_overlay, |view, overlay| view.child(overlay))
             .when(
                 self.repository.is_some()
                     && (self.repository_ui.picker_open || picker_opacity > 0.),

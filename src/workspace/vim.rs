@@ -1,4 +1,5 @@
 mod ex;
+mod ex_cmdline;
 mod go;
 pub(super) mod source;
 
@@ -11,6 +12,7 @@ use gpui_component::{
     input::{self, EditorMode, InputModeKind as _, RopeExt as _},
     v_flex,
 };
+use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use super::{
@@ -37,7 +39,8 @@ pub(super) struct WorkspaceState {
     reader_prefix: bool,
     tree_g_prefix: bool,
     tree_info: Option<TreeInfo>,
-    preview_command: Option<PreviewCommand>,
+    ex_cmdline: Option<ex_cmdline::ExCmdline>,
+    ex_history: Vec<String>,
     wide_status: bool,
     search: Option<source::Find>,
     pub(super) close_preference: Option<(PathBuf, PathBuf)>,
@@ -61,6 +64,16 @@ impl WorkspaceState {
             .filter(|info| info.path == path)
             .map(|info| info.card.clone())
     }
+
+    pub(super) fn ex_completion_contains(&self, position: Point<Pixels>) -> bool {
+        self.ex_cmdline
+            .as_ref()
+            .is_some_and(|cmd| cmd.completion_contains(position))
+    }
+
+    pub(super) fn ex_cmdline_scroll(&self) -> Option<&ScrollHandle> {
+        self.ex_cmdline.as_ref().map(|cmd| &cmd.text_scroll)
+    }
 }
 
 struct TreeInfo {
@@ -82,11 +95,6 @@ enum GoScope {
     Preview,
     Diff,
     ChangedFiles,
-}
-
-struct PreviewCommand {
-    pending: String,
-    _focus_out: Subscription,
 }
 
 struct KeyHint {
@@ -461,7 +469,7 @@ impl Workspace {
         {
             return;
         }
-        if self.advance_preview_command(key, window, cx) {
+        if self.advance_ex_cmdline(key, window, cx) {
             consume(window, cx);
             return;
         }
@@ -641,7 +649,7 @@ impl Workspace {
         changed |= std::mem::take(&mut self.vim.reader_prefix);
         changed |= std::mem::take(&mut self.vim.tree_g_prefix);
         changed |= self.vim.dismiss_tree_info();
-        changed |= self.vim.preview_command.take().is_some();
+        changed |= self.vim.ex_cmdline.take().is_some();
         if let Some(file) = self.tabs.active().and_then(|path| self.files.get_mut(path)) {
             changed |= file.vim.clear_pending();
         }
@@ -769,6 +777,13 @@ impl Workspace {
             consume(window, cx);
             return;
         }
+        if plain == Some(':') && self.can_start_ex_cmdline(window, cx) {
+            if !event.is_held {
+                self.start_ex_cmdline(window, cx);
+            }
+            consume(window, cx);
+            return;
+        }
         if self.vim_eligible(window, cx) {
             if plain == Some(' ') {
                 if !event.is_held {
@@ -872,70 +887,8 @@ impl Workspace {
         match key {
             Some('H' | 'L') => self.cycle_tabs(key == Some('L'), window, cx),
             Some('X') => self.vim_source_action(source::Action::ClosePrevious, window, cx),
-            Some(':') => {
-                let Some(focus) = window.focused(cx) else {
-                    return false;
-                };
-                let focus_out = cx.on_focus_out(&focus, window, |this, _, _, cx| {
-                    this.vim.preview_command = None;
-                    cx.notify();
-                });
-                self.vim.preview_command = Some(PreviewCommand {
-                    pending: ":".into(),
-                    _focus_out: focus_out,
-                });
-                cx.notify();
-            }
             _ => return false,
         }
-        true
-    }
-
-    fn advance_preview_command(
-        &mut self,
-        key: &Keystroke,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(command) = self.vim.preview_command.as_mut() else {
-            return false;
-        };
-        if key.is_modifier_key() {
-            return false;
-        }
-        if key.key == "escape" && !key.modifiers.modified() {
-            self.vim.preview_command = None;
-            cx.notify();
-            return true;
-        }
-        let plain = plain_key(key);
-        if plain.is_none()
-            && (key.modifiers.modified() || !matches!(key.key.as_str(), "enter" | "backspace"))
-        {
-            self.vim.preview_command = None;
-            cx.notify();
-            return false;
-        }
-        if let Some(action) = source::advance_file_command(&mut command.pending, key, plain) {
-            self.vim.preview_command = None;
-            if !matches!(
-                action,
-                source::Action::Save
-                    | source::Action::SaveForce
-                    | source::Action::SaveAndClose
-                    | source::Action::SaveAndCloseForce
-                    | source::Action::SaveAs { .. }
-                    | source::Action::RenameFile(_)
-                    | source::Action::SetOption(_)
-                    | source::Action::SetFileType { .. }
-            ) || self.active_file().is_some()
-            {
-                self.vim_source_action(action, window, cx);
-            }
-        } else if command.pending.is_empty() {
-            self.vim.preview_command = None;
-        }
-        cx.notify();
         true
     }
 
@@ -1402,22 +1355,89 @@ impl Workspace {
                 continue;
             };
             if !self.vim_hint_command_available(hint.kind, binding.command, window, cx)
-                || items.iter().any(|(existing, _)| *existing == key)
+                || items.iter().any(|(existing, _, _)| *existing == key)
             {
                 continue;
             }
+            let is_group = suffix.len() > key.len_utf8();
             items.push((
                 key,
                 match hint.kind {
-                    HintKind::Leader if suffix.len() > key.len_utf8() => group_label(key),
+                    HintKind::Leader if is_group => group_label(key),
                     _ => binding.label,
                 },
+                is_group,
             ));
         }
         if items.is_empty() {
             return None;
         }
         let selector = hint.kind.selector();
+        let colors = Palette::for_mode(cx.theme().mode);
+        let dark = cx.theme().mode.is_dark();
+        let code_font = super::ui_code_font(cx);
+        let ui_size = super::text_base_size(cx);
+        let leaf_key_color: Hsla = rgb(if dark { 0xe5c07b } else { 0x9a5b13 }).into();
+
+        let prefix_tokens: Vec<String> = std::iter::once(match hint.kind {
+            HintKind::Leader => "Space".to_owned(),
+            HintKind::Go(_) => "g".to_owned(),
+        })
+        .chain(hint.prefix.chars().map(|key| {
+            if key == ' ' {
+                "Space".to_owned()
+            } else {
+                key.to_string()
+            }
+        }))
+        .collect();
+        let active_group_title = (hint.kind == HintKind::Leader)
+            .then(|| hint.prefix.chars().next())
+            .flatten()
+            .map(|ch| t!(group_label(ch)).into_owned());
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pb_1()
+            .mb_0p5()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(h_flex().items_center().gap_1().children(
+                prefix_tokens.into_iter().enumerate().map(|(ix, token)| {
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .when(ix > 0, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(ui_size - 1.))
+                                    .text_color(colors.muted)
+                                    .child("›"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family(code_font.clone())
+                                .font_semibold()
+                                .text_color(colors.ink)
+                                .child(token),
+                        )
+                }),
+            ))
+            .when_some(active_group_title, |row, title| {
+                row.child(
+                    div()
+                        .text_size(px(ui_size - 1.))
+                        .font_medium()
+                        .text_color(colors.accent)
+                        .child(title),
+                )
+            });
+
+        let has_group = items.iter().any(|(_, _, is_group)| *is_group);
         let panel = v_flex()
             .id(selector)
             .occlude()
@@ -1426,26 +1446,69 @@ impl Workspace {
             .w(px(320.).min(window.viewport_size().width - px(24.)))
             .max_h((window.viewport_size().height * 0.75).max(px(60.)))
             .overflow_y_scroll()
-            .gap_1()
+            .gap(px(2.))
             .px_3()
             .py_2()
-            .text_size(px(super::text_base_size(cx)))
-            .child(
-                div()
-                    .font_semibold()
-                    .child(hint.kind.display(&hint.prefix, "Space")),
-            )
-            .children(items.into_iter().map(|(key, label)| {
-                let key = if key == ' ' {
+            .text_size(px(ui_size))
+            .child(header)
+            .children(items.into_iter().map(|(key, label, is_group)| {
+                let key_str = if key == ' ' {
                     "Space".to_owned()
                 } else {
                     key.to_string()
                 };
+                let key_color = if is_group {
+                    colors.accent
+                } else {
+                    leaf_key_color
+                };
+                let description = t!(label).into_owned();
                 h_flex()
-                    .debug_selector(|| format!("{selector}-key-{key}"))
+                    .debug_selector(|| format!("{selector}-key-{key_str}"))
+                    .w_full()
+                    .items_center()
                     .gap_2()
-                    .child(div().w(px(52.)).child(key))
-                    .child(t!(label).into_owned())
+                    .py(px(0.5))
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .flex_shrink_0()
+                            .font_family(code_font.clone())
+                            .text_color(key_color)
+                            .child(key_str),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(has_group, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(12.))
+                                        .flex_shrink_0()
+                                        .font_family(code_font.clone())
+                                        .text_color(colors.accent.opacity(0.85))
+                                        .when(is_group, |el| el.child("+")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(if is_group { colors.accent } else { colors.ink })
+                                    .child(description),
+                            ),
+                    )
+                    .when(is_group, |row| {
+                        row.child(super::icon(
+                            IconName::ChevronRight,
+                            colors.accent.opacity(0.8),
+                            13.,
+                        ))
+                    })
             }));
         let bottom = if self.view == WorkspaceView::Editor {
             8. + STATUS_HEIGHT
@@ -1778,20 +1841,6 @@ impl Workspace {
                     .debug_selector(|| "status-vim-toggle".into())
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_vim_mode(window, cx))),
             )
-    }
-
-    pub(super) fn active_vim_ex_command(&self, window: &Window, cx: &App) -> Option<&str> {
-        if !self.config.current().keyboard.vim_mode {
-            return None;
-        }
-        if let Some(preview) = &self.vim.preview_command
-            && preview.pending.starts_with(':')
-        {
-            return Some(preview.pending.as_str());
-        }
-        self.vim_source(window, cx)
-            .map(|file| file.vim.pending())
-            .filter(|pending| pending.starts_with(':'))
     }
 
     pub(super) fn vim_status(

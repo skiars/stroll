@@ -1,10 +1,7 @@
-use std::{
-    path::{Component, Path, PathBuf},
-    rc::Rc,
-};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use gpui::{App, AppContext as _, Context, Task, Window};
+use gpui::{App, AppContext as _, Context, Window};
 use gpui_component::{
     highlighter::LanguageRegistry,
     input::{Rope, RopeExt as _},
@@ -15,7 +12,7 @@ use super::source::SetOptionOp;
 use crate::{
     paths,
     repository::Document,
-    workspace::{OpenFile, Workspace, WorkspaceView, app_menu, toast, untitled},
+    workspace::{FileBuffer, OpenFile, Workspace, WorkspaceView, app_menu, toast, untitled},
 };
 
 struct ResolvedExPath {
@@ -24,14 +21,14 @@ struct ResolvedExPath {
 }
 
 impl Workspace {
-    fn ex_home_dir(&self) -> Option<PathBuf> {
+    pub(super) fn ex_home_dir(&self) -> Option<PathBuf> {
         self.standalone_state
             .standalone_home
             .clone()
             .or_else(dirs::home_dir)
     }
 
-    fn ex_display_path(&self, path: &Path) -> String {
+    pub(in crate::workspace) fn ex_display_path(&self, path: &Path) -> String {
         if let Some(dest) = self.standalone_state.untitled_destinations.get(path) {
             if let Some(repo) = &self.repository
                 && repo.ssh.is_none()
@@ -223,12 +220,18 @@ impl Workspace {
                 .untitled_destinations
                 .iter()
                 .any(|(key, dest)| key != &path && *dest == resolved.destination);
-        if already_open {
-            toast::error(window, cx, t!("workspace.tree_destination_exists"));
-            return;
-        }
+        let is_untitled = untitled::is_untitled(&path);
+        let is_anonymous = is_untitled
+            && !self
+                .standalone_state
+                .untitled_destinations
+                .contains_key(&path);
 
-        if untitled::is_untitled(&path) {
+        if is_anonymous {
+            if already_open {
+                toast::error(window, cx, t!("workspace.tree_destination_exists"));
+                return;
+            }
             self.standalone_state
                 .untitled_destinations
                 .insert(path.clone(), resolved.destination);
@@ -247,66 +250,81 @@ impl Workspace {
             return;
         }
 
-        if resolved.key == path {
+        if resolved.key == path
+            || self.standalone_state.untitled_destinations.get(&path) == Some(&resolved.destination)
+        {
             self.vim_file_info(window, cx);
             return;
         }
+
+        if let Some(existing) = self
+            .tabs
+            .index(&resolved.key)
+            .map(|_| resolved.key.clone())
+            .or_else(|| {
+                self.standalone_state
+                    .untitled_destinations
+                    .iter()
+                    .find(|(key, dest)| *key != &path && **dest == resolved.destination)
+                    .map(|(key, _)| key.clone())
+            })
+        {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+            self.open_file(existing, false, window, cx);
+            self.vim_file_info(window, cx);
+            return;
+        }
+
+        let (text, invalid_utf8, language_override, wrap, doc) = {
+            let Some(file) = self.files.get(&path) else {
+                return;
+            };
+            let mut doc = Document::untitled();
+            doc.retain_buffer_line_ending(&file.document);
+            (
+                file.editor.read(cx).text().clone(),
+                file.committed_invalid_utf8.clone(),
+                file.language_override.clone(),
+                file.wrap,
+                doc,
+            )
+        };
 
         let new_key = untitled::next_untitled_path();
         self.standalone_state
             .untitled_destinations
             .insert(new_key.clone(), resolved.destination);
-        let Some(mut file) = self.files.remove(&path) else {
-            return;
+        let buffer = FileBuffer {
+            document: doc,
+            text: text.clone(),
+            saved: Rope::new(),
+            lsp_config: None,
         };
-        if let Some(server) = file.language_server.take() {
-            server.document.close();
-        }
-        file.server_project = None;
-        file._lsp_resolve = Task::ready(());
-        file._lsp_refresh = Task::ready(());
-        file._shebang_lsp_task = Task::ready(());
-        file.path = new_key.clone();
-        file.document = Document::untitled();
-        file.saved = Rope::new();
-        file.dirty = true;
-        file.missing = false;
-        file.external = None;
-        file.unconfirmed_save = None;
-        file.pending_draft = false;
-        file.revision += 1;
-        let history = self.history_handler(&new_key, cx);
-        file.editor
-            .update(cx, |editor, _| editor.set_grouped_history_handler(history));
-
-        if let Some(format) = Rc::make_mut(&mut self.file_formats).remove(&path) {
-            Rc::make_mut(&mut self.file_formats).insert(new_key.clone(), format);
-        }
-        if let Some(wrap) = self.session.file_wraps.remove(&path) {
-            self.session.file_wraps.insert(new_key.clone(), wrap);
-        }
-        self.session.files.remove(&path);
-        let map = |key: &Path| {
-            if key == path.as_path() {
-                new_key.clone()
-            } else {
-                key.to_owned()
+        self.install_file(&new_key, buffer, None, window, cx);
+        if let Some(new_file) = self.files.get_mut(&new_key) {
+            new_file.committed = text;
+            new_file.dirty = true;
+            if !invalid_utf8.is_empty() {
+                new_file.committed_invalid_utf8 = invalid_utf8.clone();
+                new_file.editor.update(cx, |editor, cx| {
+                    editor.set_file_invalid_utf8(invalid_utf8, cx);
+                });
             }
-        };
-        self.tabs.remap(map);
-        if let Some(history) = self.source_history_mut() {
-            history.remap(map);
         }
-        self.remap_editor_previews(map);
-
-        let needs_language_refresh = file.language_override.is_none();
-        self.files.insert(new_key.clone(), file);
-        if needs_language_refresh {
+        self.switch_view(WorkspaceView::Editor, window, cx);
+        self.open_file(new_key.clone(), false, window, cx);
+        if self
+            .files
+            .get(&new_key)
+            .is_some_and(|file| file.wrap != wrap)
+        {
+            self.set_file_wrap(&new_key, Some(wrap), window, cx);
+        }
+        if let Some(override_id) = language_override {
+            self.set_file_language(&new_key, Some(override_id), window, cx);
+        } else {
             self.refresh_auto_language(&new_key, false, window, cx);
         }
-        self.watch_editor_git(window, cx);
-        self.refresh_active_editor_preview(window, cx);
-        self.reveal_active_tab();
         self.sync_standalone_title(window, cx);
         app_menu::sync_app_menus(cx);
         cx.notify();
@@ -498,7 +516,7 @@ impl Workspace {
                 .untitled_destinations
                 .contains_key(&source_path);
 
-        if is_untitled && (saveas || is_anonymous) {
+        if is_anonymous {
             if self.tabs.index(&resolved.key).is_some() {
                 toast::error(window, cx, t!("workspace.tree_destination_exists"));
                 return;
@@ -518,7 +536,13 @@ impl Workspace {
         }
 
         if saveas {
-            if resolved.key == source_path {
+            if resolved.key == source_path
+                || self
+                    .standalone_state
+                    .untitled_destinations
+                    .get(&source_path)
+                    == Some(&resolved.destination)
+            {
                 self.vim_save_force(window, cx);
                 return;
             }
@@ -790,9 +814,7 @@ impl Workspace {
             return;
         };
         self.remove_tab(&path, window, cx);
-        if self.tabs.active().is_some() {
-            self.restore_active_file(window, cx);
-        }
+        self.restore_active_file(window, cx);
         self.sync_standalone_title(window, cx);
         app_menu::sync_app_menus(cx);
         cx.notify();
@@ -803,6 +825,7 @@ impl Workspace {
         for path in paths {
             self.remove_tab(&path, window, cx);
         }
+        self.restore_active_file(window, cx);
         self.sync_standalone_title(window, cx);
         app_menu::sync_app_menus(cx);
         cx.notify();
@@ -878,7 +901,10 @@ impl Workspace {
         for op in ops {
             match op {
                 SetOptionOp::FileTypeSet(lang) => {
-                    if lang.is_empty() || lang.eq_ignore_ascii_case("auto") {
+                    if lang.is_empty()
+                        || lang.eq_ignore_ascii_case("auto")
+                        || lang.eq_ignore_ascii_case("reset")
+                    {
                         self.set_file_language(&path, None, window, cx);
                     } else if let Some(resolved) = self.resolve_ex_filetype(&path, &lang) {
                         self.set_file_language(&path, Some(resolved), window, cx);
@@ -952,7 +978,7 @@ impl Workspace {
         if language.is_empty() {
             return;
         }
-        if language.eq_ignore_ascii_case("auto") {
+        if language.eq_ignore_ascii_case("auto") || language.eq_ignore_ascii_case("reset") {
             self.set_file_language(&path, None, window, cx);
         } else if let Some(resolved) = self.resolve_ex_filetype(&path, &language) {
             self.set_file_language(&path, Some(resolved), window, cx);

@@ -168,6 +168,17 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
     };
     let arg = parse_ex_arg(raw_arg);
 
+    if !force
+        && arg.is_none()
+        && let Some(value) = name
+            .strip_prefix("ft=")
+            .or_else(|| name.strip_prefix("filetype="))
+    {
+        return ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
+            value.to_owned(),
+        )]));
+    }
+
     match (name, force, arg) {
         ("noh" | "nohl" | "nohlsearch", false, None) => ExAction::ClearSearch,
         ("f" | "fi" | "fil" | "file", _, None) => ExAction::Workspace(Action::FileInfo),
@@ -203,6 +214,30 @@ pub(super) fn parse_ex_command(raw: &str) -> ExAction {
         ("bp" | "bprev" | "bprevious", false, None) => ExAction::Workspace(Action::Tab(false)),
         ("e" | "edit", force, path) => ExAction::Workspace(Action::Edit { path, force }),
         ("ene" | "enew", false, None) => ExAction::Workspace(Action::EditNew),
+        ("tabe" | "tabedit" | "tabnew", _, None) => ExAction::Workspace(Action::EditNew),
+        ("tabe" | "tabedit" | "tabnew", force, Some(path)) => ExAction::Workspace(Action::Edit {
+            path: Some(path),
+            force,
+        }),
+        ("ft?" | "filetype?", false, None) | ("ft" | "filetype", false, None) => {
+            ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeQuery]))
+        }
+        ("ft=" | "filetype=", false, Some(arg)) => {
+            ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
+                arg.trim().to_owned(),
+            )]))
+        }
+        ("ft" | "filetype", _, Some(arg)) => {
+            let trimmed = arg.trim();
+            if trimmed == "?" {
+                ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeQuery]))
+            } else {
+                let value = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+                ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
+                    value.to_owned(),
+                )]))
+            }
+        }
         ("setf" | "setfiletype", force, opt_arg) => ExAction::Workspace(Action::SetFileType {
             language: opt_arg.unwrap_or_default(),
             force,
@@ -333,6 +368,7 @@ fn parse_substitute(cmd: &str) -> Option<SubstituteCommand> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn advance_file_command(
     pending: &mut String,
     stroke: &Keystroke,
@@ -1131,6 +1167,59 @@ impl Source {
         })
     }
 
+    pub(super) fn visual_line_range(&self, editor: &EditorState) -> Option<(usize, usize)> {
+        if !self.mode.visual() {
+            return None;
+        }
+        let (anchor, head) = self.selection?;
+        let text = editor.text();
+        let r1 = text.offset_to_point(anchor.min(head)).row;
+        let r2 = text.offset_to_point(anchor.max(head)).row;
+        Some((r1, r2))
+    }
+
+    pub(super) fn execute_ex_action(
+        &mut self,
+        state: &Entity<EditorState>,
+        editable: bool,
+        action: ExAction,
+        ex_visual: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Action {
+        match action {
+            ExAction::Workspace(action) => action,
+            ExAction::ClearSearch => {
+                state.update(cx, |editor, cx| editor.close_search(cx));
+                Action::Handled
+            }
+            ExAction::GoToLine(line_num) => {
+                state.update(cx, |editor, cx| {
+                    let before = editor.cursor();
+                    let text = editor.text();
+                    let row = match line_num {
+                        Some(n) => n.saturating_sub(1).min(last_row(text)),
+                        None => last_row(text),
+                    };
+                    let to = first_non_blank(text, text.line_start_offset(row));
+                    self.leave_visual(editor, to, cx);
+                    self.note_jump(before, editor.cursor());
+                });
+                Action::Handled
+            }
+            ExAction::Substitute(sub) => {
+                if editable {
+                    state.update(cx, |editor, cx| {
+                        editor.begin_edit_transaction();
+                        self.run_substitute(editor, sub, ex_visual, window, cx);
+                        editor.end_edit_transaction();
+                    });
+                }
+                Action::Handled
+            }
+        }
+    }
+
     fn handle_ex_key(
         &mut self,
         state: &Entity<EditorState>,
@@ -1143,37 +1232,14 @@ impl Source {
         if stroke.key.as_str() == "enter" {
             let raw = std::mem::take(&mut self.pending);
             let ex_visual = self.ex_visual.take();
-            match parse_ex_command(&raw) {
-                ExAction::Workspace(action) => return action,
-                ExAction::ClearSearch => {
-                    state.update(cx, |editor, cx| editor.close_search(cx));
-                    return Action::Handled;
-                }
-                ExAction::GoToLine(line_num) => {
-                    state.update(cx, |editor, cx| {
-                        let before = editor.cursor();
-                        let text = editor.text();
-                        let row = match line_num {
-                            Some(n) => n.saturating_sub(1).min(last_row(text)),
-                            None => last_row(text),
-                        };
-                        let to = first_non_blank(text, text.line_start_offset(row));
-                        self.leave_visual(editor, to, cx);
-                        self.note_jump(before, editor.cursor());
-                    });
-                    return Action::Handled;
-                }
-                ExAction::Substitute(sub) => {
-                    if editable {
-                        state.update(cx, |editor, cx| {
-                            editor.begin_edit_transaction();
-                            self.run_substitute(editor, sub, ex_visual, window, cx);
-                            editor.end_edit_transaction();
-                        });
-                    }
-                    return Action::Handled;
-                }
-            }
+            return self.execute_ex_action(
+                state,
+                editable,
+                parse_ex_command(&raw),
+                ex_visual,
+                window,
+                cx,
+            );
         } else if stroke.key.as_str() == "backspace" {
             self.pending.pop();
             if self.pending.is_empty() {

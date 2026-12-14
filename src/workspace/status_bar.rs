@@ -1,3 +1,5 @@
+use gpui_component::ElementExt as _;
+
 use super::*;
 
 impl Workspace {
@@ -22,7 +24,9 @@ impl Workspace {
             || self.active_file_information().is_some()
             || large_view.is_some();
         let (vim_status, vim_min_width) = self.vim_status(file, window, cx, colors, status_size);
-        let ex_command = self.active_vim_ex_command(window, cx).map(str::to_owned);
+        let ex_parts = self
+            .active_vim_ex_command_parts()
+            .map(|(before, after)| (before.to_owned(), after.to_owned()));
         let left = h_flex()
             .h_full()
             .flex_1()
@@ -33,41 +37,110 @@ impl Workspace {
             .children(self.measure_vim_status(cx, status_size))
             .child(vim_status)
             .map(|bar| {
-                if let Some(ex_cmd) = ex_command {
-                    let mono = cx.theme().mono_font_family.clone();
+                if let Some((before, after)) = ex_parts {
+                    let full_cmd = format!(":{before}{after}");
+                    let code_font = ui_code_font(cx);
+                    let scroll = self.vim.ex_cmdline_scroll().cloned();
+                    let before_measure = before.clone();
+                    let caret_font = code_font.clone();
+                    let scroll_measure = scroll.clone();
                     bar.child(
-                        baseline_aligned(
-                            cx,
-                            status_size,
-                            status_size,
-                            div().truncate().child(ex_cmd.clone()),
-                        )
-                        .min_w_0()
-                        .flex_1()
-                        .font_family(mono)
-                        .text_color(colors.ink)
-                        .debug_selector(move || format!("status-vim-command: {ex_cmd}")),
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .font_family(code_font)
+                            .debug_selector(move || format!("status-vim-command: {full_cmd}"))
+                            .child(
+                                baseline_aligned(
+                                    cx,
+                                    status_size,
+                                    status_size,
+                                    div().font_semibold().text_color(colors.accent).child(":"),
+                                )
+                                .flex_shrink_0(),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("status-vim-command-scroll")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .overflow_x_scroll()
+                                    .when_some(scroll.as_ref(), |el, s| el.track_scroll(s))
+                                    .on_prepaint(move |bounds, window, _| {
+                                        let Some(scroll) = &scroll_measure else {
+                                            return;
+                                        };
+                                        let mut run =
+                                            TextStyle::default().to_run(before_measure.len());
+                                        run.font.family = caret_font.clone();
+                                        let before_w = window
+                                            .text_system()
+                                            .layout_line(
+                                                &before_measure,
+                                                px(status_size),
+                                                &[run],
+                                                None,
+                                            )
+                                            .width;
+                                        let view_w = bounds.size.width;
+                                        let cur_offset = -scroll.offset().x;
+                                        let caret_pad = px(6.);
+                                        let next_offset =
+                                            if before_w + caret_pad > cur_offset + view_w {
+                                                (before_w + caret_pad - view_w).max(px(0.))
+                                            } else if before_w < cur_offset {
+                                                before_w.max(px(0.))
+                                            } else {
+                                                cur_offset
+                                            };
+                                        if (next_offset - cur_offset).abs() > px(0.5) {
+                                            scroll.set_offset(point(-next_offset, px(0.)));
+                                            window.on_next_frame(|window, _| window.refresh());
+                                        }
+                                    })
+                                    .when(!before.is_empty(), |el| {
+                                        el.child(
+                                            baseline_aligned(
+                                                cx,
+                                                status_size,
+                                                status_size,
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_color(colors.ink)
+                                                    .child(before),
+                                            )
+                                            .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(1.5))
+                                            .h(px(status_size + 1.))
+                                            .rounded(px(1.))
+                                            .bg(colors.accent),
+                                    )
+                                    .when(!after.is_empty(), |el| {
+                                        el.child(
+                                            baseline_aligned(
+                                                cx,
+                                                status_size,
+                                                status_size,
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_color(colors.ink)
+                                                    .child(after),
+                                            )
+                                            .flex_shrink_0(),
+                                        )
+                                    }),
+                            ),
                     )
                 } else {
                     bar.when_some(path, |bar, path| {
-                        let label = if self.standalone_state.standalone && path.is_absolute() {
-                            paths::display_from_home(
-                                path,
-                                self.standalone_state.standalone_home.as_deref(),
-                            )
-                        } else {
-                            self.display_file_path(path)
-                        };
-                        bar.child(
-                            baseline_aligned(
-                                cx,
-                                status_size,
-                                status_size,
-                                div().truncate().child(label),
-                            )
-                            .min_w_0()
-                            .debug_selector(|| "status-file-path".into()),
-                        )
+                        bar.child(self.status_file_path(path, file, status_size, colors, cx))
                     })
                 }
             })
@@ -292,6 +365,224 @@ impl Workspace {
             .text_color(colors.muted)
             .child(left)
             .child(right)
+    }
+
+    fn status_file_path(
+        &self,
+        path: &Path,
+        file: Option<&OpenFile>,
+        status_size: f32,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let is_untitled = untitled::is_untitled(path);
+        let has_destination = self
+            .standalone_state
+            .untitled_destinations
+            .contains_key(path);
+        let is_anonymous = is_untitled && !has_destination;
+        let display_label = if is_anonymous {
+            self.display_file_name(path)
+        } else {
+            self.ex_display_path(path)
+        };
+        let (dir_part, file_name) = if is_anonymous {
+            (None, display_label.as_str())
+        } else {
+            match display_label.rfind(['/', std::path::MAIN_SEPARATOR]) {
+                Some(idx) if idx + 1 < display_label.len() => {
+                    (Some(&display_label[..idx]), &display_label[idx + 1..])
+                }
+                _ => (None, display_label.as_str()),
+            }
+        };
+
+        let icon_path = self.effective_detection_path(path).unwrap_or(path);
+        let confirmed = self
+            .active_file_information()
+            .map(|_| file_icons::KnownFormat::Binary);
+        let file_icon = file_icons::file_type_icon(
+            self.repository.as_deref(),
+            &self.config.file_associations,
+            icon_path,
+            confirmed,
+            colors,
+            13.5,
+        );
+
+        let copy_relative = (!is_anonymous).then(|| display_label.clone());
+        let copy_absolute = if is_anonymous {
+            None
+        } else if let Some(dest) = self.standalone_state.untitled_destinations.get(path) {
+            Some(paths::display(dest))
+        } else if path.is_absolute() {
+            Some(paths::display(path))
+        } else {
+            self.repository
+                .as_deref()
+                .filter(|repo| repo.ssh.is_none())
+                .map(|repo| paths::display(&repo.root.join(path)))
+        };
+        let copy_line = (!is_anonymous).then_some(file).flatten().map(|file| {
+            let line = file.editor.read(cx).cursor_position().line as usize + 1;
+            let target = self
+                .standalone_state
+                .untitled_destinations
+                .get(path)
+                .map_or_else(
+                    || path.to_path_buf(),
+                    |dest| {
+                        if let Some(repo) =
+                            self.repository.as_deref().filter(|repo| repo.ssh.is_none())
+                        {
+                            dest.strip_prefix(&repo.root).unwrap_or(dest).to_path_buf()
+                        } else {
+                            dest.clone()
+                        }
+                    },
+                );
+            CopyPathAndLine::new(&target, line)
+        });
+        let reveal_path = (self.repository.is_some()
+            && !self.standalone_state.standalone
+            && !path.is_absolute()
+            && !is_untitled)
+            .then(|| path.to_path_buf());
+
+        let dir_owned = dir_part.map(str::to_owned);
+        let name_owned = file_name.to_owned();
+        let click_copy = copy_relative.clone();
+        let workspace = cx.weak_entity();
+        let has_menu = copy_relative.is_some()
+            || copy_absolute.is_some()
+            || copy_line.is_some()
+            || reveal_path.is_some();
+        let standalone = self.standalone_state.standalone;
+
+        h_flex()
+            .id("status-file-path")
+            .debug_selector(|| "status-file-path".into())
+            .min_w_0()
+            .h(STATUS_BUTTON_HEIGHT)
+            .px(px(6.))
+            .gap(px(5.))
+            .rounded(px(4.))
+            .items_center()
+            .when(copy_relative.is_some(), |el| {
+                el.cursor_pointer().hover(|s| s.bg(colors.hover))
+            })
+            .when_some(click_copy, |el, text| {
+                el.on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    toast::info(window, cx, format!("{}: {text}", t!("messages.copied")));
+                })
+            })
+            .child(file_icon)
+            .when_some(dir_owned, |row, dir| {
+                row.when(!dir.is_empty(), |row| {
+                    row.child(
+                        baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            div()
+                                .truncate()
+                                .text_color(colors.muted.opacity(0.85))
+                                .child(dir),
+                        )
+                        .min_w_0(),
+                    )
+                })
+                .child(
+                    baseline_aligned(
+                        cx,
+                        status_size,
+                        status_size,
+                        div().text_color(colors.muted.opacity(0.55)).child("/"),
+                    )
+                    .flex_shrink_0(),
+                )
+            })
+            .child(
+                baseline_aligned(
+                    cx,
+                    status_size,
+                    status_size,
+                    div().font_medium().text_color(colors.ink).child(name_owned),
+                )
+                .flex_shrink_0(),
+            )
+            .map(|el| {
+                if has_menu {
+                    el.context_menu(move |mut menu, _, _| {
+                        if let Some(rel) = copy_relative.clone() {
+                            let label = if standalone {
+                                t!("docs.copy_path")
+                            } else {
+                                t!("tabs.copy_relative_path")
+                            };
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
+                                    toast::info(
+                                        window,
+                                        cx,
+                                        format!("{}: {rel}", t!("messages.copied")),
+                                    );
+                                },
+                            ));
+                        }
+                        if let Some(abs) = copy_absolute.clone()
+                            && copy_relative.as_deref() != Some(abs.as_str())
+                        {
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("tabs.copy_absolute_path")).on_click(
+                                    move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            abs.clone(),
+                                        ));
+                                        toast::info(
+                                            window,
+                                            cx,
+                                            format!("{}: {abs}", t!("messages.copied")),
+                                        );
+                                    },
+                                ),
+                            );
+                        }
+                        if let Some(line_copy) = copy_line.clone() {
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("editor.copy_path_and_line")).on_click(
+                                    move |_, window, cx| line_copy.copy_with_feedback(window, cx),
+                                ),
+                            );
+                        }
+                        if let Some(reveal) = reveal_path.clone() {
+                            let workspace = workspace.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new(t!("tabs.reveal_in_tree")).on_click(
+                                    move |_, window, cx| {
+                                        _ = workspace.update(cx, |this, cx| {
+                                            this.reveal_in_file_tree(
+                                                reveal.clone(),
+                                                false,
+                                                false,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element()
+                } else {
+                    el.into_any_element()
+                }
+            })
     }
 
     pub(super) fn status_wrap_button(

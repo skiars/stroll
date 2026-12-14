@@ -1021,6 +1021,52 @@ fn ex_command_parsing_covers_all_commands_and_options() {
             force: true
         })
     );
+    for cmd in [
+        ":ft",
+        ":filetype",
+        ":ft?",
+        ":filetype?",
+        ":ft ?",
+        ":filetype ?",
+    ] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeQuery]))
+        );
+    }
+    for (cmd, expected) in [
+        (":ft python", "python"),
+        (":filetype rust", "rust"),
+        (":ft=bash", "bash"),
+        (":filetype=markdown", "markdown"),
+        (":filetype= yaml", "yaml"),
+        (":ft=", ""),
+        (":filetype=", ""),
+    ] {
+        assert_eq!(
+            parse_ex_command(cmd),
+            ExAction::Workspace(Action::SetOption(vec![SetOptionOp::FileTypeSet(
+                expected.into()
+            )]))
+        );
+    }
+    for cmd in [":tabe", ":tabedit", ":tabnew", ":tabe!", ":tabnew!"] {
+        assert_eq!(parse_ex_command(cmd), ExAction::Workspace(Action::EditNew));
+    }
+    assert_eq!(
+        parse_ex_command(":tabe dir/foo.rs"),
+        ExAction::Workspace(Action::Edit {
+            path: Some("dir/foo.rs".into()),
+            force: false
+        })
+    );
+    assert_eq!(
+        parse_ex_command(":tabedit! bar\\ 1.rs"),
+        ExAction::Workspace(Action::Edit {
+            path: Some("bar 1.rs".into()),
+            force: true
+        })
+    );
 
     assert_eq!(
         parse_ex_command(

@@ -3794,7 +3794,7 @@ fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow:
         let root =
             visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
 
-        // Rename saved file via :f new_copy.txt -> original stays untouched on disk, buffer becomes dirty untitled bound to new_copy.txt.
+        // :f new_copy.txt keeps orig.txt open and opens a new dirty untitled tab bound to new_copy.txt.
         run_ex(visual, ":f new_copy.txt");
         assert_eq!(
             fs::read_to_string(root.join("orig.txt")).unwrap(),
@@ -3803,6 +3803,8 @@ fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow:
         assert!(!root.join("new_copy.txt").exists());
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
+            assert!(ws.tabs.index(Path::new("orig.txt")).is_some());
+            assert_eq!(ws.tabs.paths().len(), 2);
             let active = ws.tabs.active().unwrap();
             assert!(crate::workspace::untitled::is_untitled(active));
             assert!(ws.tab_is_dirty(active));
@@ -3816,7 +3818,7 @@ fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow:
             );
         });
 
-        // :w writes new_copy.txt and binds the tab to it.
+        // :w writes new_copy.txt and binds the new tab to it, while orig.txt stays open.
         run_ex(visual, ":w");
         assert_eq!(
             fs::read_to_string(root.join("new_copy.txt")).unwrap(),
@@ -3828,11 +3830,20 @@ fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow:
         );
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
+            assert!(ws.tabs.index(Path::new("orig.txt")).is_some());
             assert_eq!(ws.tabs.active(), Some(Path::new("new_copy.txt")));
             assert!(!ws.tab_is_dirty(Path::new("new_copy.txt")));
         });
 
-        // :enew creates an untitled tab; :f renamed_draft.txt binds it, and :wq saves and closes it.
+        // :f orig.txt switches to the already-open orig.txt tab.
+        run_ex(visual, ":f orig.txt");
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tabs.active(), Some(Path::new("orig.txt")));
+            assert_eq!(ws.tabs.paths().len(), 2);
+        });
+
+        // :enew creates an untitled tab; :f renamed_draft.txt binds it in-place, and :wq saves and closes it.
         run_ex(visual, ":enew");
         visual.simulate_input("i");
         visual.simulate_input("draft line");
@@ -3841,6 +3852,7 @@ fn vim_ex_rename_untitled_and_saved_files_without_touching_original() -> anyhow:
         run_ex(visual, ":f renamed_draft.txt");
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
+            assert_eq!(ws.tabs.paths().len(), 3);
             let active = ws.tabs.active().unwrap();
             assert!(crate::workspace::untitled::is_untitled(active));
             assert_eq!(
@@ -4216,5 +4228,267 @@ fn shebang_dynamic_switching_integrates_with_vim_ex_commands() -> anyhow::Result
             assert_eq!(ws.tabs.active(), Some(Path::new("tool.rs")));
             assert!(!ws.tab_is_dirty(Path::new("tool.rs")));
         });
+    })
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_saveas_tabedit_and_filetype_commands() -> anyhow::Result<()> {
+    use gpui_component::notification::NotificationType;
+
+    with_vim_repository(
+        "main.txt",
+        "seed body\n",
+        &[("sub/extra.rs", "fn main() {}\n")],
+        |visual, workspace| {
+            let root =
+                visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+
+            // :f named_draft.txt opens a new draft tab; :sav saved_from_draft.txt keeps the draft tab and opens the saved file in a new tab.
+            run_ex(visual, ":f named_draft.txt");
+            let draft_key =
+                visual.update(|_, cx| workspace.read(cx).tabs.active().unwrap().to_path_buf());
+            assert!(crate::workspace::untitled::is_untitled(&draft_key));
+            run_ex(visual, ":sav saved_from_draft.txt");
+            wait_for_preview_key_state(visual, |_, cx| {
+                workspace.read(cx).tabs.active() == Some(Path::new("saved_from_draft.txt"))
+            });
+            assert_eq!(
+                fs::read_to_string(root.join("saved_from_draft.txt")).unwrap(),
+                "seed body\n"
+            );
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.tabs.index(Path::new("main.txt")).is_some());
+                assert!(ws.tabs.index(&draft_key).is_some());
+                assert_eq!(ws.tabs.active(), Some(Path::new("saved_from_draft.txt")));
+            });
+
+            // :tabe sub/extra.rs opens extra.rs in a new tab; :tabnew opens an untitled tab.
+            run_ex(visual, ":tabe sub/extra.rs");
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.tabs.active(), Some(Path::new("sub/extra.rs")));
+                assert!(ws.tabs.index(Path::new("saved_from_draft.txt")).is_some());
+            });
+            run_ex(visual, ":tabnew");
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(crate::workspace::untitled::is_untitled(
+                    ws.tabs.active().unwrap()
+                ));
+            });
+
+            // :filetype / :ft query, set override, and reset.
+            run_ex(visual, ":e main.txt");
+            run_ex(visual, ":filetype");
+            let (kind, msg) = latest_toast(visual, workspace).unwrap();
+            assert!(matches!(kind, NotificationType::Info));
+            assert_eq!(msg, "  filetype=text");
+
+            run_ex(visual, ":filetype python");
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                assert_eq!(file.language_override.as_deref(), Some("python"));
+                assert_eq!(file.editor.read(cx).language_name(), "python");
+            });
+
+            run_ex(visual, ":ft=rust");
+            run_ex(visual, ":ft?");
+            assert_eq!(
+                latest_toast(visual, workspace).unwrap().1,
+                "  filetype=rust"
+            );
+
+            run_ex(visual, ":filetype reset");
+            visual.update(|_, cx| {
+                let file = workspace.read(cx).active_file().unwrap();
+                assert_eq!(file.language_override, None);
+                assert_eq!(file.detected_language.as_ref(), "text");
+            });
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn vim_ex_command_completion_history_and_editing() -> anyhow::Result<()> {
+    with_vim_repository(
+        "notes.txt",
+        "hello\n",
+        &[
+            ("src/alpha.rs", "pub fn a() {}\n"),
+            ("src/beta.rs", "pub fn b() {}\n"),
+        ],
+        |visual, workspace| {
+            // 1. Bare : does not auto-open completion; Up/Down recalls history after running a command.
+            run_ex(visual, ":filetype python");
+            visual.simulate_input(":");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_none());
+            visual.simulate_keystrokes("up");
+            draw(visual);
+            assert!(
+                visual
+                    .debug_bounds("status-vim-command: :filetype python")
+                    .is_some()
+            );
+            visual.simulate_keystrokes("ctrl-u");
+            draw(visual);
+            assert!(visual.debug_bounds("status-vim-command: :").is_some());
+
+            // 2. Tab on bare : opens command completion; Ctrl+e dismisses it.
+            visual.simulate_keystrokes("tab");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+            visual.simulate_keystrokes("ctrl-e");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_none());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            // 3. Command completion: :filet -> Tab completes to :filetype  and shows filetype candidates.
+            visual.simulate_input(":filet");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+            visual.simulate_keystrokes("tab");
+            draw(visual);
+            assert!(
+                visual
+                    .debug_bounds("status-vim-command: :filetype ")
+                    .is_some()
+            );
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+
+            // Complete "rust" and execute with Enter.
+            visual.simulate_input("rus");
+            draw(visual);
+            visual.simulate_keystrokes("down enter");
+            draw(visual);
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .unwrap()
+                        .language_override
+                        .as_deref(),
+                    Some("rust")
+                );
+            });
+
+            // 4. Path completion: :e src/ lists src children, selecting alpha.rs opens it in a new tab.
+            visual.simulate_input(":e src");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+            visual.simulate_keystrokes("down enter");
+            draw(visual);
+            assert!(visual.debug_bounds("status-vim-command: :e src/").is_some());
+            assert!(visual.debug_bounds("vim-ex-completion").is_some());
+            visual.simulate_input("al");
+            draw(visual);
+            visual.simulate_keystrokes("down enter");
+            draw(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.tabs.active(), Some(Path::new("src/alpha.rs")));
+                assert!(ws.tabs.index(Path::new("notes.txt")).is_some());
+            });
+
+            // 5. Ctrl+w deletes path segment back, clipboard paste inserts text.
+            visual.simulate_input(":e src/beta.rs");
+            draw(visual);
+            visual.simulate_keystrokes("ctrl-w");
+            draw(visual);
+            assert!(visual.debug_bounds("status-vim-command: :e src/").is_some());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            visual.write_to_clipboard(gpui::ClipboardItem::new_string("e src/beta.rs".into()));
+            visual.simulate_input(":");
+            #[cfg(target_os = "macos")]
+            visual.simulate_keystrokes("cmd-v");
+            #[cfg(not(target_os = "macos"))]
+            visual.simulate_keystrokes("ctrl-v");
+            draw(visual);
+            assert!(
+                visual
+                    .debug_bounds("status-vim-command: :e src/beta.rs")
+                    .is_some()
+            );
+            visual.simulate_keystrokes("enter");
+            draw(visual);
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace.read(cx).tabs.active(),
+                    Some(Path::new("src/beta.rs"))
+                );
+            });
+
+            // 6. Close all tabs and verify : works from empty Editor view.
+            run_ex(visual, ":qa!");
+            visual.update(|_, cx| assert!(workspace.read(cx).tabs.active().is_none()));
+            run_ex(visual, ":e notes.txt");
+            visual.update(|_, cx| {
+                assert_eq!(
+                    workspace.read(cx).tabs.active(),
+                    Some(Path::new("notes.txt"))
+                );
+            });
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn status_bar_file_path_interactions_and_leader_overlay() -> anyhow::Result<()> {
+    use gpui_component::{ThemeMode, notification::NotificationType};
+
+    with_vim_repository("src/app.rs", "fn main() {}\n", &[], |visual, workspace| {
+        // Left-click copies relative path and triggers toast.
+        let path_bounds = visual.debug_bounds("status-file-path").unwrap();
+        visual.simulate_click(path_bounds.center(), Modifiers::none());
+        draw(visual);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some("src/app.rs".into())
+        );
+        let (kind, msg) = latest_toast(visual, workspace).unwrap();
+        assert!(matches!(kind, NotificationType::Info));
+        assert!(msg.contains("src/app.rs"), "msg={msg}");
+
+        // :f src/copy.rs creates named draft; status-file-path stays interactive and copies repo-relative path.
+        run_ex(visual, ":f src/copy.rs");
+        let draft_bounds = visual.debug_bounds("status-file-path").unwrap();
+        visual.simulate_click(draft_bounds.center(), Modifiers::none());
+        draw(visual);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some("src/copy.rs".into())
+        );
+
+        // Right-click opens context menu on status-file-path.
+        visual.simulate_mouse_down(draft_bounds.center(), MouseButton::Right, Modifiers::none());
+        visual.simulate_mouse_up(draft_bounds.center(), MouseButton::Right, Modifiers::none());
+        draw(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+
+        // Space leader & g overlay render in both Light and Dark themes with expected bounds & keys.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            visual.update(|_, cx| crate::workspace::apply_theme(mode, cx));
+            draw(visual);
+            let status = visual.debug_bounds("workspace-status").unwrap();
+            visual.simulate_keystrokes("space");
+            visual.executor().advance_clock(HINT_DELAY);
+            draw(visual);
+            let leader = visual.debug_bounds("vim-leader").unwrap();
+            assert_eq!(status.top() - leader.bottom(), px(8.));
+            assert!(visual.debug_bounds("vim-leader-key-g").is_some());
+            assert!(visual.debug_bounds("vim-leader-key-Space").is_some());
+            visual.simulate_keystrokes("g");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-s").is_some());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+        }
     })
 }
