@@ -12,13 +12,22 @@ use crate::git::{
     HistoryEdit, HistoryTip, Integration, ManageGit, ManagedBranch, ManagedTree, Management,
     WorktreeRemovalAction, WorktreeRemovalPreview,
 };
+use crate::remote::SshSession;
 use crate::repository::{Location, Worktree};
-use crate::workspace::{topbar_segment, topbar_segments};
+use crate::workspace::{
+    CompleteSuggestion,
+    path_completion::{
+        PathCompletion, PathCompletionMode, PathCompletionSource, normalize_worktree_path,
+    },
+    topbar_segment, topbar_segments,
+};
 
+mod branch_completion;
 mod branches;
 mod push;
 mod tree_form;
-pub(super) use branches::BranchMenu;
+use branch_completion::{BranchNameCandidate, BranchNameCompletion, is_valid_branch_name};
+pub(super) use branches::{BranchMenu, create_action_color, menu_icon};
 use push::PushDialog;
 use tree_form::TreeForm;
 
@@ -208,6 +217,17 @@ impl StartPoint {
             }
         }
     }
+
+    fn branch_label(&self, remotes: &[git::GitRemote]) -> Option<String> {
+        match self {
+            Self::Branch(branch) => Some(if branch.remote {
+                tree_form::remote_branch_name_from_remotes(branch, remotes).to_owned()
+            } else {
+                branch.label.clone()
+            }),
+            Self::Tag { .. } | Self::Commit { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -218,6 +238,7 @@ struct UpstreamForm {
     show_suggestions: bool,
     cursor: Option<usize>,
     scroll: ScrollHandle,
+    input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 impl UpstreamForm {
@@ -229,6 +250,7 @@ impl UpstreamForm {
             show_suggestions: false,
             cursor: None,
             scroll: ScrollHandle::new(),
+            input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
         }
     }
 
@@ -326,6 +348,10 @@ struct ManagementDialog {
     data: Option<Management>,
     form: Option<Form>,
     fields: [Entity<InputState>; 3],
+    path_completion: PathCompletion,
+    branch_completion: BranchNameCompletion,
+    home: Option<PathBuf>,
+    ssh_session: Option<SshSession>,
     tree_filter: ListFilter,
     branch_filter: ListFilter,
     remote_filter: ListFilter,
@@ -350,7 +376,7 @@ impl ManagementDialog {
         Self::open_content(
             cx.entity(),
             panel.backend.clone(),
-            panel.repository.ssh.is_some(),
+            panel.repository.ssh.clone(),
             content,
             panel.management_filters.clone(),
             window,
@@ -361,12 +387,13 @@ impl ManagementDialog {
     fn open_content(
         panel: Entity<GitPanel>,
         backend: git::Backend,
-        ssh: bool,
+        ssh_session: Option<SshSession>,
         content: ManagementContent,
         saved_filters: [SharedString; 3],
         window: &mut Window,
         cx: &mut App,
     ) {
+        let ssh = ssh_session.is_some();
         let (page, created_branch, form, values, parent) = match content {
             ManagementContent::List(page, created_branch) => {
                 (page, created_branch, None, Default::default(), None)
@@ -382,6 +409,8 @@ impl ManagementDialog {
         let needs_data = form
             .as_ref()
             .is_none_or(|form| matches!(form, Form::Tree(_)));
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let fields = std::array::from_fn(|ix| {
             cx.new(|cx| InputState::new(window, cx).default_value(values[ix].as_str()))
         });
@@ -430,6 +459,10 @@ impl ManagementDialog {
                 page,
                 form,
                 fields,
+                path_completion: PathCompletion::new(),
+                branch_completion: BranchNameCompletion::new(),
+                home,
+                ssh_session,
                 tree_filter: filter(0, "git.search_worktrees", "git-management-tree-filter"),
                 branch_filter: filter(
                     1,
@@ -479,7 +512,11 @@ impl ManagementDialog {
             git_operation_dialog(surface)
                 .child(dialog.clone())
                 .on_ok(move |_, window, cx| {
-                    confirm.update(cx, |this, cx| this.confirm_active_form(window, cx));
+                    confirm.update(cx, |this, cx| {
+                        if !this.has_open_popup() {
+                            this.confirm_active_form(window, cx);
+                        }
+                    });
                     false
                 })
                 .on_cancel(move |_, window, cx| {
@@ -491,8 +528,48 @@ impl ManagementDialog {
         }
     }
 
+    fn has_open_popup(&self) -> bool {
+        self.path_completion.is_open()
+            || self.branch_completion.is_open()
+            || matches!(
+                self.form,
+                Some(Form::Upstream(ref upstream)) if upstream.show_suggestions
+            )
+            || matches!(
+                self.form,
+                Some(Form::Tree(ref tree)) if tree.show_suggestions
+            )
+    }
+
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.pending || self.cancelled {
+            return false;
+        }
+        if self.path_completion.is_open() {
+            self.path_completion.clear();
+            cx.notify();
+            return false;
+        }
+        if self.branch_completion.is_open() {
+            self.branch_completion.close();
+            cx.notify();
+            return false;
+        }
+        if let Some(Form::Upstream(upstream)) = &mut self.form
+            && upstream.show_suggestions
+        {
+            upstream.show_suggestions = false;
+            upstream.cursor = None;
+            cx.notify();
+            return false;
+        }
+        if let Some(Form::Tree(tree)) = &mut self.form
+            && tree.show_suggestions
+            && !tree.suggestions_auto_opened
+        {
+            tree.show_suggestions = false;
+            tree.cursor = None;
+            cx.notify();
             return false;
         }
         self.cancelled = true;
@@ -519,12 +596,18 @@ impl ManagementDialog {
         match event {
             InputEvent::Change => {
                 self.error = None;
-                if index == 0
-                    && let Some(Form::Upstream(upstream)) = &mut self.form
-                {
-                    upstream.show_suggestions = true;
-                    upstream.cursor = None;
-                    upstream.scroll.set_offset(point(px(0.), px(0.)));
+                if index == 0 {
+                    if let Some(Form::Upstream(upstream)) = &mut self.form {
+                        upstream.show_suggestions = true;
+                        upstream.cursor = None;
+                        upstream.scroll.set_offset(point(px(0.), px(0.)));
+                    } else if matches!(self.form, Some(Form::Branch { .. } | Form::Rename(_))) {
+                        if self.fields[0].read(cx).focus_handle(cx).is_focused(window) {
+                            self.on_branch_name_input_change(0, cx);
+                        } else {
+                            self.branch_completion.close();
+                        }
+                    }
                 }
                 cx.notify();
             }
@@ -533,9 +616,24 @@ impl ManagementDialog {
                     upstream.show_suggestions = false;
                     upstream.cursor = None;
                     cx.notify();
+                } else if matches!(self.form, Some(Form::Branch { .. } | Form::Rename(_))) {
+                    self.branch_completion.close();
+                    cx.notify();
                 }
             }
             InputEvent::PressEnter { .. } if index == 0 => {
+                if matches!(self.form, Some(Form::Branch { .. } | Form::Rename(_)))
+                    && self.branch_completion.is_open()
+                {
+                    if let Some(choice) = self.highlighted_branch_name_candidate(cx) {
+                        self.choose_branch_name_completion(choice, window, cx);
+                    } else {
+                        self.branch_completion.close();
+                        cx.notify();
+                        self.confirm_active_form(window, cx);
+                    }
+                    return;
+                }
                 if let Some(Form::Upstream(upstream)) = &mut self.form
                     && upstream.show_suggestions
                 {
@@ -588,10 +686,6 @@ impl ManagementDialog {
                     cx,
                 );
             }
-            "escape" if upstream.show_suggestions => {
-                upstream.show_suggestions = false;
-                upstream.cursor = None;
-            }
             "down" | "up" => {
                 let query = self.fields[0].read(cx).value();
                 let count = upstream.suggestions(&query).len();
@@ -613,6 +707,287 @@ impl ManagementDialog {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn remote_short_branch_names(&self, cx: &App) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        if let Some(data) = &self.data {
+            for branch in data.remote_branches() {
+                let name = tree_form::remote_branch_name_from_remotes(branch, &data.remotes);
+                if seen.insert(name.to_owned()) {
+                    names.push(name.to_owned());
+                }
+            }
+            return names;
+        }
+        let _ = self.panel.read_with(cx, |panel, _| {
+            if let Some(history) = &panel.history {
+                for branch in history.branches.iter().filter(|branch| branch.remote) {
+                    let name = tree_form::remote_branch_name_from_remotes(branch, &[]);
+                    if seen.insert(name.to_owned()) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        });
+        names
+    }
+
+    fn branch_completion_context(
+        &self,
+        cx: &App,
+    ) -> Option<(usize, Option<String>, Vec<String>, Vec<String>)> {
+        let (field_index, preferred) = match self.form.as_ref()? {
+            Form::Branch { start, .. } => {
+                let remotes = self
+                    .data
+                    .as_ref()
+                    .map(|data| data.remotes.as_slice())
+                    .unwrap_or(&[]);
+                (0, start.branch_label(remotes))
+            }
+            Form::Rename(branch) => (0, Some(branch.label.clone())),
+            Form::Tree(tree) if tree.is_new_mode() => (
+                1,
+                self.data
+                    .as_ref()
+                    .and_then(|data| tree.preferred_branch_name(data)),
+            ),
+            _ => return None,
+        };
+        Some((
+            field_index,
+            preferred,
+            self.local_branch_names(cx),
+            self.remote_short_branch_names(cx),
+        ))
+    }
+
+    fn branch_name_candidates(&self, cx: &App) -> Vec<BranchNameCandidate> {
+        let Some((field_index, preferred, locals, remotes)) = self.branch_completion_context(cx)
+        else {
+            return Vec::new();
+        };
+        let query = self.fields[field_index].read(cx).value();
+        self.branch_completion
+            .candidates(&query, preferred.as_deref(), &locals, &remotes)
+    }
+
+    fn highlighted_branch_name_candidate(&self, cx: &App) -> Option<String> {
+        let (field_index, preferred, locals, remotes) = self.branch_completion_context(cx)?;
+        let query = self.fields[field_index].read(cx).value();
+        self.branch_completion.highlighted_candidate(
+            &query,
+            preferred.as_deref(),
+            &locals,
+            &remotes,
+        )
+    }
+
+    fn tab_branch_name_candidate(&self, cx: &App) -> Option<String> {
+        let (field_index, preferred, locals, remotes) = self.branch_completion_context(cx)?;
+        let query = self.fields[field_index].read(cx).value();
+        self.branch_completion
+            .tab_candidate(&query, preferred.as_deref(), &locals, &remotes)
+    }
+
+    fn on_branch_name_input_change(&mut self, index: usize, cx: &mut Context<Self>) {
+        let value = self.fields[index].read(cx).value().to_string();
+        self.branch_completion.on_change(&value);
+        if self.branch_completion.is_open() && self.branch_name_candidates(cx).is_empty() {
+            self.branch_completion.close();
+        }
+    }
+
+    fn choose_branch_name_completion(
+        &mut self,
+        choice: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((field_index, _, _, _)) = self.branch_completion_context(cx) else {
+            return;
+        };
+        self.fields[field_index].update(cx, |input, cx| {
+            input.set_value(choice, window, cx);
+            input.focus(window, cx);
+        });
+        self.branch_completion.close();
+        self.error = None;
+        if let Some(Form::Tree(tree)) = &mut self.form {
+            tree.set_name_edited();
+            self.suggest_tree_path(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn branch_name_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((field_index, _, _, _)) = self.branch_completion_context(cx) else {
+            return;
+        };
+        if self.loading || self.pending || self.fields[field_index].read(cx).is_composing() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" if self.branch_completion.is_open() => {
+                if let Some(choice) = self.highlighted_branch_name_candidate(cx) {
+                    self.choose_branch_name_completion(choice, window, cx);
+                } else {
+                    self.branch_completion.close();
+                    cx.notify();
+                    self.confirm_active_form(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "down" | "up" => {
+                let count = self.branch_name_candidates(cx).len();
+                if self
+                    .branch_completion
+                    .move_cursor(event.keystroke.key == "down", count)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn branch_name_field(
+        &self,
+        field_id: &'static str,
+        toggle_id: &'static str,
+        dropdown_id: &'static str,
+        option_prefix: &'static str,
+        field_index: usize,
+        disabled: bool,
+        conflict: bool,
+        conflict_selector: &'static str,
+        invalid: bool,
+        invalid_selector: &'static str,
+        colors: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let show_completions = !disabled && self.branch_completion.is_open();
+        let candidates = if show_completions {
+            self.branch_name_candidates(cx)
+        } else {
+            Vec::new()
+        };
+        let priority =
+            window.anchored_popup_priority(&self.fields[field_index].read(cx).focus_handle(cx), cx);
+        let anchor_bounds = self.branch_completion.anchor_bounds();
+        let select = cx.weak_entity();
+        let dismiss = cx.weak_entity();
+        v_flex()
+            .id(field_id)
+            .debug_selector(move || field_id.to_owned())
+            .gap_1()
+            .child(t!("git.branch_name"))
+            .child(
+                div()
+                    .relative()
+                    .when(show_completions, |el| el.key_context("SuggestionPopup"))
+                    .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                        if let Some(choice) = this.tab_branch_name_candidate(cx) {
+                            this.choose_branch_name_completion(choice, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(Self::branch_name_key))
+                    .child(
+                        div()
+                            .on_children_prepainted(move |bounds, _, _| {
+                                if let Some(bounds) = bounds.first() {
+                                    anchor_bounds.set(*bounds);
+                                }
+                            })
+                            .child(
+                                Input::new(&self.fields[field_index])
+                                    .aria_label(t!("git.branch_name"))
+                                    .disabled(disabled)
+                                    .pr(input_icon_inset(window, px(20.)))
+                                    .suffix(
+                                        compact_icon_button(
+                                            toggle_id,
+                                            IconName::ChevronDown,
+                                            t!("git.branch_name_suggestions"),
+                                        )
+                                        .debug_selector(move || toggle_id.to_owned())
+                                        .size(px(20.))
+                                        .icon_size(px(14.))
+                                        .rounded(px(6.))
+                                        .disabled(disabled)
+                                        .tab_stop(false)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                if this.branch_completion.is_open() {
+                                                    this.branch_completion.close();
+                                                } else {
+                                                    this.path_completion.clear();
+                                                    if let Some(Form::Tree(tree)) = &mut this.form {
+                                                        tree.show_suggestions = false;
+                                                        tree.suggestions_auto_opened = false;
+                                                        tree.cursor = None;
+                                                    }
+                                                    this.branch_completion.open();
+                                                }
+                                                this.fields[field_index]
+                                                    .read(cx)
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .when(show_completions, |field| {
+                        field.child(self.branch_completion.render_dropdown(
+                            dropdown_id,
+                            option_prefix,
+                            &candidates,
+                            priority,
+                            colors,
+                            &self.fields[field_index],
+                            move |choice, window, cx| {
+                                _ = select.update(cx, |this, cx| {
+                                    this.choose_branch_name_completion(choice, window, cx);
+                                });
+                            },
+                            move |_, cx| {
+                                _ = dismiss.update(cx, |this, cx| {
+                                    this.branch_completion.close();
+                                    cx.notify();
+                                });
+                            },
+                            cx,
+                        ))
+                    }),
+            )
+            .when(conflict, |field| {
+                field.child(
+                    message(t!("git.worktree_branch_exists"), colors.danger)
+                        .debug_selector(move || conflict_selector.to_owned()),
+                )
+            })
+            .when(invalid, |field| {
+                field.child(
+                    message(t!("git.invalid_branch_name"), colors.danger)
+                        .debug_selector(move || invalid_selector.to_owned()),
+                )
+            })
     }
 
     fn local_branch_names(&self, cx: &App) -> Vec<String> {
@@ -657,19 +1032,27 @@ impl ManagementDialog {
         match self.form.as_ref() {
             None => false,
             Some(Form::Tree(tree)) => self.data.as_ref().is_some_and(|data| {
-                tree.operation(data, field(1).trim(), field(2).trim(), self.ssh)
-                    .is_some()
+                tree.operation(
+                    data,
+                    field(1).trim(),
+                    field(2).trim(),
+                    self.home.as_deref(),
+                    self.ssh,
+                )
+                .is_some()
             }),
             Some(Form::Branch { .. }) => {
                 let name = field(0);
                 let name = name.trim();
-                !name.is_empty() && !name.starts_with('-') && !self.branch_conflict(name, None, cx)
+                !name.is_empty()
+                    && is_valid_branch_name(name)
+                    && !self.branch_conflict(name, None, cx)
             }
             Some(Form::Rename(branch)) => {
                 let name = field(0);
                 let name = name.trim();
                 !name.is_empty()
-                    && !name.starts_with('-')
+                    && is_valid_branch_name(name)
                     && name != branch.label
                     && !self.branch_conflict(name, Some(&branch.label), cx)
             }
@@ -760,6 +1143,8 @@ impl ManagementDialog {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
+        self.path_completion.clear();
+        self.branch_completion.close();
         if let Some(branch) = created_branch {
             self.page = Page::Trees;
             self.created_branch = Some(branch);
@@ -771,12 +1156,14 @@ impl ManagementDialog {
     }
 
     fn open_form(
-        &self,
+        &mut self,
         form: Form,
         values: [String; 3],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.path_completion.clear();
+        self.branch_completion.close();
         let Some(panel) = self.panel.upgrade() else {
             return;
         };
@@ -784,7 +1171,7 @@ impl ManagementDialog {
         Self::open_content(
             panel,
             backend,
-            self.ssh,
+            self.ssh_session.clone(),
             ManagementContent::Form(form, values, Some(cx.weak_entity())),
             Default::default(),
             window,
@@ -797,9 +1184,13 @@ impl ManagementDialog {
         Some(match self.form.as_ref()? {
             Form::Confirm(_, _, operation) => operation.clone(),
             Form::RemoveTree { preview, .. } => ManageGit::RemoveReviewedTree(preview.clone()?),
-            Form::Tree(tree) => {
-                tree.operation(self.data.as_ref()?, &field(1), &field(2), self.ssh)?
-            }
+            Form::Tree(tree) => tree.operation(
+                self.data.as_ref()?,
+                &field(1),
+                &field(2),
+                self.home.as_deref(),
+                self.ssh,
+            )?,
             Form::Branch {
                 start,
                 checkout,
@@ -1112,7 +1503,7 @@ impl ManagementDialog {
                     let open_path = open_path.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t!("git.open_worktree"))
-                            .icon(IconName::LogIn)
+                            .icon(menu_icon(IconName::LogIn, Some(colors.accent), !pending))
                             .disabled(pending)
                             .on_click(move |_, window, cx| {
                                 _ = open_panel.update(cx, |panel, cx| {
@@ -1173,7 +1564,11 @@ impl ManagementDialog {
                     let reference = menu_reference.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t!("git.remove_worktree"))
-                            .icon(IconName::Trash)
+                            .icon(menu_icon(
+                                IconName::Trash,
+                                Some(colors.danger),
+                                !(loading || pending || menu_blocked.is_some()),
+                            ))
                             .disabled(loading || pending || menu_blocked.is_some())
                             .on_click(move |_, window, cx| {
                                 _ = dialog.update(cx, |dialog, cx| {
@@ -1247,6 +1642,19 @@ impl ManagementDialog {
             )
     }
 
+    fn choose_upstream(&mut self, choice: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Form::Upstream(upstream)) = &mut self.form {
+            upstream.show_suggestions = false;
+            upstream.cursor = None;
+        }
+        self.error = None;
+        self.fields[0].update(cx, |input, cx| {
+            input.set_value(choice, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn upstream_fields(
         &self,
         upstream: &UpstreamForm,
@@ -1263,103 +1671,186 @@ impl ManagementDialog {
         } else {
             Vec::new()
         };
+        let show_suggestions = !disabled && upstream.show_suggestions;
+        let input = self.fields[0].clone();
+        let input_bounds = upstream.input_bounds.clone();
+        let priority = window.anchored_popup_priority(&input.read(cx).focus_handle(cx), cx);
         v_flex()
             .id("git-upstream-field")
             .gap_1()
             .capture_key_down(cx.listener(Self::upstream_ref_key))
             .child(t!("git.upstream_branch"))
             .child(
-                div().debug_selector(|| "git-upstream-input".into()).child(
-                    Input::new(&self.fields[0])
-                        .aria_label(t!("git.upstream_branch"))
-                        .disabled(disabled)
-                        .pr(input_icon_inset(window, px(20.)))
-                        .suffix(
-                            compact_icon_button(
-                                "git-upstream-suggestions-toggle",
-                                IconName::ChevronDown,
-                                t!("git.upstream_search"),
-                            )
-                            .debug_selector(|| "git-upstream-suggestions-toggle".into())
-                            .size(px(20.))
-                            .icon_size(px(14.))
-                            .rounded(px(6.))
-                            .disabled(disabled || upstream.remotes.is_empty())
-                            .tab_stop(false)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    if let Some(Form::Upstream(upstream)) = &mut this.form {
-                                        upstream.show_suggestions = !upstream.show_suggestions;
-                                        upstream.cursor = None;
-                                        this.fields[0].read(cx).focus_handle(cx).focus(window, cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
+                div()
+                    .relative()
+                    .when(show_suggestions, |el| el.key_context("SuggestionPopup"))
+                    .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                        let Some(Form::Upstream(upstream)) = &this.form else {
+                            cx.propagate();
+                            return;
+                        };
+                        if this.loading || this.pending || !upstream.show_suggestions {
+                            cx.propagate();
+                            return;
+                        }
+                        let query = this.fields[0].read(cx).value();
+                        let suggestions = upstream.suggestions(&query);
+                        let index = upstream.cursor.unwrap_or(0);
+                        if let Some(choice) = suggestions.get(index).copied().map(str::to_owned) {
+                            this.choose_upstream(choice, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(|| "git-upstream-input".into())
+                            .on_children_prepainted({
+                                let input_bounds = input_bounds.clone();
+                                move |bounds, _, _| {
+                                    if let Some(bounds) = bounds.first() {
+                                        input_bounds.set(*bounds);
                                     }
-                                }),
-                            ),
-                        ),
-                ),
-            )
-            .when(!disabled && upstream.show_suggestions, |field| {
-                field.child(
-                    v_flex()
-                        .id("git-upstream-suggestions")
-                        .debug_selector(|| "git-upstream-suggestions".into())
-                        .role(Role::ListBox)
-                        .aria_label(t!("git.upstream_search"))
-                        .popover_style(cx)
-                        .p_1()
-                        .max_h(px(152.))
-                        .overflow_y_scroll()
-                        .track_scroll(&upstream.scroll)
-                        .when(suggestions.is_empty(), |list| {
-                            list.child(message(t!("git.no_matching_remote_branches"), colors.muted))
-                        })
-                        .children(suggestions.into_iter().enumerate().map(|(index, label)| {
-                            let choice = label.to_owned();
-                            let selector = format!("git-upstream-option:{label}");
-                            quiet_button(("git-upstream-option", index))
-                                .debug_selector(move || selector.clone())
-                                .h(px(27.))
-                                .w_full()
-                                .px_2()
-                                .selected(upstream.cursor == Some(index))
-                                .tab_stop(false)
-                                .role(Role::ListBoxOption)
-                                .accessibility_label(choice.clone())
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(icon(IconName::Cloud, colors.muted, 13.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_left()
-                                                .truncate()
-                                                .child(choice.clone()),
+                                }
+                            })
+                            .child(
+                                Input::new(&self.fields[0])
+                                    .aria_label(t!("git.upstream_branch"))
+                                    .disabled(disabled)
+                                    .pr(input_icon_inset(window, px(20.)))
+                                    .suffix(
+                                        compact_icon_button(
+                                            "git-upstream-suggestions-toggle",
+                                            IconName::ChevronDown,
+                                            t!("git.upstream_search"),
+                                        )
+                                        .debug_selector(|| "git-upstream-suggestions-toggle".into())
+                                        .size(px(20.))
+                                        .icon_size(px(14.))
+                                        .rounded(px(6.))
+                                        .disabled(disabled || upstream.remotes.is_empty())
+                                        .tab_stop(false)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                if let Some(Form::Upstream(upstream)) =
+                                                    &mut this.form
+                                                {
+                                                    upstream.show_suggestions =
+                                                        !upstream.show_suggestions;
+                                                    upstream.cursor = None;
+                                                    if upstream.show_suggestions {
+                                                        this.fields[0]
+                                                            .read(cx)
+                                                            .focus_handle(cx)
+                                                            .focus(window, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }),
                                         ),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if let Some(Form::Upstream(upstream)) = &mut this.form {
-                                            upstream.show_suggestions = false;
-                                            upstream.cursor = None;
-                                        }
-                                        this.error = None;
-                                        this.fields[0].update(cx, |input, cx| {
-                                            input.set_value(choice.clone(), window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                        })),
-                )
-            })
+                                    ),
+                            ),
+                    )
+                    .when(show_suggestions, |field| {
+                        let input_bounds = input_bounds.clone();
+                        field.child(
+                            deferred(
+                                v_flex()
+                                    .id("git-upstream-suggestions")
+                                    .debug_selector(|| "git-upstream-suggestions".into())
+                                    .absolute()
+                                    .top_full()
+                                    .left_0()
+                                    .w_full()
+                                    .mt_1()
+                                    .role(Role::ListBox)
+                                    .aria_label(t!("git.upstream_search"))
+                                    .occlude()
+                                    .popover_style(cx)
+                                    .p_1()
+                                    .on_mouse_down_out(cx.listener(
+                                        move |this, event: &MouseDownEvent, _, cx| {
+                                            if !input_bounds.get().contains(&event.position)
+                                                && !input
+                                                    .read(cx)
+                                                    .input_bounds()
+                                                    .contains(&event.position)
+                                                && let Some(Form::Upstream(upstream)) =
+                                                    &mut this.form
+                                            {
+                                                upstream.show_suggestions = false;
+                                                upstream.cursor = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .id("git-upstream-suggestions-list")
+                                            .max_h(px(152.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&upstream.scroll)
+                                            .when(suggestions.is_empty(), |list| {
+                                                list.child(message(
+                                                    t!("git.no_matching_remote_branches"),
+                                                    colors.muted,
+                                                ))
+                                            })
+                                            .children(suggestions.into_iter().enumerate().map(
+                                                |(index, label)| {
+                                                    let choice = label.to_owned();
+                                                    let selector =
+                                                        format!("git-upstream-option:{label}");
+                                                    quiet_button(("git-upstream-option", index))
+                                                        .debug_selector(move || selector.clone())
+                                                        .h(px(27.))
+                                                        .w_full()
+                                                        .px_2()
+                                                        .selected(upstream.cursor == Some(index))
+                                                        .tab_stop(false)
+                                                        .role(Role::ListBoxOption)
+                                                        .accessibility_label(choice.clone())
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .gap_2()
+                                                                .child(icon(
+                                                                    IconName::Cloud,
+                                                                    colors.muted,
+                                                                    13.,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_left()
+                                                                        .truncate()
+                                                                        .child(choice.clone()),
+                                                                ),
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.choose_upstream(
+                                                                        choice.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            ),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .with_priority(priority),
+                        )
+                    }),
+            )
             .child(message(t!("git.upstream_help"), colors.muted))
     }
 
@@ -1388,19 +1879,22 @@ impl ManagementDialog {
                 let name = self.fields[0].read(cx).value();
                 let name = name.trim();
                 let conflict = self.branch_conflict(name, None, cx);
-                let invalid = !name.is_empty() && name.starts_with('-');
-                body.child(
-                    field(0, t!("git.branch_name"))
-                        .when(conflict, |field| {
-                            field.child(
-                                message(t!("git.worktree_branch_exists"), colors.danger)
-                                    .debug_selector(|| "git-branch-duplicate-name".into()),
-                            )
-                        })
-                        .when(invalid, |field| {
-                            field.child(message(t!("git.invalid_branch_name"), colors.danger))
-                        }),
-                )
+                let invalid = !name.is_empty() && !is_valid_branch_name(name);
+                body.child(self.branch_name_field(
+                    "git-branch-name",
+                    "git-branch-suggestions-toggle",
+                    "git-branch-name-completions",
+                    "git-branch-name-option",
+                    0,
+                    self.pending || self.loading,
+                    conflict,
+                    "git-branch-duplicate-name",
+                    invalid,
+                    "git-branch-invalid-name",
+                    colors,
+                    window,
+                    cx,
+                ))
                 .child(message(
                     t!("git.branch_starting_from", branch = start.display_label()),
                     colors.muted,
@@ -1447,19 +1941,22 @@ impl ManagementDialog {
                 let name = name.trim();
                 let conflict =
                     name != branch.label && self.branch_conflict(name, Some(&branch.label), cx);
-                let invalid = !name.is_empty() && name.starts_with('-');
-                body.child(
-                    field(0, t!("git.branch_name"))
-                        .when(conflict, |field| {
-                            field.child(
-                                message(t!("git.worktree_branch_exists"), colors.danger)
-                                    .debug_selector(|| "git-branch-duplicate-name".into()),
-                            )
-                        })
-                        .when(invalid, |field| {
-                            field.child(message(t!("git.invalid_branch_name"), colors.danger))
-                        }),
-                )
+                let invalid = !name.is_empty() && !is_valid_branch_name(name);
+                body.child(self.branch_name_field(
+                    "git-branch-name",
+                    "git-branch-suggestions-toggle",
+                    "git-branch-name-completions",
+                    "git-branch-name-option",
+                    0,
+                    self.pending || self.loading,
+                    conflict,
+                    "git-branch-duplicate-name",
+                    invalid,
+                    "git-branch-invalid-name",
+                    colors,
+                    window,
+                    cx,
+                ))
             }
             Form::DeleteBranch {
                 name,
@@ -2582,7 +3079,7 @@ impl GitPanel {
                                             ManagementDialog::open_content(
                                                 panel.clone(),
                                                 this.backend.clone(),
-                                                dialog.ssh,
+                                                this.repository.ssh.clone(),
                                                 ManagementContent::List(
                                                     Page::Trees,
                                                     created_branch.clone(),
@@ -2605,7 +3102,7 @@ impl GitPanel {
                                         ManagementDialog::open_content(
                                             panel.clone(),
                                             this.backend.clone(),
-                                            dialog.ssh,
+                                            this.repository.ssh.clone(),
                                             ManagementContent::Form(
                                                 form.clone(),
                                                 Default::default(),

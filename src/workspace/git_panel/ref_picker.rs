@@ -554,6 +554,7 @@ impl RefMenu {
                 let busy = panel
                     .read_with(cx, |panel, cx| panel.writes_busy(cx))
                     .unwrap_or(true);
+                let create = super::management::create_action_color(cx.theme().mode);
                 let branch_panel = panel.clone();
                 let branch_start = start.clone();
                 let tree_panel = panel.clone();
@@ -561,7 +562,11 @@ impl RefMenu {
                 menu = menu
                     .item(
                         PopupMenuItem::new(t!("git.branch_create_from"))
-                            .icon(IconName::Plus)
+                            .icon(super::management::menu_icon(
+                                IconName::Plus,
+                                Some(create),
+                                !busy,
+                            ))
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 _ = branch_panel.update(cx, |panel, cx| {
@@ -578,7 +583,11 @@ impl RefMenu {
                     )
                     .item(
                         PopupMenuItem::new(t!("git.new_worktree_menu"))
-                            .icon(IconName::FolderGit2)
+                            .icon(super::management::menu_icon(
+                                IconName::FolderGit2,
+                                Some(create),
+                                !busy,
+                            ))
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 _ = tree_panel.update(cx, |panel, cx| {

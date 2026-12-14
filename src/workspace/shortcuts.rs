@@ -9,11 +9,11 @@ use rust_i18n::t;
 
 use super::{
     CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
-    FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences, FormatDocument, HideApp,
-    MinimizeWindow, NewFile, NewWindow, NextRepositoryPath, NextTab, OpenLocalFile,
-    OpenLocalFileStandalone, OpenLocator, OpenRepository, PreviousRepositoryPath, PreviousTab,
-    QuitApp, SaveFile, SaveFileAs, SelectLanguage, SwitchWorkspaceView, ToggleSettings,
-    ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    CompleteSuggestion, FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences,
+    FormatDocument, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath, NextTab,
+    OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PreviousRepositoryPath,
+    PreviousTab, QuitApp, SaveFile, SaveFileAs, SelectLanguage, SwitchWorkspaceView,
+    ToggleSettings, ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -540,6 +540,11 @@ fn fixed_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseRepositoryPicker, Some("RepoPicker > Input")),
         KeyBinding::new("down", NextRepositoryPath, Some("RepoPicker > Input")),
         KeyBinding::new(
+            "down",
+            NextRepositoryPath,
+            Some("RepoPathSuggestions > Input"),
+        ),
+        KeyBinding::new(
             "up",
             PreviousRepositoryPath,
             Some("RepoPathSuggestions > Input"),
@@ -549,6 +554,7 @@ fn fixed_bindings() -> Vec<KeyBinding> {
             CompleteRepositoryPath,
             Some("RepoPathSuggestions > Input"),
         ),
+        KeyBinding::new("tab", CompleteSuggestion, Some("SuggestionPopup > Input")),
         KeyBinding::new("up", file_tree::NavigateTree::Up, Some(FILE_TREE)),
         KeyBinding::new("down", file_tree::NavigateTree::Down, Some(FILE_TREE)),
         KeyBinding::new("left", file_tree::NavigateTree::Left, Some(FILE_TREE)),

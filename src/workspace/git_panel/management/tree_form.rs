@@ -26,9 +26,11 @@ pub(super) struct TreeForm {
     pub(super) open_after_create: bool,
     name_edited: bool,
     path_edited: bool,
-    show_suggestions: bool,
-    cursor: Option<usize>,
+    pub(super) show_suggestions: bool,
+    pub(super) suggestions_auto_opened: bool,
+    pub(super) cursor: Option<usize>,
     scroll: ScrollHandle,
+    ref_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 struct Suggestion<'a> {
@@ -52,8 +54,10 @@ impl TreeForm {
             name_edited: false,
             path_edited: false,
             show_suggestions: false,
+            suggestions_auto_opened: false,
             cursor: None,
             scroll: ScrollHandle::new(),
+            ref_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
         }
     }
 
@@ -105,6 +109,7 @@ impl TreeForm {
             focus = 1;
         }
         self.show_suggestions = focus == 0;
+        self.suggestions_auto_opened = self.show_suggestions;
         (name, focus)
     }
 
@@ -194,7 +199,13 @@ impl TreeForm {
         local
     }
 
-    fn path_error(&self, data: &Management, path: &str, ssh: bool) -> Option<&'static str> {
+    fn path_error(
+        &self,
+        data: &Management,
+        path: &str,
+        home: Option<&Path>,
+        ssh: bool,
+    ) -> Option<&'static str> {
         if path.is_empty() {
             return None;
         }
@@ -204,12 +215,13 @@ impl TreeForm {
             Path::new(path).is_absolute() || Path::new(path).strip_prefix("~").is_ok()
         };
         if !absolute {
-            Some("git.worktree_absolute_path")
-        } else if data
-            .trees
-            .iter()
-            .any(|item| crate::paths::display(&item.tree.root) == path)
-        {
+            return Some("git.worktree_absolute_path");
+        }
+        let normalized = normalize_worktree_path(path, home, ssh);
+        if data.trees.iter().any(|item| {
+            normalize_worktree_path(&crate::paths::display(&item.tree.root), home, ssh)
+                == normalized
+        }) {
             Some("git.worktree_path_in_use")
         } else {
             None
@@ -232,16 +244,34 @@ impl TreeForm {
         }
     }
 
+    pub(super) fn is_new_mode(&self) -> bool {
+        self.mode == Mode::New
+    }
+
+    pub(super) fn set_name_edited(&mut self) {
+        self.name_edited = true;
+    }
+
+    pub(super) fn preferred_branch_name(&self, data: &Management) -> Option<String> {
+        let branch = self.start_branch(data)?;
+        Some(if branch.remote {
+            remote_branch_name(branch, data).to_owned()
+        } else {
+            branch.label.clone()
+        })
+    }
+
     pub(super) fn operation(
         &self,
         data: &Management,
         name: &str,
         path: &str,
+        home: Option<&Path>,
         ssh: bool,
     ) -> Option<ManageGit> {
         if !self.ready
             || path.is_empty()
-            || self.path_error(data, path, ssh).is_some()
+            || self.path_error(data, path, home, ssh).is_some()
             || self.start_error(data).is_some()
         {
             return None;
@@ -254,7 +284,11 @@ impl TreeForm {
                 start: None,
             });
         }
-        if name.is_empty() || self.start.trim().is_empty() || name_conflicts(data, name) {
+        if name.is_empty()
+            || !is_valid_branch_name(name)
+            || self.start.trim().is_empty()
+            || name_conflicts(data, name)
+        {
             return None;
         }
         let branch = self.start_branch(data);
@@ -328,7 +362,7 @@ pub(super) fn remote_branch_name_from_remotes<'a>(
         .unwrap_or(&branch.label)
 }
 
-fn remote_branch_name<'a>(branch: &'a git::Branch, data: &Management) -> &'a str {
+pub(super) fn remote_branch_name<'a>(branch: &'a git::Branch, data: &Management) -> &'a str {
     remote_branch_name_from_remotes(branch, &data.remotes)
 }
 
@@ -358,6 +392,8 @@ impl ManagementDialog {
             return;
         }
         let (name, focus) = tree.initialize(data);
+        self.path_completion.clear();
+        self.branch_completion.close();
         self.fields[1].update(cx, |input, cx| input.set_value(name, window, cx));
         self.fields[2].update(cx, |input, cx| {
             input.set_placeholder(t!("git.worktree_path_hint"), window, cx);
@@ -384,7 +420,7 @@ impl ManagementDialog {
         });
     }
 
-    fn suggest_tree_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn suggest_tree_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(Form::Tree(tree)), Some(data)) = (&self.form, &self.data) else {
             return;
         };
@@ -408,6 +444,79 @@ impl ManagementDialog {
         });
     }
 
+    fn refresh_tree_path_completions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.pending || self.loading {
+            return;
+        }
+        let query = self.fields[2].read(cx).value().to_string();
+        if query.trim().is_empty() {
+            self.path_completion.clear();
+            cx.notify();
+            return;
+        }
+        let source = if self.ssh {
+            let Some(session) = self
+                .ssh_session
+                .clone()
+                .filter(|session| session.failure().is_none())
+            else {
+                self.path_completion.clear();
+                cx.notify();
+                return;
+            };
+            PathCompletionSource::Remote {
+                session,
+                base: None,
+            }
+        } else {
+            PathCompletionSource::Local {
+                home: self.home.clone(),
+                base: None,
+            }
+        };
+        self.path_completion.refresh(
+            query,
+            source,
+            |this: &Self, window, cx| {
+                !this.cancelled
+                    && !this.pending
+                    && !this.loading
+                    && matches!(this.form, Some(Form::Tree(_)))
+                    && this.fields[2].read(cx).focus_handle(cx).is_focused(window)
+            },
+            |this| &mut this.path_completion,
+            window,
+            cx,
+        );
+    }
+
+    fn choose_tree_path_completion(
+        &mut self,
+        entry_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.fields[2].read(cx).value();
+        let completed = PathCompletion::format_completion(
+            current.as_ref(),
+            &entry_path,
+            self.ssh,
+            PathCompletionMode::Absolute,
+            self.home.as_deref(),
+            None,
+        );
+        self.fields[2].update(cx, |input, cx| {
+            input.set_value(completed, window, cx);
+            input.focus(window, cx);
+        });
+        if let Some(Form::Tree(tree)) = &mut self.form {
+            tree.path_edited = true;
+        }
+        self.path_completion.clear();
+        self.error = None;
+        cx.notify();
+    }
+
     pub(super) fn tree_field_event(
         &mut self,
         index: usize,
@@ -415,10 +524,10 @@ impl ManagementDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Form::Tree(tree)) = &mut self.form else {
-            return;
-        };
-        if self.pending || self.loading || !tree.ready {
+        if self.pending
+            || self.loading
+            || !matches!(self.form, Some(Form::Tree(ref tree)) if tree.ready)
+        {
             return;
         }
         match event {
@@ -427,59 +536,154 @@ impl ManagementDialog {
                 match index {
                     0 => {
                         let value = self.fields[0].read(cx).value().to_string();
-                        if tree.mode == Mode::Existing {
-                            tree.existing = value;
-                            tree.selected_existing = None;
-                        } else {
-                            tree.start = value;
-                            tree.selected_start = None;
-                            if let Some(data) = self.data.as_ref() {
-                                let remote = tree.start_branch(data).filter(|branch| branch.remote);
-                                let name = remote
-                                    .map(|branch| remote_branch_name(branch, data).to_owned());
-                                tree.track = remote.is_some();
-                                if !tree.name_edited {
-                                    self.fields[1].update(cx, |input, cx| {
-                                        input.set_value(name.unwrap_or_default(), window, cx);
-                                    });
+                        let (set_name, track_name) = if let Some(Form::Tree(tree)) = &mut self.form
+                        {
+                            tree.suggestions_auto_opened = false;
+                            if tree.mode == Mode::Existing {
+                                tree.existing = value;
+                                tree.selected_existing = None;
+                                (false, None)
+                            } else {
+                                tree.start = value;
+                                tree.selected_start = None;
+                                if let Some(data) = self.data.as_ref() {
+                                    let remote =
+                                        tree.start_branch(data).filter(|branch| branch.remote);
+                                    let name = remote
+                                        .map(|branch| remote_branch_name(branch, data).to_owned());
+                                    tree.track = remote.is_some();
+                                    (!tree.name_edited, name)
+                                } else {
+                                    (false, None)
                                 }
                             }
+                        } else {
+                            return;
+                        };
+                        if set_name {
+                            self.fields[1].update(cx, |input, cx| {
+                                input.set_value(track_name.unwrap_or_default(), window, cx);
+                            });
                         }
-                        tree.show_suggestions = true;
-                        tree.cursor = None;
-                        tree.scroll.set_offset(point(px(0.), px(0.)));
+                        if let Some(Form::Tree(tree)) = &mut self.form {
+                            tree.show_suggestions = true;
+                            tree.cursor = None;
+                            tree.scroll.set_offset(point(px(0.), px(0.)));
+                        }
                     }
-                    1 => tree.name_edited = true,
-                    2 => tree.path_edited = true,
+                    1 => {
+                        let mode = if let Some(Form::Tree(tree)) = &mut self.form {
+                            tree.name_edited = true;
+                            tree.suggestions_auto_opened = false;
+                            tree.mode
+                        } else {
+                            return;
+                        };
+                        if mode == Mode::New
+                            && self.fields[1].read(cx).focus_handle(cx).is_focused(window)
+                        {
+                            self.on_branch_name_input_change(1, cx);
+                        } else {
+                            self.branch_completion.close();
+                        }
+                    }
+                    2 => {
+                        if let Some(Form::Tree(tree)) = &mut self.form {
+                            tree.path_edited = true;
+                            tree.suggestions_auto_opened = false;
+                        }
+                        if self.fields[2].read(cx).focus_handle(cx).is_focused(window) {
+                            self.refresh_tree_path_completions(window, cx);
+                        } else {
+                            self.path_completion.clear();
+                        }
+                    }
                     _ => return,
                 }
                 self.suggest_tree_path(window, cx);
             }
-            InputEvent::Focus if index == 0 => tree.show_suggestions = true,
-            InputEvent::Blur if index == 0 => {
-                tree.show_suggestions = false;
-                tree.cursor = None;
+            InputEvent::Focus if index == 0 => {
+                if let Some(Form::Tree(tree)) = &mut self.form {
+                    tree.show_suggestions = true;
+                }
             }
-            InputEvent::PressEnter { .. } if index == 0 && tree.show_suggestions => {
-                let branch = self.data.as_ref().and_then(|data| {
-                    let suggestions = tree.suggestions(data);
-                    let choice = tree.cursor.and_then(|index| suggestions.get(index));
-                    choice.map(|item| item.branch.clone()).or_else(|| {
-                        let value = self.fields[0].read(cx).value();
-                        let mut exact = suggestions.iter().filter(|item| {
-                            item.branch.label == value.trim()
-                                || item.branch.reference == value.trim()
-                        });
-                        let first = exact.next()?;
-                        exact.next().is_none().then(|| first.branch.clone())
-                    })
-                });
-                if let Some(branch) = branch {
-                    self.choose_tree_branch(branch, window, cx);
-                } else {
+            InputEvent::Blur if index == 0 => {
+                if let Some(Form::Tree(tree)) = &mut self.form {
                     tree.show_suggestions = false;
+                    tree.suggestions_auto_opened = false;
                     tree.cursor = None;
                 }
+            }
+            InputEvent::Blur if index == 1 => {
+                self.branch_completion.close();
+            }
+            InputEvent::Blur if index == 2 => {
+                self.path_completion.clear();
+            }
+            InputEvent::PressEnter { .. } if index == 0 => {
+                let show_suggestions =
+                    matches!(self.form, Some(Form::Tree(ref tree)) if tree.show_suggestions);
+                if show_suggestions {
+                    let branch = self.data.as_ref().and_then(|data| {
+                        let Some(Form::Tree(tree)) = &self.form else {
+                            return None;
+                        };
+                        let suggestions = tree.suggestions(data);
+                        let choice = tree.cursor.and_then(|index| suggestions.get(index));
+                        choice.map(|item| item.branch.clone()).or_else(|| {
+                            let value = self.fields[0].read(cx).value();
+                            let mut exact = suggestions.iter().filter(|item| {
+                                item.branch.label == value.trim()
+                                    || item.branch.reference == value.trim()
+                            });
+                            let first = exact.next()?;
+                            exact.next().is_none().then(|| first.branch.clone())
+                        })
+                    });
+                    if let Some(branch) = branch {
+                        self.choose_tree_branch(branch, window, cx);
+                    } else if let Some(Form::Tree(tree)) = &mut self.form {
+                        tree.show_suggestions = false;
+                        tree.suggestions_auto_opened = false;
+                        tree.cursor = None;
+                    }
+                } else {
+                    self.confirm_active_form(window, cx);
+                }
+            }
+            InputEvent::PressEnter { .. }
+                if index == 1
+                    && matches!(self.form, Some(Form::Tree(ref tree)) if tree.mode == Mode::New)
+                    && self.branch_completion.is_open() =>
+            {
+                if let Some(choice) = self.highlighted_branch_name_candidate(cx) {
+                    self.choose_branch_name_completion(choice, window, cx);
+                    return;
+                }
+                self.branch_completion.close();
+                self.confirm_active_form(window, cx);
+            }
+            InputEvent::PressEnter { .. } if index == 2 && self.path_completion.is_open() => {
+                if let Some(entry) = self.path_completion.selected_entry() {
+                    let entry_path = entry.path.clone();
+                    let current = self.fields[2].read(cx).value();
+                    let formatted = PathCompletion::format_completion(
+                        current.as_ref(),
+                        &entry_path,
+                        self.ssh,
+                        PathCompletionMode::Absolute,
+                        self.home.as_deref(),
+                        None,
+                    );
+                    if normalize_worktree_path(&formatted, self.home.as_deref(), self.ssh)
+                        != normalize_worktree_path(current.as_ref(), self.home.as_deref(), self.ssh)
+                    {
+                        self.choose_tree_path_completion(entry_path, window, cx);
+                        return;
+                    }
+                }
+                self.path_completion.clear();
+                self.confirm_active_form(window, cx);
             }
             InputEvent::PressEnter { .. } => self.confirm_active_form(window, cx),
             _ => return,
@@ -525,6 +729,7 @@ impl ManagementDialog {
                 1
             };
         tree.show_suggestions = false;
+        tree.suggestions_auto_opened = false;
         tree.cursor = None;
         self.error = None;
         self.update_tree_reference_input(window, cx);
@@ -555,10 +760,6 @@ impl ManagementDialog {
                     cx,
                 );
             }
-            "escape" if tree.show_suggestions => {
-                tree.show_suggestions = false;
-                tree.cursor = None;
-            }
             "down" | "up" => {
                 let suggestions = tree.suggestions(data);
                 let enabled = |item: &Suggestion| tree.mode == Mode::New || item.occupied.is_none();
@@ -579,6 +780,7 @@ impl ManagementDialog {
                         .or_else(|| indices.clone().next_back())
                 };
                 tree.show_suggestions = true;
+                tree.suggestions_auto_opened = false;
                 if let Some(index) = tree.cursor {
                     tree.scroll.scroll_to_item(index);
                 }
@@ -587,6 +789,40 @@ impl ManagementDialog {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn tree_path_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Form::Tree(tree)) = &self.form else {
+            return;
+        };
+        if self.loading || self.pending || !tree.ready || self.fields[2].read(cx).is_composing() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" if self.path_completion.is_open() => {
+                self.tree_field_event(
+                    2,
+                    &InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }
+            "down" | "up" => {
+                let next = event.keystroke.key == "down";
+                if self.path_completion.move_selection(next) {
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if next {
+                    self.refresh_tree_path_completions(window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn tree_fields(
@@ -605,6 +841,7 @@ impl ManagementDialog {
         };
         let data = self.data.as_ref();
         let name = self.fields[1].read(cx).value();
+        let trimmed_name = name.trim();
         let path = self.fields[2].read(cx).value();
         let start = data.and_then(|data| tree.start_branch(data));
         let remote = start.filter(|branch| branch.remote);
@@ -616,18 +853,22 @@ impl ManagementDialog {
                 .worktree
                 .as_deref()
         });
-        let field = |index: usize, id: &'static str, label: Cow<'static, str>| {
-            v_flex()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .gap_1()
-                .child(label.clone())
-                .child(
-                    Input::new(&self.fields[index])
-                        .aria_label(label)
-                        .disabled(disabled),
-                )
-        };
+        let seeded_commit_label = tree
+            .seeded_commit
+            .as_ref()
+            .filter(|(oid, _)| oid == tree.start.trim())
+            .map(|(_, label)| label.clone());
+        let show_start_help =
+            mode == Mode::New && occupied_source.is_none() && seeded_commit_label.is_none();
+        let show_tree_suggestions = !disabled && tree.show_suggestions && data.is_some();
+        let ref_bounds = tree.ref_bounds.clone();
+        let ref_priority =
+            window.anchored_popup_priority(&self.fields[0].read(cx).focus_handle(cx), cx);
+        let has_path_completions = !disabled && self.path_completion.is_open();
+        let path_priority =
+            window.anchored_popup_priority(&self.fields[2].read(cx).focus_handle(cx), cx);
+        let select_path = cx.weak_entity();
+        let dismiss_path = cx.weak_entity();
         v_flex()
             .gap_2()
             .child(
@@ -659,12 +900,22 @@ impl ManagementDialog {
                                         return;
                                     }
                                     tree.mode = next;
-                                    tree.show_suggestions = next == Mode::Existing;
+                                    tree.show_suggestions =
+                                        next == Mode::Existing && tree.selected_existing.is_none();
+                                    tree.suggestions_auto_opened = false;
                                     tree.cursor = None;
+                                    let focus = if next == Mode::New {
+                                        1
+                                    } else if tree.selected_existing.is_some() {
+                                        2
+                                    } else {
+                                        0
+                                    };
+                                    this.path_completion.clear();
+                                    this.branch_completion.close();
                                     this.error = None;
                                     this.update_tree_reference_input(window, cx);
                                     this.suggest_tree_path(window, cx);
-                                    let focus = if next == Mode::New { 1 } else { 0 };
                                     this.fields[focus]
                                         .read(cx)
                                         .focus_handle(cx)
@@ -680,48 +931,142 @@ impl ManagementDialog {
                     .debug_selector(|| "git-worktree-reference".into())
                     .gap_1()
                     .capture_key_down(cx.listener(Self::tree_ref_key))
-                    .child(reference_label.clone())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_shrink_0().child(reference_label.clone()))
+                            .when(show_start_help, |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(GIT_BADGE_SIZE)
+                                        .text_color(colors.muted)
+                                        .debug_selector(|| "git-worktree-start-help".into())
+                                        .child(t!("git.worktree_start_help")),
+                                )
+                            }),
+                    )
                     .child(
                         div()
-                            .debug_selector(|| "git-worktree-reference-input".into())
+                            .relative()
+                            .when(show_tree_suggestions, |el| {
+                                el.key_context("SuggestionPopup")
+                            })
+                            .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                                let (Some(Form::Tree(tree)), Some(data)) = (&this.form, &this.data)
+                                else {
+                                    cx.propagate();
+                                    return;
+                                };
+                                if !tree.show_suggestions
+                                    || this.loading
+                                    || this.pending
+                                    || !tree.ready
+                                {
+                                    cx.propagate();
+                                    return;
+                                }
+                                let suggestions = tree.suggestions(data);
+                                let enabled = |item: &Suggestion| {
+                                    tree.mode == Mode::New || item.occupied.is_none()
+                                };
+                                let chosen = tree
+                                    .cursor
+                                    .and_then(|ix| suggestions.get(ix))
+                                    .filter(|item| enabled(item))
+                                    .or_else(|| suggestions.iter().find(|item| enabled(item)))
+                                    .map(|item| item.branch.clone());
+                                if let Some(branch) = chosen {
+                                    this.choose_tree_branch(branch, window, cx);
+                                } else {
+                                    cx.propagate();
+                                }
+                            }))
                             .child(
-                                Input::new(&self.fields[0])
-                                    .aria_label(reference_label)
-                                    .disabled(disabled)
-                                    .pr(input_icon_inset(window, px(20.)))
-                                    .suffix(
-                                        compact_icon_button(
-                                            "git-worktree-suggestions-toggle",
-                                            IconName::ChevronDown,
-                                            t!("git.worktree_search_branch"),
-                                        )
-                                        .debug_selector(|| "git-worktree-suggestions-toggle".into())
-                                        .size(px(20.))
-                                        .icon_size(px(14.))
-                                        .rounded(px(6.))
-                                        .disabled(disabled)
-                                        .tab_stop(false)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                if let Some(Form::Tree(tree)) = &mut this.form {
-                                                    tree.show_suggestions = !tree.show_suggestions;
-                                                    tree.cursor = None;
-                                                    this.fields[0]
-                                                        .read(cx)
-                                                        .focus_handle(cx)
-                                                        .focus(window, cx);
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
+                                div()
+                                    .debug_selector(|| "git-worktree-reference-input".into())
+                                    .on_children_prepainted({
+                                        let ref_bounds = ref_bounds.clone();
+                                        move |bounds, _, _| {
+                                            if let Some(bounds) = bounds.first() {
+                                                ref_bounds.set(*bounds);
+                                            }
+                                        }
+                                    })
+                                    .child(
+                                        Input::new(&self.fields[0])
+                                            .aria_label(reference_label)
+                                            .disabled(disabled)
+                                            .pr(input_icon_inset(window, px(20.)))
+                                            .suffix(
+                                                compact_icon_button(
+                                                    "git-worktree-suggestions-toggle",
+                                                    IconName::ChevronDown,
+                                                    t!("git.worktree_search_branch"),
+                                                )
+                                                .debug_selector(|| {
+                                                    "git-worktree-suggestions-toggle".into()
+                                                })
+                                                .size(px(20.))
+                                                .icon_size(px(14.))
+                                                .rounded(px(6.))
+                                                .disabled(disabled)
+                                                .tab_stop(false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        if let Some(Form::Tree(tree)) =
+                                                            &mut this.form
+                                                        {
+                                                            tree.show_suggestions =
+                                                                !tree.show_suggestions;
+                                                            tree.suggestions_auto_opened = false;
+                                                            tree.cursor = None;
+                                                            if tree.show_suggestions {
+                                                                this.fields[0]
+                                                                    .read(cx)
+                                                                    .focus_handle(cx)
+                                                                    .focus(window, cx);
+                                                            }
+                                                            cx.stop_propagation();
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                ),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .when_some(
-                        data.filter(|_| !disabled && tree.show_suggestions),
-                        |field, data| field.child(self.tree_suggestions(tree, data, colors, cx)),
+                            )
+                            .when_some(data.filter(|_| show_tree_suggestions), |field, data| {
+                                let input = self.fields[0].clone();
+                                let ref_bounds = ref_bounds.clone();
+                                field.child(
+                                    deferred(
+                                        self.tree_suggestions(tree, data, colors, cx)
+                                            .on_mouse_down_out(cx.listener(
+                                                move |this, event: &MouseDownEvent, _, cx| {
+                                                    if !ref_bounds.get().contains(&event.position)
+                                                        && !input
+                                                            .read(cx)
+                                                            .input_bounds()
+                                                            .contains(&event.position)
+                                                        && let Some(Form::Tree(tree)) =
+                                                            &mut this.form
+                                                    {
+                                                        tree.show_suggestions = false;
+                                                        tree.suggestions_auto_opened = false;
+                                                        tree.cursor = None;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .with_priority(ref_priority),
+                                )
+                            }),
                     )
                     .when_some(
                         data.and_then(|data| tree.start_error(data)),
@@ -736,29 +1081,33 @@ impl ManagementDialog {
                                 ),
                                 colors.muted,
                             ))
-                        } else if let Some((_, label)) = tree
-                            .seeded_commit
-                            .as_ref()
-                            .filter(|(oid, _)| oid == tree.start.trim())
-                        {
+                        } else if let Some(label) = seeded_commit_label {
                             field.child(message(
                                 t!("git.branch_starting_from", branch = label),
                                 colors.muted,
                             ))
                         } else {
-                            field.child(message(t!("git.worktree_start_help"), colors.muted))
+                            field
                         }
                     }),
             )
             .when(mode == Mode::New, |body| {
-                body.child(field(1, "git-worktree-name", t!("git.branch_name")).when(
-                    data.is_some_and(|data| name_conflicts(data, name.trim())),
-                    |field| {
-                        field.child(
-                            message(t!("git.worktree_branch_exists"), colors.danger)
-                                .debug_selector(|| "git-worktree-duplicate-name".into()),
-                        )
-                    },
+                let duplicate = data.is_some_and(|data| name_conflicts(data, trimmed_name));
+                let invalid = !trimmed_name.is_empty() && !is_valid_branch_name(trimmed_name);
+                body.child(self.branch_name_field(
+                    "git-worktree-name",
+                    "git-worktree-name-suggestions-toggle",
+                    "git-worktree-name-completions",
+                    "git-worktree-name-option",
+                    1,
+                    disabled,
+                    duplicate,
+                    "git-worktree-duplicate-name",
+                    invalid,
+                    "git-worktree-invalid-name",
+                    colors,
+                    window,
+                    cx,
                 ))
                 .when_some(remote, |body, remote| {
                     body.child(
@@ -782,13 +1131,82 @@ impl ManagementDialog {
                 })
             })
             .child(
-                field(2, "git-worktree-path", t!("git.worktree_path"))
-                    .when(!tree.path_edited && !path.is_empty(), |field| {
-                        field.child(message(t!("git.worktree_path_suggested"), colors.muted))
-                    })
+                v_flex()
+                    .id("git-worktree-path")
+                    .debug_selector(|| "git-worktree-path".into())
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_shrink_0().child(t!("git.worktree_path")))
+                            .when(!tree.path_edited && !path.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(GIT_BADGE_SIZE)
+                                        .text_color(colors.muted)
+                                        .debug_selector(|| "git-worktree-path-suggested".into())
+                                        .child(t!("git.worktree_path_suggested")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .when(has_path_completions, |el| el.key_context("SuggestionPopup"))
+                            .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                                if let Some(entry) = this.path_completion.selected_entry() {
+                                    let path = entry.path.clone();
+                                    this.choose_tree_path_completion(path, window, cx);
+                                } else if !this.path_completion.is_open() {
+                                    cx.propagate();
+                                }
+                            }))
+                            .capture_key_down(cx.listener(Self::tree_path_key))
+                            .child(
+                                Input::new(&self.fields[2])
+                                    .aria_label(t!("git.worktree_path"))
+                                    .disabled(disabled),
+                            )
+                            .when(has_path_completions, |field| {
+                                field.child(self.path_completion.render_dropdown(
+                                    "git-worktree-path-completions",
+                                    "git-worktree-path-options",
+                                    "git-worktree-path-option",
+                                    Some("git-worktree-path-option"),
+                                    t!("git.worktree_path_suggestions").into(),
+                                    path_priority,
+                                    colors,
+                                    &self.fields[2],
+                                    move |path, window, cx| {
+                                        _ = select_path.update(cx, |this, cx| {
+                                            this.choose_tree_path_completion(path, window, cx);
+                                        });
+                                    },
+                                    move |_, cx| {
+                                        _ = dismiss_path.update(cx, |this, cx| {
+                                            this.path_completion.clear();
+                                            cx.notify();
+                                        });
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    )
                     .when_some(
-                        data.and_then(|data| tree.path_error(data, path.trim(), self.ssh)),
-                        |field, error| field.child(message(t!(error), colors.danger)),
+                        data.and_then(|data| {
+                            tree.path_error(data, path.trim(), self.home.as_deref(), self.ssh)
+                        }),
+                        |field, error| {
+                            field.child(
+                                message(t!(error), colors.danger)
+                                    .debug_selector(|| "git-worktree-path-error".into()),
+                            )
+                        },
                     ),
             )
             .child(
@@ -821,86 +1239,150 @@ impl ManagementDialog {
         v_flex()
             .id("git-worktree-suggestions")
             .debug_selector(|| "git-worktree-suggestions".into())
+            .absolute()
+            .top_full()
+            .left_0()
+            .w_full()
+            .mt_1()
             .role(Role::ListBox)
             .aria_label(t!("git.worktree_search_branch"))
+            .occlude()
             .popover_style(cx)
             .p_1()
-            .max_h(px(152.))
-            .overflow_y_scroll()
-            .track_scroll(&tree.scroll)
-            .when(suggestions.is_empty(), |list| {
-                list.child(message(
-                    t!("git.worktree_no_matching_branches"),
-                    colors.muted,
-                ))
-            })
-            .children(suggestions.into_iter().enumerate().map(|(index, item)| {
-                let branch = item.branch.clone();
-                let selector = format!("git-worktree-option:{}", branch.reference);
-                let occupied = item.occupied.map(|path| {
-                    t!("git.branch_in_worktree", path = crate::paths::display(path)).into_owned()
-                });
-                let disabled = tree.mode == Mode::Existing && occupied.is_some();
-                let group = if branch.remote {
-                    t!("git.remote_branches")
-                } else {
-                    t!("git.local_branches")
-                };
-                quiet_button(("git-worktree-option", index))
-                    .debug_selector(move || selector.clone())
-                    .h(px(27.))
-                    .w_full()
-                    .px_2()
-                    .selected(tree.cursor == Some(index))
-                    .disabled(disabled)
-                    .tab_stop(false)
-                    .role(Role::ListBoxOption)
-                    .accessibility_label(branch.label.clone())
-                    .child(
-                        h_flex()
+            .child(
+                v_flex()
+                    .id("git-worktree-suggestions-list")
+                    .max_h(px(152.))
+                    .overflow_y_scroll()
+                    .track_scroll(&tree.scroll)
+                    .when(suggestions.is_empty(), |list| {
+                        list.child(message(
+                            t!("git.worktree_no_matching_branches"),
+                            colors.muted,
+                        ))
+                    })
+                    .children(suggestions.into_iter().enumerate().map(|(index, item)| {
+                        let branch = item.branch.clone();
+                        let selector = format!("git-worktree-option:{}", branch.reference);
+                        let occupied = item.occupied.map(|path| {
+                            t!("git.branch_in_worktree", path = crate::paths::display(path))
+                                .into_owned()
+                        });
+                        let disabled = tree.mode == Mode::Existing && occupied.is_some();
+                        let group = if branch.remote {
+                            t!("git.remote_branches")
+                        } else {
+                            t!("git.local_branches")
+                        };
+                        quiet_button(("git-worktree-option", index))
+                            .debug_selector(move || selector.clone())
+                            .h(px(27.))
                             .w_full()
-                            .gap_2()
-                            .child(icon(
-                                if branch.remote {
-                                    IconName::Cloud
-                                } else {
-                                    IconName::GitBranch
-                                },
-                                colors.muted,
-                                13.,
-                            ))
+                            .px_2()
+                            .selected(tree.cursor == Some(index))
+                            .disabled(disabled)
+                            .tab_stop(false)
+                            .role(Role::ListBoxOption)
+                            .accessibility_label(branch.label.clone())
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_left()
-                                    .truncate()
-                                    .child(branch.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(colors.muted)
-                                    .text_size(GIT_BADGE_SIZE)
-                                    .truncate()
-                                    .max_w(px(220.))
-                                    .child(occupied.unwrap_or_else(|| {
-                                        if tree.mode == Mode::New {
-                                            group.into_owned()
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(icon(
+                                        if branch.remote {
+                                            IconName::Cloud
                                         } else {
-                                            String::new()
-                                        }
-                                    })),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if !disabled {
-                                this.choose_tree_branch(branch.clone(), window, cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-            }))
+                                            IconName::GitBranch
+                                        },
+                                        colors.muted,
+                                        13.,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_left()
+                                            .truncate()
+                                            .child(branch.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(colors.muted)
+                                            .text_size(GIT_BADGE_SIZE)
+                                            .truncate()
+                                            .max_w(px(220.))
+                                            .child(occupied.unwrap_or_else(|| {
+                                                if tree.mode == Mode::New {
+                                                    group.into_owned()
+                                                } else {
+                                                    String::new()
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if !disabled {
+                                        this.choose_tree_branch(branch.clone(), window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
+                    })),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn path_error_normalizes_trailing_separators_and_tilde() {
+        let form = TreeForm::new(None);
+        let make_data = |root: &str| Management {
+            trees: vec![ManagedTree {
+                tree: serde_json::from_value(serde_json::json!({
+                    "root": root,
+                    "reference": "main",
+                    "main": true,
+                    "available": true,
+                    "branch": "refs/heads/main",
+                }))
+                .unwrap(),
+                current: true,
+                clean: Some(true),
+                detached_unreferenced: false,
+            }],
+            branches: Vec::new(),
+            remote_branches: None,
+            remotes: Vec::new(),
+        };
+        let data = make_data("/home/tester/repo");
+        let home = Some(Path::new("/home/tester"));
+        assert_eq!(
+            form.path_error(&data, "relative/path", home, false),
+            Some("git.worktree_absolute_path")
+        );
+        assert_eq!(
+            form.path_error(&data, "/home/tester/repo/", home, false),
+            Some("git.worktree_path_in_use")
+        );
+        assert_eq!(
+            form.path_error(&data, "~/repo", home, false),
+            Some("git.worktree_path_in_use")
+        );
+        assert_eq!(
+            form.path_error(&data, "~/repo/", home, false),
+            Some("git.worktree_path_in_use")
+        );
+        assert_eq!(form.path_error(&data, "~/repo-next", home, false), None);
+
+        let ssh_data = make_data("/srv/repo");
+        assert_eq!(
+            form.path_error(&ssh_data, "/srv/repo/", None, true),
+            Some("git.worktree_path_in_use")
+        );
     }
 }

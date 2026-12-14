@@ -44,6 +44,7 @@ mod locator;
 mod markdown_editing;
 mod markdown_links;
 mod markdown_titles;
+mod path_completion;
 mod project_gradient;
 mod repo_sync;
 mod repository_lifecycle;
@@ -171,6 +172,7 @@ actions!(
         NextRepositoryPath,
         PreviousRepositoryPath,
         CompleteRepositoryPath,
+        CompleteSuggestion,
         FindInDocument,
         FindNextMatch,
         FindPreviousMatch,

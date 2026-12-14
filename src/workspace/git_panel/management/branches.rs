@@ -1,9 +1,29 @@
 use std::collections::BTreeMap;
 
-use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_component::{
+    Icon, ThemeMode,
+    menu::{ContextMenuExt as _, DropdownMenu as _},
+};
 
 use super::*;
 use crate::workspace::git_panel::ref_picker::branch_status;
+
+pub(in crate::workspace::git_panel) fn create_action_color(mode: ThemeMode) -> Hsla {
+    match mode {
+        ThemeMode::Light => rgb(0x1a7f5a).into(),
+        ThemeMode::Dark => rgb(0x6dd5a8).into(),
+    }
+}
+
+pub(in crate::workspace::git_panel) fn menu_icon(
+    name: IconName,
+    color: Option<Hsla>,
+    enabled: bool,
+) -> Icon {
+    Icon::new(name).when_some(color.filter(|_| enabled), |icon, color| {
+        icon.text_color(color)
+    })
+}
 
 #[derive(Clone, Copy)]
 enum BranchAction {
@@ -54,14 +74,21 @@ impl BranchMenu {
         }) else {
             return menu;
         };
+        let mode = cx.theme().mode;
+        let colors = Palette::for_mode(mode);
+        let create = create_action_color(mode);
         let occupied = self.current || self.worktree.is_some();
-        let item = |label: Cow<'static, str>, icon, action, disabled| {
+        let item = |label: Cow<'static, str>,
+                    icon_name: IconName,
+                    color: Option<Hsla>,
+                    action,
+                    disabled: bool| {
             let branch = self.branch.clone();
             let tree = self.worktree.clone();
             let owner = self.owner.clone();
             let dialog = self.dialog.clone();
             PopupMenuItem::new(label)
-                .icon(icon)
+                .icon(menu_icon(icon_name, color, !disabled))
                 .disabled(disabled)
                 .on_click(move |_, window, cx| {
                     Self::apply(
@@ -79,6 +106,7 @@ impl BranchMenu {
             menu = menu.item(item(
                 t!("git.branch_checkout_tracking"),
                 IconName::GitBranch,
+                None,
                 BranchAction::Track,
                 busy,
             ));
@@ -86,6 +114,7 @@ impl BranchMenu {
             menu = menu.item(item(
                 t!("git.branch_checkout"),
                 IconName::GitBranch,
+                None,
                 BranchAction::Checkout,
                 occupied || busy,
             ));
@@ -93,6 +122,7 @@ impl BranchMenu {
                 menu = menu.item(item(
                     t!("git.branch_open_worktree"),
                     IconName::LogIn,
+                    Some(colors.accent),
                     BranchAction::OpenWorktree,
                     busy || !tree.available,
                 ));
@@ -101,12 +131,14 @@ impl BranchMenu {
         menu = menu.item(item(
             t!("git.branch_create_from"),
             IconName::Plus,
+            Some(create),
             BranchAction::Create,
             busy,
         ));
         menu = menu.item(item(
             t!("git.new_worktree_menu"),
             IconName::FolderGit2,
+            Some(create),
             BranchAction::CreateWorktree,
             busy,
         ));
@@ -121,12 +153,14 @@ impl BranchMenu {
                 .item(item(
                     t!("git.branch_merge_into", source = chosen, target = current),
                     IconName::GitMerge,
+                    None,
                     BranchAction::Integrate { rebase: false },
                     busy,
                 ))
                 .item(item(
                     t!("git.branch_rebase_onto", source = current, target = chosen),
                     IconName::GitBranch,
+                    None,
                     BranchAction::Integrate { rebase: true },
                     busy,
                 ));
@@ -137,12 +171,14 @@ impl BranchMenu {
                 .item(item(
                     t!("git.rename_branch"),
                     IconName::Pencil,
+                    None,
                     BranchAction::Rename,
                     busy,
                 ))
                 .item(item(
                     t!("git.delete_branch"),
                     IconName::Trash,
+                    Some(colors.danger),
                     BranchAction::Delete,
                     occupied || busy,
                 ));

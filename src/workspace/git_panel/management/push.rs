@@ -9,6 +9,7 @@ use gpui_component::{
 
 use super::*;
 use crate::git::{PushPreview, PushTarget};
+use crate::workspace::CompleteSuggestion;
 use crate::workspace::git_panel::review::{diff_counts, status_badge};
 
 const MIN_PREVIEW_HEIGHT: Pixels = px(120.);
@@ -194,13 +195,14 @@ impl PushDialog {
 
     fn completions(&self, cx: &App) -> Vec<SharedString> {
         let value = self.branch.read(cx).value();
-        let needle = value.trim();
+        let needle = value.trim().to_lowercase();
         let mut prefix = Vec::new();
         let mut others = Vec::new();
         for name in self.branch_names.as_deref().unwrap_or_default() {
-            if name.starts_with(needle) {
+            let lower = name.to_lowercase();
+            if lower.starts_with(&needle) {
                 prefix.push(name.clone());
-            } else if name.contains(needle) {
+            } else if lower.contains(&needle) {
                 others.push(name.clone());
             }
         }
@@ -248,6 +250,16 @@ impl PushDialog {
             .w(px(220.))
             .min_w_0()
             .flex_shrink_1()
+            .when(count != 0, |field| field.key_context("SuggestionPopup"))
+            .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                if !this.show_completions {
+                    return;
+                }
+                let index = this.completion_index.unwrap_or(0);
+                if let Some(branch) = this.completions(cx).get(index) {
+                    this.complete_branch(branch.clone(), window, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
                 if !matches!(key, "down" | "up") {

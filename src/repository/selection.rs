@@ -194,7 +194,7 @@ pub(crate) fn local_worktrees(root: &Path) -> Result<Vec<Worktree>> {
     Ok(worktrees)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectoryEntry {
     pub(crate) path: PathBuf,
     pub(crate) repository: bool,

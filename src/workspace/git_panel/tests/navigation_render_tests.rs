@@ -4176,6 +4176,21 @@ fn git_push_reviews_edits_to_the_destination_and_pull_runs_directly() {
     );
     assert!(visual.debug_bounds("git-push-overwrite-warning").is_none());
     select_branch_text(visual);
+    visual.simulate_input("REL");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-push-branch-option:rel-archive")
+            .is_some()
+    );
+    visual.simulate_keystrokes("tab");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-push-branch-option:rel-archive")
+            .is_none()
+    );
+    select_branch_text(visual);
     visual.simulate_input("rel");
     visual.simulate_keystrokes("down down enter");
     settle(visual);
@@ -4859,4 +4874,373 @@ fn git_management_worktree_icons_context_menu_branch_actions_and_upstream() {
         let panel = workspace.read(cx).git.as_ref().unwrap().read(cx);
         assert!(panel.commit.message.read(cx).value().is_empty());
     });
+}
+
+#[::core::prelude::v1::test]
+fn git_forms_completion_validation_and_floating_popups() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    let origin = fixture.path().join("origin");
+    let sandbox_dir = fixture.path().join("sandbox-worktrees");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&origin).unwrap();
+    fs::create_dir_all(sandbox_dir.join("nested")).unwrap();
+    git(&root, &["init", "-qb", "main"]);
+    git(&origin, &["init", "--bare", "-qb", "main"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "Initial"]);
+    git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&root, &["push", "-q", "-u", "origin", "main"]);
+    git(&root, &["push", "-q", "origin", "main:dev"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    git(&root, &["branch", "topic"]);
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut owner = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        owner = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = owner.unwrap();
+    visual.simulate_resize(size(px(1000.), px(640.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_click(center, Modifiers::default());
+        settle(visual);
+    };
+    let menu = |visual: &mut VisualTestContext, selector: &'static str, keys: &str| {
+        let center = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"))
+            .center();
+        visual.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        settle(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_some());
+        visual.simulate_keystrokes(keys);
+        settle(visual);
+    };
+    let git_out = |dir: &std::path::Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{dir:?} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    // 1. TreeForm title-row hints, floating worktree suggestions, branch completion, path completion, and normalization.
+    click(visual, "git-management");
+    click(visual, "git-management-new");
+    assert!(visual.debug_bounds("git-worktree-suggestions").is_some());
+    let path_bounds_open = visual.debug_bounds("git-worktree-path").unwrap();
+    let apply_bounds_open = visual.debug_bounds("git-management-apply").unwrap();
+    click(visual, "git-worktree-suggestions-toggle");
+    assert!(visual.debug_bounds("git-worktree-suggestions").is_none());
+    let path_bounds_closed = visual.debug_bounds("git-worktree-path").unwrap();
+    let apply_bounds_closed = visual.debug_bounds("git-management-apply").unwrap();
+    assert_eq!(path_bounds_open.top(), path_bounds_closed.top());
+    assert_eq!(path_bounds_open.bottom(), path_bounds_closed.bottom());
+    assert_eq!(apply_bounds_open.top(), apply_bounds_closed.top());
+    assert_eq!(apply_bounds_open.bottom(), apply_bounds_closed.bottom());
+
+    // Pick `topic` so the suggested path appears and `git-worktree-path-suggested` is visible.
+    click(visual, "git-worktree-suggestions-toggle");
+    visual.simulate_input("topic");
+    settle(visual);
+    visual.simulate_keystrokes("down enter");
+    settle(visual);
+    let path_field = visual.debug_bounds("git-worktree-path").unwrap();
+    let path_hint = visual.debug_bounds("git-worktree-path-suggested").unwrap();
+    assert!((path_hint.top() - path_field.top()).abs() <= px(4.));
+    assert!(path_hint.right() <= path_field.right());
+    assert!(path_hint.bottom() < path_field.bottom() - px(20.));
+
+    // Switch to Mode::New and verify `git-worktree-start-help` shares the reference title row.
+    click(visual, "git-worktree-new-branch");
+    let ref_field = visual.debug_bounds("git-worktree-reference").unwrap();
+    let ref_input = visual.debug_bounds("git-worktree-reference-input").unwrap();
+    let start_help = visual.debug_bounds("git-worktree-start-help").unwrap();
+    assert!((start_help.top() - ref_field.top()).abs() <= px(4.));
+    assert!(start_help.bottom() <= ref_input.top());
+
+    // Pick `topic` as start point in Mode::New and test branch-name completion + syntax check.
+    click(visual, "git-worktree-suggestions-toggle");
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("topic");
+    settle(visual);
+    visual.simulate_keystrokes("down enter");
+    settle(visual);
+
+    // Test invalid branch name syntax before completing `topic` + `-wt`.
+    visual.simulate_input("a..b");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-invalid-name").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    let name_field = visual.debug_bounds("git-worktree-name").unwrap();
+    visual.simulate_click(
+        point(name_field.center().x, name_field.bottom() - px(8.)),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.simulate_keystrokes("ctrl-a backspace");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-invalid-name").is_none());
+
+    click(visual, "git-worktree-name-suggestions-toggle");
+    assert!(
+        visual
+            .debug_bounds("git-worktree-name-completions")
+            .is_some()
+    );
+    let topic_opt = visual
+        .debug_bounds("git-worktree-name-option:topic")
+        .unwrap();
+    let main_opt = visual
+        .debug_bounds("git-worktree-name-option:main")
+        .unwrap();
+    assert!(topic_opt.top() < main_opt.top());
+    visual.simulate_keystrokes("down enter");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-name-completions")
+            .is_none()
+    );
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    assert!(visual.debug_bounds("git-worktree-path-suggested").is_some());
+    visual.simulate_input("-wt");
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-duplicate-name").is_none());
+    assert!(visual.debug_bounds("git-worktree-path-suggested").is_some());
+
+    // Directory path completion: type prefix -> refine without flicker -> Tab accepts -> type nested -> Esc closes popup -> trailing `/` errors.
+    let path_input = visual.debug_bounds("git-worktree-path").unwrap();
+    visual.simulate_click(
+        point(path_input.center().x, path_input.bottom() - px(8.)),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input(fixture.path().join("sand").to_str().unwrap());
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    // Typing another matching character keeps the popup mounted on the immediate next frame (no flicker).
+    visual.simulate_input("box");
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    visual.simulate_keystrokes("tab");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_none()
+    );
+    assert!(visual.debug_bounds("dialog-1").is_some());
+
+    visual.simulate_input("nest");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    // Changing parent directory keeps the popup from flickering before debounce while blocking stale Tab acceptance.
+    visual.simulate_input("/missing");
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    visual.simulate_keystrokes("tab");
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(visual.debug_bounds("dialog-1").is_some());
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_none()
+    );
+
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input(sandbox_dir.join("nest").to_str().unwrap());
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_some()
+    );
+    visual.simulate_keystrokes("escape");
+    settle(visual);
+    assert!(
+        visual
+            .debug_bounds("git-worktree-path-completions")
+            .is_none()
+    );
+    assert!(visual.debug_bounds("dialog-1").is_some());
+
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input(&format!("{}/", crate::paths::display(&root)));
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-path-error").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-1").is_some());
+
+    let final_wt_path = sandbox_dir.join("topic-wt");
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input(final_wt_path.to_str().unwrap());
+    settle(visual);
+    assert!(visual.debug_bounds("git-worktree-path-error").is_none());
+    click(visual, "git-worktree-open-after");
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-1").is_none());
+    assert_eq!(
+        git_out(&final_wt_path, &["branch", "--show-current"]),
+        "topic-wt"
+    );
+
+    // Worktree row context menu opens RemoveTree form cleanly.
+    menu(visual, "git-worktree-created-row", "up enter");
+    assert!(
+        visual
+            .debug_bounds("git-worktree-removal-details")
+            .is_some()
+    );
+    click(visual, "git-management-cancel");
+    click(visual, "git-management-close");
+
+    // 2. Form::Branch completion & validation via RefPicker context menu.
+    click(visual, "git-branch-picker");
+    menu(visual, "git-ref:refs/heads/topic", "down down enter");
+    visual.simulate_input("bad name");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-invalid-name").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    let branch_field = visual.debug_bounds("git-branch-name").unwrap();
+    visual.simulate_click(
+        point(branch_field.center().x, branch_field.bottom() - px(8.)),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.simulate_keystrokes("ctrl-a backspace");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-invalid-name").is_none());
+
+    click(visual, "git-branch-suggestions-toggle");
+    assert!(visual.debug_bounds("git-branch-name-completions").is_some());
+    let branch_topic_opt = visual.debug_bounds("git-branch-name-option:topic").unwrap();
+    let branch_main_opt = visual.debug_bounds("git-branch-name-option:main").unwrap();
+    assert!(branch_topic_opt.top() < branch_main_opt.top());
+    visual.simulate_keystrokes("down tab");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-name-completions").is_none());
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    visual.simulate_input("-v2");
+    settle(visual);
+    assert!(visual.debug_bounds("git-branch-invalid-name").is_none());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    assert_eq!(git_out(&root, &["branch", "--show-current"]), "topic-v2");
+
+    // 3. Floating `git-upstream-suggestions` does not shift `git-management-apply` and supports Esc + Tab.
+    let remote_menu = if visual.debug_bounds("git-remote-menu").is_some() {
+        "git-remote-menu"
+    } else {
+        "git-remote-menu-center"
+    };
+    let split = visual.debug_bounds(remote_menu).unwrap();
+    visual.simulate_click(
+        point(split.right() - px(8.), split.center().y),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.simulate_keystrokes("down down down down down enter");
+    settle(visual);
+    let upstream_apply_closed = visual.debug_bounds("git-management-apply").unwrap();
+    click(visual, "git-upstream-suggestions-toggle");
+    assert!(visual.debug_bounds("git-upstream-suggestions").is_some());
+    let upstream_apply_open = visual.debug_bounds("git-management-apply").unwrap();
+    assert_eq!(upstream_apply_closed.top(), upstream_apply_open.top());
+    assert_eq!(upstream_apply_closed.bottom(), upstream_apply_open.bottom());
+    visual.simulate_keystrokes("escape");
+    settle(visual);
+    assert!(visual.debug_bounds("git-upstream-suggestions").is_none());
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    click(visual, "git-upstream-suggestions-toggle");
+    visual.simulate_keystrokes("down tab");
+    settle(visual);
+    assert!(visual.debug_bounds("git-upstream-suggestions").is_none());
+    assert!(visual.debug_bounds("dialog-0").is_some());
+    click(visual, "git-management-apply");
+    assert!(visual.debug_bounds("dialog-0").is_none());
+    assert_eq!(
+        git_out(
+            &root,
+            &["rev-parse", "--symbolic-full-name", "topic-v2@{upstream}"]
+        ),
+        "refs/remotes/origin/dev"
+    );
 }

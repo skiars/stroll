@@ -2543,6 +2543,7 @@ impl GitPanel {
             return Vec::new();
         }
         let busy = self.writes_busy(cx);
+        let create = management::create_action_color(cx.theme().mode);
         let start = management::StartPoint::Commit {
             oid: commit.oid.to_string(),
             short: commit.short.to_string(),
@@ -2553,7 +2554,7 @@ impl GitPanel {
         let tree_owner = owner.clone();
         vec![
             PopupMenuItem::new(t!("git.branch_create_from"))
-                .icon(IconName::Plus)
+                .icon(management::menu_icon(IconName::Plus, Some(create), !busy))
                 .disabled(busy)
                 .on_click(move |_, window, cx| {
                     _ = branch_owner.update(cx, |panel, cx| {
@@ -2567,7 +2568,11 @@ impl GitPanel {
                     });
                 }),
             PopupMenuItem::new(t!("git.new_worktree_menu"))
-                .icon(IconName::FolderGit2)
+                .icon(management::menu_icon(
+                    IconName::FolderGit2,
+                    Some(create),
+                    !busy,
+                ))
                 .disabled(busy)
                 .on_click(move |_, window, cx| {
                     _ = tree_owner.update(cx, |panel, cx| {

@@ -4,12 +4,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    input::{Input, InputState},
+    ActiveTheme as _, WindowExt as _,
+    dialog::{Confirm, DialogAction, DialogClose, DialogFooter},
+    input::{Input, InputEvent, InputState},
 };
 
+use super::path_completion::{PathCompletion, PathCompletionMode, PathCompletionSource};
 use super::*;
+use crate::remote::{SshSession, SshTarget};
 
 #[cfg(test)]
 mod tests;
@@ -302,20 +306,35 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
+        let remote_root = SshTarget::parse(&root).ok().flatten().map_or_else(
+            || paths::display(&root),
+            |target| target.path.to_string_lossy().into_owned(),
+        );
+        let session = self.repository.as_ref().and_then(|repo| repo.ssh.clone());
         let workspace = cx.weak_entity();
-        let focus = input.clone();
+        let dialog_entity = cx.new(|cx| {
+            RemoteSaveAsDialog::new(
+                workspace,
+                source,
+                close_after,
+                root,
+                remote_root,
+                session,
+                suggested,
+                window,
+                cx,
+            )
+        });
+        let focus = dialog_entity.read(cx).input.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            let (submit, cancel) = (workspace.clone(), workspace.clone());
-            let (source, canceled) = (source.clone(), source.clone());
-            let value = input.clone();
+            let submit = dialog_entity.clone();
+            let cancel = dialog_entity.clone();
             dialog
                 .centered()
                 .title(t!("menu.save_as"))
                 .close_button(false)
                 .overlay_closable(false)
-                .child(div().child(paths::display(&root)))
-                .child(Input::new(&input))
+                .child(dialog_entity.clone())
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -330,28 +349,16 @@ impl Workspace {
                         ),
                 )
                 .on_ok(move |_, window, cx| {
-                    let dest = PathBuf::from(value.read(cx).value().as_ref());
-                    submit
-                        .update(cx, |this, cx| {
-                            if let Err(error) = crate::remote::RepoPath::from_local(&dest) {
-                                this.show_error(error, window, cx);
-                                return false;
-                            }
-                            this.saving.remove(&source);
-                            this.save_untitled(source.clone(), dest, close_after, window, cx);
-                            true
-                        })
-                        .unwrap_or(true)
+                    submit.update(cx, |dialog, cx| {
+                        if std::mem::take(&mut dialog.ignore_next_confirm) {
+                            false
+                        } else {
+                            dialog.submit(window, cx)
+                        }
+                    })
                 })
                 .on_cancel(move |_, window, cx| {
-                    let _ = cancel.update(cx, |this, cx| {
-                        this.saving.remove(&canceled);
-                        if close_after {
-                            this.cancel_tab_close(window, cx);
-                        }
-                        cx.notify();
-                    });
-                    true
+                    cancel.update(cx, |dialog, cx| dialog.cancel(window, cx))
                 })
         });
         window.on_next_frame(move |window, cx| {
@@ -536,5 +543,256 @@ pub(super) fn untitled_destination(
             .to_owned())
     } else {
         Ok(normalized)
+    }
+}
+
+/// Modal body for saving an untitled draft inside an SSH repository with remote path completion.
+struct RemoteSaveAsDialog {
+    workspace: WeakEntity<Workspace>,
+    source: PathBuf,
+    close_after: bool,
+    root: PathBuf,
+    remote_root: String,
+    session: Option<SshSession>,
+    input: Entity<InputState>,
+    completion: PathCompletion,
+    ignore_next_confirm: bool,
+    _events: Subscription,
+}
+
+impl RemoteSaveAsDialog {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        source: PathBuf,
+        close_after: bool,
+        root: PathBuf,
+        remote_root: String,
+        session: Option<SshSession>,
+        suggested: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => {
+                this.ignore_next_confirm = false;
+                if this.input.read(cx).value().trim().is_empty() {
+                    this.completion.clear();
+                    cx.notify();
+                } else {
+                    this.refresh_completions(window, cx);
+                }
+            }
+            InputEvent::Blur => {
+                this.completion.clear();
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.handle_enter(window, cx),
+            _ => {}
+        });
+        Self {
+            workspace,
+            source,
+            close_after,
+            root,
+            remote_root,
+            session,
+            input,
+            completion: PathCompletion::new(),
+            ignore_next_confirm: false,
+            _events: events,
+        }
+    }
+
+    fn refresh_completions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.failure().is_none())
+        else {
+            self.completion.clear();
+            cx.notify();
+            return;
+        };
+        if !self.input.focus_handle(cx).is_focused(window) {
+            self.completion.clear();
+            cx.notify();
+            return;
+        }
+        let query = self.input.read(cx).value().to_string();
+        let base = self.remote_root.clone();
+        self.completion.refresh(
+            query,
+            PathCompletionSource::Remote {
+                session,
+                base: Some(base),
+            },
+            |this, window, cx| this.input.focus_handle(cx).is_focused(window),
+            |this| &mut this.completion,
+            window,
+            cx,
+        );
+    }
+
+    fn format_completion(&self, entry: &Path, cx: &App) -> String {
+        let current = self.input.read(cx).value();
+        PathCompletion::format_completion(
+            current.as_ref(),
+            entry,
+            true,
+            PathCompletionMode::RelativeToBase,
+            self.session.as_ref().and_then(SshSession::home),
+            Some(Path::new(&self.remote_root)),
+        )
+    }
+
+    fn accept_completion(&mut self, entry: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let completed = self.format_completion(entry, cx);
+        self.input.update(cx, |input, cx| {
+            input.set_value(completed, window, cx);
+            input.focus(window, cx);
+        });
+        self.completion.clear();
+        cx.notify();
+    }
+
+    fn handle_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_bubbled_confirm(window, cx);
+        if self.completion.is_open()
+            && let Some(entry) = self.completion.selected_entry()
+        {
+            let entry_path = entry.path.clone();
+            let formatted = self.format_completion(&entry_path, cx);
+            if formatted != self.input.read(cx).value().trim() {
+                self.accept_completion(&entry_path, window, cx);
+                return;
+            }
+        }
+        if self.submit(window, cx) {
+            window.close_dialog(cx);
+        }
+    }
+
+    fn suppress_bubbled_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // InputState propagates Enter so Dialog can bind Enter->Confirm; suppress the follow-up Confirm.
+        self.ignore_next_confirm = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, _| {
+                this.ignore_next_confirm = false;
+            });
+        });
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dest = PathBuf::from(self.input.read(cx).value().as_ref());
+        let source = self.source.clone();
+        let close_after = self.close_after;
+        self.workspace
+            .update(cx, |this, cx| {
+                if let Err(error) = crate::remote::RepoPath::from_local(&dest) {
+                    this.show_error(error, window, cx);
+                    return false;
+                }
+                this.saving.remove(&source);
+                this.save_untitled(source, dest, close_after, window, cx);
+                true
+            })
+            .unwrap_or(true)
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.completion.is_open() {
+            self.completion.clear();
+            cx.notify();
+            return false;
+        }
+        let source = self.source.clone();
+        let close_after = self.close_after;
+        let _ = self.workspace.update(cx, |this, cx| {
+            this.saving.remove(&source);
+            if close_after {
+                this.cancel_tab_close(window, cx);
+            }
+            cx.notify();
+        });
+        true
+    }
+}
+
+impl Render for RemoteSaveAsDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_mode(cx.theme().mode);
+        let has_completions = self.completion.is_open();
+        let priority = window.anchored_popup_priority(&self.input.read(cx).focus_handle(cx), cx);
+        let select = cx.weak_entity();
+        let dismiss = cx.weak_entity();
+
+        v_flex()
+            .id("remote-save-as-dialog")
+            .gap_2()
+            .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+                if std::mem::take(&mut this.ignore_next_confirm) {
+                    return;
+                }
+                cx.propagate();
+            }))
+            .child(div().child(paths::display(&self.root)))
+            .child(
+                v_flex()
+                    .id("remote-save-path-field")
+                    .relative()
+                    .when(has_completions, |field| {
+                        field.key_context("SuggestionPopup")
+                    })
+                    .on_action(cx.listener(|this, _: &CompleteSuggestion, window, cx| {
+                        if let Some(entry) = this.completion.selected_entry() {
+                            let path = entry.path.clone();
+                            this.accept_completion(&path, window, cx);
+                        } else if !this.completion.is_open() {
+                            cx.propagate();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if !matches!(key, "up" | "down") {
+                            return;
+                        }
+                        let next = key == "down";
+                        if this.completion.move_selection(next) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if next && this.session.is_some() {
+                            this.refresh_completions(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&self.input))
+                    .when(has_completions, |field| {
+                        field.child(self.completion.render_dropdown(
+                            "remote-save-path-completions",
+                            "remote-save-path-options",
+                            "remote-save-path-option",
+                            Some("remote-save-path-option"),
+                            t!("repository.path_suggestions").into(),
+                            priority,
+                            colors,
+                            &self.input,
+                            move |path, window, cx| {
+                                _ = select.update(cx, |this, cx| {
+                                    this.accept_completion(&path, window, cx);
+                                });
+                            },
+                            move |_, cx| {
+                                _ = dismiss.update(cx, |this, cx| {
+                                    this.completion.clear();
+                                    cx.notify();
+                                });
+                            },
+                            cx,
+                        ))
+                    }),
+            )
     }
 }

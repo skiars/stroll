@@ -6,12 +6,14 @@ mod picker_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod ssh_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+use std::time::Duration;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     env,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -36,8 +38,12 @@ use crate::{
 };
 
 use crate::repository::{
-    DirectoryEntry, DirectoryListing, Location, RecentRepository, Repository, Store, Worktree,
-    directory_name, project_name, ssh_project_name,
+    DirectoryListing, Location, RecentRepository, Repository, Store, Worktree, directory_name,
+    project_name, ssh_project_name,
+};
+
+use super::path_completion::{
+    PathCompletion, PathCompletionMode, PathCompletionSource, resolve_typed_path,
 };
 
 use super::{
@@ -86,7 +92,6 @@ struct RemotePicker {
     task: Task<()>,
     error: Option<String>,
     legacy: bool,
-    completion_cache: Option<(String, Option<String>, Instant, Vec<DirectoryEntry>)>,
 }
 
 pub(super) struct RepositoryUi {
@@ -106,10 +111,7 @@ pub(super) struct RepositoryUi {
     pub(super) open_task: Task<()>,
     pub(super) error: Option<String>,
     pub(super) menu_error: Option<String>,
-    completions: Vec<DirectoryEntry>,
-    completion_index: usize,
-    completion_scroll: ScrollHandle,
-    completion_task: Task<()>,
+    path_completion: PathCompletion,
     tab: PickerTab,
     home: Option<PathBuf>,
     recents: Vec<RecentRepository>,
@@ -315,7 +317,6 @@ impl RepositoryUi {
                 task: Task::ready(()),
                 error: None,
                 legacy: false,
-                completion_cache: None,
             },
             previous_focus: None,
             menu_focus: cx.focus_handle(),
@@ -330,10 +331,7 @@ impl RepositoryUi {
             open_task: Task::ready(()),
             error,
             menu_error: None,
-            completions: Vec::new(),
-            completion_index: 0,
-            completion_scroll: ScrollHandle::new(),
-            completion_task: Task::ready(()),
+            path_completion: PathCompletion::new(),
             tab: PickerTab::Recent,
             home: env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(PathBuf::from),
@@ -354,8 +352,7 @@ impl RepositoryUi {
     }
 
     pub(super) fn close_path_completions(&mut self) {
-        self.completion_task = Task::ready(());
-        self.completions.clear();
+        self.path_completion.clear();
     }
 
     pub(super) fn picker_opacity(&mut self, window: &Window, cx: &App) -> f32 {
@@ -543,12 +540,11 @@ impl Workspace {
         ui.remote.connecting = false;
         ui.remote.error = None;
         ui.remote.legacy = false;
-        ui.remote.completion_cache = None;
         ui.directory_task = Task::ready(());
         ui.directory = None;
         ui.directory_error = None;
         ui.browsing = None;
-        ui.close_path_completions();
+        ui.path_completion.clear_cache();
     }
 
     fn select_location_mode(&mut self, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -819,7 +815,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.repository_ui.completions.is_empty()
+        if self.repository_ui.path_completion.is_open()
             && self
                 .repository_ui
                 .input()
@@ -968,8 +964,6 @@ impl Workspace {
 
     fn refresh_path_completions(&mut self, window: &Window, cx: &mut Context<Self>) {
         let ui = &mut self.repository_ui;
-        ui.close_path_completions();
-        cx.notify();
         let value = ui.input().read(cx).value();
         let value = value.trim();
         if value.is_empty()
@@ -977,86 +971,53 @@ impl Workspace {
             || ui.opening.is_some()
             || !ui.input().focus_handle(cx).is_focused(window)
         {
+            ui.close_path_completions();
+            cx.notify();
             return;
         }
-        let value = value.to_owned();
-        let remote = ui.remote.active;
-        let session = ui.remote.connection.clone();
-        if remote && (session.is_none() || ui.remote.legacy) {
-            return;
-        }
-        let base = ui
-            .directory
-            .as_ref()
-            .map(|dir| dir.path.display().to_string());
-        if remote
-            && let Some((cached, cached_base, at, entries)) = &ui.remote.completion_cache
-            && cached == &value
-            && cached_base == &base
-            && at.elapsed() < Duration::from_secs(3)
-        {
-            ui.completions = entries.clone();
-            ui.completion_index = 0;
-            return;
-        }
-        let home = ui.home.clone();
-        ui.completion_task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let query = value.clone();
-            let query_base = base.clone();
-            let matches = cx
-                .background_spawn(async move {
-                    if let Some(session) = session {
-                        session
-                            .call(Request::Complete {
-                                path: query,
-                                base: query_base,
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        let (parent, prefix) = completion_query(&query, home.as_deref());
-                        DirectoryEntry::complete(&parent, &prefix).unwrap_or_default()
-                    }
-                })
-                .await;
-            _ = this.update_in(cx, |this, window, cx| {
+        let query = value.to_owned();
+        let source = if ui.remote.active {
+            let Some(session) = ui.remote.connection.clone().filter(|_| !ui.remote.legacy) else {
+                ui.close_path_completions();
+                cx.notify();
+                return;
+            };
+            let base = ui
+                .directory
+                .as_ref()
+                .map(|dir| dir.path.display().to_string());
+            PathCompletionSource::Remote { session, base }
+        } else {
+            PathCompletionSource::Local {
+                home: ui.home.clone(),
+                base: None,
+            }
+        };
+        ui.path_completion.refresh(
+            query,
+            source,
+            |this, window, cx| {
                 let visible = this.repository_picker_visible();
-                let ui = &mut this.repository_ui;
-                if visible && ui.opening.is_none() && ui.input().focus_handle(cx).is_focused(window)
-                {
-                    if remote {
-                        ui.remote.completion_cache =
-                            Some((value, base, Instant::now(), matches.clone()));
-                    }
-                    ui.completions = matches;
-                    ui.completion_index = 0;
-                    ui.completion_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }
-            });
-        });
+                let ui = &this.repository_ui;
+                visible && ui.opening.is_none() && ui.input().focus_handle(cx).is_focused(window)
+            },
+            |this| &mut this.repository_ui.path_completion,
+            window,
+            cx,
+        );
     }
 
     fn move_path_completion(&mut self, next: bool, window: &Window, cx: &mut Context<Self>) {
-        let ui = &mut self.repository_ui;
-        let count = ui.completions.len();
-        if count == 0 {
-            if next {
-                self.refresh_path_completions(window, cx);
-            }
-            return;
+        if self.repository_ui.path_completion.move_selection(next) {
+            cx.notify();
+        } else if next {
+            self.refresh_path_completions(window, cx);
         }
-        let step = if next { 1 } else { count - 1 };
-        ui.completion_index = (ui.completion_index + step) % count;
-        ui.completion_scroll.scroll_to_item(ui.completion_index);
-        cx.notify();
     }
 
     fn confirm_repository_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &self.repository_ui;
-        if let Some(entry) = ui.completions.get(ui.completion_index) {
+        if let Some(entry) = ui.path_completion.selected_entry() {
             let value = ui.input().read(cx).value();
             if ui.remote.active {
                 let path = entry.path.clone();
@@ -1094,21 +1055,14 @@ impl Workspace {
     ) {
         let ui = &self.repository_ui;
         let value = ui.input().read(cx).value();
-        let mut completed = if value.starts_with('~') && !ui.remote.active {
-            ui.path_label(&path)
-        } else {
-            paths::display(&path)
-        };
-        let separator = if ui.remote.active {
-            '/'
-        } else {
-            std::path::MAIN_SEPARATOR
-        };
-        if !completed.ends_with(separator)
-            && !(!ui.remote.active && completed.ends_with(std::path::is_separator))
-        {
-            completed.push(separator);
-        }
+        let completed = PathCompletion::format_completion(
+            value.as_ref(),
+            &path,
+            ui.remote.active,
+            PathCompletionMode::Absolute,
+            ui.home.as_deref(),
+            None,
+        );
         ui.input().update(cx, |input, cx| {
             input.set_value(completed, window, cx);
         });
@@ -1123,7 +1077,9 @@ impl Workspace {
         colors: Palette,
     ) -> impl IntoElement + use<> {
         let ui = &self.repository_ui;
-        let has_completions = !ui.completions.is_empty() && !busy;
+        let has_completions = ui.path_completion.is_open() && !busy;
+        let select = cx.weak_entity();
+        let dismiss = cx.weak_entity();
         v_flex()
             .id("repository-path-input")
             .flex_1()
@@ -1139,10 +1095,10 @@ impl Workspace {
                 this.move_path_completion(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CompleteRepositoryPath, window, cx| {
-                let ui = &this.repository_ui;
-                if let Some(entry) = ui.completions.get(ui.completion_index) {
-                    this.choose_path_completion(entry.path.clone(), window, cx);
-                } else {
+                if let Some(entry) = this.repository_ui.path_completion.selected_entry() {
+                    let path = entry.path.clone();
+                    this.choose_path_completion(path, window, cx);
+                } else if !this.repository_ui.path_completion.is_open() {
                     cx.propagate();
                 }
             }))
@@ -1156,75 +1112,28 @@ impl Workspace {
                     }),
             )
             .when(has_completions, |field| {
-                field.child(
-                    deferred(
-                        v_flex()
-                            .id("repository-path-completions")
-                            .absolute()
-                            .top_full()
-                            .mt_1()
-                            .left_0()
-                            .w_full()
-                            .role(Role::ListBox)
-                            .aria_label(t!("repository.path_suggestions"))
-                            .occlude()
-                            .popover_style(cx)
-                            .p_1()
-                            .child(
-                                v_flex()
-                                    .id("repository-path-options")
-                                    .max_h(px(186.))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&ui.completion_scroll)
-                                    .children(ui.completions.iter().enumerate().map(
-                                        |(index, entry)| {
-                                            let path = entry.path.clone();
-                                            let glyph = if entry.repository {
-                                                IconName::FolderGit2
-                                            } else {
-                                                IconName::Folder
-                                            };
-                                            picker_row(
-                                                ("path-option", index),
-                                                glyph,
-                                                directory_name(&path),
-                                                None,
-                                                None,
-                                                index == ui.completion_index,
-                                                colors,
-                                            )
-                                            .role(Role::ListBoxOption)
-                                            .tab_stop(false)
-                                            .on_click(
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.choose_path_completion(
-                                                        path.clone(),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                }),
-                                            )
-                                        },
-                                    ))
-                                    .vertical_popup_scrollbar(&ui.completion_scroll),
-                            )
-                            .on_mouse_down_out(cx.listener(
-                                |this, event: &MouseDownEvent, _, cx| {
-                                    if !this
-                                        .repository_ui
-                                        .input()
-                                        .read(cx)
-                                        .input_bounds()
-                                        .contains(&event.position)
-                                    {
-                                        this.repository_ui.close_path_completions();
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                    )
-                    .with_priority(MODAL_POPUP_PRIORITY + 1),
-                )
+                field.child(ui.path_completion.render_dropdown(
+                    "repository-path-completions",
+                    "repository-path-options",
+                    "path-option",
+                    None,
+                    t!("repository.path_suggestions").into(),
+                    MODAL_POPUP_PRIORITY + 1,
+                    colors,
+                    ui.input(),
+                    move |path, window, cx| {
+                        _ = select.update(cx, |this, cx| {
+                            this.choose_path_completion(path, window, cx);
+                        });
+                    },
+                    move |_, cx| {
+                        _ = dismiss.update(cx, |this, cx| {
+                            this.repository_ui.close_path_completions();
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                ))
             })
     }
 
@@ -2842,64 +2751,6 @@ impl Workspace {
                     })
                     .vertical_popup_scrollbar(&ui.directory_scroll),
             )
-    }
-}
-
-fn resolve_typed_path(value: &str, home: Option<&Path>) -> PathBuf {
-    #[cfg(windows)]
-    let value = paths::unquote_windows_path(value);
-    #[cfg(windows)]
-    if is_windows_drive(value) {
-        return PathBuf::from(format!("{value}\\"));
-    }
-
-    let tilde = value
-        .strip_prefix('~')
-        .filter(|tail| tail.is_empty() || tail.starts_with(std::path::is_separator));
-    match (tilde, home) {
-        (Some(tail), Some(home)) => home.join(tail.trim_start_matches(std::path::is_separator)),
-        _ => PathBuf::from(value),
-    }
-}
-
-fn completion_query(value: &str, home: Option<&Path>) -> (PathBuf, String) {
-    #[cfg(windows)]
-    let value = paths::unquote_windows_path(value);
-    if value == "~" || is_windows_drive(value) {
-        return (resolve_typed_path(value, home), String::new());
-    }
-    if let Some(index) = value.rfind(std::path::is_separator) {
-        let (parent, prefix) = value.split_at(index + 1);
-        return (resolve_typed_path(parent, home), prefix.to_owned());
-    }
-    (
-        env::current_dir().unwrap_or_else(|_| home.unwrap_or(Path::new(".")).to_owned()),
-        value.to_owned(),
-    )
-}
-
-fn is_windows_drive(value: &str) -> bool {
-    cfg!(windows) && matches!(value.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::{PathBuf, completion_query, resolve_typed_path};
-
-    #[test]
-    fn local_repository_picker_resolves_windows_drive_and_copied_path() {
-        assert_eq!(
-            completion_query("D:", None),
-            (PathBuf::from(r"D:\"), String::new())
-        );
-        assert_eq!(
-            completion_query(r#""D:\Work Trees\str""#, None),
-            (PathBuf::from(r"D:\Work Trees\"), "str".into())
-        );
-        assert_eq!(
-            resolve_typed_path(r#""D:\Work Trees\stroll""#, None),
-            PathBuf::from(r"D:\Work Trees\stroll")
-        );
     }
 }
 
