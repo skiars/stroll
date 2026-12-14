@@ -101,6 +101,7 @@ fn launch() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    stroll::panic_log::install();
     if let Err(error) = launch() {
         eprintln!("{error:#}");
         return ExitCode::FAILURE;

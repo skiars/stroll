@@ -19,6 +19,8 @@ mod locator;
 #[cfg(feature = "desktop")]
 pub mod lsp;
 mod network;
+#[cfg(feature = "desktop")]
+pub mod panic_log;
 mod paths;
 mod process;
 #[cfg(any(feature = "desktop", target_os = "linux"))]

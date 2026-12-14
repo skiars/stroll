@@ -2352,8 +2352,8 @@ impl Store {
             .clone()
     }
 
-    pub fn from_environment() -> Result<Self> {
-        let root = env::var_os("STROLL_GPUI_DATA")
+    pub fn default_root() -> Result<PathBuf> {
+        env::var_os("STROLL_GPUI_DATA")
             .map(PathBuf::from)
             .or_else(|| env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("stroll")))
             .or_else(|| {
@@ -2362,8 +2362,11 @@ impl Store {
                     .or_else(dirs::home_dir)
                     .map(|home| home.join(".local/state/stroll"))
             })
-            .context(t!("storage.no_state_directory"))?;
-        Self::new(root)
+            .context(t!("storage.no_state_directory"))
+    }
+
+    pub fn from_environment() -> Result<Self> {
+        Self::new(Self::default_root()?)
     }
 
     pub fn new(root: PathBuf) -> Result<Self> {
