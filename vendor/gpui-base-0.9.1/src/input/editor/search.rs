@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use super::{InputBaseState, Replace, Search, movement::MoveDirection, state::ScrollPadding};
+use super::{
+    InputBaseState, Replace, Search, cursor::CursorSelection, movement::MoveDirection,
+    multi_cursor::MAX_MULTI_CURSORS, state::ScrollPadding,
+};
 
 pub(super) const ASYNC_SEARCH_THRESHOLD: usize = 64 * 1024;
 const MAX_SEARCH_MATCHES: usize = 1_000_000;
@@ -481,6 +484,59 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub fn has_advanced_find(&self) -> bool {
         self.search_compiler.is_some()
+    }
+
+    /// Select all current search matches as multiple cursors (non-Vim code editors only).
+    pub fn select_all_search_matches(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.supports_multi_cursor() {
+            return false;
+        }
+        let ranges = self.search_session.matcher.matched_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
+
+        let count = ranges.len().min(MAX_MULTI_CURSORS);
+        let active_ix = self
+            .search_session
+            .matcher
+            .current_match_index()
+            .min(count - 1);
+
+        self.push_selection_history();
+        self.reset_multi_cursor_modes();
+        self.undo_manager.break_transaction_coalescing();
+        self.find_generated_selection = None;
+        self.selected_word_range = None;
+        self.cursor_line_end_affinity = false;
+
+        let mut selections = Vec::with_capacity(count);
+        let active_range = &ranges[active_ix];
+        let mut active_sel = CursorSelection::new(
+            self.selections.generate_id(),
+            active_range.start,
+            active_range.end,
+        );
+        active_sel.column_anchor = self.preferred_column_for(active_range.end);
+        selections.push(active_sel);
+
+        for (ix, range) in ranges.iter().take(count).enumerate() {
+            if ix == active_ix {
+                continue;
+            }
+            let mut sel =
+                CursorSelection::new(self.selections.generate_id(), range.start, range.end);
+            sel.column_anchor = self.preferred_column_for(range.end);
+            selections.push(sel);
+        }
+
+        self.selections.replace_all(selections);
+        self.selections.merge_overlapping();
+        let reveal_offset = self.active_selection().cursor_offset();
+        self.scroll_to(reveal_offset, None, cx);
+        self.pause_blink_cursor(cx);
+        cx.notify();
+        true
     }
 
     pub fn explicit_search_selection(&self) -> Option<Range<usize>> {

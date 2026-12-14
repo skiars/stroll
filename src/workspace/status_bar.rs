@@ -75,8 +75,36 @@ impl Workspace {
                 |bar, indicator| bar.child(indicator),
             )
             .when_some(file, |bar, file| {
-                let caret = file.editor.read(cx).cursor_position();
-                let position = format!("Ln {}:{}", caret.line + 1, caret.character + 1);
+                let editor = file.editor.read(cx);
+                let caret = editor.cursor_position();
+                let selections: Vec<_> = editor.selection_endpoints().collect();
+                let cursor_count = selections.len();
+                let position = if cursor_count <= 1 {
+                    format!("Ln {}:{}", caret.line + 1, caret.character + 1)
+                } else {
+                    let selected_chars: usize = selections
+                        .iter()
+                        .map(|&(a, b)| {
+                            let start = a.min(b);
+                            let end = a.max(b);
+                            if start == end {
+                                0
+                            } else {
+                                editor.text().slice(start..end).chars().count()
+                            }
+                        })
+                        .sum();
+                    if selected_chars > 0 {
+                        t!(
+                            "status.selections_chars",
+                            count = cursor_count,
+                            chars = selected_chars
+                        )
+                        .into_owned()
+                    } else {
+                        t!("status.cursors", count = cursor_count).into_owned()
+                    }
+                };
                 let invalid_utf8 = !file.committed_invalid_utf8.is_empty();
                 bar.children(self.status_diagnostics(file, window, cx, colors))
                     .child(

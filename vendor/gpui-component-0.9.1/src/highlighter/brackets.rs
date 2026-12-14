@@ -69,9 +69,7 @@ fn is_interpolation_kind(kind: &str) -> bool {
 }
 
 fn is_string_leaf_kind(kind: &str) -> bool {
-    kind.contains("string_fragment")
-        || kind.contains("string_content")
-        || kind == "escape_sequence"
+    kind.contains("string_fragment") || kind.contains("string_content") || kind == "escape_sequence"
 }
 
 fn push_children_reverse<'a>(stack: &mut Vec<(Node<'a>, bool)>, node: Node<'a>, in_excluded: bool) {
@@ -317,7 +315,11 @@ pub(crate) fn matching_bracket_pair(
         }
     };
 
-    lookup(offset).or_else(|| (check_before && offset > 0).then(|| lookup(offset - 1)).flatten())
+    lookup(offset).or_else(|| {
+        (check_before && offset > 0)
+            .then(|| lookup(offset - 1))
+            .flatten()
+    })
 }
 
 #[cfg(test)]
@@ -477,20 +479,24 @@ mod tests {
         let interp_close = src.find('}').unwrap();
         assert_eq!(
             hl.matching_bracket_pair(call_open, false),
-            Some((call_open..call_open + 1, call_close..call_close + 1, "bracket.depth1"))
+            Some((
+                call_open..call_open + 1,
+                call_close..call_close + 1,
+                "bracket.depth1"
+            ))
         );
         assert_eq!(
             hl.matching_bracket_pair(interp_open, false),
-            Some((interp_open..interp_open + 1, interp_close..interp_close + 1, "bracket.depth0"))
+            Some((
+                interp_open..interp_open + 1,
+                interp_close..interp_close + 1,
+                "bracket.depth0"
+            ))
         );
         // Trailing `)` in template literal text and `\(` in regex must be excluded.
         let text_paren = src.find(" )`").unwrap() + 1;
         let regex_paren = src.find("/\\(").unwrap() + 2;
-        let pairs: Vec<_> = hl
-            .brackets
-            .iter()
-            .map(|t| t.offset as usize)
-            .collect();
+        let pairs: Vec<_> = hl.brackets.iter().map(|t| t.offset as usize).collect();
         assert!(!pairs.contains(&text_paren));
         assert!(!pairs.contains(&regex_paren));
     }
@@ -542,7 +548,10 @@ mod tests {
             let mut hl = SyntaxHighlighter::new(lang).with_bracket_colorization(true);
             let rope = Rope::from_str("```rust\nfn main() {}\n```\n(a)");
             hl.update(None, &rope, None);
-            assert!(hl.brackets.is_empty(), "language {lang:?} must not color brackets");
+            assert!(
+                hl.brackets.is_empty(),
+                "language {lang:?} must not color brackets"
+            );
             assert_eq!(hl.matching_bracket_pair(15, true), None);
         }
     }

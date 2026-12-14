@@ -458,8 +458,8 @@ mod tests {
 
     use anyhow::Result;
     use gpui::{
-        AppContext as _, Entity, EntityInputHandler as _, TestAppContext, TestDispatcher,
-        VisualTestContext, px, size,
+        AppContext as _, Entity, EntityInputHandler as _, Focusable as _, TestAppContext,
+        TestDispatcher, VisualTestContext, px, size,
     };
     use gpui_base::input::EditorState;
     use gpui_component::{ActiveTheme as _, Colorize as _, Root, ThemeMode, input::Editor};
@@ -896,6 +896,160 @@ mod tests {
             visual.deactivate_window();
             frame(visual);
             assert!(ranges(visual).is_empty());
+        })
+    }
+
+    #[test]
+    fn find_alt_enter_status_bar_and_selection_highlight_integrate_with_multi_cursor() -> Result<()>
+    {
+        let source = "foo bar foo baz foo\n";
+        with_file(source, |visual, workspace, editor| {
+            let ranges = |visual: &mut VisualTestContext| {
+                visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .active_file()
+                        .unwrap()
+                        .selection_highlight
+                        .test_ranges(cx)
+                })
+            };
+
+            // Incremental Cmd/Ctrl+D selects 2 "foo"s while selection_highlight highlights the 3rd.
+            let select_next = if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            };
+            visual.update(|_, cx| {
+                editor.update(cx, |state, cx| state.set_selected_range(1..1, cx));
+            });
+            visual.simulate_keystrokes(select_next);
+            visual.simulate_keystrokes(select_next);
+            frame(visual);
+            wait(visual, |visual| ranges(visual) == [16..19]);
+
+            let multi_status: &'static str = Box::leak(
+                format!(
+                    "status-file-position: {}",
+                    t!("status.selections_chars", count = 2, chars = 6)
+                )
+                .into_boxed_str(),
+            );
+            assert!(visual.debug_bounds(multi_status).is_some());
+
+            // Escape collapses to 1 cursor and restores Ln X:Y status.
+            visual.simulate_keystrokes("escape");
+            frame(visual);
+            assert!(
+                visual
+                    .debug_bounds("status-file-position: Ln 1:4")
+                    .is_some()
+            );
+
+            // Find Alt+Enter converts all matches into multi-cursors and leaves Find visible.
+            visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            });
+            frame(visual);
+            visual.simulate_input("foo");
+            frame(visual);
+            visual.simulate_keystrokes("alt-enter");
+            frame(visual);
+            visual.update(|window, cx| {
+                assert!(!Editor::search_has_focus(editor, window, cx));
+                assert!(editor.read(cx).focus_handle(cx).is_focused(window));
+                assert!(editor.read(cx).search_session().open);
+                assert_eq!(
+                    editor.read(cx).selection_endpoints().collect::<Vec<_>>(),
+                    vec![(0, 3), (8, 11), (16, 19)]
+                );
+            });
+            let all_status: &'static str = Box::leak(
+                format!(
+                    "status-file-position: {}",
+                    t!("status.selections_chars", count = 3, chars = 9)
+                )
+                .into_boxed_str(),
+            );
+            assert!(visual.debug_bounds(all_status).is_some());
+
+            // First Escape collapses multi-cursors (now 1 cursor, Find still open); second closes Find.
+            visual.simulate_keystrokes("escape");
+            frame(visual);
+            visual.update(|_, cx| {
+                assert_eq!(editor.read(cx).selection_endpoints().count(), 1);
+                assert!(editor.read(cx).search_session().open);
+            });
+            visual.simulate_keystrokes("escape");
+            frame(visual);
+            visual.update(|_, cx| assert!(!editor.read(cx).search_session().open));
+
+            // Collapsed multi-cursors show cursor count in status bar.
+            let add_cursor = if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            };
+            let _ = add_cursor;
+            visual.update(|_, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(1..1, cx);
+                    state.add_selection(9..9, cx);
+                });
+            });
+            frame(visual);
+            let cursor_status: &'static str = Box::leak(
+                format!("status-file-position: {}", t!("status.cursors", count = 2))
+                    .into_boxed_str(),
+            );
+            assert!(visual.debug_bounds(cursor_status).is_some());
+        })
+    }
+
+    #[test]
+    fn vim_mode_keeps_ctrl_d_ctrl_u_and_ignores_alt_click_multi_cursor() -> Result<()> {
+        let source = "foo\n".repeat(40);
+        with_file(&source, |visual, workspace, editor| {
+            visual.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.toggle_vim_mode(window, cx));
+            });
+            frame(visual);
+            visual.update(|_, cx| {
+                assert!(workspace.read(cx).config.current().keyboard.vim_mode);
+            });
+
+            visual.simulate_keystrokes("ctrl-d");
+            frame(visual);
+            visual.update(|_, cx| {
+                let state = editor.read(cx);
+                assert_eq!(state.selection_endpoints().count(), 1);
+                assert!(state.cursor_position().line > 0);
+            });
+
+            visual.simulate_keystrokes("ctrl-u");
+            frame(visual);
+            visual.update(|_, cx| {
+                let state = editor.read(cx);
+                assert_eq!(state.selection_endpoints().count(), 1);
+                assert_eq!(state.cursor_position().line, 0);
+            });
+
+            let target =
+                visual.update(|_, cx| editor.read(cx).range_to_bounds(&(8..9)).unwrap().center());
+            visual.simulate_click(
+                target,
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            );
+            frame(visual);
+            visual.update(|_, cx| {
+                assert_eq!(editor.read(cx).selection_endpoints().count(), 1);
+            });
         })
     }
 }

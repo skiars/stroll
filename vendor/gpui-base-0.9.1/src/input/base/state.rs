@@ -27,7 +27,7 @@ use super::{
     WrappingIndent,
     blink_cursor::BlinkCursor,
     change::Change,
-    cursor::{CursorSelection, Selections},
+    cursor::{CursorId, CursorSelection, Selections},
     element::{
         EditorScrollbar, EditorScrollbarSnapshot, LongestLineKey, OverviewRulerRows, TextElement,
         clamp_horizontal_scroll_offset,
@@ -35,6 +35,8 @@ use super::{
     kind::InputModeKind,
     mask_pattern::normalize_number_input,
     mode::LayoutMode,
+    multi_cursor::{AltDragMode, SelectionHistory, VerticalCursorExtension},
+    selection::TextSelector,
     undo_manager::{EditIntent, UndoManager},
 };
 use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
@@ -129,6 +131,7 @@ pub(super) enum ProjectedScroll {
 }
 
 const LINE_CLIPBOARD_METADATA: &str = "gpui-editor:whole-lines";
+const MULTI_CURSOR_CLIPBOARD_PREFIX: &str = "stroll-multi-cursor:";
 
 #[derive(Clone, Copy)]
 pub(super) enum EditSelection<'a> {
@@ -185,6 +188,13 @@ actions!(
         MovePageDown,
         AddCursorAbove,
         AddCursorBelow,
+        SelectNextOccurrence,
+        SkipNextOccurrence,
+        SelectAllOccurrences,
+        AddCursorsToLineEnds,
+        UndoCursor,
+        RedoCursor,
+        SelectAllSearchMatches,
         SelectAll,
         SelectToStartOfLine,
         SelectToEndOfLine,
@@ -246,6 +256,7 @@ impl InputEditsEvent {
 }
 
 pub(super) const CONTEXT: &str = "Input";
+pub(super) const EDITOR_MULTI_CURSOR: &str = "Input && mode == editor && !VimMode";
 
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -322,17 +333,54 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("shift-alt-right", SelectRight, Some(CONTEXT)),
         // Avoid Ctrl+Alt+arrows on Linux, where desktops may reserve them.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-up", AddCursorAbove, Some(CONTEXT)),
+        KeyBinding::new("cmd-alt-up", AddCursorAbove, Some(EDITOR_MULTI_CURSOR)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-down", AddCursorBelow, Some(CONTEXT)),
+        KeyBinding::new("cmd-alt-down", AddCursorBelow, Some(EDITOR_MULTI_CURSOR)),
         #[cfg(target_os = "windows")]
-        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some(CONTEXT)),
+        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some(EDITOR_MULTI_CURSOR)),
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        KeyBinding::new("shift-alt-up", AddCursorAbove, Some(CONTEXT)),
+        KeyBinding::new("shift-alt-up", AddCursorAbove, Some(EDITOR_MULTI_CURSOR)),
         #[cfg(target_os = "windows")]
-        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some(CONTEXT)),
+        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some(EDITOR_MULTI_CURSOR)),
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        KeyBinding::new("shift-alt-down", AddCursorBelow, Some(CONTEXT)),
+        KeyBinding::new("shift-alt-down", AddCursorBelow, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-d", SelectNextOccurrence, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-d", SelectNextOccurrence, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-d", SkipNextOccurrence, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-d",
+            SkipNextOccurrence,
+            Some(EDITOR_MULTI_CURSOR),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-shift-l",
+            SelectAllOccurrences,
+            Some(EDITOR_MULTI_CURSOR),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-l",
+            SelectAllOccurrences,
+            Some(EDITOR_MULTI_CURSOR),
+        ),
+        KeyBinding::new(
+            "alt-shift-i",
+            AddCursorsToLineEnds,
+            Some(EDITOR_MULTI_CURSOR),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-u", UndoCursor, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-u", UndoCursor, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-u", RedoCursor, Some(EDITOR_MULTI_CURSOR)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-u", RedoCursor, Some(EDITOR_MULTI_CURSOR)),
         KeyBinding::new("home", MoveHome, Some(CONTEXT)),
         KeyBinding::new("end", MoveEnd, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -625,6 +673,11 @@ pub struct InputBaseState<M: InputModeKind> {
     ///
     /// Always contains at least one selection where index 0 is the active cursor.
     pub(super) selections: Selections,
+    pub(super) selection_history: SelectionHistory,
+    pub(super) vertical_cursor_ext: Option<VerticalCursorExtension>,
+    pub(super) occurrence_whole_word: bool,
+    pub(super) alt_drag_mode: Option<AltDragMode>,
+    pub(super) ime_secondary_selections: Vec<CursorSelection>,
     /// Range for save the selected word, use to keep word range when drag move.
     pub(super) selected_word_range: Option<CursorSelection>,
     /// The marked range is the temporary insert text on IME typing.
@@ -660,6 +713,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) selecting: bool,
     /// Anchor point of an in-progress columnar (block) selection.
     pub(super) column_select_start: Option<ColumnarPoint>,
+    /// Persistent VS Code-style anchor for consecutive `Shift+Alt+Click` column adjustments.
+    pub(super) column_select_anchor: Option<(u64, ColumnarPoint)>,
     /// The selection a long press made, with its handles and edit menu.
     pub(super) touch_selection: super::touch::TouchSelection,
     pub(crate) disabled: bool,
@@ -1243,6 +1298,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             last_line_background_bounds: Vec::new(),
             last_input_edits: Vec::new(),
             column_select_start: None,
+            column_select_anchor: None,
+            selection_history: SelectionHistory::default(),
+            vertical_cursor_ext: None,
+            occurrence_whole_word: false,
+            alt_drag_mode: None,
+            ime_secondary_selections: Vec::new(),
             last_cursor: None,
             ime_anchor: None,
             scroll_handle: ScrollHandle::new(),
@@ -1629,6 +1690,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     fn reset_selection(&mut self) {
+        self.clear_selection_history();
+        self.ime_secondary_selections.clear();
+        self.alt_drag_mode = None;
         self.selections.remove_all_but_active();
 
         // For single-line inputs the caret is placed at the end of the text
@@ -2554,21 +2618,33 @@ impl<M: InputModeKind> InputBaseState<M> {
         text: &str,
         cx: &App,
     ) -> Option<(usize, SharedString)> {
-        if self.silent_replace_text
-            || self.ime_marked_range.is_some()
-            || !self.selections.is_single()
+        if !self.selections.is_single()
             || !self.active_selection().is_empty()
             || !range.is_empty()
             || range.start != self.cursor()
+        {
+            return None;
+        }
+        self.auto_close_target_at(range.start, text, cx)
+    }
+
+    fn auto_close_target_at(
+        &self,
+        offset: usize,
+        text: &str,
+        cx: &App,
+    ) -> Option<(usize, SharedString)> {
+        if self.silent_replace_text
+            || self.ime_marked_range.is_some()
             || text.chars().count() != 1
             || !self.mode.is_auto_close()
         {
             return None;
         }
-        let rules = self.language_config_at(range.start, cx)?;
+        let rules = self.language_config_at(offset, cx)?;
         if self
             .text
-            .chars_at(range.start)
+            .chars_at(offset)
             .next()
             .is_some_and(|c| !c.is_whitespace() && !rules.auto_close_before.contains(c))
         {
@@ -2578,10 +2654,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             let Some(prefix) = open.strip_suffix(text) else {
                 continue;
             };
-            if !self.text_before_matches(range.start, prefix) {
+            if !self.text_before_matches(offset, prefix) {
                 continue;
             }
-            let start = range.start - prefix.len();
+            let start = offset - prefix.len();
             if open == close
                 && (self.is_escaped_at(start)
                     || self
@@ -2630,10 +2706,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// not escaped. The caller then moves the cursor without editing text or
     /// history. `None` means insert normally.
     fn skip_over_target(&self, new_text: &str, cx: &App) -> Option<usize> {
+        self.skip_over_target_at(self.cursor(), new_text, cx)
+    }
+
+    fn skip_over_target_at(&self, cursor: usize, new_text: &str, cx: &App) -> Option<usize> {
         if !self.mode.is_auto_close() || new_text.chars().count() != 1 {
             return None;
         }
-        let cursor = self.cursor();
         let rules = self.language_config_at(cursor, cx)?;
         for (open, close, not_in) in rules.closing_pairs() {
             for (index, _) in close.char_indices() {
@@ -2663,6 +2742,30 @@ impl<M: InputModeKind> InputBaseState<M> {
         None
     }
 
+    fn pair_delete_range_at(&self, off: usize, cx: &App) -> Option<Range<usize>> {
+        if !self.mode.is_auto_close() {
+            return None;
+        }
+        self.language_config_at(off, cx).and_then(|rules| {
+            rules.closing_pairs().find_map(|(open, close, not_in)| {
+                if !self.text_before_matches(off, open) || !self.text_after_matches(off, close) {
+                    return None;
+                }
+                let start = off - open.len();
+                let generated = self
+                    .mode
+                    .auto_closed_pairs()
+                    .contains(start..off, off..off + close.len());
+                if self.is_escaped_at(start)
+                    || (!generated && not_in.contains(&self.editing_context_at(start, cx)))
+                {
+                    return None;
+                }
+                Some(start..off + close.len())
+            })
+        })
+    }
+
     pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to delete at the start of the text. Propagate so an ancestor
         // (e.g. a command palette navigating back a level) can act on it.
@@ -2681,26 +2784,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             && self.active_selection().is_empty()
         {
             let off = self.cursor();
-            let deletion = self.language_config_at(off, cx).and_then(|rules| {
-                rules.closing_pairs().find_map(|(open, close, not_in)| {
-                    if !self.text_before_matches(off, open) || !self.text_after_matches(off, close)
-                    {
-                        return None;
-                    }
-                    let start = off - open.len();
-                    let generated = self
-                        .mode
-                        .auto_closed_pairs()
-                        .contains(start..off, off..off + close.len());
-                    if self.is_escaped_at(start)
-                        || (!generated && not_in.contains(&self.editing_context_at(start, cx)))
-                    {
-                        return None;
-                    }
-                    Some(start..off + close.len())
-                })
-            });
-            if let Some(range) = deletion {
+            if let Some(range) = self.pair_delete_range_at(off, cx) {
                 let utf16 = self.range_to_utf16(&range);
                 let revision = self.document_revision;
                 self.replace_text_in_range_silent(Some(utf16), "", window, cx);
@@ -2709,10 +2793,38 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
+        let mut pair_ranges: Vec<Range<usize>> = Vec::new();
+        if self.mode.is_auto_close() && !self.selections.is_single() {
+            let mut offsets: Vec<usize> = self
+                .selections
+                .iter()
+                .filter(|sel| sel.is_empty())
+                .map(|sel| sel.cursor_offset())
+                .collect();
+            offsets.sort_unstable();
+            let mut prev_end = 0usize;
+            for offset in offsets {
+                if let Some(range) = self.pair_delete_range_at(offset, cx)
+                    && range.start >= prev_end
+                {
+                    prev_end = range.end;
+                    pair_ranges.push(range);
+                }
+            }
+        }
+
         self.delete_selections(
             false,
             EditIntent::Backspace,
-            |s, offset| s.previous_boundary(offset)..s.grapheme_boundary(offset, Bias::Right),
+            |s, offset| {
+                if let Some(range) = pair_ranges
+                    .iter()
+                    .find(|range| range.start <= offset && offset <= range.end)
+                {
+                    return range.clone();
+                }
+                s.previous_boundary(offset)..s.grapheme_boundary(offset, Bias::Right)
+            },
             window,
             cx,
         );
@@ -2822,6 +2934,46 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.newline_edit_handler.as_ref()?(&self.text, offset)
     }
 
+    fn bracket_split_edit_at(&self, off: usize, cx: &App) -> Option<(String, usize)> {
+        if !self.is_code_editor() || !self.mode.is_smart_indent() {
+            return None;
+        }
+        let rules = self.language_config_at(off, cx)?;
+        if self.editing_context_at(off, cx) != crate::input::SyntaxContext::Code {
+            return None;
+        }
+        let is_pair = rules.brackets.iter().any(|p| {
+            !p.open.is_empty()
+                && !p.close.is_empty()
+                && p.open != p.close
+                && self.text_before_matches(off, p.open.as_ref())
+                && self.text_after_matches(off, p.close.as_ref())
+        });
+        if !is_pair {
+            return None;
+        }
+        let line_end_affinity = self.line_end_affinity_at(off);
+        let line_start = self.start_of_line_at(off, line_end_affinity);
+        let mut indent = String::new();
+        for c in self.text.slice(line_start..).chars() {
+            if !c.is_whitespace() || c == '\n' || c == '\r' {
+                break;
+            }
+            indent.push(c);
+        }
+        let mut inner = indent.clone();
+        let tab = self.mode.tab_size();
+        if tab.hard_tabs {
+            inner.push('\t');
+        } else {
+            for _ in 0..tab.tab_size {
+                inner.push(' ');
+            }
+        }
+        let caret_in_text = 1 + inner.len();
+        Some((format!("\n{inner}\n{indent}"), caret_in_text))
+    }
+
     /// Run the regular Enter action, including editor history and language handling.
     pub fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         let revision = self.document_revision;
@@ -2848,20 +3000,89 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         if insert_newline {
             if !self.selections.is_single() {
-                // Insert a newline (with per-line indent) at every cursor.
+                // Insert a newline (with per-line indent, Markdown continuation, or bracket split) at every cursor.
                 self.selections.merge_overlapping();
-                let selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
+                let mut selections: Vec<CursorSelection> =
+                    self.selections.iter().copied().collect();
+                selections.sort_by_key(|sel| sel.start);
                 let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(selections.len());
+                let mut caret_offsets_in_edit: Vec<(CursorId, usize)> =
+                    Vec::with_capacity(selections.len());
+
                 for sel in &selections {
+                    if self.is_code_editor() && sel.is_empty() {
+                        if !action.shift
+                            && !action.secondary
+                            && let Some(edit) = self.newline_edit_at(sel.start)
+                        {
+                            if let Some(marker) = edit.empty_marker
+                                && !edits
+                                    .last()
+                                    .is_some_and(|(prev, _)| prev.end > marker.start)
+                            {
+                                edits.push((marker, String::new()));
+                                caret_offsets_in_edit.push((sel.id, 0));
+                                continue;
+                            }
+                            let text = format!("\n{}", edit.continuation);
+                            let len = text.len();
+                            edits.push((sel.start..sel.start, text));
+                            caret_offsets_in_edit.push((sel.id, len));
+                            continue;
+                        }
+                        if let Some((text, caret_in_text)) =
+                            self.bracket_split_edit_at(sel.start, cx)
+                        {
+                            edits.push((sel.start..sel.start, text));
+                            caret_offsets_in_edit.push((sel.id, caret_in_text));
+                            continue;
+                        }
+                    }
+
                     let indent = if self.is_code_editor() {
                         self.indent_of_next_line_at(sel.cursor_offset(), cx)
                     } else {
                         String::new()
                     };
-                    edits.push((sel.start..sel.end, format!("\n{}", indent)));
+                    let text = format!("\n{}", indent);
+                    let len = text.len();
+                    edits.push((sel.start..sel.end, text));
+                    caret_offsets_in_edit.push((sel.id, len));
                 }
-                edits.sort_by_key(|(range, _)| range.start);
-                self.replace_text_in_ranges(&edits, window, cx);
+
+                let original_order: Vec<CursorSelection> =
+                    self.selections.iter().copied().collect();
+                let mut results_by_id: Vec<(CursorId, usize)> =
+                    Vec::with_capacity(selections.len());
+                let mut delta = 0isize;
+                for ((range, replacement), (id, caret_in_edit)) in
+                    edits.iter().zip(caret_offsets_in_edit)
+                {
+                    let new_start = range.start.saturating_add_signed(delta);
+                    results_by_id.push((id, new_start + caret_in_edit));
+                    delta += replacement.len() as isize - range.len() as isize;
+                }
+                let map = |text: &Rope| {
+                    let len = text.len();
+                    original_order
+                        .iter()
+                        .map(|sel| {
+                            let offset = results_by_id
+                                .iter()
+                                .find(|(id, _)| *id == sel.id)
+                                .map_or(sel.start, |(_, off)| (*off).min(len));
+                            let mut next = *sel;
+                            next.place_at(offset, None);
+                            next
+                        })
+                        .collect()
+                };
+                self.replace_text_in_ranges_with_selection(
+                    &edits,
+                    EditSelection::Mapped(&map),
+                    window,
+                    cx,
+                );
                 self.pause_blink_cursor(cx);
             } else if !action.shift
                 && !action.secondary
@@ -2985,6 +3206,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Collapse extra cursors back to the active one first.
         if !self.selections.is_single() {
+            self.push_selection_history();
+            self.reset_multi_cursor_modes();
             self.undo_manager.break_transaction_coalescing();
             self.selections.remove_all_but_active();
             cx.notify();
@@ -3035,7 +3258,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        if !self.active_selection().contains(offset) {
+        if !self
+            .selections
+            .iter()
+            .any(|selection| selection.contains(offset))
+        {
             self.move_to(offset, None, cx);
         }
 
@@ -3075,98 +3302,6 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
-    pub(super) fn add_cursor_above(
-        &mut self,
-        _: &AddCursorAbove,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.add_cursor_vertical(-1, cx);
-    }
-
-    pub(super) fn add_cursor_below(
-        &mut self,
-        _: &AddCursorBelow,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.add_cursor_vertical(1, cx);
-    }
-
-    /// Add a new cursor one display line above (`move_lines < 0`) or below each
-    /// existing cursor, preserving the column. Cursors that would not move (at
-    /// the first/last display row) or that would duplicate an existing cursor
-    /// are skipped.
-    fn add_cursor_vertical(&mut self, move_lines: isize, cx: &mut Context<Self>) {
-        if !self.is_multi_line() {
-            return;
-        }
-
-        self.pause_blink_cursor(cx);
-        // Changing the cursor set ends the editing gesture that came before it.
-        self.undo_manager.break_transaction_coalescing();
-
-        let sources: Vec<(usize, Option<(Pixels, usize)>, bool)> = self
-            .selections
-            .iter()
-            .map(|sel| {
-                (
-                    sel.cursor_offset(),
-                    sel.column_anchor,
-                    self.line_end_affinity_for(sel),
-                )
-            })
-            .collect();
-        let mut offsets: std::collections::HashSet<usize> =
-            sources.iter().map(|(offset, _, _)| *offset).collect();
-
-        let mut newest: Option<usize> = None;
-        for (offset, anchor, line_end_affinity) in sources {
-            let anchor = anchor.or_else(|| self.preferred_column_for(offset));
-            let (target, _) = self.vertical_target(offset, anchor, line_end_affinity, move_lines);
-            if target == offset || offsets.contains(&target) {
-                continue;
-            }
-            offsets.insert(target);
-            let id = self.selections.generate_id();
-            let mut cursor = CursorSelection::new(id, target, target);
-            cursor.column_anchor = anchor;
-            self.selections.add(cursor);
-            newest = Some(target);
-        }
-
-        if let Some(newest) = newest {
-            self.scroll_to(newest, None, cx);
-        }
-        cx.notify();
-    }
-
-    /// Add an additional collapsed cursor at `offset`.
-    ///
-    /// Rejected when `offset` lands inside an existing selection or exactly on
-    /// an existing cursor.
-    pub(super) fn add_cursor_at(&mut self, offset: usize, cx: &mut Context<Self>) {
-        if !self.is_multi_line() {
-            return;
-        }
-
-        for sel in self.selections.iter() {
-            if sel.contains(offset) {
-                return;
-            }
-            if sel.is_collapsed() && sel.cursor_offset() == offset {
-                return;
-            }
-        }
-
-        self.undo_manager.break_transaction_coalescing();
-        let id = self.selections.generate_id();
-        let mut selection = CursorSelection::new(id, offset, offset);
-        selection.column_anchor = self.preferred_column_for(offset);
-        self.selections.add(selection);
-        cx.notify();
-    }
-
     /// Build a columnar (block) selection spanning the rows between the two
     /// points, one selection per display row at the same column span.
     ///
@@ -3180,16 +3315,33 @@ impl<M: InputModeKind> InputBaseState<M> {
         end: ColumnarPoint,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_multi_line() {
+        if !self.supports_multi_cursor() {
             return;
         }
 
         self.undo_manager.break_transaction_coalescing();
 
-        let (start_row, start_col) = self.columnar_row_column(start);
-        let (end_row, end_col) = self.columnar_row_column(end);
-        let (start_row, end_row) = (start_row.min(end_row), start_row.max(end_row));
-        let (start_col, end_col) = (start_col.min(end_col), start_col.max(end_col));
+        let (raw_start_row, raw_start_col) = self.columnar_row_column(start);
+        let (raw_end_row, raw_end_col) = self.columnar_row_column(end);
+        let reversed = raw_end_col < raw_start_col;
+        let (start_col, end_col) = (
+            raw_start_col.min(raw_end_col),
+            raw_start_col.max(raw_end_col),
+        );
+        let cap = super::multi_cursor::MAX_MULTI_CURSORS;
+        let (start_row, end_row) = if raw_end_row >= raw_start_row {
+            (
+                raw_start_row,
+                raw_end_row.min(raw_start_row.saturating_add(cap.saturating_sub(1))),
+            )
+        } else {
+            (
+                raw_start_row
+                    .saturating_sub(cap.saturating_sub(1))
+                    .max(raw_end_row),
+                raw_start_row,
+            )
+        };
 
         let mut new_selections = Vec::with_capacity(end_row - start_row + 1);
         for row in start_row..=end_row {
@@ -3200,7 +3352,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             let id = self.selections.generate_id();
             let sel_start = self.text.clip_offset(sel_start, Bias::Left);
             let sel_end = self.text.clip_offset(sel_end, Bias::Left);
-            new_selections.push(CursorSelection::new(id, sel_start, sel_end));
+            let mut selection = CursorSelection::new(id, sel_start, sel_end);
+            selection.reversed = reversed && sel_start != sel_end;
+            selection.column_anchor = self.preferred_column_for(selection.cursor_offset());
+            new_selections.push(selection);
         }
 
         self.modal_head = None;
@@ -3285,7 +3440,134 @@ impl<M: InputModeKind> InputBaseState<M> {
         let (offset, line_end_affinity, columns_past_line_end) =
             self.resolve_mouse_position_for_caret(event.position, block_caret);
 
+        if event.button == MouseButton::Middle {
+            if self.supports_multi_cursor() {
+                let clicked_point = ColumnarPoint::new(offset, columns_past_line_end);
+                self.push_selection_history();
+                self.move_to_with_affinity(offset, None, line_end_affinity, cx);
+                self.column_select_anchor = Some((self.document_revision, clicked_point));
+                self.column_select_start = Some(clicked_point);
+                self.selecting = true;
+            } else {
+                self.selecting = false;
+            }
+            return;
+        }
+
         if M::on_click(self, event, offset, window, cx) {
+            return;
+        }
+
+        // Multi-cursor mouse placement (VS Code style), editor-only and non-Vim.
+        if self.supports_multi_cursor() && event.button == MouseButton::Left && event.modifiers.alt
+        {
+            if event.modifiers.shift {
+                // VS Code Shift+Alt+Click / Shift+Alt+Drag anchors column selection
+                // from the current cursor (or active column anchor) to the clicked corner.
+                let clicked_point = ColumnarPoint::new(offset, columns_past_line_end);
+                let anchor = self
+                    .column_select_anchor
+                    .filter(|(rev, _)| *rev == self.document_revision)
+                    .map(|(_, anchor)| anchor)
+                    .unwrap_or_else(|| {
+                        let active = self.active_selection();
+                        let anchor_offset = if active.reversed {
+                            active.end
+                        } else {
+                            active.start
+                        };
+                        ColumnarPoint::new(anchor_offset, 0)
+                    });
+                self.push_selection_history();
+                self.vertical_cursor_ext = None;
+                self.occurrence_whole_word = false;
+                self.find_generated_selection = None;
+                self.selected_word_range = None;
+                self.column_select_anchor = Some((self.document_revision, anchor));
+                self.column_select_start = Some(anchor);
+                self.selecting = true;
+                self.build_columnar_selection(anchor, clicked_point, cx);
+                return;
+            }
+
+            if cfg!(target_os = "linux") && event.modifiers.control {
+                // Ctrl+Alt+Drag on Linux starts an independent columnar block at pointer down.
+                let clicked_point = ColumnarPoint::new(offset, columns_past_line_end);
+                self.push_selection_history();
+                self.move_to_with_affinity(offset, None, line_end_affinity, cx);
+                self.column_select_anchor = Some((self.document_revision, clicked_point));
+                self.column_select_start = Some(clicked_point);
+                self.selecting = true;
+                return;
+            }
+
+            if event.click_count >= 3 {
+                let range = TextSelector::line_range(&self.text, offset);
+                self.push_selection_history();
+                self.reset_multi_cursor_modes();
+                self.undo_manager.break_transaction_coalescing();
+                let id = self.selections.generate_id();
+                let mut selection = CursorSelection::new(id, range.start, range.end);
+                selection.column_anchor = self.preferred_column_for(range.end);
+                self.selections.add(selection);
+                self.alt_drag_mode = Some(AltDragMode::Line(id, range));
+                self.selecting = true;
+                cx.notify();
+                return;
+            }
+
+            if event.click_count == 2 {
+                if !self.masked
+                    && let Some(range) = TextSelector::word_range(&self.text, offset)
+                {
+                    self.push_selection_history();
+                    self.reset_multi_cursor_modes();
+                    self.undo_manager.break_transaction_coalescing();
+                    let id = self.selections.generate_id();
+                    let mut selection = CursorSelection::new(id, range.start, range.end);
+                    selection.column_anchor = self.preferred_column_for(range.end);
+                    self.selections.add(selection);
+                    self.alt_drag_mode = Some(AltDragMode::Word(id, range));
+                    self.selecting = true;
+                    cx.notify();
+                } else {
+                    self.selecting = false;
+                }
+                return;
+            }
+
+            let hit_id = self
+                .selections
+                .iter()
+                .find(|sel| {
+                    sel.contains(offset) || (sel.is_collapsed() && sel.cursor_offset() == offset)
+                })
+                .map(|sel| sel.id);
+            if let Some(hit_id) = hit_id {
+                if self.selections.len() > 1 {
+                    self.push_selection_history();
+                    self.reset_multi_cursor_modes();
+                    self.undo_manager.break_transaction_coalescing();
+                    self.selections.remove_by_id(hit_id);
+                    self.selecting = false;
+                    cx.notify();
+                    return;
+                }
+                self.alt_drag_mode = Some(AltDragMode::Char(hit_id, offset));
+                self.selecting = true;
+                return;
+            }
+
+            self.push_selection_history();
+            self.reset_multi_cursor_modes();
+            self.undo_manager.break_transaction_coalescing();
+            let id = self.selections.generate_id();
+            let mut selection = CursorSelection::new(id, offset, offset);
+            selection.column_anchor = self.preferred_column_for(offset);
+            self.selections.add(selection);
+            self.alt_drag_mode = Some(AltDragMode::Char(id, offset));
+            self.selecting = true;
+            cx.notify();
             return;
         }
 
@@ -3321,27 +3603,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        // Multi-cursor placement, multi-line only.
-        if self.is_multi_line() && event.button == MouseButton::Left {
-            if event.modifiers.alt
-                && (event.modifiers.shift || (cfg!(target_os = "linux") && event.modifiers.control))
-            {
-                // Alt+Shift starts a block; Linux also accepts Ghostty's Ctrl+Alt.
-                // Mark selecting so the drag handler extends the block.
-                self.column_select_start = Some(ColumnarPoint::new(offset, columns_past_line_end));
-                self.selecting = true;
-                self.move_to_with_affinity(offset, None, line_end_affinity, cx);
-                return;
-            } else if event.modifiers.alt {
-                self.add_cursor_at(offset, cx);
-                // Keep click-to-add behavior, but use this press as the block
-                // anchor if the user continues dragging with the left button.
-                self.column_select_start = Some(ColumnarPoint::new(offset, columns_past_line_end));
-                return;
-            }
-        }
-
         if event.modifiers.shift {
+            self.reset_multi_cursor_modes();
+            self.selections.remove_all_but_active();
             self.select_to_with_affinity(offset, line_end_affinity, cx);
         } else {
             self.move_to_with_affinity(offset, None, line_end_affinity, cx)
@@ -3359,6 +3623,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.handle_right_click_menu(position, offset, window, cx);
             }
         }
+        if self.alt_drag_mode.is_some() {
+            self.selections.merge_overlapping();
+            cx.notify();
+        }
         if self.active_selection().is_empty() {
             self.active_selection_mut().reversed = false;
         }
@@ -3369,12 +3637,16 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn end_mouse_selection(&mut self) {
-        if !self.selecting && self.column_select_start.is_none() {
+        if !self.selecting && self.column_select_start.is_none() && self.alt_drag_mode.is_none() {
             return;
+        }
+        if self.alt_drag_mode.is_some() {
+            self.selections.merge_overlapping();
         }
         self.selecting = false;
         self.selected_word_range = None;
         self.column_select_start = None;
+        self.alt_drag_mode = None;
         self.auto_scroll.stop();
     }
 
@@ -3707,9 +3979,27 @@ impl<M: InputModeKind> InputBaseState<M> {
             .collect()
     }
 
+    fn copy_selections_clipboard_item(&self) -> ClipboardItem {
+        let texts = self.selected_texts();
+        let joined = texts.join("\n");
+        if texts.len() > 1 {
+            let lengths = texts
+                .iter()
+                .map(|text| text.len().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            ClipboardItem::new_string_with_metadata(
+                joined,
+                format!("{MULTI_CURSOR_CLIPBOARD_PREFIX}{lengths}"),
+            )
+        } else {
+            ClipboardItem::new_string(joined)
+        }
+    }
+
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_copyable() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_texts().join("\n")));
+            cx.write_to_clipboard(self.copy_selections_clipboard_item());
         } else if self.can_use_line_clipboard() && self.text.len() > 0 {
             cx.write_to_clipboard(self.line_clipboard_item(&self.clipboard_rows()));
         }
@@ -3721,7 +4011,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         let revision = self.document_revision;
         if self.is_copyable() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_texts().join("\n")));
+            cx.write_to_clipboard(self.copy_selections_clipboard_item());
             self.undo_manager.set_pending_intent(EditIntent::Atomic);
             self.replace_text_in_range_silent(None, "", window, cx);
         } else if self.can_use_line_clipboard() && self.text.len() > 0 {
@@ -3908,20 +4198,32 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        // Distribute one clipboard line per selection when the counts match.
-        // Otherwise insert the whole clipboard text at each cursor.
+        // Distribute one clipboard segment per selection when multi-cursor metadata
+        // or line count matches; otherwise insert the whole clipboard text at each cursor.
         if !self.selections.is_single() {
             self.selections.merge_overlapping();
         }
-        let lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
         let count = self.selections.len();
-        if count > 1 && lines.len() == count {
+        let segments = if count > 1 {
+            Self::parse_multi_cursor_clipboard(
+                &new_text,
+                clipboard.metadata().map(String::as_str),
+                count,
+            )
+            .or_else(|| {
+                let lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
+                (lines.len() == count).then_some(lines)
+            })
+        } else {
+            None
+        };
+        if let Some(segments) = segments {
             let mut selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
             selections.sort_by_key(|sel| sel.start);
             let edits: Vec<(Range<usize>, String)> = selections
                 .iter()
-                .zip(lines)
-                .map(|(sel, line)| (sel.start..sel.end, line))
+                .zip(segments)
+                .map(|(sel, segment)| (sel.start..sel.end, segment))
                 .collect();
             self.replace_text_in_ranges(&edits, window, cx);
         } else {
@@ -3931,6 +4233,38 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.scroll_to(self.cursor(), None, cx);
         }
         self.reveal_after_interactive_edit(revision);
+    }
+
+    fn parse_multi_cursor_clipboard(
+        text: &str,
+        metadata: Option<&str>,
+        count: usize,
+    ) -> Option<Vec<String>> {
+        let lengths_str = metadata?.strip_prefix(MULTI_CURSOR_CLIPBOARD_PREFIX)?;
+        let lengths: Vec<usize> = lengths_str
+            .split(',')
+            .map(|part| part.parse::<usize>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        if lengths.len() != count {
+            return None;
+        }
+        let mut segments = Vec::with_capacity(count);
+        let mut pos = 0usize;
+        for (index, len) in lengths.into_iter().enumerate() {
+            let end = pos.checked_add(len)?;
+            if end > text.len() || !text.is_char_boundary(pos) || !text.is_char_boundary(end) {
+                return None;
+            }
+            segments.push(text[pos..end].to_string());
+            pos = end;
+            if index + 1 < count {
+                if !text[pos..].starts_with('\n') {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        (pos == text.len()).then_some(segments)
     }
 
     pub(super) fn reveal_after_interactive_edit(&mut self, revision: u64) {
@@ -4934,6 +5268,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.undo_manager.break_transaction_coalescing();
+        self.reset_multi_cursor_modes();
         self.selections.remove_all_but_active();
         self.set_selection(0, self.text.len());
         cx.notify();
@@ -5342,6 +5677,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         self.pause_blink_cursor(cx);
         self.undo_manager.break_transaction_coalescing();
+        self.reset_multi_cursor_modes();
         M::clear_inline_completion(self, cx);
 
         self.find_generated_selection = None;
@@ -5613,14 +5949,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.auto_scroll.last_drag_position = Some(event.position);
-        let (offset, line_end_affinity, columns_past_line_end) =
-            self.resolve_mouse_position(event.position);
-        if let Some(start) = self.column_select_start {
-            let end = ColumnarPoint::new(offset, columns_past_line_end);
-            self.build_columnar_selection(start, end, cx);
-        } else {
-            self.select_to_with_affinity(offset, line_end_affinity, cx);
-        }
+        self.apply_drag_selection(event.position, cx);
 
         if !self.is_single_line() {
             let delta = AutoScroll::compute_delta(event.position.y, self.input_bounds);
@@ -5630,17 +5959,89 @@ impl<M: InputModeKind> InputBaseState<M> {
                 let current = state.scroll_handle.offset();
                 state.update_scroll_offset(Some(point(current.x, current.y + delta)), cx);
                 if let Some(pos) = state.auto_scroll.last_drag_position {
-                    let (offset, line_end_affinity, columns_past_line_end) =
-                        state.resolve_mouse_position(pos);
-                    if let Some(start) = state.column_select_start {
-                        let end = ColumnarPoint::new(offset, columns_past_line_end);
-                        state.build_columnar_selection(start, end, cx);
-                    } else {
-                        state.select_to_with_affinity(offset, line_end_affinity, cx);
-                    }
+                    state.apply_drag_selection(pos, cx);
                 }
             });
         }
+    }
+
+    fn apply_drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (offset, line_end_affinity, columns_past_line_end) =
+            self.resolve_mouse_position(position);
+        if let Some(start) = self.column_select_start {
+            let end = ColumnarPoint::new(offset, columns_past_line_end);
+            self.build_columnar_selection(start, end, cx);
+        } else if let Some(mode) = self.alt_drag_mode.clone() {
+            self.update_alt_drag_selection(&mode, offset, line_end_affinity, cx);
+        } else {
+            self.select_to_with_affinity(offset, line_end_affinity, cx);
+        }
+    }
+
+    fn update_alt_drag_selection(
+        &mut self,
+        mode: &AltDragMode,
+        offset: usize,
+        line_end_affinity: bool,
+        cx: &mut Context<Self>,
+    ) {
+        M::clear_inline_completion(self, cx);
+        let offset = self.grapheme_boundary(offset, Bias::Left);
+        let is_active = match mode {
+            AltDragMode::Char(id, _) | AltDragMode::Word(id, _) | AltDragMode::Line(id, _) => {
+                *id == self.active_selection().id
+            }
+        };
+        if is_active {
+            self.cursor_line_end_affinity = line_end_affinity;
+        }
+
+        let (id, start, end, reversed) = match mode {
+            AltDragMode::Char(id, anchor) => {
+                let reversed = offset < *anchor;
+                (*id, offset.min(*anchor), offset.max(*anchor), reversed)
+            }
+            AltDragMode::Word(id, anchor) => {
+                let word = TextSelector::word_range(&self.text, offset);
+                if offset < anchor.start {
+                    let start = word.map_or(offset, |r| r.start).min(anchor.start);
+                    (*id, start, anchor.end, true)
+                } else if offset > anchor.end {
+                    let end = word.map_or(offset, |r| r.end).max(anchor.end);
+                    (*id, anchor.start, end, false)
+                } else {
+                    (*id, anchor.start, anchor.end, false)
+                }
+            }
+            AltDragMode::Line(id, anchor) => {
+                let line = TextSelector::line_range(&self.text, offset);
+                if offset < anchor.start {
+                    (*id, line.start.min(anchor.start), anchor.end, true)
+                } else if offset > anchor.end {
+                    (*id, anchor.start, line.end.max(anchor.end), false)
+                } else {
+                    (*id, anchor.start, anchor.end, false)
+                }
+            }
+        };
+
+        let range = self.normalize_token_range(start..end);
+        let cursor_offset = if reversed && range.start != range.end {
+            range.start
+        } else {
+            range.end
+        };
+        let column_anchor = self.preferred_column_for_with_affinity(
+            cursor_offset,
+            if is_active { line_end_affinity } else { false },
+        );
+        if let Some(sel) = self.selections.find_mut(id) {
+            sel.start = range.start;
+            sel.end = range.end;
+            sel.reversed = reversed && range.start != range.end;
+            sel.column_anchor = column_anchor;
+        }
+        cx.notify();
     }
 
     /// Normalize the inserted text before applying it to the input.
@@ -5895,6 +6296,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         // including deletion and indentation which do not trigger completion.
         M::hide_context_menu_for_edit(self, cx);
         M::clear_inline_completion(self, cx);
+
+        // Clear selection-only history and modes whenever document text mutates.
+        if !self.replaying_history {
+            self.clear_selection_history();
+        } else {
+            self.reset_multi_cursor_modes();
+        }
 
         // Sort descending by start so applying front-of-vec first edits the
         // highest offsets first, leaving lower offsets unchanged.
@@ -6199,6 +6607,94 @@ impl<M: InputModeKind> InputBaseState<M> {
             &self.text,
         );
     }
+
+    fn build_projected_ime_edits(
+        &mut self,
+        marked_range: &Range<usize>,
+        committed: &str,
+        secondary: &[CursorSelection],
+    ) -> Option<Vec<(InputEdit, Rope)>> {
+        if self.edit_guard.is_none() {
+            return None;
+        }
+        let original = self.ime_original_text.take()?;
+        let first = self.projected_ime_edit.take()?;
+        let marked_delta =
+            marked_range.len() as isize - (first.old_end_byte - first.start_byte) as isize;
+        let mut orig_edits: Vec<(Range<usize>, &str)> = Vec::with_capacity(secondary.len() + 1);
+        orig_edits.push((first.start_byte..first.old_end_byte, committed));
+        for sel in secondary {
+            let (start, end) = if sel.start >= marked_range.end {
+                (
+                    sel.start.saturating_add_signed(-marked_delta),
+                    sel.end.saturating_add_signed(-marked_delta),
+                )
+            } else {
+                (sel.start, sel.end)
+            };
+            orig_edits.push((start..end, committed));
+        }
+        orig_edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        let mut rope = original;
+        let mut result = Vec::with_capacity(orig_edits.len());
+        for (range, text) in orig_edits {
+            let old = rope.clone();
+            rope.replace(range.clone(), text);
+            let edit = super::mode::replacement_input_edit(&old, &rope, &range, text);
+            result.push((edit, rope.clone()));
+        }
+        Some(result)
+    }
+
+    fn commit_multi_cursor_ime(
+        &mut self,
+        range: &Range<usize>,
+        new_text: &str,
+        requested_intent: Option<EditIntent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let secondary = std::mem::take(&mut self.ime_secondary_selections);
+        let projected_edits = self.build_projected_ime_edits(range, new_text, &secondary);
+        let active_id = self.active_selection().id;
+        self.active_selection_mut().start = range.start;
+        self.active_selection_mut().end = range.end;
+        self.active_selection_mut().reversed = false;
+        let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(secondary.len() + 1);
+        edits.push((range.clone(), new_text.to_string()));
+        for sel in secondary {
+            edits.push((sel.start..sel.end, new_text.to_string()));
+            self.selections.add(sel);
+        }
+        self.selections.merge_overlapping();
+        let pos = self.selections.iter().position(|sel| sel.id == active_id);
+        if let Some(pos) = pos
+            && pos != 0
+        {
+            let mut ordered: Vec<CursorSelection> = self.selections.iter().copied().collect();
+            ordered.swap(0, pos);
+            self.selections.replace_all(ordered);
+        }
+        edits.sort_by_key(|(edit_range, _)| edit_range.start);
+        self.undo_manager
+            .set_pending_intent(requested_intent.unwrap_or(EditIntent::Atomic));
+        if let Some(projected_edits) = projected_edits {
+            let emit = self.emit_events;
+            self.emit_events = false;
+            self.replace_text_in_ranges(&edits, window, cx);
+            self.emit_events = emit;
+            self.last_input_edits = projected_edits;
+            if emit {
+                cx.emit(InputEditsEvent {
+                    edits: self.last_input_edits.clone(),
+                });
+                cx.emit(InputEvent::Change);
+            }
+        } else {
+            self.replace_text_in_ranges(&edits, window, cx);
+        }
+        self.undo_manager.commit_transaction();
+    }
 }
 
 impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
@@ -6268,7 +6764,94 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .map(|range| self.range_to_utf16(&range.into()))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let secondary = std::mem::take(&mut self.ime_secondary_selections);
+        if !secondary.is_empty() {
+            if let Some(marked) = self.ime_marked_range.take()
+                && !marked.is_empty()
+            {
+                let committed = self.text.slice(marked).to_string();
+                let mut edits: Vec<(Range<usize>, String)> = secondary
+                    .iter()
+                    .map(|sel| (sel.start..sel.end, committed.clone()))
+                    .collect();
+                edits.sort_by_key(|(range, _)| range.start);
+                let mut secondary_sorted = secondary.clone();
+                secondary_sorted.sort_by_key(|sel| sel.start);
+                let active_id = self.active_selection().id;
+                let active_end = marked.end;
+                let projected_edits =
+                    self.build_projected_ime_edits(&marked.into(), &committed, &secondary);
+                for sel in secondary {
+                    self.selections.add(sel);
+                }
+                let ascending_edits = edits.clone();
+                let map = |text: &Rope| {
+                    let len = text.len();
+                    let mut delta_before_marked = 0isize;
+                    for (range, replacement) in &ascending_edits {
+                        if range.end <= marked.start {
+                            delta_before_marked +=
+                                replacement.len() as isize - range.len() as isize;
+                        }
+                    }
+                    let mut result = Vec::with_capacity(ascending_edits.len() + 1);
+                    let active_offset = active_end
+                        .saturating_add_signed(delta_before_marked)
+                        .min(len);
+                    result.push(CursorSelection::new(
+                        active_id,
+                        active_offset,
+                        active_offset,
+                    ));
+                    let mut delta = 0isize;
+                    for ((range, replacement), sel) in ascending_edits.iter().zip(&secondary_sorted)
+                    {
+                        let offset =
+                            (range.start.saturating_add_signed(delta) + replacement.len()).min(len);
+                        result.push(CursorSelection::new(sel.id, offset, offset));
+                        delta += replacement.len() as isize - range.len() as isize;
+                    }
+                    result
+                };
+                if let Some(projected_edits) = projected_edits {
+                    let emit = self.emit_events;
+                    self.emit_events = false;
+                    self.replace_text_in_ranges_with_selection(
+                        &edits,
+                        EditSelection::Mapped(&map),
+                        window,
+                        cx,
+                    );
+                    self.emit_events = emit;
+                    self.last_input_edits = projected_edits;
+                    if emit {
+                        cx.emit(InputEditsEvent {
+                            edits: self.last_input_edits.clone(),
+                        });
+                        cx.emit(InputEvent::Change);
+                    }
+                } else {
+                    self.replace_text_in_ranges_with_selection(
+                        &edits,
+                        EditSelection::Mapped(&map),
+                        window,
+                        cx,
+                    );
+                }
+                self.undo_manager.commit_transaction();
+                cx.notify();
+                return;
+            }
+            self.ime_marked_range = None;
+            for sel in secondary {
+                self.selections.add(sel);
+            }
+            self.selections.merge_overlapping();
+            self.undo_manager.commit_transaction();
+            cx.notify();
+            return;
+        }
         self.ime_marked_range = None;
         self.undo_manager.commit_transaction();
         if (self.edit_guard.is_some() || self.ime_invalid_utf8) && self.ime_original_text.is_some()
@@ -6344,26 +6927,165 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
 
         if self.is_multi_line() {
+            if ends_composition && !self.ime_secondary_selections.is_empty() {
+                self.commit_multi_cursor_ime(&range, new_text, requested_intent, window, cx);
+                if !self.silent_replace_text {
+                    M::on_text_typed(self, &range, new_text, window, cx);
+                    self.reveal_after_interactive_edit(revision);
+                }
+                return;
+            }
             let multi_cursor = range_utf16.is_none()
                 && self.ime_marked_range.is_none()
                 && !self.selections.is_single();
             if multi_cursor {
                 self.selections.merge_overlapping();
-                let mut edits: Vec<(Range<usize>, String)> = self
-                    .selections
-                    .iter()
-                    .map(|sel| (sel.start..sel.end, new_text.to_string()))
-                    .collect();
-                edits.sort_by_key(|(range, _)| range.start);
-                // One keystroke across several cursors is one batch, committed
-                // with the intent of the keystroke so a run of them coalesces
-                // into one undo just like single-cursor typing.
-                let intent =
-                    requested_intent.unwrap_or_else(|| self.typing_intent(&edits, new_text));
-                self.undo_manager.begin_transaction_with(intent);
-                self.undo_manager.set_pending_intent(intent);
-                self.replace_text_in_ranges(&edits, window, cx);
-                self.undo_manager.commit_transaction();
+                let mut selections: Vec<CursorSelection> =
+                    self.selections.iter().copied().collect();
+                selections.sort_by_key(|sel| sel.start);
+
+                enum MultiAction {
+                    Skip(usize),
+                    AutoClose(usize, SharedString),
+                    Insert,
+                }
+
+                let check_pairing = !self.silent_replace_text
+                    && self.is_code_editor()
+                    && new_text.chars().count() == 1
+                    && self.mode.is_auto_close();
+                let mut actions = Vec::with_capacity(selections.len());
+                let mut any_edit = false;
+                let mut any_special = false;
+                for sel in &selections {
+                    if check_pairing && sel.is_empty() {
+                        if let Some(target) = self.skip_over_target_at(sel.start, new_text, cx) {
+                            actions.push(MultiAction::Skip(target));
+                            any_special = true;
+                            continue;
+                        }
+                        if let Some((open_len, closer)) =
+                            self.auto_close_target_at(sel.start, new_text, cx)
+                        {
+                            actions.push(MultiAction::AutoClose(open_len, closer));
+                            any_edit = true;
+                            any_special = true;
+                            continue;
+                        }
+                    }
+                    actions.push(MultiAction::Insert);
+                    any_edit = true;
+                }
+
+                if !any_edit {
+                    let new_selections: Vec<CursorSelection> = self
+                        .selections
+                        .iter()
+                        .map(|sel| {
+                            let target = selections
+                                .iter()
+                                .zip(&actions)
+                                .find(|(sorted_sel, _)| sorted_sel.id == sel.id)
+                                .and_then(|(_, act)| match act {
+                                    MultiAction::Skip(target) => Some(*target),
+                                    _ => None,
+                                })
+                                .unwrap_or(sel.end);
+                            let mut next = *sel;
+                            next.place_at(target, self.preferred_column_for(target));
+                            next
+                        })
+                        .collect();
+                    self.selections.replace_all(new_selections);
+                    self.selections.merge_overlapping();
+                    self.pending_edit_reveal = true;
+                    self.update_preferred_column();
+                    cx.notify();
+                    return;
+                }
+
+                if !any_special {
+                    let mut edits: Vec<(Range<usize>, String)> = self
+                        .selections
+                        .iter()
+                        .map(|sel| (sel.start..sel.end, new_text.to_string()))
+                        .collect();
+                    edits.sort_by_key(|(range, _)| range.start);
+                    // One keystroke across several cursors is one batch, committed
+                    // with the intent of the keystroke so a run of them coalesces
+                    // into one undo just like single-cursor typing.
+                    let intent =
+                        requested_intent.unwrap_or_else(|| self.typing_intent(&edits, new_text));
+                    self.undo_manager.begin_transaction_with(intent);
+                    self.undo_manager.set_pending_intent(intent);
+                    self.replace_text_in_ranges(&edits, window, cx);
+                    self.undo_manager.commit_transaction();
+                } else {
+                    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+                    let mut targets_by_id: Vec<(CursorId, usize)> =
+                        Vec::with_capacity(selections.len());
+                    let mut pair_records: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut delta = 0isize;
+                    for (sel, action) in selections.iter().zip(&actions) {
+                        match action {
+                            MultiAction::Skip(target) => {
+                                let mapped = target.saturating_add_signed(delta);
+                                targets_by_id.push((sel.id, mapped));
+                            }
+                            MultiAction::AutoClose(open_len, closer) => {
+                                let replacement = format!("{new_text}{closer}");
+                                let new_start = sel.start.saturating_add_signed(delta);
+                                let caret = new_start + new_text.len();
+                                pair_records.push((caret - open_len, caret, caret + closer.len()));
+                                delta += replacement.len() as isize;
+                                edits.push((sel.start..sel.start, replacement));
+                                targets_by_id.push((sel.id, caret));
+                            }
+                            MultiAction::Insert => {
+                                let new_start = sel.start.saturating_add_signed(delta);
+                                let caret = new_start + new_text.len();
+                                delta += new_text.len() as isize - (sel.end - sel.start) as isize;
+                                edits.push((sel.start..sel.end, new_text.to_string()));
+                                targets_by_id.push((sel.id, caret));
+                            }
+                        }
+                    }
+                    let original_order: Vec<CursorSelection> =
+                        self.selections.iter().copied().collect();
+                    let map = |text: &Rope| {
+                        let len = text.len();
+                        original_order
+                            .iter()
+                            .map(|sel| {
+                                let offset = targets_by_id
+                                    .iter()
+                                    .find(|(id, _)| *id == sel.id)
+                                    .map_or(sel.start, |(_, off)| (*off).min(len));
+                                let mut next = *sel;
+                                next.place_at(offset, None);
+                                next
+                            })
+                            .collect()
+                    };
+                    let intent = requested_intent.unwrap_or(EditIntent::Atomic);
+                    self.undo_manager.begin_transaction_with(intent);
+                    self.undo_manager.set_pending_intent(intent);
+                    self.replace_text_in_ranges_with_selection(
+                        &edits,
+                        EditSelection::Mapped(&map),
+                        window,
+                        cx,
+                    );
+                    if !pair_records.is_empty() {
+                        for (open_start, open_end, close_end) in pair_records {
+                            self.mode
+                                .track_auto_closed_pair(open_start..open_end, open_end..close_end);
+                        }
+                        self.undo_manager
+                            .record_auto_closed_pairs_after(self.mode.auto_closed_pairs().clone());
+                    }
+                    self.undo_manager.commit_transaction();
+                }
             } else {
                 if range_utf16.is_some() {
                     self.selections.remove_all_but_active();
@@ -6560,6 +7282,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             return;
         }
         let revision = self.document_revision;
+        let starts_composition = self.ime_marked_range.is_none();
+        if starts_composition && !self.selections.is_single() && self.supports_multi_cursor() {
+            self.selections.merge_overlapping();
+        }
+        let all_selections_before: Vec<CursorSelection> = self.selections.iter().copied().collect();
         let selection_before = *self.active_selection();
 
         // See the same NOTE in `replace_text_in_range`.
@@ -6582,26 +7309,42 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         if self.emit_events
             && self.edit_guard.as_ref().is_some_and(|guard| {
-                let source = self
-                    .projected_ime_edit
-                    .as_ref()
-                    .map_or_else(|| range.clone(), |edit| edit.start_byte..edit.old_end_byte);
-                !guard(&[source], cx)
+                if starts_composition
+                    && all_selections_before.len() > 1
+                    && self.supports_multi_cursor()
+                {
+                    let all_ranges: Vec<Range<usize>> = all_selections_before
+                        .iter()
+                        .map(|sel| sel.start..sel.end)
+                        .collect();
+                    !guard(&all_ranges, cx)
+                } else {
+                    let source = self
+                        .projected_ime_edit
+                        .as_ref()
+                        .map_or_else(|| range.clone(), |edit| edit.start_byte..edit.old_end_byte);
+                    !guard(&[source], cx)
+                }
             })
         {
             return;
         }
 
-        let starts_composition = self.ime_marked_range.is_none();
         if starts_composition {
             self.ime_invalid_utf8 = !self.invalid_utf8.is_empty();
             // Even a canceled preedit separates the typing gestures on either
             // side; its no-op transaction must not reconnect those gestures.
             self.undo_manager.break_transaction_coalescing();
             self.undo_manager.begin_transaction();
+            if !self.selections.is_single() && self.supports_multi_cursor() {
+                self.ime_secondary_selections = self.selections.iter().skip(1).copied().collect();
+            } else {
+                self.ime_secondary_selections.clear();
+            }
         }
 
-        // Collapse any extra cursors so we never leave stale secondary cursors behind.
+        // Keep OS IME focused on the active selection while `ime_secondary_selections`
+        // preserves the remaining cursors until composition commits or cancels.
         self.selections.remove_all_but_active();
 
         M::pause_language_features_for_ime(self, cx);
@@ -6613,6 +7356,15 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         self.last_input_edits.clear();
         self.mode.adjust_auto_closed_pair(&range, new_text.len());
         self.text.replace(range.clone(), new_text);
+        if !self.ime_secondary_selections.is_empty() {
+            let delta = new_text.len() as isize - range.len() as isize;
+            for sel in &mut self.ime_secondary_selections {
+                if sel.start >= range.end {
+                    sel.start = sel.start.saturating_add_signed(delta);
+                    sel.end = sel.end.saturating_add_signed(delta);
+                }
+            }
+        }
 
         if self.is_single_line() {
             let pending_text = self.text.to_string();
@@ -6667,6 +7419,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             // Cancel selection, when cancel IME input.
             self.set_cursor_to(range.start);
             self.ime_marked_range = None;
+            if !self.ime_secondary_selections.is_empty() {
+                for sel in std::mem::take(&mut self.ime_secondary_selections) {
+                    self.selections.add(sel);
+                }
+                self.selections.merge_overlapping();
+            }
         } else {
             self.ime_marked_range = Some((range.start..range.start + new_text.len()).into());
             let new_range = new_selected_range_utf16
@@ -6691,8 +7449,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             Some(*self.active_selection()),
             &[],
         ) {
-            self.undo_manager
-                .record_selections(vec![selection_before], vec![*self.active_selection()]);
+            self.undo_manager.record_selections(
+                all_selections_before,
+                self.selections.iter().copied().collect(),
+            );
             self.undo_manager.record_auto_closed_pairs(
                 auto_closed_pairs_before,
                 self.mode.auto_closed_pairs().clone(),
@@ -6886,8 +7646,6 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
                     .on_action(window.listener_for(&entity, InputBaseState::select_down))
                     .on_action(window.listener_for(&entity, InputBaseState::page_up))
                     .on_action(window.listener_for(&entity, InputBaseState::page_down))
-                    .on_action(window.listener_for(&entity, InputBaseState::add_cursor_above))
-                    .on_action(window.listener_for(&entity, InputBaseState::add_cursor_below))
             })
             .on_action(window.listener_for(&entity, InputBaseState::on_action_select_all))
             .on_action(window.listener_for(&entity, InputBaseState::select_to_start_of_line))
@@ -6943,17 +7701,30 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
                 MouseButton::Left,
                 window.listener_for(&entity, InputBaseState::on_mouse_up),
             )
+            .on_mouse_down(
+                MouseButton::Middle,
+                window.listener_for(&entity, InputBaseState::on_mouse_down),
+            )
             .on_mouse_up(
                 MouseButton::Right,
                 window.listener_for(&entity, InputBaseState::on_mouse_up),
             )
+            .on_mouse_up(
+                MouseButton::Middle,
+                window.listener_for(&entity, InputBaseState::on_mouse_up),
+            )
             .on_mouse_move(window.listener_for(&entity, InputBaseState::on_mouse_move))
             .on_scroll(window.listener_for(&entity, InputBaseState::on_scroll_wheel))
-            .when(self.is_multi_line() && !self.disabled, |this| {
+            .when(self.supports_multi_cursor() && !self.disabled, |this| {
                 this.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             })
             .when(!self.disabled, |this| {
-                if self.is_multi_line() && window.modifiers().alt {
+                let columnar_cursor = self.supports_multi_cursor()
+                    && (self.column_select_start.is_some()
+                        || (window.modifiers().alt
+                            && (window.modifiers().shift
+                                || (cfg!(target_os = "linux") && window.modifiers().control))));
+                if columnar_cursor {
                     this.cursor_crosshair()
                 } else {
                     this.cursor_text()
@@ -11828,24 +12599,32 @@ mod tests {
         cx.update(crate::init);
         let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
-        for modifiers in [
-            gpui::Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                alt: true,
-                shift: true,
-                ..Default::default()
-            },
+        for (button, modifiers) in [
+            (MouseButton::Middle, gpui::Modifiers::default()),
+            (
+                MouseButton::Left,
+                gpui::Modifiers {
+                    alt: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
             #[cfg(target_os = "linux")]
-            gpui::Modifiers {
-                alt: true,
-                control: true,
-                ..Default::default()
-            },
+            (
+                MouseButton::Left,
+                gpui::Modifiers {
+                    alt: true,
+                    control: true,
+                    ..Default::default()
+                },
+            ),
         ] {
-            setup_cursors(&mut cx, &view.input, "|abcd\nabcd\nabcd");
+            let initial = if modifiers.shift {
+                "a|bcd\nabcd\nabcd"
+            } else {
+                "|abcd\nabcd\nabcd"
+            };
+            setup_cursors(&mut cx, &view.input, initial);
             cx.update(|window, cx| {
                 view.input.update(cx, |state, cx| state.focus(window, cx));
             });
@@ -11881,9 +12660,9 @@ mod tests {
                     );
                 });
             });
-            cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
-            cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
-            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            cx.simulate_mouse_down(start, button, modifiers);
+            cx.simulate_mouse_move(end, button, modifiers);
+            cx.simulate_mouse_up(end, button, modifiers);
             view.input.read_with(&cx, |state, _| {
                 let ranges: Vec<_> = state
                     .selections
@@ -11900,34 +12679,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_alt_drag_extends_upward_from_an_existing_cursor(cx: &mut TestAppContext) {
+    fn test_alt_drag_adds_incremental_selection_without_clearing_existing_cursors(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(crate::init);
         let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
-        setup_cursors(&mut cx, &view.input, "abcd\nabcd\na|bcd");
+        setup_cursors(&mut cx, &view.input, "a|bcd\nabcd\nabcd");
         cx.update(|window, cx| {
             view.input.update(cx, |state, cx| state.focus(window, cx));
         });
         let (start, end) = view.input.read_with(&cx, |state, _| {
             let layout = state.last_layout.as_ref().unwrap();
             let origin = state.last_bounds.unwrap().origin;
-            let local = layout.lines[0]
-                .position_for_index(1, layout, false)
-                .unwrap();
-            let x = layout.line_number_width + local.x;
-            (
-                origin + point(x, layout.line_height * 2.5),
-                origin + point(x, layout.line_height * 0.5),
-            )
+            let position = |row: usize, col| {
+                let local = layout.lines[row]
+                    .position_for_index(col, layout, false)
+                    .unwrap();
+                origin
+                    + point(
+                        layout.line_number_width + local.x,
+                        layout.line_height * (row as f32 + 0.5),
+                    )
+            };
+            (position(2, 1), position(2, 3))
         });
         let modifiers = gpui::Modifiers {
             alt: true,
             ..Default::default()
         };
         cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
-        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
-        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
-        assert_cursors(&mut cx, &view.input, "a|bcd\na|bcd\na|bcd");
+        cx.simulate_mouse_move(point(end.x - px(0.5), end.y), MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(point(end.x - px(0.5), end.y), MouseButton::Left, modifiers);
+        view.input.read_with(&cx, |state, _| {
+            let ranges: Vec<_> = state
+                .selections
+                .iter()
+                .map(|sel| sel.start..sel.end)
+                .collect();
+            assert_eq!(ranges, vec![1..1, 11..13]);
+        });
     }
 
     #[gpui::test]
@@ -11935,7 +12726,7 @@ mod tests {
         cx.update(crate::init);
         let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
-        setup_cursors(&mut cx, &view.input, "abcdef\nab\nabcdef");
+        setup_cursors(&mut cx, &view.input, "a|bcdef\nab\nabcdef");
         cx.update(|window, cx| {
             view.input.update(cx, |state, cx| state.focus(window, cx));
         });
@@ -11985,6 +12776,7 @@ mod tests {
         });
         let modifiers = gpui::Modifiers {
             alt: true,
+            shift: true,
             ..Default::default()
         };
         cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
@@ -11992,6 +12784,7 @@ mod tests {
         view.input.read_with(&cx, |state, _| {
             assert!(!state.selecting);
             assert!(state.column_select_start.is_none());
+            assert!(state.alt_drag_mode.is_none());
         });
     }
 
@@ -12125,16 +12918,17 @@ mod tests {
         cx.simulate_keystrokes("alt-shift-up");
         view.input
             .read_with(&cx, |state, _| assert_eq!(state.selections.len(), 2));
+        // Zed-style shrink back to 1 cursor when reversing direction, then extend down.
         #[cfg(target_os = "macos")]
-        cx.simulate_keystrokes("cmd-alt-down");
+        cx.simulate_keystrokes("cmd-alt-down cmd-alt-down");
         #[cfg(target_os = "windows")]
-        cx.simulate_keystrokes("ctrl-alt-down");
+        cx.simulate_keystrokes("ctrl-alt-down ctrl-alt-down");
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        cx.simulate_keystrokes("alt-shift-down");
+        cx.simulate_keystrokes("alt-shift-down alt-shift-down");
         view.input
-            .read_with(&cx, |state, _| assert_eq!(state.selections.len(), 3));
+            .read_with(&cx, |state, _| assert_eq!(state.selections.len(), 2));
         cx.simulate_keystrokes("x");
-        assert_cursors(&mut cx, &view.input, "ax|b\nax|b\nax|b");
+        assert_cursors(&mut cx, &view.input, "ab\nax|b\nax|b");
     }
 
     #[gpui::test]
@@ -13643,7 +14437,7 @@ mod tests {
 
     #[gpui::test]
     fn test_add_cursor_below_preserves_column(cx: &mut TestAppContext) {
-        let view = multi_line(cx);
+        let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 
@@ -13658,7 +14452,7 @@ mod tests {
 
     #[gpui::test]
     fn test_add_cursor_at_rejects_duplicates(cx: &mut TestAppContext) {
-        let view = multi_line(cx);
+        let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 
@@ -13793,7 +14587,7 @@ mod tests {
 
     #[gpui::test]
     fn test_adding_a_cursor_splits_the_typing_gesture(cx: &mut TestAppContext) {
-        let view = multi_line(cx);
+        let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 
@@ -14103,7 +14897,7 @@ mod tests {
 
     #[gpui::test]
     fn test_build_columnar_selection(cx: &mut TestAppContext) {
-        let view = multi_line(cx);
+        let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 
@@ -14124,7 +14918,7 @@ mod tests {
 
     #[gpui::test]
     fn test_columnar_selection_keeps_width_over_short_rows(cx: &mut TestAppContext) {
-        let view = multi_line(cx);
+        let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = view.input;
 

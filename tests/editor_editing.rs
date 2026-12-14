@@ -2,12 +2,15 @@
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, Focusable as _,
-    Render, Styled as _, TestAppContext, TestDispatcher, VisualTestContext, Window, point, px,
-    size,
+    Modifiers, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext,
+    TestDispatcher, VisualTestContext, Window, point, px, size,
 };
 use gpui_component::{
     Root,
-    input::{Editor, EditorState, InlayHint, Position, RopeExt as _},
+    input::{
+        AddCursorBelow, Editor, EditorState, InlayHint, Input, InputState, Position, RopeExt as _,
+        SelectNextOccurrence, Textarea, TextareaState,
+    },
 };
 
 struct EditorView {
@@ -967,4 +970,421 @@ fn fold_candidates_survive_edits_while_the_highlighter_reparses(cx: &mut TestApp
     });
     finish_parse(visual);
     assert!(!is_candidate(visual, 0));
+}
+
+fn selections(visual: &mut VisualTestContext, editor: &Entity<EditorState>) -> Vec<(usize, usize)> {
+    visual.update(|_, cx| editor.read(cx).selection_endpoints().collect())
+}
+
+#[test]
+fn multi_cursor_occurrence_selection_skip_all_and_cursor_undo_redo() {
+    let source = "foo foobar foo bar foo\n";
+    with_editor(source, false, true, false, |visual, editor| {
+        let select_next = if cfg!(target_os = "macos") {
+            "cmd-d"
+        } else {
+            "ctrl-d"
+        };
+        let skip_next = if cfg!(target_os = "macos") {
+            "cmd-shift-d"
+        } else {
+            "ctrl-shift-d"
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-shift-l"
+        } else {
+            "ctrl-shift-l"
+        };
+        let undo_cursor = if cfg!(target_os = "macos") {
+            "cmd-u"
+        } else {
+            "ctrl-u"
+        };
+        let redo_cursor = if cfg!(target_os = "macos") {
+            "cmd-shift-u"
+        } else {
+            "ctrl-shift-u"
+        };
+
+        // Cursor at end of first "foo" (whole-word mode skips "foobar").
+        select(visual, editor, 3..3);
+        visual.simulate_keystrokes(select_next);
+        assert_eq!(selections(visual, editor), vec![(0, 3)]);
+
+        visual.simulate_keystrokes(select_next);
+        assert_eq!(selections(visual, editor), vec![(0, 3), (11, 14)]);
+
+        // Skip second match and advance it to the third whole-word "foo".
+        visual.simulate_keystrokes(skip_next);
+        assert_eq!(selections(visual, editor), vec![(0, 3), (19, 22)]);
+
+        // Undo cursor jumps back to (0..3, 11..14), redo returns to (0..3, 19..22).
+        visual.simulate_keystrokes(undo_cursor);
+        assert_eq!(selections(visual, editor), vec![(0, 3), (11, 14)]);
+        visual.simulate_keystrokes(redo_cursor);
+        assert_eq!(selections(visual, editor), vec![(0, 3), (19, 22)]);
+
+        // Typing replaces all selected matches atomically.
+        visual.simulate_input("baz");
+        assert_eq!(text(visual, editor), "baz foobar foo bar baz\n");
+        let undo_edit = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        visual.simulate_keystrokes(undo_edit);
+        assert_eq!(text(visual, editor), "b foobar foo bar b\n");
+        visual.simulate_keystrokes(undo_edit);
+        assert_eq!(text(visual, editor), source);
+
+        // Manual substring selection (not whole-word) matches inside "foobar" too.
+        select(visual, editor, 0..3);
+        visual.simulate_keystrokes(select_all);
+        assert_eq!(
+            selections(visual, editor),
+            vec![(0, 3), (4, 7), (11, 14), (19, 22)]
+        );
+    });
+}
+
+#[test]
+fn multi_cursor_zed_vertical_shrink_and_line_ends_respect_crlf() {
+    let source = "alpha\r\nb\r\ncharlie\r\ndelta\r\n";
+    with_editor(source, false, true, false, |visual, editor| {
+        let add_above = if cfg!(target_os = "macos") {
+            "cmd-alt-up"
+        } else if cfg!(target_os = "windows") {
+            "ctrl-alt-up"
+        } else {
+            "shift-alt-up"
+        };
+        let add_below = if cfg!(target_os = "macos") {
+            "cmd-alt-down"
+        } else if cfg!(target_os = "windows") {
+            "ctrl-alt-down"
+        } else {
+            "shift-alt-down"
+        };
+
+        // Start at row 1 col 1 ("b|") and extend down twice, then reverse upward to shrink.
+        let line1_col1 = source.find('b').unwrap() + 1;
+        select(visual, editor, line1_col1..line1_col1);
+        visual.simulate_keystrokes(add_below);
+        visual.simulate_keystrokes(add_below);
+        assert_eq!(selections(visual, editor).len(), 3);
+
+        visual.simulate_keystrokes(add_above);
+        assert_eq!(selections(visual, editor).len(), 2);
+        visual.simulate_keystrokes(add_above);
+        assert_eq!(selections(visual, editor), vec![(line1_col1, line1_col1)]);
+
+        // Reversing again once back at anchor extends upward.
+        visual.simulate_keystrokes(add_above);
+        assert_eq!(selections(visual, editor), vec![(8, 8), (1, 1)]);
+
+        // Select from row 0 col 2 to row 2 col 0 (col-0 end row excluded) and split to line ends.
+        let row2_start = source.find("charlie").unwrap();
+        select(visual, editor, 2..row2_start);
+        visual.simulate_keystrokes("alt-shift-i");
+        // Row 0 ends before \r\n (5), row 1 ends before \r\n (8).
+        assert_eq!(selections(visual, editor), vec![(5, 5), (8, 8)]);
+        visual.simulate_input("!");
+        assert_eq!(text(visual, editor), "alpha!\r\nb!\r\ncharlie\r\ndelta\r\n");
+    });
+}
+
+#[test]
+fn multi_cursor_mouse_alt_gestures_middle_columnar_and_right_click() {
+    let source = "abcd efgh\nijkl mnop\nqrst uvwx\n";
+    with_editor(source, false, true, false, |visual, editor| {
+        let bounds_of = |visual: &mut VisualTestContext, range: std::ops::Range<usize>| {
+            visual.update(|_, cx| editor.read(cx).range_to_bounds(&range).unwrap())
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Alt+Click adds cursor, Alt+Click again removes it.
+        select(visual, editor, 1..1);
+        let second_row_b = bounds_of(visual, 11..12).left_center();
+        visual.simulate_click(second_row_b, alt);
+        assert_eq!(selections(visual, editor), vec![(1, 1), (11, 11)]);
+        visual.simulate_click(second_row_b, alt);
+        assert_eq!(selections(visual, editor), vec![(1, 1)]);
+
+        // Alt+Drag adds a free incremental range without clearing the first cursor.
+        let drag_start = bounds_of(visual, 11..12).left_center();
+        let drag_end = bounds_of(visual, 13..14).left_center();
+        visual.simulate_mouse_down(drag_start, MouseButton::Left, alt);
+        visual.simulate_mouse_move(drag_end, MouseButton::Left, alt);
+        visual.simulate_mouse_up(drag_end, MouseButton::Left, alt);
+        assert_eq!(selections(visual, editor), vec![(1, 1), (11, 13)]);
+
+        // Right-clicking inside the secondary selection preserves both cursors.
+        let in_secondary = bounds_of(visual, 11..13).center();
+        visual.simulate_mouse_down(in_secondary, MouseButton::Right, Modifiers::none());
+        visual.simulate_mouse_up(in_secondary, MouseButton::Right, Modifiers::none());
+        assert_eq!(selections(visual, editor), vec![(1, 1), (11, 13)]);
+
+        // Middle-click drag performs columnar selection.
+        let col_start = bounds_of(visual, 1..2).left_center();
+        let col_end = bounds_of(visual, 23..24).left_center();
+        visual.simulate_mouse_down(col_start, MouseButton::Middle, Modifiers::none());
+        visual.simulate_mouse_move(col_end, MouseButton::Middle, Modifiers::none());
+        visual.simulate_mouse_up(col_end, MouseButton::Middle, Modifiers::none());
+        assert_eq!(selections(visual, editor), vec![(1, 3), (11, 13), (21, 23)]);
+
+        // Alt+DoubleClick adds a word selection incrementally.
+        select(visual, editor, 0..4);
+        let word2 = bounds_of(visual, 15..19).center();
+        visual.simulate_mouse_down(word2, MouseButton::Left, alt);
+        visual.simulate_mouse_up(word2, MouseButton::Left, alt);
+        visual.update(|window, cx| {
+            let click_count = 2;
+            let event = gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: word2,
+                modifiers: alt,
+                click_count,
+                first_mouse: false,
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(event), cx);
+        });
+        visual.simulate_mouse_up(word2, MouseButton::Left, alt);
+        assert_eq!(selections(visual, editor), vec![(0, 4), (15, 19)]);
+
+        // Shift+Alt+Click creates multi-line cursors from the current cursor without dragging,
+        // and repeated Shift+Alt+Clicks adjust from the same anchor.
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        select(visual, editor, 1..1);
+        let row2_col1 = bounds_of(visual, 21..22).left_center();
+        visual.simulate_click(row2_col1, shift_alt);
+        assert_eq!(selections(visual, editor), vec![(1, 1), (11, 11), (21, 21)]);
+        let row1_col3 = bounds_of(visual, 13..14).left_center();
+        visual.simulate_click(row1_col3, shift_alt);
+        assert_eq!(selections(visual, editor), vec![(1, 3), (11, 13)]);
+
+        // Right-to-left Shift+Alt+Drag preserves horizontal direction as reversed selections.
+        select(visual, editor, 3..3);
+        let rtl_start = bounds_of(visual, 3..4).left_center();
+        let rtl_end = bounds_of(visual, 21..22).left_center();
+        visual.simulate_mouse_down(rtl_start, MouseButton::Left, shift_alt);
+        visual.simulate_mouse_move(rtl_end, MouseButton::Left, shift_alt);
+        visual.simulate_mouse_up(rtl_end, MouseButton::Left, shift_alt);
+        assert_eq!(selections(visual, editor), vec![(3, 1), (13, 11), (23, 21)]);
+
+        // Plain Shift+Click collapses multi-cursor back to a single selection.
+        let row0_col4 = bounds_of(visual, 4..5).left_center();
+        visual.simulate_click(
+            row0_col4,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(selections(visual, editor), vec![(3, 4)]);
+    });
+}
+
+#[test]
+fn multi_cursor_ime_composition_broadcasts_and_cancels_cleanly() {
+    let source = "a1 b2 c3\n";
+    with_editor(source, false, true, false, |visual, editor| {
+        select(visual, editor, 1..1);
+        visual.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.add_selection(4..4, cx);
+                state.add_selection(7..7, cx);
+            });
+        });
+        draw(visual);
+
+        // Preedit on active cursor shifts secondary selections and cancels cleanly.
+        visual.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+                assert_eq!(state.text().to_string(), "anihao1 b2 c3\n");
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(state.text().to_string(), source);
+            });
+        });
+        assert_eq!(selections(visual, editor), vec![(1, 1), (4, 4), (7, 7)]);
+
+        // Preedit followed by commit broadcasts Chinese text to every cursor in one undo step.
+        visual.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                state.replace_text_in_range(None, "你好", window, cx);
+            });
+        });
+        assert_eq!(text(visual, editor), "a你好1 b你好2 c你好3\n");
+        let after_commit = selections(visual, editor);
+        assert_eq!(after_commit.len(), 3);
+
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        assert_eq!(text(visual, editor), source);
+        assert_eq!(selections(visual, editor), vec![(1, 1), (4, 4), (7, 7)]);
+    });
+}
+
+#[test]
+fn multi_cursor_auto_close_skip_over_pair_delete_bracket_split_and_clipboard() {
+    with_editor("fn a\nfn b\n", false, true, false, |visual, editor| {
+        visual.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_highlighter("rust", cx);
+                state.set_selected_range(4..4, cx);
+                state.add_selection(9..9, cx);
+                let _ = window;
+            });
+        });
+        draw(visual);
+
+        // Auto-close `(` at all cursors, type inside, then skip-over `)`.
+        visual.simulate_input("(");
+        assert_eq!(text(visual, editor), "fn a()\nfn b()\n");
+        assert_eq!(selections(visual, editor), vec![(5, 5), (12, 12)]);
+
+        visual.simulate_input(")");
+        assert_eq!(text(visual, editor), "fn a()\nfn b()\n");
+        assert_eq!(selections(visual, editor), vec![(6, 6), (13, 13)]);
+
+        // Backspace inside `()` deletes both pairs atomically.
+        visual.simulate_keystrokes("left backspace");
+        assert_eq!(text(visual, editor), "fn a\nfn b\n");
+        assert_eq!(selections(visual, editor), vec![(4, 4), (9, 9)]);
+
+        // Bracket split `{|}` on Enter expands every cursor into its indented block.
+        visual.simulate_input(" {");
+        assert_eq!(text(visual, editor), "fn a {}\nfn b {}\n");
+        visual.simulate_keystrokes("enter");
+        assert_eq!(text(visual, editor), "fn a {\n  \n}\nfn b {\n  \n}\n");
+        assert_eq!(selections(visual, editor), vec![(9, 9), (21, 21)]);
+    });
+
+    // Multi-line per-cursor clipboard metadata preserves multi-line segments 1:1.
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    with_editor(
+        "a1\na2|b1\nb2|target1|target2",
+        false,
+        true,
+        false,
+        |visual, editor| {
+            let source = "a1\na2\nb1\nb2\ntarget1\ntarget2\n";
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_value(source, window, cx);
+                    state.set_selected_range(0..5, cx); // "a1\na2"
+                    state.add_selection(6..11, cx); // "b1\nb2"
+                });
+            });
+            visual.simulate_keystrokes(copy);
+            let t1 = source.find("target1").unwrap();
+            let t2 = source.find("target2").unwrap();
+            visual.update(|_, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(t1..t1 + 7, cx);
+                    state.add_selection(t2..t2 + 7, cx);
+                });
+            });
+            visual.simulate_keystrokes(paste);
+            assert_eq!(text(visual, editor), "a1\na2\nb1\nb2\na1\na2\nb1\nb2\n");
+        },
+    );
+}
+
+#[test]
+fn non_editor_inputs_and_textareas_do_not_create_multiple_cursors() {
+    struct InputsView {
+        single: Entity<InputState>,
+        textarea: Entity<TextareaState>,
+    }
+
+    impl Render for InputsView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+                .size_full()
+                .child(Input::new(&self.single))
+                .child(Textarea::new(&self.textarea))
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    let mut single = None;
+    let mut textarea = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let s = cx.new(|cx| InputState::new(window, cx).default_value("foo foo"));
+        let t = cx.new(|cx| TextareaState::new(window, cx).default_value("foo\nfoo\nfoo"));
+        single = Some(s.clone());
+        textarea = Some(t.clone());
+        let root = cx.new(|_| InputsView {
+            single: s,
+            textarea: t,
+        });
+        Root::new(root, window, cx)
+    });
+    let single = single.unwrap();
+    let textarea = textarea.unwrap();
+    draw(visual);
+
+    visual.update(|window, cx| {
+        single.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..3, cx);
+            cx.dispatch_action(&SelectNextOccurrence);
+            cx.dispatch_action(&AddCursorBelow);
+            assert_eq!(state.selection_endpoints().count(), 1);
+        });
+        textarea.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..3, cx);
+            cx.dispatch_action(&SelectNextOccurrence);
+            cx.dispatch_action(&AddCursorBelow);
+            assert_eq!(state.selection_endpoints().count(), 1);
+        });
+    });
+
+    // Also verify simulated keyboard shortcuts & Alt+Click on Textarea stay single-cursor.
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-d cmd-alt-down"
+    } else if cfg!(target_os = "windows") {
+        "ctrl-d ctrl-alt-down"
+    } else {
+        "ctrl-d shift-alt-down"
+    });
+    let target =
+        visual.update(|_, cx| textarea.read(cx).range_to_bounds(&(4..5)).unwrap().center());
+    visual.simulate_click(
+        target,
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    visual.update(|_, cx| {
+        assert_eq!(textarea.read(cx).selection_endpoints().count(), 1);
+    });
 }

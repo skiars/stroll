@@ -280,6 +280,14 @@ impl InputModeKind for EditorMode {
             .on_action(window.listener_for(entity, InputBaseState::on_action_rename_symbol))
             .on_action(window.listener_for(entity, InputBaseState::on_action_show_completions))
             .on_action(window.listener_for(entity, InputBaseState::on_action_go_to_definition))
+            .on_action(window.listener_for(entity, InputBaseState::add_cursor_above))
+            .on_action(window.listener_for(entity, InputBaseState::add_cursor_below))
+            .on_action(window.listener_for(entity, InputBaseState::select_next_occurrence))
+            .on_action(window.listener_for(entity, InputBaseState::skip_next_occurrence))
+            .on_action(window.listener_for(entity, InputBaseState::select_all_occurrences))
+            .on_action(window.listener_for(entity, InputBaseState::add_cursors_to_line_ends))
+            .on_action(window.listener_for(entity, InputBaseState::undo_cursor))
+            .on_action(window.listener_for(entity, InputBaseState::redo_cursor))
     }
 }
 

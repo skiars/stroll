@@ -6,8 +6,8 @@
 //! Note: diagnostics.rs is available in WASM, only syntax highlighting requires stubs.
 
 use gpui::{HighlightStyle, SharedString};
-use std::{collections::BTreeMap, ops::Range};
 use std::time::Duration;
+use std::{collections::BTreeMap, ops::Range};
 
 // Syntax highlighter stub. With `syntect` it names highlights for the
 // presentations that resolve styles themselves, such as a diff.
@@ -340,7 +340,10 @@ impl SyntaxColors {
         }
         .map(|s| s.into());
 
-        style.or_else(|| name.rsplit_once('.').and_then(|(prefix, _)| self.style(prefix)))
+        style.or_else(|| {
+            name.rsplit_once('.')
+                .and_then(|(prefix, _)| self.style(prefix))
+        })
     }
 
     pub fn style_for_index(&self, index: usize) -> Option<HighlightStyle> {

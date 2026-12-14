@@ -1044,7 +1044,10 @@ impl DiffState {
     /// Updates surviving files in place when the ordered set of paths is unchanged.
     pub fn reconcile_files(&mut self, files: Vec<DiffFile>, cx: &mut Context<Self>) {
         if files.len() != self.files.len()
-            || files.iter().zip(self.files.iter()).any(|(new, old)| new.path() != old.path())
+            || files
+                .iter()
+                .zip(self.files.iter())
+                .any(|(new, old)| new.path() != old.path())
         {
             let expanded = files
                 .iter()
@@ -1210,9 +1213,14 @@ impl DiffState {
         let line = (!matches!(row, DisplayRow::File(_)))
             .then(|| self.row_position(offset.item_ix))
             .flatten();
-        let text = line.as_ref().and_then(|line| self.source_text(line)).cloned();
+        let text = line
+            .as_ref()
+            .and_then(|line| self.source_text(line))
+            .cloned();
         Some(DiffViewportAnchor {
-            path, line, text,
+            path,
+            line,
+            text,
             offset: offset.offset_in_item,
             horizontal: self.horizontal_scroll.offset(),
         })
@@ -1228,8 +1236,11 @@ impl DiffState {
     pub fn reconcile_viewport_anchor(&self, anchor: &mut DiffViewportAnchor, sibling: &str) {
         if let Some(line) = anchor.line.as_ref() {
             let matches = |line: &DiffLinePosition| {
-                self.source_row(line).is_some() && anchor.text.as_ref()
-                    .is_none_or(|text| self.source_text(line) == Some(text))
+                self.source_row(line).is_some()
+                    && anchor
+                        .text
+                        .as_ref()
+                        .is_none_or(|text| self.source_text(line) == Some(text))
             };
             if matches(line) {
                 return;
@@ -1257,13 +1268,20 @@ impl DiffState {
                 })
                 .min_by_key(|(candidate, _)| {
                     let distance = candidate.line_number().abs_diff(line.line());
-                    let same = anchor.text.as_ref().is_some_and(|text| text == candidate.text());
+                    let same = anchor
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| text == candidate.text());
                     // A nearby identical line can move when the index gains or loses lines.
                     (!(same && distance <= 200), distance)
                 });
             if let Some((candidate, path)) = nearest {
                 anchor.path = path.clone();
-                anchor.line = Some(DiffLinePosition::new(path.clone(), side, candidate.line_number()));
+                anchor.line = Some(DiffLinePosition::new(
+                    path.clone(),
+                    side,
+                    candidate.line_number(),
+                ));
                 return;
             }
         }

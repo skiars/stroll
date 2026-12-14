@@ -83,6 +83,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.undo_manager.break_transaction_coalescing();
+        self.reset_multi_cursor_modes();
         self.selections.remove_all_but_active();
         let offset = self.grapheme_boundary(offset, Bias::Left);
         self.cursor_line_end_affinity = line_end_affinity;
@@ -232,6 +233,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.undo_manager.break_transaction_coalescing();
+        self.reset_multi_cursor_modes();
         let mut active_affinity = false;
         let new_selections: Vec<CursorSelection> = self
             .selections

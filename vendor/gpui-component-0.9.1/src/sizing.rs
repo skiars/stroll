@@ -273,7 +273,9 @@ impl<T: Styled> StyleSized<T> for T {
 
     #[inline]
     fn input_size(self, size: Size) -> Self {
-        self.input_px(size).py(size.control_padding_y()).input_h(size)
+        self.input_px(size)
+            .py(size.control_padding_y())
+            .input_h(size)
     }
 
     #[inline]

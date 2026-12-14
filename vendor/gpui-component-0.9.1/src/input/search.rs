@@ -17,7 +17,7 @@ use crate::{
     h_flex,
     input::{
         Enter, Escape, IndentInline, Input, InputBaseState, InputEvent, InputState, MoveDown,
-        MoveUp, OutdentInline, Replace, TextareaState,
+        MoveUp, OutdentInline, Replace, SelectAllSearchMatches, TextareaState,
     },
     label::Label,
     popover::Popover,
@@ -36,7 +36,14 @@ const DOCUMENT_HIGHLIGHT_LIMIT: usize = 5000;
 actions!(input, [Tab]);
 
 pub(super) fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Escape, Some("DocumentFind"))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", Escape, Some("DocumentFind")),
+        KeyBinding::new(
+            "alt-enter",
+            SelectAllSearchMatches,
+            Some("SearchPanel && !VimMode"),
+        ),
+    ]);
 }
 
 pub type DocumentFind = SearchPanel<TextViewState>;
@@ -68,6 +75,9 @@ pub trait SearchTarget: Sized + 'static {
     }
     fn set_replace_mode(&mut self, _: bool, _: &mut Context<Self>) {}
     fn replace_match(&mut self, _: &str, _: bool, _: &mut Window, _: &mut Context<Self>) {}
+    fn select_all_matches(&mut self, _: &mut Context<Self>) -> bool {
+        false
+    }
 }
 
 impl<M: InputModeKind> SearchTarget for InputBaseState<M> {
@@ -125,6 +135,10 @@ impl<M: InputModeKind> SearchTarget for InputBaseState<M> {
         } else {
             self.replace_current_search_match(replacement, window, cx);
         }
+    }
+
+    fn select_all_matches(&mut self, cx: &mut Context<Self>) -> bool {
+        self.select_all_search_matches(cx)
     }
 }
 
@@ -639,6 +653,27 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.toggle_replace_mode(window, cx);
     }
 
+    fn on_action_select_all_matches(
+        &mut self,
+        _: &SelectAllSearchMatches,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self
+            .target
+            .update(cx, |target, cx| {
+                let selected = target.select_all_matches(cx);
+                if selected {
+                    target.focus_search_target(window, cx);
+                }
+                selected
+            })
+            .unwrap_or(false);
+        if !selected {
+            cx.propagate();
+        }
+    }
+
     /// Toggle the replace field, and move focus to the field that is going to be used.
     fn toggle_replace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.replaceable(cx) {
@@ -1089,6 +1124,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             .on_action(cx.listener(Self::on_action_tab))
             .on_action(cx.listener(Self::on_action_tab_prev))
             .on_action(cx.listener(Self::on_action_replace))
+            .on_action(cx.listener(Self::on_action_select_all_matches))
             .on_prepaint({
                 let entity = cx.weak_entity();
                 move |bounds, _, cx| {

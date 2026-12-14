@@ -1794,7 +1794,10 @@ fn render_unified_cell(
 fn diff_code_style(
     side: DiffSide,
     cx: &App,
-) -> Option<&(crate::highlighter::TintedSyntax, crate::highlighter::TintedSyntax)> {
+) -> Option<&(
+    crate::highlighter::TintedSyntax,
+    crate::highlighter::TintedSyntax,
+)> {
     let theme = &cx.theme().highlight_theme.style;
     match side {
         DiffSide::Original => theme.diff_removed.as_ref(),
@@ -1827,7 +1830,10 @@ fn line_highlights(
     {
         highlights.push((
             0..line.display().len(),
-            HighlightStyle { color: Some(foreground), ..Default::default() },
+            HighlightStyle {
+                color: Some(foreground),
+                ..Default::default()
+            },
         ));
     }
     if let Some(presentation) = presentation {
@@ -1838,7 +1844,9 @@ fn line_highlights(
             let inline_background = contrast
                 .map(|(_, inline)| inline.background)
                 .unwrap_or_else(|| status.opacity(0.3));
-            let inline_syntax = contrast.filter(|_| !selected).map(|(_, inline)| &inline.syntax);
+            let inline_syntax = contrast
+                .filter(|_| !selected)
+                .map(|(_, inline)| &inline.syntax);
             let inline_highlights = inline_syntax
                 .filter(|_| code.syntax_highlight)
                 .map(|syntax| presentation.syntax_highlights(line, side, ix, syntax))
@@ -2128,16 +2136,15 @@ fn code_line(
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(code.font_size)
         .line_height(code.row_height)
-        .when_some(cx.theme().highlight_theme.style.editor_background, |this, surface| {
-            this.bg(surface)
-        })
+        .when_some(
+            cx.theme().highlight_theme.style.editor_background,
+            |this, surface| this.bg(surface),
+        )
         .when(changed && code.change_background, |this| {
-            this.bg(
-                diff_code_style(side, cx)
-                    .filter(|_| conflict_part.is_none())
-                    .map(|(row, _)| row.background)
-                    .unwrap_or_else(|| status.opacity(0.12)),
-            )
+            this.bg(diff_code_style(side, cx)
+                .filter(|_| conflict_part.is_none())
+                .map(|(row, _)| row.background)
+                .unwrap_or_else(|| status.opacity(0.12)))
         })
         // An overlay, so the change background shows through a translucent fill.
         .when_some(decoration, |this, background| {

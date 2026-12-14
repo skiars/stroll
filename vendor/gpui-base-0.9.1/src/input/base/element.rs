@@ -1360,14 +1360,22 @@ impl<M: InputModeKind> TextElement<M> {
                     // An already visible popup owns its own pointer handoff.
                     M::leave_hover_hitbox(&state, cx);
                 }
-                if event.dragging() {
+                let is_middle_column_drag = event.pressed_button == Some(MouseButton::Middle)
+                    && state.read(cx).column_select_start.is_some();
+                if event.dragging() || is_middle_column_drag {
                     state.update(cx, |state, cx| {
                         state.on_drag_move(event, window, cx);
                     });
                 } else if !window.has_long_press_capture(&state)
                     && (state.read(cx).selecting || state.read(cx).column_select_start.is_some())
                 {
-                    state.update(cx, |state, _| state.end_mouse_selection());
+                    state.update(cx, |state, cx| {
+                        let had_alt_drag = state.alt_drag_mode.is_some();
+                        state.end_mouse_selection();
+                        if had_alt_drag {
+                            cx.notify();
+                        }
+                    });
                 }
             }
         });
@@ -1394,11 +1402,20 @@ impl<M: InputModeKind> TextElement<M> {
             let state = self.state.clone();
             move |event: &MouseUpEvent, phase, window, cx| {
                 if phase.capture()
-                    && matches!(event.button, MouseButton::Left | MouseButton::Right)
+                    && matches!(
+                        event.button,
+                        MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                    )
                     && !window.has_long_press_capture(&state)
                     && (state.read(cx).selecting || state.read(cx).column_select_start.is_some())
                 {
-                    state.update(cx, |state, _| state.end_mouse_selection());
+                    state.update(cx, |state, cx| {
+                        let had_alt_drag = state.alt_drag_mode.is_some();
+                        state.end_mouse_selection();
+                        if had_alt_drag {
+                            cx.notify();
+                        }
+                    });
                 }
             }
         });

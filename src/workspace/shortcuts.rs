@@ -32,6 +32,8 @@ pub(super) type Overrides = BTreeMap<String, Vec<String>>;
 
 const INPUT: &str = "Input";
 const EDITOR: &str = "Input && mode == editor";
+const EDITOR_MULTI_CURSOR: &str = "Input && mode == editor && !VimMode";
+const SEARCH_PANEL_MULTI_CURSOR: &str = "SearchPanel && !VimMode";
 const INPUT_PASTE_ALIAS: &str = "Input && (mode != editor || !VimMode)";
 const SOURCE_EDITOR: &str = "WorkspaceEditor > (Input && mode == editor && !Locator)";
 const OUTSIDE_TERMINAL: &str = "!Terminal && !Locator";
@@ -641,6 +643,28 @@ fn shared_command(binding: &KeyBinding) -> Option<SharedCommand> {
             ("down", _, true) => "editor.duplicate_line_down",
             _ => return None,
         }
+    } else if context == EDITOR_MULTI_CURSOR {
+        if action.is::<input::AddCursorAbove>() {
+            "editor.add_cursor_above"
+        } else if action.is::<input::AddCursorBelow>() {
+            "editor.add_cursor_below"
+        } else if action.is::<input::SelectNextOccurrence>() {
+            "editor.select_next_occurrence"
+        } else if action.is::<input::SkipNextOccurrence>() {
+            "editor.skip_next_occurrence"
+        } else if action.is::<input::SelectAllOccurrences>() {
+            "editor.select_all_occurrences"
+        } else if action.is::<input::AddCursorsToLineEnds>() {
+            "editor.add_cursors_to_line_ends"
+        } else if action.is::<input::UndoCursor>() {
+            "editor.undo_cursor"
+        } else if action.is::<input::RedoCursor>() {
+            "editor.redo_cursor"
+        } else {
+            return None;
+        }
+    } else if context == SEARCH_PANEL_MULTI_CURSOR && action.is::<input::SelectAllSearchMatches>() {
+        "editor.select_all_search_matches"
     } else {
         return None;
     };
@@ -1193,6 +1217,7 @@ fn context_stacks() -> Vec<(&'static str, Vec<KeyContext>)> {
         ("reader", &["Reader WorkspaceDocs", "Text VimReader"]),
         ("editor", &["WorkspaceEditor", "Reader"]),
         ("finder", &["WorkspaceEditor", "DocumentFind", "Input"]),
+        ("finder", &["WorkspaceEditor", "SearchPanel", "Input"]),
         ("tree", &["WorkspaceEditor", "FileTree WorkspaceFileTree"]),
         (
             "tree",
@@ -1387,6 +1412,19 @@ mod tests {
             gpui_component::init(cx);
             ensure(cx);
             assert!(command_ids(cx).contains(&"editor.rename_symbol"));
+            for id in [
+                "editor.add_cursor_above",
+                "editor.add_cursor_below",
+                "editor.select_next_occurrence",
+                "editor.skip_next_occurrence",
+                "editor.select_all_occurrences",
+                "editor.add_cursors_to_line_ends",
+                "editor.undo_cursor",
+                "editor.redo_cursor",
+                "editor.select_all_search_matches",
+            ] {
+                assert!(command_ids(cx).contains(&id), "missing command {id}");
+            }
             let config = |entries: &[(&str, &[&str])]| {
                 entries
                     .iter()

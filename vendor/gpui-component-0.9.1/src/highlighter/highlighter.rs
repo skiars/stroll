@@ -1,6 +1,6 @@
+use super::brackets;
 #[cfg(test)]
 use crate::highlighter::HighlightTheme;
-use super::brackets;
 use crate::highlighter::{LanguageRegistry, RegisteredTokenizer, TokenizerState};
 use std::cell::Cell;
 
@@ -1406,9 +1406,15 @@ impl SyntaxHighlighter {
         let Some(d0) = theme.style(brackets::BRACKET_CAPTURE_NAMES[0]) else {
             return Vec::new();
         };
-        let d1 = theme.style(brackets::BRACKET_CAPTURE_NAMES[1]).unwrap_or(d0);
-        let d2 = theme.style(brackets::BRACKET_CAPTURE_NAMES[2]).unwrap_or(d0);
-        let d3 = theme.style(brackets::BRACKET_CAPTURE_NAMES[3]).unwrap_or(d0);
+        let d1 = theme
+            .style(brackets::BRACKET_CAPTURE_NAMES[1])
+            .unwrap_or(d0);
+        let d2 = theme
+            .style(brackets::BRACKET_CAPTURE_NAMES[2])
+            .unwrap_or(d0);
+        let d3 = theme
+            .style(brackets::BRACKET_CAPTURE_NAMES[3])
+            .unwrap_or(d0);
         let unmatched = theme
             .style(brackets::BRACKET_UNMATCHED_CAPTURE)
             .unwrap_or(d0);

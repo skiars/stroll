@@ -54,7 +54,7 @@ impl RangeBounds<usize> for Selection {
 
 use gpui::Pixels;
 
-use super::selection::CursorId;
+pub(in crate::input) use super::selection::CursorId;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct CursorSelection {
@@ -160,6 +160,52 @@ impl Selections {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &CursorSelection> {
         self.selections.iter()
+    }
+
+    /// Returns the most recently created selection (highest `CursorId`),
+    /// which stays accurate even after `merge_overlapping()` reorders `selections`.
+    pub(super) fn newest(&self) -> &CursorSelection {
+        self.selections
+            .iter()
+            .max_by_key(|sel| sel.id)
+            .expect("Selections always has at least one selection")
+    }
+
+    /// Finds a mutable selection by its `CursorId`.
+    pub(super) fn find_mut(&mut self, id: CursorId) -> Option<&mut CursorSelection> {
+        self.selections.iter_mut().find(|sel| sel.id == id)
+    }
+
+    /// Removes the selection with `id` if more than one selection exists.
+    /// When the active selection (index 0) is removed, the next selection becomes active.
+    pub(super) fn remove_by_id(&mut self, id: CursorId) -> bool {
+        if self.selections.len() <= 1 {
+            return false;
+        }
+        let Some(pos) = self.selections.iter().position(|sel| sel.id == id) else {
+            return false;
+        };
+        self.selections.remove(pos);
+        true
+    }
+
+    /// Removes every selection whose `CursorId` is in `ids`, keeping at least
+    /// one selection alive.
+    pub(super) fn remove_ids(&mut self, ids: &[CursorId]) -> bool {
+        if self.selections.len() <= 1 || ids.is_empty() {
+            return false;
+        }
+        let before = self.selections.len();
+        let mut remaining = self.selections.len();
+        self.selections.retain(|sel| {
+            if remaining > 1 && ids.contains(&sel.id) {
+                remaining -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.selections.len() != before
     }
 
     /// Returns the number of selections (always `>= 1`).
