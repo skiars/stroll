@@ -10,10 +10,13 @@ mod inline_arrow;
 mod management;
 mod messages;
 mod operations;
+mod patch;
 mod ref_picker;
+mod reflog;
 mod review;
 mod revisions;
 pub(super) mod source_history;
+mod stash;
 mod tree;
 mod vim;
 
@@ -31,13 +34,13 @@ use anyhow::Result;
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     diff::{
         DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffState, DiffViewportAnchor,
     },
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, TextareaState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     resizable::HandleEdge,
     scroll::{Scrollbar, ScrollbarMode},
     tooltip::{ManagedTooltipExt as _, Tooltip},
@@ -333,6 +336,14 @@ enum CompactPane {
     HistoryDismissed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HistoryViewMode {
+    #[default]
+    Commits,
+    Stashes,
+    Reflog,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct FileReveal {
     path: String,
@@ -526,7 +537,10 @@ pub(super) struct GitPanel {
     project_gradient: bool,
     focus: FocusHandle,
     ref_picker: ref_picker::RefPicker,
-    management_filters: [SharedString; 3],
+    management_filters: [SharedString; 4],
+    history_mode: HistoryViewMode,
+    stash: stash::StashPanelState,
+    reflog: reflog::ReflogPanelState,
     commit: CommitComposeState,
     empty_review_scroll: ScrollHandle,
     filter_input: Entity<InputState>,
@@ -774,6 +788,9 @@ impl GitPanel {
             focus: cx.focus_handle(),
             ref_picker,
             management_filters: Default::default(),
+            history_mode: HistoryViewMode::Commits,
+            stash: stash::StashPanelState::new(window, cx),
+            reflog: reflog::ReflogPanelState::new(window, cx),
             commit: CommitComposeState {
                 input: commit_input,
                 message: commit_message,
@@ -1126,6 +1143,9 @@ impl GitPanel {
                 }
                 let counts = worktree_counts(&history.changes);
                 let progress = backend.history_progress()?;
+                let stashes = backend
+                    .supports_tags_and_stash()
+                    .then(|| backend.stash_list());
                 let rewrite = if previous_tip.as_ref().is_some_and(|(branch, oid)| {
                     branch == &history.checkout && oid == &history.head
                 }) {
@@ -1138,6 +1158,7 @@ impl GitPanel {
                     counts,
                     paths,
                     progress,
+                    stashes,
                     rewrite,
                     check_commit,
                     restored,
@@ -1147,7 +1168,33 @@ impl GitPanel {
             _ = this.update_in(cx, move |this, window, cx| {
                 this.history_loading = false;
                 match result {
-                    Ok((history, counts, paths, progress, rewrite, check_commit, restored)) => {
+                    Ok((
+                        history,
+                        counts,
+                        paths,
+                        progress,
+                        stashes,
+                        rewrite,
+                        check_commit,
+                        restored,
+                    )) => {
+                        if let Some(stashes) = stashes {
+                            match stashes {
+                                Ok(entries) => {
+                                    this.stash.entries = entries;
+                                    this.stash.error = None;
+                                }
+                                Err(error) => {
+                                    if this.history_mode == HistoryViewMode::Stashes {
+                                        this.stash.error = Some(error.to_string());
+                                    }
+                                }
+                            }
+                            App::notify(cx, this.history_pane.entity_id());
+                        }
+                        if this.history_mode == HistoryViewMode::Reflog {
+                            this.refresh_reflog(false, window, cx);
+                        }
                         if restored && let Some(branch) = &history.checkout {
                             super::toast::post(
                                 messages::backup_restored(branch, history.head.as_deref()),
@@ -2230,13 +2277,23 @@ impl GitPanel {
                         };
                         if scoped {
                             let mut menu = menu.item(copy_item());
-                            if let Ok(branch_items) = menu_view.read_with(cx, |panel, cx| {
-                                panel.commit_branch_items(&commit, &menu_view, cx)
-                            }) && !branch_items.is_empty()
+                            if let Ok((primary_branch, more_branch, patch_menu)) = menu_view
+                                .read_with(cx, |panel, cx| {
+                                    (
+                                        panel.commit_branch_items(&commit, &menu_view, cx),
+                                        panel.commit_more_branch_items(&commit, &menu_view, cx),
+                                        panel.commit_patch_items(&commit, &menu_view),
+                                    )
+                                })
                             {
-                                menu = branch_items
-                                    .into_iter()
-                                    .fold(menu.separator(), PopupMenu::item);
+                                menu = append_commit_branch_menus(
+                                    menu,
+                                    primary_branch,
+                                    more_branch,
+                                    window,
+                                    cx,
+                                );
+                                menu = append_commit_patch_submenu(menu, patch_menu, window, cx);
                             }
                             return menu;
                         }
@@ -2248,52 +2305,65 @@ impl GitPanel {
                         let cherry_pick_base = base.clone();
                         let cherry_pick_view = menu_view.clone();
                         let menu_commit = commit.clone();
-                        let build = move |mut menu: PopupMenu,
-                                          cherry_pick: Option<PopupMenuItem>,
-                                          cx: &App| {
-                            if let Some(target) = comparison_target.clone() {
-                                let view = menu_view.clone();
-                                let base = base.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(t!("git.compare_with", target = target))
-                                        .icon(IconName::GitCompareArrows)
-                                        .on_click(move |_, window, cx| {
-                                            _ = view.update(cx, |this, cx| {
-                                                this.compare_with_base(&base, window, cx)
-                                            });
-                                        }),
-                                );
-                            }
-                            if let Ok((mark, branch_items, items)) =
-                                menu_view.read_with(cx, |panel, cx| {
-                                    (
-                                        panel.mark_commits_item(&base),
-                                        panel.commit_branch_items(&menu_commit, &menu_view, cx),
-                                        panel.history_commands(
-                                            &base, &subject, merge, &menu_view, cx,
-                                        ),
-                                    )
-                                })
-                            {
-                                menu = menu.item(copy_item()).item(mark);
-                                if !branch_items.is_empty() {
-                                    menu = branch_items
-                                        .into_iter()
-                                        .fold(menu.separator(), PopupMenu::item);
+                        let build =
+                            move |mut menu: PopupMenu,
+                                  cherry_pick: Option<PopupMenuItem>,
+                                  window: &mut Window,
+                                  cx: &mut Context<PopupMenu>| {
+                                if let Some(target) = comparison_target.clone() {
+                                    let view = menu_view.clone();
+                                    let base = base.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t!("git.compare_with", target = target))
+                                            .icon(IconName::GitCompareArrows)
+                                            .on_click(move |_, window, cx| {
+                                                _ = view.update(cx, |this, cx| {
+                                                    this.compare_with_base(&base, window, cx)
+                                                });
+                                            }),
+                                    );
                                 }
-                                if !items.is_empty() {
+                                if let Ok((mark, primary_branch, more_branch, patch_menu, items)) =
+                                    menu_view.read_with(cx, |panel, cx| {
+                                        (
+                                            panel.mark_commits_item(&base),
+                                            panel.commit_branch_items(&menu_commit, &menu_view, cx),
+                                            panel.commit_more_branch_items(
+                                                &menu_commit,
+                                                &menu_view,
+                                                cx,
+                                            ),
+                                            panel.commit_patch_items(&menu_commit, &menu_view),
+                                            panel.history_commands(
+                                                &base, &subject, merge, &menu_view, cx,
+                                            ),
+                                        )
+                                    })
+                                {
+                                    menu = menu.item(copy_item()).item(mark);
+                                    menu = append_commit_branch_menus(
+                                        menu,
+                                        primary_branch,
+                                        more_branch,
+                                        window,
+                                        cx,
+                                    );
                                     menu =
-                                        items.into_iter().fold(menu.separator(), PopupMenu::item);
+                                        append_commit_patch_submenu(menu, patch_menu, window, cx);
+                                    if !items.is_empty() {
+                                        menu = items
+                                            .into_iter()
+                                            .fold(menu.separator(), PopupMenu::item);
+                                    }
+                                } else {
+                                    menu = menu.item(copy_item());
                                 }
-                            } else {
-                                menu = menu.item(copy_item());
-                            }
-                            if let Some(item) = cherry_pick {
-                                menu = menu.separator().item(item);
-                            }
-                            menu
-                        };
-                        let menu = build(menu, None, cx);
+                                if let Some(item) = cherry_pick {
+                                    menu = menu.separator().item(item);
+                                }
+                                menu
+                            };
+                        let menu = build(menu, None, window, cx);
                         if let Ok(Some((backend, expected))) =
                             cherry_pick_view.read_with(cx, |panel, _| {
                                 let selection = panel.cherry_pick_selection(&commit.oid)?;
@@ -2317,8 +2387,8 @@ impl GitPanel {
                                                 )
                                             })
                                         {
-                                            menu.rebuild(window, cx, |menu, _, cx| {
-                                                build(menu, Some(item), cx)
+                                            menu.rebuild(window, cx, |menu, window, cx| {
+                                                build(menu, Some(item), window, cx)
                                             });
                                         }
                                     });
@@ -2332,6 +2402,144 @@ impl GitPanel {
                 })
         })
         .size_full();
+        let show_stashes = !scoped && self.history_mode == HistoryViewMode::Stashes;
+        let show_reflog = !scoped && self.history_mode == HistoryViewMode::Reflog;
+        let show_commits = !show_stashes && !show_reflog;
+        let title_control = if selected_count > 1 {
+            div()
+                .flex_1()
+                .font_semibold()
+                .text_size(pane_title_size(cx))
+                .debug_selector(|| "git-history-selected-count".into())
+                .child(t!("git.history_edit_selected", count = selected_count))
+                .into_any_element()
+        } else if scoped {
+            div()
+                .flex_1()
+                .font_semibold()
+                .text_size(pane_title_size(cx))
+                .child(t!("git.history"))
+                .into_any_element()
+        } else {
+            let mode = self.history_mode;
+            let stash_count = self.stash.entries.len();
+            let weak = cx.weak_entity();
+            let mode_label = match mode {
+                HistoryViewMode::Commits => t!("git.history"),
+                HistoryViewMode::Stashes => t!("git.stashes"),
+                HistoryViewMode::Reflog => t!("git.reflog"),
+            };
+            let trigger = quiet_button("git-history-mode-trigger")
+                .debug_selector(|| "git-history-mode-trigger".into())
+                .h(px(24.))
+                .px_1()
+                .ml(px(-4.))
+                .rounded(px(4.))
+                .group("history-mode-caret")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(colors.ink)
+                        .hover(colors.hover)
+                        .active(colors.soft),
+                )
+                .tooltip(t!("git.history_mode_tooltip"))
+                .accessibility_label(t!("git.history_mode_tooltip"))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_semibold()
+                                .text_size(pane_title_size(cx))
+                                .text_color(colors.ink)
+                                .child(mode_label),
+                        )
+                        .when(mode == HistoryViewMode::Stashes && stash_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(colors.soft)
+                                    .text_size(GIT_BADGE_SIZE)
+                                    .text_color(colors.muted)
+                                    .child(stash_count.to_string()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colors.muted.opacity(0.42))
+                                .group_hover("history-mode-caret", |style| {
+                                    style.text_color(colors.ink)
+                                })
+                                .child(Icon::new(IconName::ChevronDown).with_size(px(12.))),
+                        ),
+                )
+                .dropdown_menu(move |menu, _, _| {
+                    let commits_view = weak.clone();
+                    let stashes_view = weak.clone();
+                    let reflog_view = weak.clone();
+                    let stash_label = if stash_count > 0 {
+                        format!("{} ({stash_count})", t!("git.stashes"))
+                    } else {
+                        t!("git.stashes").into_owned()
+                    };
+                    menu.min_w(px(164.))
+                        .check_side(gpui_component::Side::Right)
+                        .item_with_check(
+                            PopupMenuItem::new(t!("git.history"))
+                                .icon(IconName::GitCommitHorizontal)
+                                .on_click(move |_, _, cx| {
+                                    _ = commits_view.update(cx, |this, cx| {
+                                        this.set_history_mode(HistoryViewMode::Commits, None, cx);
+                                    });
+                                }),
+                            mode == HistoryViewMode::Commits,
+                        )
+                        .item_with_check(
+                            PopupMenuItem::new(stash_label)
+                                .icon(IconName::Archive)
+                                .on_click(move |_, window, cx| {
+                                    _ = stashes_view.update(cx, |this, cx| {
+                                        this.set_history_mode(
+                                            HistoryViewMode::Stashes,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            mode == HistoryViewMode::Stashes,
+                        )
+                        .item_with_check(
+                            PopupMenuItem::new(t!("git.reflog"))
+                                .icon(IconName::RotateCcwClock)
+                                .on_click(move |_, window, cx| {
+                                    _ = reflog_view.update(cx, |this, cx| {
+                                        this.set_history_mode(
+                                            HistoryViewMode::Reflog,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            mode == HistoryViewMode::Reflog,
+                        )
+                });
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(trigger)
+                .into_any_element()
+        };
         v_flex()
             .id("git-history")
             .relative()
@@ -2349,21 +2557,8 @@ impl GitPanel {
                             .debug_selector(|| "git-history-toolbar".into())
                             .h(GIT_TOOLBAR_HEIGHT)
                             .flex_shrink_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_semibold()
-                                    .text_size(pane_title_size(cx))
-                                    .when(selected_count > 1, |title| {
-                                        title.debug_selector(|| "git-history-selected-count".into())
-                                    })
-                                    .child(if selected_count > 1 {
-                                        t!("git.history_edit_selected", count = selected_count)
-                                    } else {
-                                        t!("git.history")
-                                    }),
-                            )
+                            .gap_1()
+                            .child(title_control)
                             .child(
                                 icon_control(
                                     "git-refresh",
@@ -2381,17 +2576,24 @@ impl GitPanel {
                     .when_some(self.source_history.as_ref(), |pane, scope| {
                         pane.child(self.source_history_header(scope, colors, cx))
                     })
-                    .when(!scoped, |pane| {
+                    .when(!scoped && show_commits, |pane| {
                         pane.child(self.render_ref_picker(window, cx, colors))
                             .child(div().debug_selector(|| "git-commit-search".into()).child(
                                 search_input(&self.commit.input, "git-commit-search", window, cx),
                             ))
                     }),
             )
-            .when_some(self.history_error.clone(), |panel, error| {
-                panel.child(message(error, colors.warning))
+            .when(show_stashes, |panel| {
+                panel.child(self.render_stash_pane_body(colors, window, cx))
             })
-            .when(count > 0, |panel| {
+            .when(show_reflog, |panel| {
+                panel.child(self.render_reflog_pane_body(colors, window, cx))
+            })
+            .when_some(
+                show_commits.then_some(self.history_error.clone()).flatten(),
+                |panel, error| panel.child(message(error, colors.warning)),
+            )
+            .when(show_commits && count > 0, |panel| {
                 panel.child(
                     div()
                         .relative()
@@ -2456,7 +2658,7 @@ impl GitPanel {
                 )
             })
             .when(
-                self.commits.is_empty() && self.history_error.is_none(),
+                show_commits && self.commits.is_empty() && self.history_error.is_none(),
                 |panel| {
                     panel.child(message(
                         if self.history.is_none() && self.history_loading || self.commits_loading {
@@ -2473,7 +2675,10 @@ impl GitPanel {
                 },
             )
             .when(
-                self.commits_loading && self.more && self.history_page_error.is_none(),
+                show_commits
+                    && self.commits_loading
+                    && self.more
+                    && self.history_page_error.is_none(),
                 |panel| {
                     panel.child(
                         div()
@@ -2486,27 +2691,32 @@ impl GitPanel {
                     )
                 },
             )
-            .when_some(self.history_page_error.clone(), |panel, error| {
-                panel.child(
-                    h_flex()
-                        .gap_1()
-                        .p_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(message(error, colors.warning)),
-                        )
-                        .child(
-                            quiet_button("git-retry-history-page")
-                                .small()
-                                .label(t!("common.retry"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.load_commits(true, window, cx);
-                                })),
-                        ),
-                )
-            })
+            .when_some(
+                show_commits
+                    .then_some(self.history_page_error.clone())
+                    .flatten(),
+                |panel, error| {
+                    panel.child(
+                        h_flex()
+                            .gap_1()
+                            .p_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(message(error, colors.warning)),
+                            )
+                            .child(
+                                quiet_button("git-retry-history-page")
+                                    .small()
+                                    .label(t!("common.retry"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_commits(true, window, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .child(panel_resize(
                 "git-resize-history",
                 HandleEdge::Trailing,
@@ -2526,6 +2736,84 @@ impl GitPanel {
                     cx.theme().mode,
                 ))
             })
+    }
+
+    fn set_history_mode(
+        &mut self,
+        mode: HistoryViewMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history_mode == mode {
+            return;
+        }
+        self.history_mode = mode;
+        if let Some(window) = window {
+            match mode {
+                HistoryViewMode::Commits => {}
+                HistoryViewMode::Stashes => self.refresh_stashes(window, cx),
+                HistoryViewMode::Reflog => self.refresh_reflog(false, window, cx),
+            }
+        }
+        App::notify(cx, self.history_pane.entity_id());
+        cx.notify();
+    }
+
+    fn commit_patch_items(
+        &self,
+        commit: &CommitRow,
+        owner: &WeakEntity<Self>,
+    ) -> Option<Vec<PopupMenuItem>> {
+        if !self.backend.supports_reflog_and_history_tools() {
+            return None;
+        }
+        let picked = self
+            .history_pick
+            .rows
+            .as_deref()
+            .filter(|rows| rows.contains(&commit.oid));
+        let patch_target = if let Some(rows) = picked.filter(|rows| rows.len() > 1) {
+            self.consecutive_commit_range(rows).map(|range| {
+                (
+                    git::PatchSource::CommitRange {
+                        base: range.base,
+                        newest: range.target.clone(),
+                    },
+                    format!(
+                        "{}-{}.patch",
+                        git::short(&range.oldest),
+                        git::short(&range.target)
+                    ),
+                )
+            })
+        } else {
+            Some((
+                git::PatchSource::Commit(commit.oid.to_string()),
+                format!("{}.patch", commit.short),
+            ))
+        };
+        let Some((source, suggested_name)) = patch_target else {
+            return Some(Vec::new());
+        };
+        let copy_owner = owner.clone();
+        let copy_source = source.clone();
+        let export_owner = owner.clone();
+        Some(vec![
+            PopupMenuItem::new(t!("git.copy_patch"))
+                .icon(IconName::Copy)
+                .on_click(move |_, window, cx| {
+                    _ = copy_owner.update(cx, |panel, cx| {
+                        panel.copy_patch(copy_source.clone(), window, cx);
+                    });
+                }),
+            PopupMenuItem::new(t!("git.export_patch_file"))
+                .icon(IconName::Download)
+                .on_click(move |_, window, cx| {
+                    _ = export_owner.update(cx, |panel, cx| {
+                        panel.export_patch_file(source.clone(), suggested_name.clone(), window, cx);
+                    });
+                }),
+        ])
     }
 
     fn commit_branch_items(
@@ -2550,23 +2838,53 @@ impl GitPanel {
             subject: commit.subject.to_string(),
         };
         let branch_owner = owner.clone();
-        let branch_start = start.clone();
-        let tree_owner = owner.clone();
         vec![
             PopupMenuItem::new(t!("git.branch_create_from"))
                 .icon(management::menu_icon(IconName::Plus, Some(create), !busy))
                 .disabled(busy)
                 .on_click(move |_, window, cx| {
                     _ = branch_owner.update(cx, |panel, cx| {
-                        panel.open_branch_form(
-                            branch_start.clone(),
-                            false,
-                            String::new(),
-                            window,
-                            cx,
-                        );
+                        panel.open_branch_form(start.clone(), false, String::new(), window, cx);
                     });
                 }),
+        ]
+    }
+
+    fn commit_more_branch_items(
+        &self,
+        commit: &CommitRow,
+        owner: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Vec<PopupMenuItem> {
+        if self
+            .history_pick
+            .rows
+            .as_ref()
+            .is_some_and(|rows| rows.len() > 1 && rows.contains(&commit.oid))
+        {
+            return Vec::new();
+        }
+        let busy = self.writes_busy(cx);
+        let create = management::create_action_color(cx.theme().mode);
+        let start = management::StartPoint::Commit {
+            oid: commit.oid.to_string(),
+            short: commit.short.to_string(),
+            subject: commit.subject.to_string(),
+        };
+        let tree_owner = owner.clone();
+        let move_owner = owner.clone();
+        let move_oid = commit.oid.to_string();
+        let move_short = commit.short.to_string();
+        let move_subject = commit.subject.to_string();
+        let push_owner = owner.clone();
+        let push_oid = commit.oid.to_string();
+        let push_subject = commit.subject.to_string();
+        let tag_owner = owner.clone();
+        let tag_oid = commit.oid.to_string();
+        let tag_short = commit.short.to_string();
+        let tag_subject = commit.subject.to_string();
+        let can_tag = !busy && self.backend.supports_tags_and_stash();
+        vec![
             PopupMenuItem::new(t!("git.new_worktree_menu"))
                 .icon(management::menu_icon(
                     IconName::FolderGit2,
@@ -2577,6 +2895,42 @@ impl GitPanel {
                 .on_click(move |_, window, cx| {
                     _ = tree_owner.update(cx, |panel, cx| {
                         panel.open_worktree_form(start.clone(), window, cx);
+                    });
+                }),
+            PopupMenuItem::new(t!("git.create_tag_menu"))
+                .icon(management::menu_icon(IconName::Tag, Some(create), can_tag))
+                .disabled(!can_tag)
+                .on_click(move |_, window, cx| {
+                    _ = tag_owner.update(cx, |panel, cx| {
+                        panel.open_create_tag_form(
+                            tag_oid.clone(),
+                            tag_short.clone(),
+                            tag_subject.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            PopupMenuItem::new(t!("git.move_branch_here"))
+                .icon(management::menu_icon(IconName::GitBranch, None, !busy))
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    _ = move_owner.update(cx, |panel, cx| {
+                        panel.open_move_branch_form(
+                            move_oid.clone(),
+                            move_short.clone(),
+                            move_subject.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            PopupMenuItem::new(t!("git.push_commit_to_remote"))
+                .icon(management::menu_icon(IconName::Upload, None, !busy))
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    _ = push_owner.update(cx, |panel, cx| {
+                        panel.open_commit_push(push_oid.clone(), push_subject.clone(), window, cx);
                     });
                 }),
         ]
@@ -2624,6 +2978,72 @@ impl GitPanel {
             cx.notify();
         }
     }
+}
+
+pub(super) fn append_submenu(
+    menu: PopupMenu,
+    icon: IconName,
+    label: Cow<'static, str>,
+    items: Vec<PopupMenuItem>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let items = std::cell::RefCell::new(items);
+    menu.submenu_with_icon(Some(icon.into()), label, window, cx, move |sub, _, _| {
+        items.take().into_iter().fold(sub, PopupMenu::item)
+    })
+}
+
+fn append_commit_branch_menus(
+    mut menu: PopupMenu,
+    primary: Vec<PopupMenuItem>,
+    more: Vec<PopupMenuItem>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if primary.is_empty() && more.is_empty() {
+        return menu;
+    }
+    menu = primary.into_iter().fold(menu.separator(), PopupMenu::item);
+    if !more.is_empty() {
+        menu = append_submenu(
+            menu,
+            IconName::GitBranch,
+            t!("git.more_refs_and_push"),
+            more,
+            window,
+            cx,
+        );
+    }
+    menu
+}
+
+fn append_commit_patch_submenu(
+    menu: PopupMenu,
+    patch: Option<Vec<PopupMenuItem>>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(items) = patch else {
+        return menu;
+    };
+    let menu = menu.separator();
+    if items.is_empty() {
+        let empty = PopupMenu::build(window, cx, |sub, _, _| sub);
+        return menu.item(
+            PopupMenuItem::submenu(t!("git.patch_menu"), empty)
+                .icon(IconName::FileDiff)
+                .disabled(true),
+        );
+    }
+    append_submenu(
+        menu,
+        IconName::FileDiff,
+        t!("git.patch_menu"),
+        items,
+        window,
+        cx,
+    )
 }
 
 impl GitPanel {

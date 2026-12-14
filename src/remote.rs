@@ -74,6 +74,9 @@ pub(crate) const TERMINAL_EXIT_STATUS_VERSION: u32 = 51;
 pub(crate) const REMOTE_LANGUAGE_PACKS_VERSION: u32 = 52;
 pub(crate) const BRANCH_START_AND_UPSTREAM_VERSION: u32 = 53;
 pub(crate) const CONFLICT_EDITOR_VERSION: u32 = 54;
+pub(crate) const GIT_PUSH_AND_BRANCH_TOOLS_VERSION: u32 = 55;
+pub(crate) const GIT_TAGS_AND_STASH_VERSION: u32 = 56;
+pub(crate) const GIT_REFLOG_AND_HISTORY_TOOLS_VERSION: u32 = 57;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[cfg(feature = "desktop")]
@@ -403,6 +406,37 @@ pub(crate) enum Request {
     ConflictFileData(String),
     ResolveConflictFile(String, git::FileVersion, git::ConflictFileResolution),
     ConflictOperation(git::ConflictOperationAction),
+    StashList,
+    StashSave(git::StashSaveRequest),
+    StashApply {
+        selector: String,
+        oid: String,
+        pop: bool,
+    },
+    StashDrop {
+        selector: String,
+        oid: String,
+    },
+    RestoreFileFromRevision {
+        revision: String,
+        source_path: String,
+        target_path: String,
+    },
+    Reflog {
+        reference: String,
+        query: String,
+        offset: usize,
+    },
+    HistoryReflogResetPlan(git::HistoryTip, String),
+    ExportPatch(git::PatchSource),
+    PreviewApplyPatch {
+        patch: String,
+        three_way: bool,
+    },
+    ApplyPatch {
+        patch: String,
+        three_way: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]

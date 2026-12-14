@@ -107,6 +107,10 @@ struct Connection {
     worktree_lsp: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
     conflict_editor: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
+    tags_and_stash: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
+    reflog_and_history_tools: std::sync::OnceLock<bool>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
     repository_watch: AtomicBool,
@@ -471,6 +475,22 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_tags_and_stash(&self) -> bool {
+        *self.0.tags_and_stash.get_or_init(|| {
+            let version = super::GIT_TAGS_AND_STASH_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn supports_reflog_and_history_tools(&self) -> bool {
+        *self.0.reflog_and_history_tools.get_or_init(|| {
+            let version = super::GIT_REFLOG_AND_HISTORY_TOOLS_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn remote_language_packs(
         &self,
     ) -> Result<Option<Vec<crate::language::packs::RemoteLanguagePack>>> {
@@ -601,6 +621,10 @@ impl Connection {
             worktree_lsp: Default::default(),
             #[cfg(feature = "desktop")]
             conflict_editor: Default::default(),
+            #[cfg(feature = "desktop")]
+            tags_and_stash: Default::default(),
+            #[cfg(feature = "desktop")]
+            reflog_and_history_tools: Default::default(),
             repository_events: Default::default(),
             #[cfg(feature = "desktop")]
             repository_watch: AtomicBool::new(false),

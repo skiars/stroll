@@ -1357,6 +1357,7 @@ mod tests {
             }],
             branches: Vec::new(),
             remote_branches: None,
+            tags: None,
             remotes: Vec::new(),
         };
         let data = make_data("/home/tester/repo");

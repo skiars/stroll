@@ -1192,7 +1192,7 @@ impl GitPanel {
                                     this.reveal_tree_file(&select_path, window, cx)
                                 });
                             })
-                            .context_menu(move |mut menu, _, cx| {
+                            .context_menu(move |mut menu, window, cx| {
                                 let can_open = menu_view
                                     .read_with(cx, |panel, _| {
                                         panel.openable_review_file(&path).is_some()
@@ -1284,13 +1284,22 @@ impl GitPanel {
                                     false,
                                     cx,
                                 ));
-                                if !worktree_items.is_empty() {
+                                let revision_items =
+                                    revision_restore_items(&menu_view, &menu_detail, ix, cx);
+                                let has_worktree_items = !worktree_items.is_empty();
+                                if has_worktree_items {
                                     menu = menu.separator();
                                     for item in worktree_items {
                                         menu = menu.item(item);
                                     }
                                 }
-                                menu
+                                append_revision_restore_submenu(
+                                    menu,
+                                    revision_items,
+                                    !has_worktree_items,
+                                    window,
+                                    cx,
+                                )
                             })
                             .into_any_element()
                     }
@@ -1794,6 +1803,105 @@ pub(super) fn worktree_restore_items(
                     }),
                 )
                 .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn append_revision_restore_submenu(
+    menu: PopupMenu,
+    items: Vec<PopupMenuItem>,
+    separate: bool,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if items.is_empty() {
+        return menu;
+    }
+    let menu = if separate { menu.separator() } else { menu };
+    append_submenu(
+        menu,
+        IconName::RotateCcw,
+        t!("git.restore_file_menu"),
+        items,
+        window,
+        cx,
+    )
+}
+
+pub(super) fn revision_restore_items(
+    owner: &WeakEntity<GitPanel>,
+    detail: &Changes,
+    ix: usize,
+    cx: &App,
+) -> Vec<PopupMenuItem> {
+    if matches!(
+        detail.comparison,
+        Comparison::Worktree { .. } | Comparison::Stash { .. }
+    ) {
+        return Vec::new();
+    }
+    let Some(file) = detail.files.get(ix) else {
+        return Vec::new();
+    };
+    if file.submodule() {
+        return Vec::new();
+    }
+    owner
+        .read_with(cx, |panel, cx| {
+            if !panel.backend.supports_reflog_and_history_tools() {
+                return Vec::new();
+            }
+            let busy = panel.writes_busy(cx);
+            let mut items = Vec::new();
+            if file.code != 'D'
+                && let Some(revision) = detail.comparison.commit_target()
+            {
+                let owner = owner.clone();
+                let revision = revision.to_owned();
+                let source_path = file.path.clone();
+                let target_path = file.path.clone();
+                items.push(
+                    PopupMenuItem::new(t!("git.restore_this_version"))
+                        .icon(IconName::RotateCcw)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            _ = owner.update(cx, |panel, cx| {
+                                panel.confirm_restore_file_from_revision(
+                                    revision.clone(),
+                                    source_path.clone(),
+                                    target_path.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
+            if file.code != 'A' && !detail.base.is_empty() && !git::is_empty_tree(&detail.base) {
+                let owner = owner.clone();
+                let revision = detail.base.clone();
+                let source_path = file.old_path.as_deref().unwrap_or(&file.path).to_owned();
+                let target_path = file.path.clone();
+                items.push(
+                    PopupMenuItem::new(t!("git.restore_before_version"))
+                        .icon(IconName::RotateCcwClock)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            _ = owner.update(cx, |panel, cx| {
+                                panel.confirm_restore_file_from_revision(
+                                    revision.clone(),
+                                    source_path.clone(),
+                                    target_path.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
+            items
         })
         .unwrap_or_default()
 }

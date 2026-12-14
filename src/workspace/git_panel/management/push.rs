@@ -19,6 +19,7 @@ pub(super) struct PushDialog {
     backend: git::Backend,
     source: String,
     oid: String,
+    commit_subject: Option<String>,
     remotes: Option<Vec<String>>,
     remote: String,
     branch: Entity<InputState>,
@@ -48,12 +49,36 @@ impl PushDialog {
         window: &mut Window,
         cx: &mut Context<GitPanel>,
     ) {
+        Self::open_target(panel, source, oid, None, window, cx);
+    }
+
+    pub(super) fn open_commit(
+        panel: &GitPanel,
+        oid: String,
+        subject: String,
+        window: &mut Window,
+        cx: &mut Context<GitPanel>,
+    ) {
+        Self::open_target(panel, String::new(), oid, Some(subject), window, cx);
+    }
+
+    fn open_target(
+        panel: &GitPanel,
+        source: String,
+        oid: String,
+        commit_subject: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<GitPanel>,
+    ) {
         let owner = cx.weak_entity();
         let backend = panel.backend.clone();
         let branch = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("git.push_target_branch"))
-                .default_value(branch_name(&source))
+            let state = InputState::new(window, cx).placeholder(t!("git.push_target_branch"));
+            if source.is_empty() {
+                state
+            } else {
+                state.default_value(branch_name(&source))
+            }
         });
         let dialog = cx.new(|cx: &mut Context<Self>| {
             let events =
@@ -95,6 +120,7 @@ impl PushDialog {
                 backend,
                 source,
                 oid,
+                commit_subject,
                 branch,
                 branch_names: None,
                 show_completions: false,
@@ -433,9 +459,10 @@ impl PushDialog {
 
     fn operation(&self, cx: &App) -> Option<ManageGit> {
         let (target, preview) = self.current_preview(cx)?;
+        let set_upstream = self.set_upstream && !self.source.is_empty();
         if self.pushing
             || preview.overwritten != 0 && !self.force
-            || preview.lease.target_oid.as_ref() == Some(&target.oid) && !self.set_upstream
+            || preview.lease.target_oid.as_ref() == Some(&target.oid) && !set_upstream
         {
             return None;
         }
@@ -443,7 +470,7 @@ impl PushDialog {
             target: target.clone(),
             lease: preview.lease.clone(),
             force: self.force,
-            set_upstream: self.set_upstream,
+            set_upstream,
         })
     }
 
@@ -709,20 +736,51 @@ impl Render for PushDialog {
                     .child(icon(IconName::Upload, colors.accent, 16.))
                     .child(div().font_semibold().child(t!("git.push")))
                     .child(div().flex_1().min_w_0())
-                    .child(
-                        h_flex()
+                    .child({
+                        let badge = h_flex()
+                            .id("git-push-source")
+                            .debug_selector(|| "git-push-source".into())
                             .gap_1()
                             .min_w_0()
-                            .text_color(colors.muted)
-                            .child(icon(IconName::GitBranch, colors.muted, 14.))
-                            .child(div().truncate().child(branch_name(&self.source).to_owned()))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(GIT_BADGE_SIZE)
-                                    .child(git::short(&self.oid).to_owned()),
-                            ),
-                    )
+                            .flex_shrink_1()
+                            .max_w(px(300.))
+                            .text_color(colors.muted);
+                        if self.source.is_empty() {
+                            let subject = self
+                                .commit_subject
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|subject| !subject.is_empty())
+                                .map_or_else(
+                                    || t!("git.empty_subject").into_owned(),
+                                    str::to_owned,
+                                );
+                            badge
+                                .child(icon(IconName::GitCommitHorizontal, colors.muted, 14.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(GIT_BADGE_SIZE)
+                                        .child(git::short(&self.oid).to_owned()),
+                                )
+                                .child(div().min_w_0().truncate().child(subject))
+                        } else {
+                            badge
+                                .child(icon(IconName::GitBranch, colors.muted, 14.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(branch_name(&self.source).to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(GIT_BADGE_SIZE)
+                                        .child(git::short(&self.oid).to_owned()),
+                                )
+                        }
+                    })
                     .child(
                         icon_button("git-push-close", IconName::X, t!("common.close"))
                             .disabled(self.pushing)
@@ -875,24 +933,26 @@ impl Render for PushDialog {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("git-push-upstream-field")
-                                    .debug_selector(|| "git-push-upstream-field".into())
-                                    .child(
-                                        Checkbox::new("git-push-upstream")
-                                            .small()
-                                            .label(t!("git.publish_sets_upstream").into_owned())
-                                            .checked(self.set_upstream)
-                                            .disabled(self.pushing || target.is_none())
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    this.set_upstream = *checked;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    ),
-                            )
+                            .when(!self.source.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id("git-push-upstream-field")
+                                        .debug_selector(|| "git-push-upstream-field".into())
+                                        .child(
+                                            Checkbox::new("git-push-upstream")
+                                                .small()
+                                                .label(t!("git.publish_sets_upstream").into_owned())
+                                                .checked(self.set_upstream)
+                                                .disabled(self.pushing || target.is_none())
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.set_upstream = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("git-push-force")

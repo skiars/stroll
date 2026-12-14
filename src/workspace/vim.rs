@@ -1438,6 +1438,23 @@ impl Workspace {
             });
 
         let has_group = items.iter().any(|(_, _, is_group)| *is_group);
+        let items: Vec<(String, &'static str, bool)> = items
+            .into_iter()
+            .map(|(key, label, is_group)| {
+                let key_str = if key == ' ' {
+                    "Space".to_owned()
+                } else {
+                    key.to_string()
+                };
+                (key_str, label, is_group)
+            })
+            .collect();
+        let key_width = items
+            .iter()
+            .map(|(key_str, _, _)| {
+                status_text_width(window, &code_font, ui_size, key_str, FontWeight::NORMAL).ceil()
+            })
+            .fold(px(0.), Pixels::max);
         let panel = v_flex()
             .id(selector)
             .occlude()
@@ -1451,34 +1468,33 @@ impl Workspace {
             .py_2()
             .text_size(px(ui_size))
             .child(header)
-            .children(items.into_iter().map(|(key, label, is_group)| {
-                let key_str = if key == ' ' {
-                    "Space".to_owned()
-                } else {
-                    key.to_string()
-                };
+            .children(items.into_iter().map(|(key_str, label, is_group)| {
                 let key_color = if is_group {
                     colors.accent
                 } else {
                     leaf_key_color
                 };
                 let description = t!(label).into_owned();
+                let label_selector = format!("{selector}-key-label-{key_str}");
                 h_flex()
                     .debug_selector(|| format!("{selector}-key-{key_str}"))
                     .w_full()
                     .items_center()
-                    .gap_2()
+                    .gap(px(16.))
                     .py(px(0.5))
                     .child(
-                        div()
-                            .w(px(48.))
-                            .flex_shrink_0()
-                            .font_family(code_font.clone())
-                            .text_color(key_color)
-                            .child(key_str),
+                        h_flex().w(key_width).flex_shrink_0().justify_end().child(
+                            div()
+                                .debug_selector(|| format!("{selector}-key-code-{key_str}"))
+                                .whitespace_nowrap()
+                                .font_family(code_font.clone())
+                                .text_color(key_color)
+                                .child(key_str),
+                        ),
                     )
                     .child(
                         h_flex()
+                            .debug_selector(move || label_selector.clone())
                             .flex_1()
                             .min_w_0()
                             .items_center()

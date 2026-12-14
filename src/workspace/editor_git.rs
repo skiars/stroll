@@ -778,6 +778,28 @@ impl Workspace {
         })
     }
 
+    pub(super) fn run_git_restore_from_revision(
+        repo: &Repository,
+        revision: &str,
+        source_path: &str,
+        target_path: &str,
+    ) -> Result<GitEditOutcome> {
+        let path = Path::new(target_path);
+        let before = Self::restored_document(repo, path)
+            .ok()
+            .flatten()
+            .filter(|document| !document.mixed_newlines);
+        let operation =
+            repo.git_backend()
+                .restore_file_from_revision(revision, source_path, target_path)?;
+        let after = Some(Self::restored_document(repo, path));
+        Ok(GitEditOutcome {
+            operation,
+            before,
+            after,
+        })
+    }
+
     pub(super) fn finish_recorded_git_edit(
         &mut self,
         repo: &Repository,

@@ -47,6 +47,10 @@ pub(crate) enum Comparison {
         commit: Box<Commit>,
         parent: Option<String>,
     },
+    Stash {
+        entry: Box<super::StashEntry>,
+        commit: Box<Commit>,
+    },
     Worktree {
         mode: Mode,
         base: Option<String>,
@@ -61,6 +65,7 @@ impl Comparison {
     pub(crate) fn commit_target(&self) -> Option<&str> {
         match self {
             Self::Commit { commit, .. } => Some(&commit.oid),
+            Self::Stash { entry, .. } => Some(&entry.oid),
             Self::Versions { target, .. } => target.as_deref(),
             Self::Worktree { .. } => None,
         }
@@ -340,6 +345,7 @@ impl Changes {
     fn revisions(&self) -> Vec<&str> {
         match &self.comparison {
             Comparison::Commit { commit, .. } => vec![self.base.as_str(), &commit.oid],
+            Comparison::Stash { entry, .. } => vec![self.base.as_str(), &entry.oid],
             Comparison::Worktree {
                 mode: Mode::Staged, ..
             } => vec!["--cached", &self.base],
@@ -375,6 +381,17 @@ fn comparison_base(state: &RepoState, comparison: &Comparison) -> Result<String>
             );
             parent.clone()
         }
+        Comparison::Stash { entry, commit } => {
+            ensure!(
+                object_id(&entry.oid)
+                    && object_id(&entry.parent_oid)
+                    && entry.untracked_oid.as_deref().is_none_or(object_id)
+                    && object_id(&commit.oid)
+                    && commit.oid == entry.oid,
+                t!("git.invalid_commit_base")
+            );
+            Some(entry.parent_oid.clone())
+        }
         Comparison::Worktree { base, .. } => {
             ensure!(
                 base.as_ref().is_none_or(|id| object_id(id)),
@@ -399,6 +416,13 @@ fn comparison_base(state: &RepoState, comparison: &Comparison) -> Result<String>
     }
 }
 
+fn stash_untracked_has_path(state: &RepoState, untracked_oid: &str, path: &str) -> bool {
+    let spec = format!("{untracked_oid}:{path}");
+    command(state.root(), ["cat-file", "-e", &spec])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 pub(crate) fn review_stats(
     state: &RepoState,
     comparison: Comparison,
@@ -421,7 +445,26 @@ pub(crate) fn review_stats(
             .chain(detail.revisions())
             .chain(["--"]),
     )?;
-    parse_stats(output.split(|&byte| byte == 0))
+    let mut stats = parse_stats(output.split(|&byte| byte == 0))?;
+    if let Comparison::Stash { entry, .. } = &detail.comparison
+        && let Some(untracked_oid) = &entry.untracked_oid
+    {
+        let empty = state.empty_tree()?;
+        let untracked_output = read(
+            state.root(),
+            DIFF_ARGS.iter().copied().chain([
+                "--numstat",
+                "-z",
+                empty,
+                untracked_oid.as_str(),
+                "--",
+            ]),
+        )?;
+        for (path, stat) in parse_stats(untracked_output.split(|&byte| byte == 0))? {
+            stats.entry(path).or_insert(stat);
+        }
+    }
+    Ok(stats)
 }
 
 pub(crate) fn untracked_review_stats(
@@ -534,6 +577,26 @@ fn read_changes(state: &RepoState, comparison: Comparison, stats: bool) -> Resul
             .chain(["--"]),
     )?;
     detail.files = parse_changes(&output)?;
+    if let Comparison::Stash { entry, .. } = &detail.comparison
+        && let Some(untracked_oid) = &entry.untracked_oid
+    {
+        let empty = state.empty_tree()?;
+        let untracked_output = read(
+            state.root(),
+            DIFF_ARGS
+                .iter()
+                .copied()
+                .chain(["--raw", "--no-abbrev", "-z"])
+                .chain(stats.then_some("--numstat"))
+                .chain([empty, untracked_oid.as_str(), "--"]),
+        )?;
+        let seen: BTreeSet<_> = detail.files.iter().map(|file| file.path.clone()).collect();
+        for file in parse_changes(&untracked_output)? {
+            if !seen.contains(&file.path) {
+                detail.files.push(file);
+            }
+        }
+    }
     if let (Some(mode), Some(status)) = (mode, &detail.status) {
         let mut files = detail
             .files
@@ -781,12 +844,29 @@ enum FileSide<'a> {
     Worktree(&'a str),
 }
 
-fn file_side<'a>(detail: &Changes, file: &'a ChangedFile, side: Side) -> FileSide<'a> {
+fn file_side<'a>(
+    state: &RepoState,
+    detail: &Changes,
+    file: &'a ChangedFile,
+    side: Side,
+) -> FileSide<'a> {
     let path = match side {
         Side::Old => file.old_path.as_deref().unwrap_or(&file.path),
         Side::New => &file.path,
     };
     let spec = match (&detail.comparison, side) {
+        (Comparison::Stash { entry, .. }, Side::New)
+            if file.code == 'A'
+                && entry
+                    .untracked_oid
+                    .as_deref()
+                    .is_some_and(|oid| stash_untracked_has_path(state, oid, path)) =>
+        {
+            format!("{}:{path}", entry.untracked_oid.as_deref().unwrap())
+        }
+        (Comparison::Stash { entry, .. }, Side::Old) => {
+            format!("{}:{path}", entry.parent_oid)
+        }
         (comparison, Side::New) if let Some(target) = comparison.commit_target() => {
             format!("{target}:{path}")
         }
@@ -816,7 +896,7 @@ fn read_side(
     side: Side,
     limit: usize,
 ) -> Result<Option<(Vec<u8>, bool)>> {
-    match file_side(detail, file, side) {
+    match file_side(state, detail, file, side) {
         FileSide::Blob(spec) => state.blob(&spec, limit),
         FileSide::Worktree(path) => state.read_disk(path, limit),
     }
@@ -846,7 +926,7 @@ pub(crate) fn image_diff_resource(
         return Ok(None);
     }
     let changed = || t!("workspace.tree_entry_changed").into_owned();
-    match file_side(detail, file, side) {
+    match file_side(state, detail, file, side) {
         FileSide::Blob(spec) => {
             // Replacement refs can change the bytes returned for an otherwise immutable OID.
             let replace_base =
@@ -1097,6 +1177,20 @@ pub(crate) fn raw_patch(
         );
     let (mut bytes, truncated) = if disk_diff || file.code == 'T' {
         compare_file_sides(state, detail, file, flags)?
+    } else if let Comparison::Stash { entry, .. } = &detail.comparison
+        && file.code == 'A'
+        && let Some(untracked_oid) = entry.untracked_oid.as_deref()
+        && stash_untracked_has_path(state, untracked_oid, &file.path)
+    {
+        let empty = state.empty_tree()?;
+        let args = DIFF_ARGS.iter().copied().chain(flags).chain([
+            "--patch",
+            empty,
+            untracked_oid,
+            "--",
+            file.path.as_str(),
+        ]);
+        capture(command(state.root(), args), PATCH_LIMIT, false)?
     } else {
         let args = DIFF_ARGS
             .iter()
@@ -1301,6 +1395,81 @@ mod tests {
         let unchanged = worktree_buffer_diff(path, Some("same"), "same", 3)?;
         assert_eq!(unchanged.path().as_str(), path);
         assert_eq!(unchanged.status(), DiffFileStatus::Unchanged);
+        Ok(())
+    }
+
+    #[test]
+    fn stash_comparison_includes_tracked_and_untracked_files() -> Result<()> {
+        let repo = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let root = repo.path();
+        let run = |args: &[&str]| -> Result<()> {
+            read(root, args)?;
+            Ok(())
+        };
+        run(&["init", "-q", "-b", "main"])?;
+        run(&["config", "user.name", "Test"])?;
+        run(&["config", "user.email", "test@example.invalid"])?;
+        run(&["config", "commit.gpgSign", "false"])?;
+        fs::write(root.join("tracked.txt"), "before\n")?;
+        run(&["add", "tracked.txt"])?;
+        run(&["commit", "-qm", "initial"])?;
+
+        fs::write(root.join("tracked.txt"), "after\n")?;
+        fs::write(root.join("untracked.txt"), "fresh line\nsecond line\n")?;
+        super::super::stash_save(
+            root,
+            super::super::StashSaveRequest {
+                message: Some("with untracked".into()),
+                include_untracked: true,
+                keep_index: false,
+            },
+        )?;
+        let entries = super::super::stash_list(root)?;
+        assert_eq!(entries.len(), 1);
+        let entry = entries.into_iter().next().unwrap();
+        let commit = super::super::commit(root, &entry.oid)?;
+        let comparison = Comparison::Stash {
+            entry: Box::new(entry),
+            commit: Box::new(commit),
+        };
+        let state = RepoState::oneshot(root);
+        let detail = changes(&state, comparison.clone())?;
+        assert_eq!(detail.files.len(), 2);
+
+        let tracked = detail
+            .files
+            .iter()
+            .find(|f| f.path == "tracked.txt")
+            .unwrap();
+        assert_eq!(tracked.code, 'M');
+        assert_eq!(tracked.counts, Some((1, 1)));
+        let tracked_patch = raw_patch(&state, &detail, tracked, 3, false)?;
+        assert!(tracked_patch.text.contains("-before"));
+        assert!(tracked_patch.text.contains("+after"));
+
+        let untracked = detail
+            .files
+            .iter()
+            .find(|f| f.path == "untracked.txt")
+            .unwrap();
+        assert_eq!(untracked.code, 'A');
+        assert_eq!(untracked.counts, Some((2, 0)));
+        let untracked_patch = raw_patch(&state, &detail, untracked, 3, false)?;
+        assert!(untracked_patch.text.contains("+fresh line"));
+        let Snapshot::Text { text: new_text, .. } =
+            snapshot(&state, &detail, untracked, Side::New)?
+        else {
+            panic!("expected text snapshot for untracked stash file");
+        };
+        assert_eq!(new_text, "fresh line\nsecond line\n");
+        assert!(matches!(
+            snapshot(&state, &detail, untracked, Side::Old)?,
+            Snapshot::Missing
+        ));
+
+        let stats = review_stats(&state, comparison, &detail.base)?;
+        assert_eq!(stats["tracked.txt"].counts, Some((1, 1)));
+        assert_eq!(stats["untracked.txt"].counts, Some((2, 0)));
         Ok(())
     }
 }

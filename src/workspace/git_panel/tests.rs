@@ -10,7 +10,10 @@ mod collapse_render_tests;
 mod diff_scroll_benchmark;
 mod history_render_tests;
 mod inlay_hints_tests;
+mod management_tools_tests;
 mod navigation_render_tests;
+mod reflog_and_history_tools_tests;
+mod tags_and_stash_tests;
 
 fn git(root: &Path, args: &[&str]) {
     let result = Command::new("git")

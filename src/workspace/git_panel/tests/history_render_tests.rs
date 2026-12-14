@@ -308,7 +308,7 @@ fn history_context_menu_paints_rebase_drop_and_reset_in_theme_colors() -> Result
         let icon_y = |color| {
             let expected = color_bytes(color);
             let (left, top) = (position.x.as_f32() as u32, position.y.as_f32() as u32);
-            (top..(top + 325).min(image.height())).find(|&y| {
+            (top..(top + 420).min(image.height())).find(|&y| {
                 (left..left + 42).any(|x| {
                     let pixel = image.get_pixel(x, y).0;
                     (0..3).all(|channel| pixel[channel].abs_diff(expected[channel]) <= 8)
@@ -3595,7 +3595,7 @@ fn commit_list_squashes_rewords_and_resets_with_local_changes() -> Result<()> {
     visual.simulate_mouse_down(oldest, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(oldest, MouseButton::Right, Modifiers::default());
     draw(visual);
-    visual.simulate_keystrokes("down down down down down down down down enter");
+    visual.simulate_keystrokes("down down down down down down down down down enter");
     draw(visual);
     let selector = |oid: &str| -> &'static str {
         Box::leak(format!("git-history-plan-row:{oid}").into_boxed_str())

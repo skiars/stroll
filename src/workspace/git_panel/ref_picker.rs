@@ -597,13 +597,88 @@ impl RefMenu {
                             }),
                     );
                 if let Some(tag) = copy_tag.clone() {
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(t!("git.copy_tag_name"))
-                            .icon(IconName::Copy)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(tag.to_string()));
-                            }),
-                    );
+                    let colors = Palette::for_mode(cx.theme().mode);
+                    let tag_name = tag.to_string();
+                    let oid = start.oid().to_owned();
+                    let push_panel = panel.clone();
+                    let push_tag = tag_name.clone();
+                    let push_oid = oid.clone();
+                    let del_panel = panel.clone();
+                    let del_tag = tag_name.clone();
+                    let del_oid = oid;
+                    let del_remote_panel = panel.clone();
+                    let del_remote_tag = tag_name;
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t!("git.copy_tag_name"))
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        tag.to_string(),
+                                    ));
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t!("git.push_tag_menu"))
+                                .icon(super::management::menu_icon(
+                                    IconName::Upload,
+                                    Some(colors.accent),
+                                    !busy,
+                                ))
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    _ = push_panel.update(cx, |panel, cx| {
+                                        panel.set_ref_picker_open(false, window, cx);
+                                        panel.open_push_tag_form(
+                                            push_tag.clone(),
+                                            push_oid.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("git.delete_tag_menu"))
+                                .icon(super::management::menu_icon(
+                                    IconName::Trash,
+                                    Some(colors.danger),
+                                    !busy,
+                                ))
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    _ = del_panel.update(cx, |panel, cx| {
+                                        panel.set_ref_picker_open(false, window, cx);
+                                        panel.open_delete_tag_confirm(
+                                            del_tag.clone(),
+                                            del_oid.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("git.delete_remote_tag_menu"))
+                                .icon(super::management::menu_icon(
+                                    IconName::Cloud,
+                                    Some(colors.danger),
+                                    !busy,
+                                ))
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    _ = del_remote_panel.update(cx, |panel, cx| {
+                                        panel.set_ref_picker_open(false, window, cx);
+                                        panel.open_delete_remote_tag_form(
+                                            del_remote_tag.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
                 }
                 menu
             }

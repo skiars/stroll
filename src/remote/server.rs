@@ -310,6 +310,9 @@ impl Server {
                             | super::REMOTE_LANGUAGE_PACKS_VERSION
                             | super::BRANCH_START_AND_UPSTREAM_VERSION
                             | super::CONFLICT_EDITOR_VERSION
+                            | super::GIT_PUSH_AND_BRANCH_TOOLS_VERSION
+                            | super::GIT_TAGS_AND_STASH_VERSION
+                            | super::GIT_REFLOG_AND_HISTORY_TOOLS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -968,6 +971,67 @@ impl Server {
             Request::ConflictOperation(action) => {
                 let _guard = self.mutations.lock().unwrap();
                 let result = git::run_conflict_operation(root, action);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashList => value(git::stash_list(root)?),
+            Request::StashSave(request) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_save(root, request);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashApply { selector, oid, pop } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_apply(root, &selector, &oid, pop);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashDrop { selector, oid } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_drop(root, &selector, &oid);
+                session.invalidate();
+                value(result?)
+            }
+            Request::RestoreFileFromRevision {
+                revision,
+                source_path,
+                target_path,
+            } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result =
+                    git::restore_file_from_revision(root, &revision, &source_path, &target_path);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles
+                    .invalidate(|candidate| candidate == Path::new(&target_path));
+                session.invalidate();
+                value(result?)
+            }
+            Request::Reflog {
+                reference,
+                query,
+                offset,
+            } => value(git::reflog(root, &reference, &query, offset)?),
+            Request::HistoryReflogResetPlan(tip, target) => {
+                value(git::prepare_reflog_reset(root, tip, &target)?)
+            }
+            Request::ExportPatch(source) => value(git::export_patch(root, &source)?),
+            Request::PreviewApplyPatch { patch, three_way } => {
+                value(git::preview_apply_patch(root, &patch, three_way)?)
+            }
+            Request::ApplyPatch { patch, three_way } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::apply_patch(root, &patch, three_way);
                 self.locator_paths.mark_stale();
                 self.locator_probe.clear();
                 self.locator_titles.invalidate(|_| true);

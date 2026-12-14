@@ -862,7 +862,7 @@ fn valid_name(value: &str) -> bool {
 const MAX_MODELINE_LINE_LEN: usize = 512;
 
 fn strip_mode_suffix(value: &str) -> &str {
-    if value.len() > 5 && value[value.len() - 5..].eq_ignore_ascii_case("-mode") {
+    if value.len() > 5 && value.as_bytes()[value.len() - 5..].eq_ignore_ascii_case(b"-mode") {
         &value[..value.len() - 5]
     } else {
         value
@@ -2276,6 +2276,21 @@ def fence_lean4 : Prop := sorry
         assert_eq!(resources.for_modeline_source(&coding_only), None);
         let plain = Rope::from("just plain text\nwithout any modeline\n");
         assert_eq!(resources.for_modeline_source(&plain), None);
+
+        let cjk_footer = Rope::from(format!(
+            "{}012345678901234567890123通012345678901234\n",
+            "line\n".repeat(12)
+        ));
+        assert_eq!(resources.for_modeline_source(&cjk_footer), None);
+        assert_eq!(resources.for_modeline_line("# -*- 中文汉字 -*-"), None);
+        assert_eq!(
+            resources.for_modeline_line("# -*- mode: 中文汉字 -*-"),
+            None
+        );
+        assert_eq!(
+            resources.for_modeline_source(&Rope::from("# -*- 中文汉字 -*-\nhello\n")),
+            None
+        );
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -78,11 +79,22 @@ pub(crate) struct GitRemote {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ManagedTag {
+    pub name: String,
+    pub oid: String,
+    pub annotated: bool,
+    pub message: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Management {
     pub trees: Vec<ManagedTree>,
     pub branches: Vec<ManagedBranch>,
     #[serde(default)]
     pub remote_branches: Option<Vec<Branch>>,
+    #[serde(default)]
+    pub tags: Option<Vec<ManagedTag>>,
     pub remotes: Vec<GitRemote>,
 }
 
@@ -90,6 +102,11 @@ impl Management {
     #[cfg(feature = "desktop")]
     pub(crate) fn remote_branches(&self) -> &[Branch] {
         self.remote_branches.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn tags(&self) -> &[ManagedTag] {
+        self.tags.as_deref().unwrap_or_default()
     }
 }
 
@@ -154,14 +171,41 @@ pub(crate) struct PushOptions {
 }
 
 pub(crate) fn push_options(root: &Path, source: &str) -> Result<PushOptions> {
-    let name = source
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| anyhow::anyhow!(t!("git.invalid_branch_name")))?;
-    branch_ref(root, name)?;
     let remotes: Vec<String> = text(&read(root, ["remote"])?)
         .lines()
         .map(ToOwned::to_owned)
         .collect();
+    if source.is_empty() {
+        let remote = read(root, ["config", "--get", "remote.pushDefault"])
+            .ok()
+            .map(|bytes| text(&bytes).trim_end().to_owned())
+            .filter(|name| remotes.contains(name))
+            .or_else(|| {
+                remotes
+                    .iter()
+                    .find(|name| *name == "origin" || remotes.len() == 1)
+                    .cloned()
+            });
+        let branch = read(root, ["symbolic-ref", "--quiet", "HEAD"])
+            .ok()
+            .and_then(|bytes| {
+                text(&bytes)
+                    .trim_end()
+                    .strip_prefix("refs/heads/")
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        return Ok(PushOptions {
+            remotes,
+            remote,
+            branch,
+            set_upstream: false,
+        });
+    }
+    let name = source
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| anyhow::anyhow!(t!("git.invalid_branch_name")))?;
+    branch_ref(root, name)?;
     let tracking = read_branch_tracking(root, source, "")?
         .filter(|item| remotes.contains(&item.remote) && item.target.starts_with("refs/heads/"));
     let remote = [
@@ -267,6 +311,21 @@ fn advertised_branches(advertised: &str) -> Vec<String> {
     branches
 }
 
+fn verify_push_source(root: &Path, source: &str, oid: &str) -> Result<()> {
+    if source.is_empty() {
+        ensure!(object_id(oid), t!("git.invalid_commit_id"));
+        ensure!(
+            resolve_start(root, oid)? == oid,
+            t!("git.management_changed")
+        );
+        return Ok(());
+    }
+    let Some(name) = source.strip_prefix("refs/heads/") else {
+        anyhow::bail!(t!("git.invalid_branch_name"));
+    };
+    branch_unchanged(root, name, oid)
+}
+
 pub(crate) fn preview_push(root: &Path, request: PushPreviewRequest) -> Result<PushPreview> {
     let PushTarget {
         source,
@@ -274,7 +333,7 @@ pub(crate) fn preview_push(root: &Path, request: PushPreviewRequest) -> Result<P
         remote,
         branch,
     } = request.target;
-    current_checkout(root, &source, &oid)?;
+    verify_push_source(root, &source, &oid)?;
     let reference = branch_ref(root, &branch)?;
     let endpoint = push_endpoint(root, &remote)?;
     let mut branches = None;
@@ -326,7 +385,7 @@ pub(crate) fn preview_push(root: &Path, request: PushPreviewRequest) -> Result<P
     }
 
     if remote_oid.as_deref() == Some(oid.as_str()) {
-        current_checkout(root, &source, &oid)?;
+        verify_push_source(root, &source, &oid)?;
         return Ok(PushPreview {
             lease: PushLease {
                 endpoint: Sha256::digest(endpoint.as_bytes()).into(),
@@ -395,7 +454,7 @@ pub(crate) fn preview_push(root: &Path, request: PushPreviewRequest) -> Result<P
         },
     )?
     .files;
-    current_checkout(root, &source, &oid)?;
+    verify_push_source(root, &source, &oid)?;
 
     let new_branch_base = if remote_oid.is_none() {
         default_oid.map(|oid| default_branch.unwrap_or(oid).to_owned())
@@ -428,10 +487,11 @@ fn push_reviewed(
         remote,
         branch,
     } = target;
-    let name = source
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| anyhow::anyhow!(t!("git.invalid_branch_name")))?;
-    current_checkout(root, &source, &oid)?;
+    ensure!(
+        !set_upstream || source.starts_with("refs/heads/"),
+        t!("git.invalid_branch_name")
+    );
+    verify_push_source(root, &source, &oid)?;
     let reference = branch_ref(root, &branch)?;
     let endpoint = push_endpoint(root, &remote)?;
     ensure!(
@@ -476,6 +536,9 @@ fn push_reviewed(
         ],
     )?;
     if set_upstream {
+        let name = source
+            .strip_prefix("refs/heads/")
+            .ok_or_else(|| anyhow::anyhow!(t!("git.invalid_branch_name")))?;
         // The refspec pins an OID. Git's --set-upstream only sets tracking for a named source ref.
         for (key, value) in [("remote", &remote), ("merge", &reference)] {
             read(
@@ -542,6 +605,24 @@ pub(crate) enum ManageGit {
         name: String,
         oid: String,
     },
+    DeleteBranches {
+        branches: Vec<(String, String, bool)>,
+    },
+    FastForwardBranch {
+        name: String,
+        oid: String,
+        upstream: String,
+    },
+    MoveBranch {
+        name: String,
+        from_oid: String,
+        to_oid: String,
+    },
+    DeleteRemoteBranch {
+        remote: String,
+        branch: String,
+        oid: String,
+    },
     CheckoutBranch {
         name: String,
         oid: String,
@@ -560,6 +641,8 @@ pub(crate) enum ManageGit {
     },
     Fetch {
         remote: Option<String>,
+        #[serde(default)]
+        prune: bool,
     },
     Pull {
         source: String,
@@ -597,6 +680,24 @@ pub(crate) enum ManageGit {
     },
     RemoveRemote {
         name: String,
+    },
+    CreateTag {
+        name: String,
+        oid: String,
+        message: Option<String>,
+    },
+    DeleteTag {
+        name: String,
+        oid: String,
+    },
+    PushTag {
+        name: String,
+        oid: String,
+        remote: String,
+    },
+    DeleteRemoteTag {
+        name: String,
+        remote: String,
     },
 }
 
@@ -716,12 +817,91 @@ pub(crate) fn git_management(root: &Path) -> Result<Management> {
             })
         })
         .collect();
+    let tags = managed_tags(root)?;
     Ok(Management {
         trees,
         branches,
         remote_branches: Some(remote_branches),
+        tags: Some(tags),
         remotes,
     })
+}
+
+fn managed_tags(root: &Path) -> Result<Vec<ManagedTag>> {
+    let output = read(
+        root,
+        [
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname:short)%00%(objectname)%00%(*objectname)%00%(objecttype)%00%(*objecttype)%00%(creatordate:unix)%00%(contents:subject)",
+            "refs/tags",
+        ],
+    )?;
+    let mut tags = Vec::new();
+    for line in text(&output).lines() {
+        let mut fields = line.splitn(7, '\0');
+        let (
+            Some(name),
+            Some(objectname),
+            Some(peeled),
+            Some(objecttype),
+            Some(peeled_type),
+            Some(created_at),
+            Some(subject),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+        let annotated = objecttype == "tag";
+        let commit_target = if annotated {
+            peeled_type == "commit"
+        } else {
+            objecttype == "commit"
+        };
+        if !commit_target {
+            continue;
+        }
+        let oid = if peeled.is_empty() {
+            objectname
+        } else {
+            peeled
+        };
+        if !object_id(oid) {
+            continue;
+        }
+        let message = annotated
+            .then(|| subject.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let created_at = created_at.parse::<i64>().ok();
+        tags.push(ManagedTag {
+            name: name.to_owned(),
+            oid: oid.to_owned(),
+            annotated,
+            message,
+            created_at,
+        });
+    }
+    Ok(tags)
+}
+
+fn tag_ref(root: &Path, name: &str) -> Result<String> {
+    let reference = format!("refs/tags/{name}");
+    ensure!(
+        !name.is_empty() && !name.starts_with('-'),
+        t!("git.invalid_tag_name")
+    );
+    read(root, ["check-ref-format", &reference])
+        .map_err(|_| anyhow::anyhow!(t!("git.invalid_tag_name")))?;
+    Ok(reference)
 }
 
 fn branch_ref(root: &Path, name: &str) -> Result<String> {
@@ -761,12 +941,17 @@ fn branch_unchanged(root: &Path, name: &str, oid: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_branch(root: &Path, name: &str, oid: &str, force: bool) -> Result<()> {
-    let _lock = OperationLock::acquire(root)?;
+fn delete_branch_locked(
+    root: &Path,
+    trees: &[Worktree],
+    name: &str,
+    oid: &str,
+    force: bool,
+) -> Result<()> {
     branch_unchanged(root, name, oid)?;
     let reference = format!("refs/heads/{name}");
     ensure!(
-        !local_worktrees(root)?
+        !trees
             .iter()
             .any(|tree| tree.occupied_branch() == Some(&reference)),
         t!("git.branch_checked_out")
@@ -781,6 +966,12 @@ fn delete_branch(root: &Path, name: &str, oid: &str, force: bool) -> Result<()> 
         }
         result => result.map(|_| ()),
     }
+}
+
+fn delete_branch(root: &Path, name: &str, oid: &str, force: bool) -> Result<()> {
+    let _lock = OperationLock::acquire(root)?;
+    let trees = local_worktrees(root)?;
+    delete_branch_locked(root, &trees, name, oid, force)
 }
 
 pub(super) fn resolve_start(root: &Path, start: &str) -> Result<String> {
@@ -988,6 +1179,115 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
         }
         DeleteBranch { name, oid } => delete_branch(root, &name, &oid, false)?,
         ForceDeleteBranch { name, oid } => delete_branch(root, &name, &oid, true)?,
+        DeleteBranches { branches } => {
+            let _lock = OperationLock::acquire(root)?;
+            ensure!(!branches.is_empty(), t!("git.management_changed"));
+            let trees = local_worktrees(root)?;
+            let mut seen = HashSet::with_capacity(branches.len());
+            for (name, oid, _) in &branches {
+                ensure!(seen.insert(name.as_str()), t!("git.management_changed"));
+                branch_unchanged(root, name, oid)?;
+                let reference = format!("refs/heads/{name}");
+                ensure!(
+                    !trees
+                        .iter()
+                        .any(|tree| tree.occupied_branch() == Some(&reference)),
+                    t!("git.branch_checked_out")
+                );
+            }
+            for (name, oid, force) in &branches {
+                delete_branch_locked(root, &trees, name, oid, *force)?;
+            }
+        }
+        FastForwardBranch {
+            name,
+            oid,
+            upstream,
+        } => {
+            let _lock = OperationLock::acquire(root)?;
+            branch_unchanged(root, &name, &oid)?;
+            let reference = format!("refs/heads/{name}");
+            ensure!(
+                !local_worktrees(root)?
+                    .iter()
+                    .any(|tree| tree.occupied_branch() == Some(&reference)),
+                t!("git.branch_checked_out")
+            );
+            ensure!(
+                upstream.starts_with("refs/remotes/") || upstream.starts_with("refs/heads/"),
+                t!("git.invalid_branch_name")
+            );
+            let target = resolve_start(root, &upstream)?;
+            ensure!(
+                ancestor(root, &oid, &target),
+                t!("git.branch_fast_forward_diverged")
+            );
+            if oid != target {
+                read(
+                    root,
+                    [
+                        "update-ref",
+                        "-m",
+                        &format!("stroll: fast-forward {reference}"),
+                        &reference,
+                        &target,
+                        &oid,
+                    ],
+                )?;
+            }
+        }
+        MoveBranch {
+            name,
+            from_oid,
+            to_oid,
+        } => {
+            let _lock = OperationLock::acquire(root)?;
+            branch_unchanged(root, &name, &from_oid)?;
+            let reference = format!("refs/heads/{name}");
+            ensure!(
+                !local_worktrees(root)?
+                    .iter()
+                    .any(|tree| tree.occupied_branch() == Some(&reference)),
+                t!("git.branch_checked_out")
+            );
+            ensure!(
+                object_id(&to_oid) && resolve_start(root, &to_oid)? == to_oid,
+                t!("git.invalid_commit_id")
+            );
+            read(
+                root,
+                [
+                    "update-ref",
+                    "-m",
+                    &format!("stroll: move {reference}"),
+                    &reference,
+                    &to_oid,
+                    &from_oid,
+                ],
+            )?;
+        }
+        DeleteRemoteBranch {
+            remote,
+            branch,
+            oid,
+        } => {
+            known_remote(root, &remote)?;
+            let target = branch_ref(root, &branch)?;
+            ensure!(object_id(&oid), t!("git.invalid_commit_id"));
+            read(
+                root,
+                [
+                    "push",
+                    "--no-mirror",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    &format!("--force-with-lease={target}:{oid}"),
+                    "--",
+                    &remote,
+                    &format!(":{target}"),
+                ],
+            )?;
+        }
         CheckoutBranch { name, oid } => {
             let _lock = OperationLock::acquire(root)?;
             checkout_ready(root)?;
@@ -1092,14 +1392,21 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
                 capture_repository(command(root, ["branch", tracking, "--", &name, target]))?;
             }
         }
-        Fetch {
-            remote: Some(remote),
-        } => {
-            known_remote(root, &remote)?;
-            read(root, ["fetch", "--no-recurse-submodules", "--", &remote])?;
-        }
-        Fetch { remote: None } => {
-            read(root, ["fetch", "--all", "--no-recurse-submodules"])?;
+        Fetch { remote, prune } => {
+            let mut args = vec!["fetch"];
+            if remote.is_none() {
+                args.push("--all");
+            }
+            if prune {
+                args.push("--prune");
+            }
+            args.push("--no-recurse-submodules");
+            if let Some(remote) = remote.as_deref() {
+                known_remote(root, remote)?;
+                args.push("--");
+                args.push(remote);
+            }
+            read(root, args)?;
         }
         Pull {
             source,
@@ -1121,6 +1428,7 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
                 root,
                 Fetch {
                     remote: Some(remote),
+                    prune: false,
                 },
             )?;
             current_checkout(root, &source, &oid)?;
@@ -1210,6 +1518,95 @@ pub(crate) fn manage_git(root: &Path, operation: ManageGit) -> Result<()> {
         RemoveRemote { name } => {
             known_remote(root, &name)?;
             read(root, ["remote", "remove", "--", &name])?;
+        }
+        CreateTag { name, oid, message } => {
+            let _lock = OperationLock::acquire(root)?;
+            let reference = tag_ref(root, &name)?;
+            ensure!(
+                object_id(&oid) && resolve_start(root, &oid).ok().as_deref() == Some(oid.as_str()),
+                t!("git.invalid_commit_id")
+            );
+            let exists = command(
+                root,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &reference,
+                ],
+            )
+            .output()?
+            .status
+            .success();
+            ensure!(!exists, t!("git.tag_exists"));
+            if let Some(message) = message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                use std::io::{Seek as _, Write as _};
+                let mut file = tempfile::tempfile()?;
+                file.write_all(message.as_bytes())?;
+                file.rewind()?;
+                let mut cmd = command(root, ["tag", "-a", "-F", "-", "--", &name, &oid]);
+                cmd.stdin(file);
+                capture_repository(cmd)?;
+            } else {
+                capture_repository(command(root, ["tag", "--", &name, &oid]))?;
+            }
+        }
+        DeleteTag { name, oid } => {
+            let _lock = OperationLock::acquire(root)?;
+            let reference = tag_ref(root, &name)?;
+            ensure!(
+                resolve_start(root, &reference).ok().as_deref() == Some(oid.as_str()),
+                t!("git.management_changed")
+            );
+            capture_repository(command(root, ["tag", "-d", "--", &name]))?;
+        }
+        PushTag { name, oid, remote } => {
+            known_remote(root, &remote)?;
+            let reference = tag_ref(root, &name)?;
+            ensure!(
+                resolve_start(root, &reference).ok().as_deref() == Some(oid.as_str()),
+                t!("git.management_changed")
+            );
+            read(
+                root,
+                [
+                    "push",
+                    "--no-mirror",
+                    "--recurse-submodules=no",
+                    "--",
+                    &remote,
+                    &format!("{reference}:{reference}"),
+                ],
+            )?;
+        }
+        DeleteRemoteTag { name, remote } => {
+            known_remote(root, &remote)?;
+            let reference = tag_ref(root, &name)?;
+            let endpoint = push_endpoint(root, &remote)?;
+            let output = read(root, ["ls-remote", "--tags", "--", &endpoint, &reference])?;
+            let remote_oid = text(&output)
+                .lines()
+                .find_map(|line| {
+                    let (oid, advertised) = line.split_once('\t')?;
+                    (advertised == reference && object_id(oid)).then_some(oid)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(t!("git.remote_tag_missing", tag = name, remote = remote))
+                })?
+                .to_owned();
+            read(
+                root,
+                [
+                    "push",
+                    "--no-mirror",
+                    "--recurse-submodules=no",
+                    &format!("--force-with-lease={reference}:{remote_oid}"),
+                    "--",
+                    &remote,
+                    &format!(":{reference}"),
+                ],
+            )?;
         }
     }
     Ok(())
@@ -1349,5 +1746,514 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn init_repo_with_bare_origin(dir: &Path) -> (PathBuf, PathBuf) {
+        let remote = dir.path_buf("origin.git");
+        let root = dir.path_buf("repo");
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-qb", "main"]);
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-qb", "main"]);
+        git(&root, &["config", "user.name", "Tester"]);
+        git(&root, &["config", "user.email", "tester@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("file.txt"), "one\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "First"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-qu", "origin", "main"]);
+        (root, remote)
+    }
+
+    trait PathJoinExt {
+        fn path_buf(&self, name: &str) -> PathBuf;
+    }
+
+    impl PathJoinExt for Path {
+        fn path_buf(&self, name: &str) -> PathBuf {
+            self.join(name)
+        }
+    }
+
+    #[test]
+    fn push_arbitrary_branch_and_commit_oid() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, remote) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-qb", "topic"]);
+        fs::write(root.join("topic.txt"), "topic\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "Topic commit"]);
+        let topic_oid = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "main"]);
+
+        // Push non-checked-out local branch `topic`.
+        let options = push_options(&root, "refs/heads/topic").unwrap();
+        assert_eq!(options.remote.as_deref(), Some("origin"));
+        assert_eq!(options.branch, "topic");
+        assert!(options.set_upstream);
+
+        let target = PushTarget {
+            source: "refs/heads/topic".into(),
+            oid: topic_oid.clone(),
+            remote: "origin".into(),
+            branch: "topic".into(),
+        };
+        let preview = preview_push(
+            &root,
+            PushPreviewRequest {
+                target: target.clone(),
+                include_branches: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.outgoing.len(), 1);
+        manage_git(
+            &root,
+            ManageGit::PushReviewed {
+                target,
+                lease: preview.lease,
+                force: false,
+                set_upstream: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/topic"]), topic_oid);
+        assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+        assert_eq!(
+            branch_tracking(&root, "refs/heads/topic")
+                .unwrap()
+                .map(|t| t.reference),
+            Some("refs/remotes/origin/topic".into())
+        );
+
+        // Push arbitrary commit OID without a source branch.
+        let commit_options = push_options(&root, "").unwrap();
+        assert_eq!(commit_options.remote.as_deref(), Some("origin"));
+        assert_eq!(commit_options.branch, "main");
+        assert!(!commit_options.set_upstream);
+
+        let commit_target = PushTarget {
+            source: String::new(),
+            oid: first.clone(),
+            remote: "origin".into(),
+            branch: "archived".into(),
+        };
+        let commit_preview = preview_push(
+            &root,
+            PushPreviewRequest {
+                target: commit_target.clone(),
+                include_branches: false,
+            },
+        )
+        .unwrap();
+        // Cannot set upstream when pushing a commit without a local branch.
+        let err = manage_git(
+            &root,
+            ManageGit::PushReviewed {
+                target: commit_target.clone(),
+                lease: commit_preview.lease.clone(),
+                force: false,
+                set_upstream: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), t!("git.invalid_branch_name"));
+
+        manage_git(
+            &root,
+            ManageGit::PushReviewed {
+                target: commit_target,
+                lease: commit_preview.lease,
+                force: false,
+                set_upstream: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/archived"]), first);
+    }
+
+    #[test]
+    fn fast_forward_non_checked_out_branch_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, remote) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["branch", "topic", &first]);
+        git(&root, &["branch", "diverged", &first]);
+        git(&root, &["checkout", "-qb", "work"]);
+        fs::write(root.join("next.txt"), "next\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "Second"]);
+        let second = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["push", "-q", "origin", "HEAD:refs/heads/topic"]);
+        git(&root, &["fetch", "-q", "origin"]);
+
+        // Fast-forward non-checked-out `topic` to `refs/remotes/origin/topic`.
+        manage_git(
+            &root,
+            ManageGit::FastForwardBranch {
+                name: "topic".into(),
+                oid: first.clone(),
+                upstream: "refs/remotes/origin/topic".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["rev-parse", "refs/heads/topic"]), second);
+
+        // Diverged branch cannot be fast-forwarded.
+        git(&root, &["checkout", "-q", "diverged"]);
+        fs::write(root.join("div.txt"), "div\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "Diverged"]);
+        let diverged_oid = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "main"]);
+        let err = manage_git(
+            &root,
+            ManageGit::FastForwardBranch {
+                name: "diverged".into(),
+                oid: diverged_oid,
+                upstream: "refs/remotes/origin/topic".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), t!("git.branch_fast_forward_diverged"));
+
+        // Occupied branch cannot be fast-forwarded.
+        let main_oid = git(&root, &["rev-parse", "refs/heads/main"]);
+        let err = manage_git(
+            &root,
+            ManageGit::FastForwardBranch {
+                name: "main".into(),
+                oid: main_oid,
+                upstream: "refs/remotes/origin/topic".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), t!("git.branch_checked_out"));
+        let _ = remote;
+    }
+
+    #[test]
+    fn delete_remote_branch_and_fetch_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, remote) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+        git(&root, &["push", "-q", "origin", "HEAD:refs/heads/stale"]);
+        git(&root, &["fetch", "-q", "origin"]);
+
+        // Lease mismatch fails when remote moved.
+        git(
+            &root,
+            &["commit", "--allow-empty", "-qm", "Advance feature"],
+        );
+        let advanced = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+        assert!(
+            manage_git(
+                &root,
+                ManageGit::DeleteRemoteBranch {
+                    remote: "origin".into(),
+                    branch: "feature".into(),
+                    oid: first.clone(),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/feature"]), advanced);
+
+        // Matching OID deletes the remote branch.
+        manage_git(
+            &root,
+            ManageGit::DeleteRemoteBranch {
+                remote: "origin".into(),
+                branch: "feature".into(),
+                oid: advanced,
+            },
+        )
+        .unwrap();
+        assert!(
+            command(&remote, &["rev-parse", "--verify", "refs/heads/feature"])
+                .output()
+                .unwrap()
+                .status
+                .code()
+                != Some(0)
+        );
+
+        // Delete `stale` on remote, then Fetch with prune removes tracking ref.
+        git(&remote, &["branch", "-D", "stale"]);
+        assert!(
+            command(
+                &root,
+                &["rev-parse", "--verify", "refs/remotes/origin/stale"]
+            )
+            .output()
+            .unwrap()
+            .status
+            .status_success()
+        );
+        manage_git(
+            &root,
+            ManageGit::Fetch {
+                remote: Some("origin".into()),
+                prune: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            !command(
+                &root,
+                &["rev-parse", "--verify", "refs/remotes/origin/stale"]
+            )
+            .output()
+            .unwrap()
+            .status
+            .success()
+        );
+    }
+
+    trait ExitStatusExt {
+        fn status_success(self) -> bool;
+    }
+
+    impl ExitStatusExt for std::process::ExitStatus {
+        fn status_success(self) -> bool {
+            self.success()
+        }
+    }
+
+    #[test]
+    fn bulk_delete_branches_is_atomic_on_validation_and_deletes_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["branch", "merged-b", &first]);
+        git(&root, &["checkout", "-qb", "gone-b"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "Unmerged"]);
+        let gone_oid = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "main"]);
+
+        // Atomic validation failure when one branch is checked out (`main`): nothing deleted.
+        let err = manage_git(
+            &root,
+            ManageGit::DeleteBranches {
+                branches: vec![
+                    ("merged-b".into(), first.clone(), false),
+                    ("main".into(), first.clone(), false),
+                ],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), t!("git.branch_checked_out"));
+        assert_eq!(git(&root, &["rev-parse", "refs/heads/merged-b"]), first);
+
+        // Delete both `merged-b` (non-force) and `gone-b` (force).
+        manage_git(
+            &root,
+            ManageGit::DeleteBranches {
+                branches: vec![
+                    ("merged-b".into(), first, false),
+                    ("gone-b".into(), gone_oid, true),
+                ],
+            },
+        )
+        .unwrap();
+        assert!(
+            !command(&root, &["rev-parse", "--verify", "refs/heads/merged-b"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            !command(&root, &["rev-parse", "--verify", "refs/heads/gone-b"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn move_branch_updates_unoccupied_and_rejects_checked_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["branch", "movable", &first]);
+        git(&root, &["commit", "--allow-empty", "-qm", "Second"]);
+        let second = git(&root, &["rev-parse", "HEAD"]);
+
+        manage_git(
+            &root,
+            ManageGit::MoveBranch {
+                name: "movable".into(),
+                from_oid: first.clone(),
+                to_oid: second.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["rev-parse", "refs/heads/movable"]), second);
+
+        // Moving backward is also supported for unoccupied branch.
+        manage_git(
+            &root,
+            ManageGit::MoveBranch {
+                name: "movable".into(),
+                from_oid: second.clone(),
+                to_oid: first.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&root, &["rev-parse", "refs/heads/movable"]), first);
+
+        // Rejects checked-out branch `main`.
+        let err = manage_git(
+            &root,
+            ManageGit::MoveBranch {
+                name: "main".into(),
+                from_oid: second,
+                to_oid: first,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), t!("git.branch_checked_out"));
+    }
+
+    #[test]
+    fn tag_management_creates_lists_pushes_and_deletes_local_and_remote_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, remote) = init_repo_with_bare_origin(dir.path());
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "Second"]);
+        let second = git(&root, &["rev-parse", "HEAD"]);
+
+        // Blob tag should be ignored by managed_tags.
+        let blob = git(&root, &["hash-object", "-w", "--stdin"]);
+        let _ = blob;
+        let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+        git(&root, &["tag", "non-commit-tag", &tree]);
+
+        // Lightweight tag.
+        manage_git(
+            &root,
+            ManageGit::CreateTag {
+                name: "v0.1.0".into(),
+                oid: first.clone(),
+                message: None,
+            },
+        )
+        .unwrap();
+
+        // Annotated tag.
+        manage_git(
+            &root,
+            ManageGit::CreateTag {
+                name: "v0.2.0".into(),
+                oid: second.clone(),
+                message: Some("Release 0.2.0".into()),
+            },
+        )
+        .unwrap();
+
+        // Invalid & duplicate tag names fail cleanly.
+        assert!(
+            manage_git(
+                &root,
+                ManageGit::CreateTag {
+                    name: "-bad".into(),
+                    oid: second.clone(),
+                    message: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            manage_git(
+                &root,
+                ManageGit::CreateTag {
+                    name: "v0.2.0".into(),
+                    oid: second.clone(),
+                    message: None,
+                },
+            )
+            .is_err()
+        );
+
+        let data = git_management(&root).unwrap();
+        let tags = data.tags.as_ref().unwrap();
+        assert_eq!(tags.len(), 2);
+        let light = tags.iter().find(|t| t.name == "v0.1.0").unwrap();
+        assert!(!light.annotated);
+        assert_eq!(light.oid, first);
+        assert!(light.message.is_none());
+        let annot = tags.iter().find(|t| t.name == "v0.2.0").unwrap();
+        assert!(annot.annotated);
+        assert_eq!(annot.oid, second);
+        assert_eq!(annot.message.as_deref(), Some("Release 0.2.0"));
+
+        // Push annotated tag and delete from remote.
+        manage_git(
+            &root,
+            ManageGit::PushTag {
+                name: "v0.2.0".into(),
+                oid: second.clone(),
+                remote: "origin".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            git(&remote, &["ls-remote", "--tags", ".", "refs/tags/v0.2.0"])
+                .contains("refs/tags/v0.2.0")
+        );
+
+        manage_git(
+            &root,
+            ManageGit::DeleteRemoteTag {
+                name: "v0.2.0".into(),
+                remote: "origin".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !git(&remote, &["ls-remote", "--tags", ".", "refs/tags/v0.2.0"])
+                .contains("refs/tags/v0.2.0")
+        );
+        // Deleting missing remote tag fails cleanly.
+        assert!(
+            manage_git(
+                &root,
+                ManageGit::DeleteRemoteTag {
+                    name: "v0.2.0".into(),
+                    remote: "origin".into(),
+                },
+            )
+            .is_err()
+        );
+
+        // Stale OID check on local delete.
+        assert!(
+            manage_git(
+                &root,
+                ManageGit::DeleteTag {
+                    name: "v0.2.0".into(),
+                    oid: first.clone(),
+                },
+            )
+            .is_err()
+        );
+        manage_git(
+            &root,
+            ManageGit::DeleteTag {
+                name: "v0.2.0".into(),
+                oid: second,
+            },
+        )
+        .unwrap();
+        assert_eq!(git_management(&root).unwrap().tags.unwrap().len(), 1);
     }
 }

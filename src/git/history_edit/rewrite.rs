@@ -15,6 +15,7 @@ pub(crate) enum RewriteKind {
     Rebase,
     Amend,
     CherryPick,
+    Fixup,
 }
 
 impl RewriteKind {
@@ -24,6 +25,7 @@ impl RewriteKind {
             Self::Rebase => "rebase",
             Self::Amend => "amend",
             Self::CherryPick => "cherry-pick",
+            Self::Fixup => "fixup",
         }
     }
 }
@@ -92,6 +94,7 @@ pub(super) fn record_for(root: &Path, branch: &str, after: &str) -> Option<Rewri
         RewriteKind::Rebase,
         RewriteKind::Amend,
         RewriteKind::CherryPick,
+        RewriteKind::Fixup,
     ]
     .into_iter()
     .find(|kind| message == format!("stroll: {} {branch}", kind.key()))?;
@@ -133,8 +136,8 @@ pub(super) fn undo(root: &Path, record: RewriteRecord, confirmed: bool) -> Resul
             "--",
         ],
     )?;
-    if touched.is_empty() || record.kind == RewriteKind::Amend {
-        // Amend's patch becomes staged again with the retained index.
+    if touched.is_empty() || matches!(record.kind, RewriteKind::Amend | RewriteKind::Fixup) {
+        // Amend/Fixup patches become staged again with the retained index.
         apply_reset(root, &record.after, &record.before, ResetMode::Soft)?;
     } else if record.kind == RewriteKind::CherryPick {
         // A keep reset preserves unrelated worktree edits but can unstage changes.

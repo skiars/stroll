@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use gpui_component::{WindowExt as _, notification::NotificationType};
 use rust_i18n::t;
 
 use super::*;
@@ -428,6 +429,228 @@ impl GitPanel {
                     super::super::toast::error(window, cx, error.to_owned());
                 }
                 panel.refresh_changed_paths(paths, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn confirm_restore_file_from_revision(
+        &self,
+        revision: String,
+        source_path: String,
+        target_path: String,
+        delete: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writes_busy(cx) || !self.backend.supports_reflog_and_history_tools() {
+            return;
+        }
+        let check = self.workspace.read_with(cx, |workspace, _| {
+            workspace.check_git_file(Path::new(&target_path), git::FileAction::Restore)
+        });
+        if let Ok(Err(error)) = check {
+            super::super::toast::error(window, cx, error.to_string());
+            return;
+        }
+        let panel = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let detail = if delete {
+                t!(
+                    "git.restore_revision_delete_detail",
+                    path = &target_path,
+                    revision = git::short(&revision)
+                )
+            } else {
+                t!(
+                    "git.restore_revision_detail",
+                    path = &target_path,
+                    revision = git::short(&revision)
+                )
+            };
+            let ok_panel = panel.clone();
+            let ok_revision = revision.clone();
+            let ok_source = source_path.clone();
+            let ok_target = target_path.clone();
+            let btn_panel = panel.clone();
+            let btn_revision = revision.clone();
+            let btn_source = source_path.clone();
+            let btn_target = target_path.clone();
+            dialog
+                .centered()
+                .width(px(440.))
+                .title(t!("git.restore_revision_title"))
+                .on_ok(move |_, window, cx| {
+                    _ = ok_panel.update(cx, |this, cx| {
+                        this.restore_file_from_revision(
+                            ok_revision.clone(),
+                            ok_source.clone(),
+                            ok_target.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })
+                .child(
+                    div()
+                        .debug_selector(|| "git-restore-revision-dialog".into())
+                        .child(detail),
+                )
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(crate::workspace::dialog_action_button(
+                            action_button("git-cancel-revision-restore")
+                                .debug_selector(|| "git-cancel-revision-restore".into())
+                                .secondary()
+                                .label_size(GIT_TEXT_SIZE)
+                                .label(t!("common.cancel")),
+                            false,
+                            |window, cx| window.close_dialog(cx),
+                        ))
+                        .child(crate::workspace::dialog_action_button(
+                            action_button("git-confirm-revision-restore")
+                                .debug_selector(|| "git-confirm-revision-restore".into())
+                                .danger()
+                                .label_size(GIT_TEXT_SIZE)
+                                .label(t!("git.restore")),
+                            false,
+                            move |window, cx| {
+                                window.close_dialog(cx);
+                                _ = btn_panel.update(cx, |this, cx| {
+                                    this.restore_file_from_revision(
+                                        btn_revision.clone(),
+                                        btn_source.clone(),
+                                        btn_target.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )),
+                )
+        });
+    }
+
+    pub(super) fn restore_file_from_revision(
+        &mut self,
+        revision: String,
+        source_path: String,
+        target_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writes_busy(cx) || !self.backend.supports_reflog_and_history_tools() {
+            return;
+        }
+        let repo = self.workspace.update(cx, |workspace, cx| {
+            let repo = workspace
+                .repository
+                .clone()
+                .filter(|repo| repo.root == self.root)
+                .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_changed")))?;
+            workspace.flush_drafts(cx)?;
+            workspace.begin_git_edit(
+                [PathBuf::from(&target_path)],
+                git::FileAction::Restore,
+                cx,
+            )?;
+            Ok::<_, anyhow::Error>(repo)
+        });
+        let repo = match repo {
+            Ok(Ok(repo)) => repo,
+            Ok(Err(error)) => {
+                super::super::toast::error(window, cx, error.to_string());
+                self.stage_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            Err(_) => return,
+        };
+        self.confirm_restore = None;
+        self.staging = true;
+        self.stage_error = None;
+        self.focus.focus(window, cx);
+        let origin = repo.clone();
+        let rev_for_task = revision.clone();
+        let src_for_task = source_path.clone();
+        let dst_for_task = target_path.clone();
+        let task = cx.background_spawn(async move {
+            Workspace::run_git_restore_from_revision(
+                &repo,
+                &rev_for_task,
+                &src_for_task,
+                &dst_for_task,
+            )
+        });
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let error = match result {
+                Ok(outcome) => {
+                    let _ = cx.update(|window, cx| {
+                        _ = workspace.update(cx, |workspace, cx| {
+                            if workspace
+                                .repository
+                                .as_ref()
+                                .is_some_and(|repo| Arc::ptr_eq(repo, &origin))
+                            {
+                                workspace.finish_recorded_git_edit(
+                                    &origin,
+                                    Path::new(&target_path),
+                                    outcome,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                    None
+                }
+                Err(error) => {
+                    let _ = cx.update(|window, cx| {
+                        _ = workspace.update(cx, |workspace, cx| {
+                            if workspace
+                                .repository
+                                .as_ref()
+                                .is_some_and(|repo| Arc::ptr_eq(repo, &origin))
+                            {
+                                workspace.finish_git_edit(
+                                    Path::new(&target_path),
+                                    None,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                    Some(error.to_string())
+                }
+            };
+            _ = this.update_in(cx, |panel, window, cx| {
+                panel.staging = false;
+                panel.stage_error = error;
+                if let Some(error) = panel.stage_error.as_deref() {
+                    super::super::toast::error(window, cx, error.to_owned());
+                } else {
+                    super::super::toast::post(
+                        super::super::toast::Message::new(
+                            NotificationType::Success,
+                            t!(
+                                "git.restored_from_revision",
+                                revision = git::short(&revision)
+                            ),
+                        )
+                        .detail(t!("git.restored_from_revision_detail", path = &target_path)),
+                        window,
+                        cx,
+                    );
+                }
+                panel.refresh_changed_paths(vec![target_path], window, cx);
             });
         })
         .detach();

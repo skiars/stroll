@@ -54,6 +54,7 @@ pub(super) enum HistoryCommand {
     Reword,
     Squash,
     Rebase,
+    Fixup,
     Drop,
     Undo,
     Revert,
@@ -66,6 +67,7 @@ impl HistoryCommand {
             Self::Reword => t!("git.history_edit_reword"),
             Self::Squash => t!("git.history_edit_squash"),
             Self::Rebase => t!("git.history_edit_from_here"),
+            Self::Fixup => t!("git.history_edit_fixup"),
             Self::Drop => t!("git.history_edit_drop"),
             Self::Undo => t!("git.history_edit_undo"),
             Self::Revert => t!("git.history_edit_revert"),
@@ -82,6 +84,7 @@ impl HistoryCommand {
                 IconName::ListOrdered,
                 Some(rgb(if mode.is_dark() { 0xceb5ff } else { 0x5829b6 }).into()),
             ),
+            Self::Fixup => (IconName::Layers, Some(colors.accent)),
             Self::Drop => (IconName::Trash, Some(colors.danger)),
             Self::Undo => (IconName::Undo2, None),
             Self::Revert => (IconName::RotateCcw, None),
@@ -141,7 +144,10 @@ impl GitPanel {
         })
     }
 
-    fn consecutive_commit_range(&self, rows: &BTreeSet<SharedString>) -> Option<CommitRange> {
+    pub(super) fn consecutive_commit_range(
+        &self,
+        rows: &BTreeSet<SharedString>,
+    ) -> Option<CommitRange> {
         let selected = self
             .commits
             .iter()
@@ -347,7 +353,7 @@ impl GitPanel {
         (self.branch == tip.branch).then_some(tip)
     }
 
-    fn checked_out_history_tip(&self) -> Option<HistoryTip> {
+    pub(super) fn checked_out_history_tip(&self) -> Option<HistoryTip> {
         let history = self.history.as_ref()?;
         let branch = history.checkout.as_ref()?;
         if !self.backend.supports_history_edit()
@@ -480,6 +486,13 @@ impl GitPanel {
             if is_tip {
                 items.push(command_item(HistoryCommand::Undo));
             }
+            if self.backend.supports_reflog_and_history_tools()
+                && let Some(Ok(state)) = &self.commit.state
+                && state.ready
+                && !state.blocked
+            {
+                items.push(command_item(HistoryCommand::Fixup));
+            }
         }
         if is_tip
             && multiple.is_none()
@@ -548,6 +561,35 @@ impl GitPanel {
             );
             return;
         }
+        if matches!(command, HistoryCommand::Fixup) {
+            let Some(Ok(expected)) = self.commit.state.clone() else {
+                return;
+            };
+            if !expected.ready || expected.blocked {
+                return;
+            }
+            let oid = targets[0].clone();
+            let detail = t!(
+                "git.history_edit_fixup_detail",
+                oid = git::short(&oid),
+                subject = subject
+            );
+            HistoryDialog::open(
+                command.label(),
+                DialogBody::Confirm(
+                    detail.into(),
+                    HistoryEdit::Fixup {
+                        tip,
+                        expected,
+                        target: oid,
+                    },
+                ),
+                self,
+                window,
+                cx,
+            );
+            return;
+        }
         let backend = self.backend.clone();
         let expected = tip.clone();
         let selected = targets.iter().cloned().collect::<HashSet<_>>();
@@ -587,6 +629,58 @@ impl GitPanel {
                     }
                 };
                 HistoryDialog::open(command.label(), body, panel, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn open_reflog_reset(
+        &mut self,
+        target: String,
+        subject: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tip) = self.checked_out_history_tip() else {
+            return;
+        };
+        if self.writes_busy(cx)
+            || self.history_preparing
+            || !self.backend.supports_reflog_and_history_tools()
+        {
+            return;
+        }
+        let backend = self.backend.clone();
+        let expected = tip.clone();
+        self.history_preparing = true;
+        let task = cx.background_spawn(async move { backend.reflog_reset_plan(tip, &target) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            _ = this.update_in(cx, |panel, window, cx| {
+                panel.history_preparing = false;
+                cx.notify();
+                if panel.checked_out_history_tip().as_ref() != Some(&expected)
+                    || panel.writes_busy(cx)
+                    || !panel
+                        .workspace
+                        .read_with(cx, |workspace, _| {
+                            workspace.view == super::super::WorkspaceView::Git
+                        })
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+                match result {
+                    Ok(plan) => HistoryDialog::open(
+                        HistoryCommand::Reset.label(),
+                        DialogBody::Reset(plan, subject),
+                        panel,
+                        window,
+                        cx,
+                    ),
+                    Err(error) => panel.report_operation_error(error, window, cx),
+                }
             });
         })
         .detach();
@@ -682,7 +776,9 @@ impl GitPanel {
         let amend = matches!(edit, HistoryEdit::Amend(..));
         let review_worktree = match &edit {
             HistoryEdit::Undo(_) => Some(Mode::Staged),
-            HistoryEdit::UndoRewrite(record) if record.kind == RewriteKind::Amend => {
+            HistoryEdit::UndoRewrite(record)
+                if matches!(record.kind, RewriteKind::Amend | RewriteKind::Fixup) =>
+            {
                 Some(Mode::Staged)
             }
             HistoryEdit::Reset(..) | HistoryEdit::UndoRewrite(_) | HistoryEdit::Amend(..) => {
@@ -1417,7 +1513,9 @@ fn prepare_dialog(
             plan.rewrite = Some(RewriteKind::Rebase);
             Ok(DialogBody::Plan(plan, original))
         }
-        HistoryCommand::Revert | HistoryCommand::Reset => unreachable!(),
+        HistoryCommand::Revert | HistoryCommand::Reset | HistoryCommand::Fixup => {
+            unreachable!()
+        }
     }
 }
 
@@ -2019,12 +2117,13 @@ impl HistoryDialog {
                 git::short(&plan.target),
                 subject
             )))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted)
-                    .child(t!("git.reset_count", count = plan.removed)),
-            )
+            .child(div().text_sm().text_color(colors.muted).child(
+                if plan.allow_non_ancestor && plan.removed == 0 {
+                    t!("git.reset_reflog_move")
+                } else {
+                    t!("git.reset_count", count = plan.removed)
+                },
+            ))
             .child(modes)
             .when(mode == ResetMode::Hard, |dialog| {
                 dialog.child(

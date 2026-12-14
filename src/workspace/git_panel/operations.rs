@@ -494,23 +494,89 @@ impl GitPanel {
                 } else {
                     self.editable_tip().is_none() || self.commit_unavailable(cx, true).is_some()
                 };
+            let stash_unavailable = self.writes_busy(cx)
+                || !self.has_stashable_changes()
+                || !self.backend.supports_tags_and_stash();
+            let patch_supported = self.backend.supports_reflog_and_history_tools();
+            let apply_patch_unavailable = self.writes_busy(cx) || !patch_supported;
+            let copy_patch_unavailable = !patch_supported || !self.has_stashable_changes();
             let split = DropdownButton::new("git-commit-split")
                 .button(commit)
-                .dropdown_menu(move |menu, _, _| {
-                    let owner = owner.clone();
-                    menu.min_w(px(132.))
+                .dropdown_menu(move |menu, window, cx| {
+                    let amend_owner = owner.clone();
+                    let stash_owner = owner.clone();
+                    let apply_owner = owner.clone();
+                    let copy_patch_owner = owner.clone();
+                    let export_patch_owner = owner.clone();
+                    let menu = menu
+                        .min_w(px(148.))
                         .check_side(gpui_component::Side::Right)
                         .item_with_check(
                             PopupMenuItem::new(t!("git.amend_commit"))
                                 .icon(IconName::PencilLine)
                                 .disabled(amend_unavailable)
                                 .on_click(move |_, window, cx| {
-                                    _ = owner.update(cx, |panel, cx| {
+                                    _ = amend_owner.update(cx, |panel, cx| {
                                         panel.toggle_commit_amend(window, cx)
                                     });
                                 }),
                             amend,
                         )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t!("git.stash_changes_menu"))
+                                .icon(IconName::Archive)
+                                .disabled(stash_unavailable)
+                                .on_click(move |_, window, cx| {
+                                    _ = stash_owner.update(cx, |panel, cx| {
+                                        panel.open_stash_create_dialog(window, cx);
+                                    });
+                                }),
+                        );
+                    let patch_items = vec![
+                        PopupMenuItem::new(t!("git.copy_worktree_patch"))
+                            .icon(IconName::Copy)
+                            .disabled(copy_patch_unavailable)
+                            .on_click(move |_, window, cx| {
+                                _ = copy_patch_owner.update(cx, |panel, cx| {
+                                    panel.copy_patch(
+                                        git::PatchSource::Worktree { mode: Mode::All },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        PopupMenuItem::new(t!("git.export_patch_file"))
+                            .icon(IconName::Download)
+                            .disabled(copy_patch_unavailable)
+                            .on_click(move |_, window, cx| {
+                                _ = export_patch_owner.update(cx, |panel, cx| {
+                                    panel.export_patch_file(
+                                        git::PatchSource::Worktree { mode: Mode::All },
+                                        "worktree.patch".to_owned(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        PopupMenuItem::separator(),
+                        PopupMenuItem::new(t!("git.apply_patch_menu"))
+                            .icon(IconName::FileDiff)
+                            .disabled(apply_patch_unavailable)
+                            .on_click(move |_, window, cx| {
+                                _ = apply_owner.update(cx, |panel, cx| {
+                                    panel.open_apply_patch_dialog(window, cx);
+                                });
+                            }),
+                    ];
+                    append_submenu(
+                        menu,
+                        IconName::FileDiff,
+                        t!("git.patch_menu"),
+                        patch_items,
+                        window,
+                        cx,
+                    )
                 });
             div()
                 .debug_selector(|| "git-commit-split".into())

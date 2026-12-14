@@ -267,6 +267,7 @@ pub(crate) struct GitSession {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GitSelection {
     Commit(String, Option<String>),
+    Stash(String),
     #[cfg(feature = "desktop")]
     #[serde(skip)]
     CommitRange {
@@ -287,7 +288,7 @@ pub(crate) enum GitSelection {
 impl GitSelection {
     pub(crate) fn target_commit(&self) -> Option<&str> {
         match self {
-            Self::Commit(oid, _) => Some(oid),
+            Self::Commit(oid, _) | Self::Stash(oid) => Some(oid),
             Self::CommitRange { newest, .. } => Some(newest),
             Self::Compare { target, .. } => target.as_deref(),
             Self::Worktree(_) => None,

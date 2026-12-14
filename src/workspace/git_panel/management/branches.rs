@@ -31,8 +31,11 @@ enum BranchAction {
     Create,
     CreateWorktree,
     Track,
+    Push,
+    FastForward,
     Rename,
     Delete,
+    DeleteRemote,
     OpenWorktree,
     Integrate { rebase: bool },
 }
@@ -165,9 +168,36 @@ impl BranchMenu {
                     busy,
                 ));
         }
-        if !self.branch.remote {
+        if self.branch.remote {
+            menu = menu.separator().item(item(
+                t!("git.delete_remote_branch_menu"),
+                IconName::Trash,
+                Some(colors.danger),
+                BranchAction::DeleteRemote,
+                busy,
+            ));
+        } else {
+            let can_fast_forward = !occupied
+                && self.branch.tracking.as_ref().is_some_and(|tracking| {
+                    !tracking.gone && tracking.behind > 0 && tracking.ahead == 0
+                });
+            menu = menu.separator().item(item(
+                t!("git.push_menu"),
+                IconName::Upload,
+                Some(colors.accent),
+                BranchAction::Push,
+                busy,
+            ));
+            if can_fast_forward {
+                menu = menu.item(item(
+                    t!("git.branch_fast_forward"),
+                    IconName::ArrowDown,
+                    Some(colors.accent),
+                    BranchAction::FastForward,
+                    busy,
+                ));
+            }
             menu = menu
-                .separator()
                 .item(item(
                     t!("git.rename_branch"),
                     IconName::Pencil,
@@ -246,6 +276,29 @@ impl BranchMenu {
                 Form::Rename(branch.clone()),
                 [branch.label.clone(), String::new(), String::new()],
             )),
+            BranchAction::DeleteRemote => {
+                let remote = tree_form::remote_name_from_remotes(branch, remotes).to_owned();
+                let remote_branch =
+                    tree_form::remote_branch_name_from_remotes(branch, remotes).to_owned();
+                Some((
+                    Form::Confirm(
+                        t!("git.delete_remote_branch").into(),
+                        t!(
+                            "git.delete_remote_branch_detail",
+                            branch = &remote_branch,
+                            remote = &remote,
+                            commit = git::short(&branch.oid)
+                        )
+                        .into(),
+                        ManageGit::DeleteRemoteBranch {
+                            remote,
+                            branch: remote_branch,
+                            oid: branch.oid.clone(),
+                        },
+                    ),
+                    Default::default(),
+                ))
+            }
             _ => None,
         };
         let operation = match action {
@@ -253,6 +306,16 @@ impl BranchMenu {
                 name: branch.label.clone(),
                 oid: branch.oid.clone(),
             }),
+            BranchAction::FastForward => {
+                branch
+                    .tracking
+                    .as_ref()
+                    .map(|tracking| ManageGit::FastForwardBranch {
+                        name: branch.label.clone(),
+                        oid: branch.oid.clone(),
+                        upstream: tracking.reference.clone(),
+                    })
+            }
             BranchAction::Delete => Some(ManageGit::DeleteBranch {
                 name: branch.label.clone(),
                 oid: branch.oid.clone(),
@@ -308,6 +371,8 @@ impl BranchMenu {
                         cx,
                     );
                 }
+            } else if matches!(action, BranchAction::Push) {
+                panel.open_push(branch.reference.clone(), branch.oid.clone(), window, cx);
             } else if let Some(tree) = tree {
                 panel.open_managed_worktree(tree.root.clone(), window, cx);
             }
@@ -379,6 +444,19 @@ impl ManagementDialog {
             name: branch.label.clone(),
             oid: branch.oid.clone(),
         };
+        let fast_forward = (!current && item.worktree.is_none())
+            .then(|| {
+                branch
+                    .tracking
+                    .as_ref()
+                    .filter(|tracking| !tracking.gone && tracking.behind > 0 && tracking.ahead == 0)
+                    .map(|tracking| ManageGit::FastForwardBranch {
+                        name: branch.label.clone(),
+                        oid: branch.oid.clone(),
+                        upstream: tracking.reference.clone(),
+                    })
+            })
+            .flatten();
         row(index, &branch.label, status, None, colors)
             .debug_selector(move || format!("git-management-branch:{index}"))
             .when_some(worktree_open, |row, (root, available)| {
@@ -396,6 +474,21 @@ impl ManagementDialog {
                             window.close_all_dialogs(cx);
                             panel.open_managed_worktree(root.clone(), window, cx);
                         });
+                    })),
+                )
+            })
+            .when_some(fast_forward, |row, operation| {
+                let enabled = !self.pending && !self.loading;
+                row.child(
+                    icon_button(
+                        ("git-branch-fast-forward", index),
+                        action_icon(IconName::ArrowDown, colors.accent, enabled),
+                        t!("git.branch_fast_forward"),
+                    )
+                    .debug_selector(move || format!("git-branch-fast-forward:{index}"))
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run(operation.clone(), window, cx);
                     })),
                 )
             })

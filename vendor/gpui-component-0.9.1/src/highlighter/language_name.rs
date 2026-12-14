@@ -187,12 +187,13 @@ pub fn emacs_local_variables_mode<'a>(lines: &[&'a str]) -> Option<&'a str> {
             continue;
         }
         let trimmed = line.trim_end();
-        if trimmed.len() < HEADER.len()
-            || !trimmed[trimmed.len() - HEADER.len()..].eq_ignore_ascii_case(HEADER)
-        {
+        let Some(prefix_len) = trimmed.len().checked_sub(HEADER.len()) else {
+            continue;
+        };
+        if !trimmed.as_bytes()[prefix_len..].eq_ignore_ascii_case(HEADER.as_bytes()) {
             continue;
         }
-        let prefix = &trimmed[..trimmed.len() - HEADER.len()];
+        let prefix = &trimmed[..prefix_len];
         let trimmed_prefix = prefix.trim_end();
         let mut mode = None;
         for raw_entry in &lines[start + 1..] {
@@ -297,7 +298,7 @@ fn is_valid_modeline_value(value: &str) -> bool {
 }
 
 fn strip_mode_suffix(value: &str) -> &str {
-    if value.len() > 5 && value[value.len() - 5..].eq_ignore_ascii_case("-mode") {
+    if value.len() > 5 && value.as_bytes()[value.len() - 5..].eq_ignore_ascii_case(b"-mode") {
         &value[..value.len() - 5]
     } else {
         value
@@ -666,5 +667,32 @@ mod tests {
 
         let unclosed = ["# Local Variables:", "# mode: yaml"];
         assert_eq!(emacs_local_variables_mode(&unclosed), None);
+    }
+
+    #[test]
+    fn modeline_and_local_variables_handle_multibyte_utf8_boundaries() {
+        let cjk_line = "012345678901234567890123通012345678901234";
+        assert_eq!(cjk_line.len(), 42);
+        assert!(!cjk_line.is_char_boundary(cjk_line.len() - "Local Variables:".len()));
+        assert_eq!(emacs_local_variables_mode(&[cjk_line]), None);
+
+        let non_ascii_prefix_block = [
+            "# 中文 Local Variables:",
+            "# 中文 mode: yaml",
+            "# 中文 End:",
+        ];
+        assert_eq!(
+            emacs_local_variables_mode(&non_ascii_prefix_block).and_then(resolve_builtin_modeline),
+            Some("yaml")
+        );
+
+        let non_ascii_mode_block = ["# Local Variables:", "# mode: 中文汉字", "# End:"];
+        assert_eq!(emacs_local_variables_mode(&non_ascii_mode_block), None);
+
+        let cjk_token = "中文汉字";
+        assert!(!cjk_token.is_char_boundary(cjk_token.len() - 5));
+        assert_eq!(resolve_builtin_modeline(cjk_token), None);
+        assert_eq!(modeline_language("# -*- 中文汉字 -*-"), None);
+        assert_eq!(modeline_language("# -*- mode: 中文汉字 -*-"), None);
     }
 }

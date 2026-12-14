@@ -523,6 +523,45 @@ fn config_filenames_and_modelines_detect_language() {
         language_for_source(Path::new("run.txt"), &Rope::from("#!/bin/bash\necho hi\n")),
         "text"
     );
+
+    // Multi-byte UTF-8 lines in footer or modeline tokens must not panic on byte boundaries.
+    let cjk_line = "012345678901234567890123通012345678901234";
+    assert_eq!(cjk_line.len(), 42);
+    assert!(!cjk_line.is_char_boundary(cjk_line.len() - "Local Variables:".len()));
+    assert_eq!(emacs_local_variables_mode(&[cjk_line]), None);
+
+    let non_ascii_prefix_block = [
+        "# 中文 Local Variables:",
+        "# 中文 mode: yaml",
+        "# 中文 End:",
+    ];
+    assert_eq!(
+        emacs_local_variables_mode(&non_ascii_prefix_block).and_then(resolve_builtin_modeline),
+        Some("yaml")
+    );
+
+    let non_ascii_mode_block = ["# Local Variables:", "# mode: 中文汉字", "# End:"];
+    assert_eq!(emacs_local_variables_mode(&non_ascii_mode_block), None);
+
+    let cjk_token = "中文汉字";
+    assert!(!cjk_token.is_char_boundary(cjk_token.len() - 5));
+    assert_eq!(resolve_builtin_modeline(cjk_token), None);
+    assert_eq!(modeline_language("# -*- 中文汉字 -*-"), None);
+    assert_eq!(modeline_language("# -*- mode: 中文汉字 -*-"), None);
+
+    let cjk_footer_source = Rope::from(format!("{}{cjk_line}\n", "x\n".repeat(10)));
+    assert_eq!(
+        language_for_source(Path::new("notes.txt"), &cjk_footer_source),
+        "text"
+    );
+    assert_eq!(
+        language_for_source(Path::new("notes"), &cjk_footer_source),
+        "text"
+    );
+    assert_eq!(
+        language_for_source(Path::new("notes.txt"), &Rope::from("# -*- 中文汉字 -*-\n")),
+        "text"
+    );
 }
 
 #[gpui::test]

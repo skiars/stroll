@@ -986,6 +986,101 @@ pub(crate) fn edit_operation(root: &Path, edit: &FileEdit) -> Result<Option<Oper
     journal.complete().map(Some)
 }
 
+pub(crate) fn restore_file_from_revision(
+    root: &Path,
+    revision: &str,
+    source_path: &str,
+    target_path: &str,
+) -> Result<Option<Operation>> {
+    ensure!(super::object_id(revision), t!("git.invalid_commit_id"));
+    validate_path(source_path)?;
+    validate_path(target_path)?;
+
+    let mut journal = Journal::open(root)?;
+    let expected = checkout(root)?;
+    let before = backup_disk(root, target_path)?;
+    let baseline = DiskVersion::before(&before);
+    ensure!(
+        disk_version(root, target_path)? == baseline,
+        t!("git.worktree_changed")
+    );
+
+    let listing = read(root, ["ls-tree", "-z", revision, "--", source_path])?;
+    let target = if listing.is_empty() {
+        None
+    } else {
+        let record = listing.strip_suffix(&[0]).unwrap_or(&listing);
+        ensure!(!record.contains(&0), t!("git.file_type"));
+        let tab = record
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context(t!("git.file_type"))?;
+        let (header, path_bytes) = record.split_at(tab);
+        ensure!(
+            &path_bytes[1..] == source_path.as_bytes(),
+            t!("git.file_type")
+        );
+        let header = std::str::from_utf8(header)?;
+        let mut parts = header.split_ascii_whitespace();
+        let mode = parts.next().context(t!("git.file_type"))?;
+        let kind = parts.next().context(t!("git.file_type"))?;
+        let oid = parts.next().context(t!("git.file_type"))?;
+        ensure!(parts.next().is_none(), t!("git.file_type"));
+        ensure!(
+            mode != "160000" && kind == "blob" && super::object_id(oid),
+            t!("git.file_type")
+        );
+
+        let (bytes, truncated) = super::capture(
+            command(root, ["cat-file", "blob", oid]),
+            HISTORY_BYTES,
+            false,
+        )?;
+        ensure!(!truncated, t!("git.operation_history_limit"));
+        if mode == "120000" {
+            #[cfg(unix)]
+            {
+                Some(DiskEntry::Symlink(Bytes(bytes)))
+            }
+            #[cfg(not(unix))]
+            {
+                anyhow::bail!(t!("git.file_type"));
+            }
+        } else {
+            ensure!(matches!(mode, "100644" | "100755"), t!("git.file_type"));
+            #[cfg(unix)]
+            let file_mode = if mode == "100755" { 0o755 } else { 0o644 };
+            #[cfg(not(unix))]
+            let file_mode = 0;
+            Some(DiskEntry::File {
+                mode: file_mode,
+                bytes: Bytes(bytes),
+            })
+        }
+    };
+
+    if before.is_none() && target.is_none() {
+        return Ok(None);
+    }
+
+    journal.prepare(
+        expected,
+        FileAction::Restore,
+        Change::Disk {
+            path: target_path.to_owned(),
+            before,
+            after: None,
+            redo: None,
+        },
+    )?;
+    write_disk(root, target_path, &target, &baseline)?;
+    let Change::Disk { after, .. } = &mut journal.records.last_mut().unwrap().change else {
+        unreachable!()
+    };
+    *after = Some(disk_version(root, target_path)?);
+    journal.complete().map(Some)
+}
+
 fn checked_disk_path(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
     validate_path(path)?;
     let mut current = root.canonicalize()?;
@@ -1426,4 +1521,83 @@ pub(crate) fn replay_operation(root: &Path, id: u64, undo: bool) -> Result<()> {
         journal.reconcile(root)?;
     }
     result
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Result<tempfile::TempDir> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        read(root, ["init", "-q", "-b", "main"])?;
+        read(root, ["config", "user.name", "Operations Test"])?;
+        read(root, ["config", "user.email", "ops@example.invalid"])?;
+        read(root, ["config", "commit.gpgsign", "false"])?;
+        read(root, ["config", "core.autocrlf", "false"])?;
+        Ok(temp)
+    }
+
+    fn rev(root: &Path) -> Result<String> {
+        Ok(super::super::text(&read(root, ["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned())
+    }
+
+    #[test]
+    fn restore_file_from_revision_supports_modify_recreate_delete_and_undo() -> Result<()> {
+        let repo = fixture()?;
+        let root = repo.path();
+
+        fs::write(root.join("notes.txt"), "v1\n")?;
+        fs::write(root.join("removed.txt"), "gone later\n")?;
+        read(root, ["add", "."])?;
+        read(root, ["commit", "-qm", "First"])?;
+        let first = rev(root)?;
+
+        fs::write(root.join("notes.txt"), "v2\n")?;
+        fs::remove_file(root.join("removed.txt"))?;
+        read(root, ["add", "-A"])?;
+        read(root, ["commit", "-qm", "Second"])?;
+        let second = rev(root)?;
+
+        // Restore v1 of notes.txt into worktree while on Second.
+        let op = restore_file_from_revision(root, &first, "notes.txt", "notes.txt")?.unwrap();
+        assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "v1\n");
+
+        // Undo restores v2, Redo restores v1 again.
+        replay_operation(root, op.id, true)?;
+        assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "v2\n");
+        replay_operation(root, op.id, false)?;
+        assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "v1\n");
+
+        // Recreate deleted file from First, then undo removes it again.
+        let recreate =
+            restore_file_from_revision(root, &first, "removed.txt", "removed.txt")?.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("removed.txt"))?,
+            "gone later\n"
+        );
+        replay_operation(root, recreate.id, true)?;
+        assert!(!root.join("removed.txt").exists());
+        replay_operation(root, recreate.id, false)?;
+        assert_eq!(
+            fs::read_to_string(root.join("removed.txt"))?,
+            "gone later\n"
+        );
+
+        // Restoring from Second where removed.txt did not exist removes it on disk, undo brings it back.
+        let delete =
+            restore_file_from_revision(root, &second, "removed.txt", "removed.txt")?.unwrap();
+        assert!(!root.join("removed.txt").exists());
+        replay_operation(root, delete.id, true)?;
+        assert_eq!(
+            fs::read_to_string(root.join("removed.txt"))?,
+            "gone later\n"
+        );
+        replay_operation(root, delete.id, false)?;
+        assert!(!root.join("removed.txt").exists());
+
+        Ok(())
+    }
 }

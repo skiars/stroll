@@ -25,6 +25,7 @@ use crate::workspace::{
 mod branch_completion;
 mod branches;
 mod push;
+mod tags;
 mod tree_form;
 use branch_completion::{BranchNameCandidate, BranchNameCompletion, is_valid_branch_name};
 pub(super) use branches::{BranchMenu, create_action_color, menu_icon};
@@ -124,6 +125,10 @@ fn management_error(error: &anyhow::Error, fallback: &'static str) -> String {
         "git.push_multiple_urls",
         "git.push_non_fast_forward",
         "git.push_preview_changed",
+        "git.branch_fast_forward_diverged",
+        "git.invalid_commit_id",
+        "git.invalid_tag_name",
+        "git.tag_exists",
         "git.upgrade_management",
         "git.upgrade_push_review",
         "git.upgrade_branch_operations",
@@ -131,7 +136,16 @@ fn management_error(error: &anyhow::Error, fallback: &'static str) -> String {
     ]
     .into_iter()
     .find(|key| message == t!(*key) || message == t!(*key, locale = "en"))
-    .map_or_else(|| t!(fallback).into_owned(), |key| t!(key).into_owned())
+    .map_or_else(
+        || {
+            if message.contains("was not found on ") || message.contains("上未找到标签 ") {
+                message
+            } else {
+                t!(fallback).into_owned()
+            }
+        },
+        |key| t!(key).into_owned(),
+    )
 }
 
 enum OperationDialog {
@@ -144,6 +158,7 @@ enum Page {
     Trees,
     Branches,
     RemoteBranches,
+    Tags,
     Remotes,
     Standalone,
 }
@@ -182,7 +197,7 @@ pub(in crate::workspace::git_panel) enum StartPoint {
 }
 
 impl StartPoint {
-    fn oid(&self) -> &str {
+    pub(super) fn oid(&self) -> &str {
         match self {
             Self::Branch(branch) => &branch.oid,
             Self::Tag { oid, .. } | Self::Commit { oid, .. } => oid,
@@ -282,6 +297,79 @@ impl UpstreamForm {
 }
 
 #[derive(Clone)]
+struct CleanBranchCandidate {
+    name: String,
+    oid: String,
+    merged: bool,
+    gone: bool,
+    selected: bool,
+}
+
+#[derive(Clone)]
+struct CleanBranchesForm {
+    candidates: Vec<CleanBranchCandidate>,
+    scroll: ScrollHandle,
+}
+
+impl CleanBranchesForm {
+    fn from_management(data: &Management) -> Self {
+        let candidates = data
+            .branches
+            .iter()
+            .filter(|item| {
+                item.worktree.is_none()
+                    && (item.merged || item.branch.tracking.as_ref().is_some_and(|t| t.gone))
+            })
+            .map(|item| CleanBranchCandidate {
+                name: item.branch.label.clone(),
+                oid: item.branch.oid.clone(),
+                merged: item.merged,
+                gone: item.branch.tracking.as_ref().is_some_and(|t| t.gone),
+                selected: item.merged,
+            })
+            .collect();
+        Self {
+            candidates,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn selected_count(&self) -> usize {
+        self.candidates.iter().filter(|item| item.selected).count()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveBranchKind {
+    AtTarget,
+    FastForward,
+    NonFastForward,
+}
+
+#[derive(Clone)]
+struct MoveBranchForm {
+    oid: String,
+    short: String,
+    subject: String,
+    selected: Option<String>,
+    statuses: HashMap<String, MoveBranchKind>,
+    scroll: ScrollHandle,
+}
+
+impl MoveBranchForm {
+    fn new(oid: String, short: String, subject: String) -> Self {
+        Self {
+            oid,
+            short,
+            subject,
+            selected: None,
+            statuses: HashMap::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Form {
     Tree(TreeForm),
     Branch {
@@ -296,11 +384,16 @@ enum Form {
         base: String,
         commits: Option<Vec<git::UpstreamCommit>>,
     },
+    CleanBranches(CleanBranchesForm),
+    MoveBranch(MoveBranchForm),
     Remote {
         editing: Option<(String, String)>,
         existing: Vec<String>,
     },
     Upstream(UpstreamForm),
+    CreateTag(tags::CreateTagForm),
+    PushTag(tags::PushTagForm),
+    DeleteRemoteTag(tags::DeleteRemoteTagForm),
     Confirm(SharedString, SharedString, ManageGit),
     RemoveTree {
         path: PathBuf,
@@ -324,11 +417,16 @@ impl Form {
             } => t!("git.branch_create"),
             Self::Rename(_) => t!("git.rename_branch"),
             Self::DeleteBranch { .. } => t!("git.branch_force_delete"),
+            Self::CleanBranches(_) => t!("git.clean_branches_title"),
+            Self::MoveBranch(_) => t!("git.move_branch_title"),
             Self::Remote { editing: None, .. } => t!("git.add_remote"),
             Self::Remote {
                 editing: Some(_), ..
             } => t!("git.edit_remote"),
             Self::Upstream(_) => t!("git.set_upstream"),
+            Self::CreateTag(_) => t!("git.create_tag_title"),
+            Self::PushTag(_) => t!("git.push_tag_title"),
+            Self::DeleteRemoteTag(_) => t!("git.delete_remote_tag_title"),
             Self::Confirm(title, ..) => Cow::Owned(title.to_string()),
             Self::RemoveTree { preview, .. } => {
                 match preview.as_ref().map(|preview| &preview.action) {
@@ -355,6 +453,7 @@ struct ManagementDialog {
     tree_filter: ListFilter,
     branch_filter: ListFilter,
     remote_filter: ListFilter,
+    tag_filter: ListFilter,
     created_branch: Option<String>,
     ssh: bool,
     loading: bool,
@@ -389,7 +488,7 @@ impl ManagementDialog {
         backend: git::Backend,
         ssh_session: Option<SshSession>,
         content: ManagementContent,
-        saved_filters: [SharedString; 3],
+        saved_filters: [SharedString; 4],
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -404,15 +503,37 @@ impl ManagementDialog {
         };
         let focus_first_field = matches!(
             form,
-            Some(Form::Branch { .. } | Form::Rename(_) | Form::Remote { .. } | Form::Upstream(_))
+            Some(
+                Form::Branch { .. }
+                    | Form::Rename(_)
+                    | Form::Remote { .. }
+                    | Form::Upstream(_)
+                    | Form::MoveBranch(_)
+                    | Form::CreateTag(_)
+            )
         );
-        let needs_data = form
-            .as_ref()
-            .is_none_or(|form| matches!(form, Form::Tree(_)));
+        let needs_data = form.as_ref().is_none_or(|form| {
+            matches!(
+                form,
+                Form::Tree(_)
+                    | Form::MoveBranch(_)
+                    | Form::CreateTag(_)
+                    | Form::PushTag(_)
+                    | Form::DeleteRemoteTag(_)
+            )
+        });
+        let move_branch_form = matches!(form, Some(Form::MoveBranch(_)));
         let home =
             std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let fields = std::array::from_fn(|ix| {
-            cx.new(|cx| InputState::new(window, cx).default_value(values[ix].as_str()))
+            cx.new(|cx| {
+                let state = InputState::new(window, cx).default_value(values[ix].as_str());
+                if ix == 0 && move_branch_form {
+                    state.placeholder(t!("git.search_local_branches"))
+                } else {
+                    state
+                }
+            })
         });
         let dialog = cx.new(|cx: &mut Context<Self>| {
             let field_events = std::array::from_fn(|ix| {
@@ -474,6 +595,7 @@ impl ManagementDialog {
                     "git.search_remote_branches",
                     "git-management-remote-filter",
                 ),
+                tag_filter: filter(3, "git.search_tags", "git-management-tag-filter"),
                 created_branch,
                 ssh,
                 data: None,
@@ -1085,8 +1207,30 @@ impl ManagementDialog {
                         .as_deref()
                         .is_none_or(|current| value != current)
             }
+            Some(Form::CleanBranches(clean)) => clean.selected_count() > 0,
+            Some(Form::MoveBranch(move_form)) => {
+                let Some(selected) = move_form.selected.as_deref() else {
+                    return false;
+                };
+                self.data.as_ref().is_some_and(|data| {
+                    data.branches.iter().any(|item| {
+                        item.worktree.is_none()
+                            && item.branch.label == selected
+                            && item.branch.oid != move_form.oid
+                    })
+                })
+            }
             Some(Form::RemoveTree { preview, .. }) => preview.is_some(),
             Some(Form::DeleteBranch { .. } | Form::Confirm(..)) => true,
+            Some(Form::CreateTag(tag)) => {
+                let name = field(0);
+                let name = name.trim();
+                tags::is_valid_tag_name(name)
+                    && !self.tag_conflict(name)
+                    && (!tag.push_after || tag.remote.is_some())
+            }
+            Some(Form::PushTag(form)) => form.remote.is_some(),
+            Some(Form::DeleteRemoteTag(form)) => form.remote.is_some(),
         }
     }
 
@@ -1096,13 +1240,30 @@ impl ManagementDialog {
         }
         let open_created_worktree =
             matches!(self.form, Some(Form::Tree(ref tree)) if tree.open_after_create);
+        let follow_push_tag = match &self.form {
+            Some(Form::CreateTag(tag)) if tag.push_after => tag.remote.clone().map(|remote| {
+                (
+                    self.fields[0].read(cx).value().trim().to_owned(),
+                    tag.oid.clone(),
+                    remote,
+                )
+            }),
+            _ => None,
+        };
         if let Some(operation) = self.make_operation(cx) {
-            self.run_with_options(operation, open_created_worktree, window, cx);
+            self.run_with_options(
+                operation,
+                open_created_worktree,
+                follow_push_tag,
+                window,
+                cx,
+            );
         }
     }
 
     fn load(&mut self, backend: git::Backend, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
+        let status_backend = backend.clone();
         let query = cx.background_spawn(async move { backend.management() });
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let result = query.await;
@@ -1122,8 +1283,44 @@ impl ManagementDialog {
                         {
                             this.tree_filter.scroll.scroll_to_item(index);
                         }
+                        let remotes: Vec<String> =
+                            data.remotes.iter().map(|r| r.name.clone()).collect();
+                        match &mut this.form {
+                            Some(Form::CreateTag(form)) => {
+                                form.remotes = remotes;
+                                if form
+                                    .remote
+                                    .as_deref()
+                                    .is_none_or(|r| !form.remotes.iter().any(|c| c == r))
+                                {
+                                    form.remote = tags::default_remote_name(&form.remotes);
+                                }
+                            }
+                            Some(Form::PushTag(form)) => {
+                                form.remotes = remotes;
+                                if form
+                                    .remote
+                                    .as_deref()
+                                    .is_none_or(|r| !form.remotes.iter().any(|c| c == r))
+                                {
+                                    form.remote = tags::default_remote_name(&form.remotes);
+                                }
+                            }
+                            Some(Form::DeleteRemoteTag(form)) => {
+                                form.remotes = remotes;
+                                if form
+                                    .remote
+                                    .as_deref()
+                                    .is_none_or(|r| !form.remotes.iter().any(|c| c == r))
+                                {
+                                    form.remote = tags::default_remote_name(&form.remotes);
+                                }
+                            }
+                            _ => {}
+                        }
                         this.data = Some(data);
                         this.initialize_tree_form(window, cx);
+                        this.load_move_branch_statuses(status_backend, window, cx);
                     }
                     Err(error) => {
                         this.error = Some(management_error(&error, "git.management_unavailable"))
@@ -1133,6 +1330,104 @@ impl ManagementDialog {
             });
         });
         cx.notify();
+    }
+
+    fn load_move_branch_statuses(
+        &mut self,
+        backend: git::Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Form::MoveBranch(move_form)) = &mut self.form else {
+            return;
+        };
+        let Some(data) = &self.data else {
+            return;
+        };
+        let target = move_form.oid.clone();
+        let mut targets = Vec::new();
+        for item in &data.branches {
+            if item.worktree.is_some() {
+                continue;
+            }
+            if item.branch.oid == target {
+                move_form
+                    .statuses
+                    .insert(item.branch.label.clone(), MoveBranchKind::AtTarget);
+            } else if !move_form.statuses.contains_key(&item.branch.label) {
+                targets.push((item.branch.label.clone(), item.branch.oid.clone()));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        targets.truncate(30);
+        let task = cx.background_spawn(async move {
+            targets
+                .into_iter()
+                .filter_map(|(name, oid)| {
+                    backend
+                        .compare_upstream(oid, target.clone())
+                        .ok()
+                        .map(|comparison| {
+                            let kind = if comparison.outgoing.is_empty() {
+                                MoveBranchKind::FastForward
+                            } else {
+                                MoveBranchKind::NonFastForward
+                            };
+                            (name, kind)
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |dialog, cx| {
+            let results = task.await;
+            _ = dialog.update_in(cx, |this, _, cx| {
+                if let Some(Form::MoveBranch(move_form)) = &mut this.form {
+                    for (name, kind) in results {
+                        move_form.statuses.insert(name, kind);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn check_move_branch_status(
+        &self,
+        name: String,
+        oid: String,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(backend) = self.panel.read_with(cx, |panel, _| panel.backend.clone()) else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            backend
+                .compare_upstream(oid, target)
+                .ok()
+                .map(|comparison| {
+                    if comparison.outgoing.is_empty() {
+                        MoveBranchKind::FastForward
+                    } else {
+                        MoveBranchKind::NonFastForward
+                    }
+                })
+        });
+        cx.spawn_in(window, async move |dialog, cx| {
+            if let Some(kind) = task.await {
+                _ = dialog.update_in(cx, |this, _, cx| {
+                    if let Some(Form::MoveBranch(move_form)) = &mut this.form {
+                        move_form.statuses.insert(name, kind);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn reload_after_operation(
@@ -1206,6 +1501,28 @@ impl ManagementDialog {
                 name: name.clone(),
                 oid: oid.clone(),
             },
+            Form::CleanBranches(clean) => {
+                let branches: Vec<_> = clean
+                    .candidates
+                    .iter()
+                    .filter(|item| item.selected)
+                    .map(|item| (item.name.clone(), item.oid.clone(), !item.merged))
+                    .collect();
+                (!branches.is_empty()).then_some(ManageGit::DeleteBranches { branches })?
+            }
+            Form::MoveBranch(move_form) => {
+                let selected = move_form.selected.as_deref()?;
+                let item = self.data.as_ref()?.branches.iter().find(|item| {
+                    item.worktree.is_none()
+                        && item.branch.label == selected
+                        && item.branch.oid != move_form.oid
+                })?;
+                ManageGit::MoveBranch {
+                    name: item.branch.label.clone(),
+                    from_oid: item.branch.oid.clone(),
+                    to_oid: move_form.oid.clone(),
+                }
+            }
             Form::Rename(branch) => ManageGit::RenameBranch {
                 name: branch.label.clone(),
                 new_name: field(0),
@@ -1234,17 +1551,35 @@ impl ManagementDialog {
                     upstream: target,
                 }
             }
+            Form::CreateTag(tag) => {
+                let message = tag.message.read(cx).value().trim().to_owned();
+                ManageGit::CreateTag {
+                    name: field(0),
+                    oid: tag.oid.clone(),
+                    message: (!message.is_empty()).then_some(message),
+                }
+            }
+            Form::PushTag(form) => ManageGit::PushTag {
+                name: form.name.clone(),
+                oid: form.oid.clone(),
+                remote: form.remote.clone()?,
+            },
+            Form::DeleteRemoteTag(form) => ManageGit::DeleteRemoteTag {
+                name: form.name.clone(),
+                remote: form.remote.clone()?,
+            },
         })
     }
 
     fn run(&mut self, operation: ManageGit, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_with_options(operation, false, window, cx);
+        self.run_with_options(operation, false, None, window, cx);
     }
 
     fn run_with_options(
         &mut self,
         operation: ManageGit,
         open_created_worktree: bool,
+        follow_push_tag: Option<(String, String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1257,7 +1592,13 @@ impl ManagementDialog {
                 panel.save_worktree_drafts(window, cx, move |_, window, cx| {
                     window.defer(cx, move |window, cx| {
                         _ = dialog.update(cx, |dialog, cx| {
-                            dialog.run_with_options(operation, open_created_worktree, window, cx)
+                            dialog.run_with_options(
+                                operation,
+                                open_created_worktree,
+                                follow_push_tag,
+                                window,
+                                cx,
+                            )
                         });
                     });
                 });
@@ -1267,6 +1608,7 @@ impl ManagementDialog {
                     operation,
                     Some(OperationDialog::Management(dialog)),
                     open_created_worktree,
+                    follow_push_tag,
                     window,
                     cx,
                 ))
@@ -1971,6 +2313,280 @@ impl ManagementDialog {
                 self.loading,
                 colors,
             )),
+            Form::CleanBranches(clean) => {
+                let selected_count = clean.selected_count();
+                let total_count = clean.candidates.len();
+                let badge = |label: Cow<'static, str>, color: Hsla| {
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(color.alpha(0.12))
+                        .text_size(GIT_BADGE_SIZE)
+                        .text_color(color)
+                        .child(label)
+                };
+                body.child(
+                    h_flex().justify_between().gap_2().child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                action_button("git-clean-select-all")
+                                    .debug_selector(|| "git-clean-select-all".into())
+                                    .small()
+                                    .secondary()
+                                    .label(t!("git.clean_branches_select_all"))
+                                    .disabled(self.pending || selected_count == total_count)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Form::CleanBranches(clean)) = &mut this.form {
+                                            for item in &mut clean.candidates {
+                                                item.selected = true;
+                                            }
+                                            this.error = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                action_button("git-clean-deselect-all")
+                                    .debug_selector(|| "git-clean-deselect-all".into())
+                                    .small()
+                                    .secondary()
+                                    .label(t!("git.clean_branches_deselect_all"))
+                                    .disabled(self.pending || selected_count == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Form::CleanBranches(clean)) = &mut this.form {
+                                            for item in &mut clean.candidates {
+                                                item.selected = false;
+                                            }
+                                            this.error = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+                )
+                .child(
+                    v_flex()
+                        .id("git-clean-branches-list")
+                        .debug_selector(|| "git-clean-branches-list".into())
+                        .max_h((viewport_height * 0.45).min(px(320.)))
+                        .overflow_y_scroll()
+                        .track_scroll(&clean.scroll)
+                        .when(clean.candidates.is_empty(), |list| {
+                            list.child(message(t!("git.clean_branches_empty"), colors.muted))
+                        })
+                        .children(clean.candidates.iter().enumerate().map(|(ix, item)| {
+                            h_flex()
+                                .id(("git-clean-branch", ix))
+                                .debug_selector(move || format!("git-clean-branch:{ix}"))
+                                .gap_2()
+                                .py_1()
+                                .border_t_1()
+                                .border_color(colors.border)
+                                .child(
+                                    Checkbox::new(("git-clean-branch-check", ix))
+                                        .small()
+                                        .checked(item.selected)
+                                        .disabled(self.pending)
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                if let Some(Form::CleanBranches(clean)) =
+                                                    &mut this.form
+                                                    && let Some(candidate) =
+                                                        clean.candidates.get_mut(ix)
+                                                {
+                                                    candidate.selected = *checked;
+                                                    this.error = None;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_semibold()
+                                        .child(item.name.clone()),
+                                )
+                                .when(item.merged, |row| {
+                                    row.child(badge(t!("git.branch_merged"), colors.accent))
+                                })
+                                .when(item.gone, |row| {
+                                    row.child(badge(t!("git.upstream_gone"), colors.warning))
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(GIT_BADGE_SIZE)
+                                        .text_color(colors.muted)
+                                        .child(git::short(&item.oid).to_owned()),
+                                )
+                        })),
+                )
+            }
+            Form::MoveBranch(move_form) => {
+                let target_label = if move_form.subject.is_empty() {
+                    move_form.short.clone()
+                } else {
+                    format!("{} · {}", move_form.short, move_form.subject)
+                };
+                let query = self.fields[0].read(cx).value().trim().to_lowercase();
+                let unoccupied: Vec<_> = self
+                    .data
+                    .as_ref()
+                    .map(|data| {
+                        data.branches
+                            .iter()
+                            .filter(|item| item.worktree.is_none())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let filtered: Vec<_> = unoccupied
+                    .iter()
+                    .copied()
+                    .filter(|item| item.branch.label.to_lowercase().contains(&query))
+                    .collect();
+                let selected_kind = move_form
+                    .selected
+                    .as_deref()
+                    .and_then(|name| move_form.statuses.get(name).copied());
+                let badge = |label: Cow<'static, str>, color: Hsla| {
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(color.alpha(0.12))
+                        .text_size(GIT_BADGE_SIZE)
+                        .text_color(color)
+                        .child(label)
+                };
+                body.child(
+                    div()
+                        .text_size(GIT_TEXT_SIZE)
+                        .text_color(colors.muted)
+                        .truncate()
+                        .child(t!("git.move_branch_target", commit = target_label)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "git-move-branch-filter".into())
+                        .child(
+                            search_input(&self.fields[0], "git-move-branch-filter", window, cx)
+                                .aria_label(t!("git.search_local_branches")),
+                        ),
+                )
+                .when_some(self.data.as_ref(), |body, _| {
+                    body.child(
+                        v_flex()
+                            .id("git-move-branch-list")
+                            .debug_selector(|| "git-move-branch-list".into())
+                            .max_h((viewport_height * 0.42).min(px(300.)))
+                            .overflow_y_scroll()
+                            .track_scroll(&move_form.scroll)
+                            .when(unoccupied.is_empty(), |list| {
+                                list.child(message(
+                                    t!("git.move_branch_none_available"),
+                                    colors.muted,
+                                ))
+                            })
+                            .when(!unoccupied.is_empty() && filtered.is_empty(), |list| {
+                                list.child(message(
+                                    t!("git.no_matching_local_branches"),
+                                    colors.muted,
+                                ))
+                            })
+                            .children(filtered.into_iter().enumerate().map(|(ix, item)| {
+                                let label = item.branch.label.clone();
+                                let oid = item.branch.oid.clone();
+                                let target = move_form.oid.clone();
+                                let selected =
+                                    move_form.selected.as_deref() == Some(label.as_str());
+                                let kind = if oid == target {
+                                    Some(MoveBranchKind::AtTarget)
+                                } else {
+                                    move_form.statuses.get(&label).copied()
+                                };
+                                let selector = format!("git-move-branch-option:{label}");
+                                quiet_button(("git-move-branch-row", ix))
+                                    .debug_selector(move || selector.clone())
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .selected(selected)
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let needs_check = if let Some(Form::MoveBranch(move_form)) =
+                                            &mut this.form
+                                        {
+                                            move_form.selected = Some(label.clone());
+                                            this.error = None;
+                                            oid != target
+                                                && !move_form.statuses.contains_key(&label)
+                                        } else {
+                                            false
+                                        };
+                                        if needs_check {
+                                            this.check_move_branch_status(
+                                                label.clone(),
+                                                oid.clone(),
+                                                target.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_left()
+                                                    .truncate()
+                                                    .font_semibold()
+                                                    .child(item.branch.label.clone()),
+                                            )
+                                            .when_some(kind, |row, kind| match kind {
+                                                MoveBranchKind::AtTarget => row.child(badge(
+                                                    t!("git.move_branch_at_target"),
+                                                    colors.muted,
+                                                )),
+                                                MoveBranchKind::FastForward => row.child(badge(
+                                                    t!("git.move_branch_fast_forward"),
+                                                    colors.accent,
+                                                )),
+                                                MoveBranchKind::NonFastForward => row.child(badge(
+                                                    t!("git.move_branch_non_fast_forward"),
+                                                    colors.warning,
+                                                )),
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(GIT_BADGE_SIZE)
+                                                    .text_color(colors.muted)
+                                                    .child(git::short(&item.branch.oid).to_owned()),
+                                            ),
+                                    )
+                            })),
+                    )
+                })
+                .when(
+                    selected_kind == Some(MoveBranchKind::NonFastForward),
+                    |body| {
+                        body.child(message(
+                            t!("git.move_branch_non_ff_warning"),
+                            colors.warning,
+                        ))
+                    },
+                )
+            }
             Form::Remote { editing, existing } => {
                 if editing.is_some() {
                     body.child(field(0, t!("git.remote_url")))
@@ -2000,12 +2616,26 @@ impl ManagementDialog {
                     body.child(worktree_removal_details(preview, colors, viewport_height))
                 })
             }
+            Form::CreateTag(tag) => body.child(self.create_tag_fields(tag, colors, cx)),
+            Form::PushTag(tag) => body.child(self.push_tag_fields(tag, colors, cx)),
+            Form::DeleteRemoteTag(tag) => {
+                body.child(self.delete_remote_tag_fields(tag, colors, cx))
+            }
         };
         let destructive = matches!(
             form,
             Form::DeleteBranch { .. }
+                | Form::CleanBranches(_)
                 | Form::RemoveTree { .. }
-                | Form::Confirm(_, _, ManageGit::RemoveRemote { .. })
+                | Form::DeleteRemoteTag(_)
+                | Form::Confirm(
+                    _,
+                    _,
+                    ManageGit::RemoveRemote { .. }
+                        | ManageGit::DeleteRemoteBranch { .. }
+                        | ManageGit::DeleteTag { .. }
+                        | ManageGit::DeleteRemoteTag { .. }
+                )
         );
         let unset_source = match form {
             Form::Upstream(upstream) if upstream.current_upstream.is_some() => {
@@ -2017,6 +2647,15 @@ impl ManagementDialog {
             t!("git.management_running")
         } else if matches!(form, Form::Tree(_)) {
             t!("git.worktree_create")
+        } else if let Form::CleanBranches(clean) = form {
+            let count = clean.selected_count();
+            if count == 1 {
+                t!("git.clean_branches_apply_one")
+            } else {
+                t!("git.clean_branches_apply_other", count = count)
+            }
+        } else if matches!(form, Form::MoveBranch(_)) {
+            t!("git.move_branch_apply")
         } else {
             form.title()
         };
@@ -2240,6 +2879,7 @@ impl Render for ManagementDialog {
                 Page::Trees => Some(&self.tree_filter),
                 Page::Branches => Some(&self.branch_filter),
                 Page::RemoteBranches => Some(&self.remote_filter),
+                Page::Tags => Some(&self.tag_filter),
                 Page::Remotes | Page::Standalone => None,
             }
         } else {
@@ -2249,6 +2889,7 @@ impl Render for ManagementDialog {
             Page::Trees => t!("git.new_worktree"),
             Page::Branches => t!("git.local_branches"),
             Page::RemoteBranches => t!("git.remote_branches"),
+            Page::Tags => t!("git.tags"),
             Page::Remotes => t!("git.add_remote"),
             Page::Standalone => t!("git.set_upstream"),
         };
@@ -2261,7 +2902,7 @@ impl Render for ManagementDialog {
                 .into_any_element()
         } else if matches!(
             self.page,
-            Page::Trees | Page::Branches | Page::RemoteBranches
+            Page::Trees | Page::Branches | Page::RemoteBranches | Page::Tags
         ) {
             topbar_segments(colors)
                 .id("git-management-tabs")
@@ -2285,6 +2926,12 @@ impl Render for ManagementDialog {
                             "git-management-remote-branches",
                             t!("git.remote_branches"),
                             IconName::Cloud,
+                        ),
+                        (
+                            Page::Tags,
+                            "git-management-tags",
+                            t!("git.tags"),
+                            IconName::Tag,
                         ),
                     ]
                     .into_iter()
@@ -2329,71 +2976,33 @@ impl Render for ManagementDialog {
                     .gap_2()
                     .child(heading)
                     .child(div().flex_1().min_w_0())
-                    .when(
-                        form.is_none() && matches!(self.page, Page::Trees | Page::Remotes),
-                        |header| {
-                            header.child(
-                                action_button("git-management-new")
-                                    .small()
-                                    .secondary()
-                                    .debug_selector(|| "git-management-new".into())
-                                    .icon(action_icon(IconName::Plus, colors.accent, can_create))
-                                    .label(label)
-                                    .disabled(!can_create)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let (form, values) = match this.page {
-                                            Page::Trees => (
-                                                Form::Tree(TreeForm::new(None)),
-                                                Default::default(),
-                                            ),
-                                            _ => (
-                                                Form::Remote {
-                                                    editing: None,
-                                                    existing: this
-                                                        .data
-                                                        .as_ref()
-                                                        .map(|data| {
-                                                            data.remotes
-                                                                .iter()
-                                                                .map(|remote| remote.name.clone())
-                                                                .collect()
-                                                        })
-                                                        .unwrap_or_default(),
-                                                },
-                                                Default::default(),
-                                            ),
-                                        };
-                                        this.open_form(form, values, window, cx);
-                                    })),
-                            )
-                        },
-                    )
-                    .when(
-                        form.is_none() && self.page == Page::RemoteBranches,
-                        |header| {
-                            let can_fetch = can_create
-                                && self
-                                    .data
-                                    .as_ref()
-                                    .is_some_and(|data| !data.remotes.is_empty());
-                            header.child(
-                                action_button("git-management-fetch")
-                                    .small()
-                                    .secondary()
-                                    .icon(action_icon(
-                                        IconName::CloudDownload,
-                                        colors.accent,
-                                        can_fetch,
-                                    ))
-                                    .label(t!("git.fetch"))
-                                    .debug_selector(|| "git-management-fetch".into())
-                                    .disabled(!can_fetch)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run(ManageGit::Fetch { remote: None }, window, cx);
-                                    })),
-                            )
-                        },
-                    )
+                    .when(form.is_none() && self.page == Page::Remotes, |header| {
+                        header.child(
+                            action_button("git-management-new")
+                                .small()
+                                .secondary()
+                                .debug_selector(|| "git-management-new".into())
+                                .icon(action_icon(IconName::Plus, colors.accent, can_create))
+                                .label(label.clone())
+                                .disabled(!can_create)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let form = Form::Remote {
+                                        editing: None,
+                                        existing: this
+                                            .data
+                                            .as_ref()
+                                            .map(|data| {
+                                                data.remotes
+                                                    .iter()
+                                                    .map(|remote| remote.name.clone())
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default(),
+                                    };
+                                    this.open_form(form, Default::default(), window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         icon_button(close_id, IconName::X, t!("common.close"))
                             .debug_selector(move || close_id.into())
@@ -2416,10 +3025,126 @@ impl Render for ManagementDialog {
             })
             .when_some(filter, |body, filter| {
                 body.child(
-                    div().debug_selector(move || filter.selector.into()).child(
-                        search_input(&filter.input, filter.selector, window, cx)
-                            .aria_label(t!(filter.label)),
-                    ),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(move || filter.selector.into())
+                                .child(
+                                    search_input(&filter.input, filter.selector, window, cx)
+                                        .aria_label(t!(filter.label)),
+                                ),
+                        )
+                        .when(self.page == Page::Trees, |row| {
+                            row.child(
+                                action_button("git-management-new")
+                                    .small()
+                                    .secondary()
+                                    .debug_selector(|| "git-management-new".into())
+                                    .icon(action_icon(IconName::Plus, colors.accent, can_create))
+                                    .label(label.clone())
+                                    .disabled(!can_create)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_form(
+                                            Form::Tree(TreeForm::new(None)),
+                                            Default::default(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(self.page == Page::Branches, |row| {
+                            let can_clean = can_create
+                                && self.data.as_ref().is_some_and(|data| {
+                                    data.branches.iter().any(|item| {
+                                        item.worktree.is_none()
+                                            && (item.merged
+                                                || item
+                                                    .branch
+                                                    .tracking
+                                                    .as_ref()
+                                                    .is_some_and(|t| t.gone))
+                                    })
+                                });
+                            row.child(
+                                action_button("git-management-cleanup")
+                                    .small()
+                                    .secondary()
+                                    .icon(action_icon(IconName::Trash, colors.danger, can_clean))
+                                    .label(t!("git.clean_branches"))
+                                    .debug_selector(|| "git-management-cleanup".into())
+                                    .disabled(!can_clean)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(data) = &this.data {
+                                            this.open_form(
+                                                Form::CleanBranches(
+                                                    CleanBranchesForm::from_management(data),
+                                                ),
+                                                Default::default(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                        })
+                        .when(self.page == Page::RemoteBranches, |row| {
+                            let can_fetch = can_create
+                                && self
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| !data.remotes.is_empty());
+                            row.child(
+                                action_button("git-management-fetch")
+                                    .small()
+                                    .secondary()
+                                    .icon(action_icon(
+                                        IconName::CloudDownload,
+                                        colors.accent,
+                                        can_fetch,
+                                    ))
+                                    .label(t!("git.fetch"))
+                                    .debug_selector(|| "git-management-fetch".into())
+                                    .disabled(!can_fetch)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run(
+                                            ManageGit::Fetch {
+                                                remote: None,
+                                                prune: false,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                action_button("git-management-fetch-prune")
+                                    .small()
+                                    .secondary()
+                                    .icon(action_icon(
+                                        IconName::CloudDownload,
+                                        colors.accent,
+                                        can_fetch,
+                                    ))
+                                    .label(t!("git.fetch_prune"))
+                                    .debug_selector(|| "git-management-fetch-prune".into())
+                                    .disabled(!can_fetch)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run(
+                                            ManageGit::Fetch {
+                                                remote: None,
+                                                prune: true,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
                 )
             })
             .when_some(
@@ -2434,6 +3159,7 @@ impl Render for ManagementDialog {
                         Page::Trees => self.tree_rows(list, &data.trees, colors, cx),
                         Page::Branches => self.local_branch_rows(list, data, colors, cx),
                         Page::RemoteBranches => self.remote_branch_rows(list, data, colors, cx),
+                        Page::Tags => self.tag_rows(list, data, colors, cx),
                         Page::Remotes => list
                             .children(
                                 data.remotes
@@ -2611,27 +3337,31 @@ impl GitPanel {
                             )
                             .separator();
                     }
-                    let fetch = PopupMenuItem::new(t!("git.fetch"))
-                        .icon(action_icon(IconName::CloudDownload, actions.fetch, !busy))
-                        .disabled(busy)
-                        .on_click({
-                            let owner = owner.clone();
-                            let remote = tracking.as_ref().map(|tracking| tracking.remote.clone());
-                            move |_, window, cx| {
-                                _ = owner.update(cx, |panel, cx| {
-                                    if let Err(error) = panel.run_management(
-                                        ManageGit::Fetch {
-                                            remote: remote.clone(),
-                                        },
-                                        None,
-                                        window,
-                                        cx,
-                                    ) {
-                                        panel.report_operation_error(error, window, cx);
-                                    }
-                                });
-                            }
-                        });
+                    let fetch = |label: Cow<'static, str>, prune: bool| {
+                        PopupMenuItem::new(label)
+                            .icon(action_icon(IconName::CloudDownload, actions.fetch, !busy))
+                            .disabled(busy)
+                            .on_click({
+                                let owner = owner.clone();
+                                let remote =
+                                    tracking.as_ref().map(|tracking| tracking.remote.clone());
+                                move |_, window, cx| {
+                                    _ = owner.update(cx, |panel, cx| {
+                                        if let Err(error) = panel.run_management(
+                                            ManageGit::Fetch {
+                                                remote: remote.clone(),
+                                                prune,
+                                            },
+                                            None,
+                                            window,
+                                            cx,
+                                        ) {
+                                            panel.report_operation_error(error, window, cx);
+                                        }
+                                    });
+                                }
+                            })
+                    };
                     let pull = |rebase| {
                         PopupMenuItem::new(if rebase {
                             t!("git.pull_rebase")
@@ -2726,7 +3456,8 @@ impl GitPanel {
                                 }
                             }
                         });
-                    menu.item(fetch)
+                    menu.item(fetch(t!("git.fetch"), false))
+                        .item(fetch(t!("git.fetch_prune"), true))
                         .item(pull(false))
                         .item(pull(true))
                         .item(compare)
@@ -2822,6 +3553,36 @@ impl GitPanel {
         PushDialog::open(self, source, oid, window, cx);
     }
 
+    pub(super) fn open_commit_push(
+        &self,
+        oid: String,
+        subject: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        PushDialog::open_commit(self, oid, subject, window, cx);
+    }
+
+    pub(super) fn open_move_branch_form(
+        &self,
+        oid: String,
+        short: String,
+        subject: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ManagementDialog::open(
+            self,
+            ManagementContent::Form(
+                Form::MoveBranch(MoveBranchForm::new(oid, short, subject)),
+                Default::default(),
+                None,
+            ),
+            window,
+            cx,
+        );
+    }
+
     fn compare_tracking(
         &self,
         source: String,
@@ -2892,7 +3653,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.run_management_with_options(operation, dialog, false, window, cx)
+        self.run_management_with_options(operation, dialog, false, None, window, cx)
     }
 
     fn run_management_with_options(
@@ -2900,6 +3661,7 @@ impl GitPanel {
         operation: ManageGit,
         dialog: Option<OperationDialog>,
         open_created_worktree: bool,
+        follow_push_tag: Option<(String, String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -3001,6 +3763,22 @@ impl GitPanel {
                 (t!("git.worktree_created"), "git.management_failed")
             }
             ManageGit::UnsetUpstream { .. } => (t!("git.upstream_unset"), "git.management_failed"),
+            ManageGit::FastForwardBranch { .. } => {
+                (t!("git.branch_fast_forwarded"), "git.management_failed")
+            }
+            ManageGit::DeleteRemoteBranch { .. } => {
+                (t!("git.remote_branch_deleted"), "git.management_failed")
+            }
+            ManageGit::DeleteBranches { .. } => {
+                (t!("git.branches_cleaned"), "git.management_failed")
+            }
+            ManageGit::MoveBranch { .. } => (t!("git.branch_moved"), "git.management_failed"),
+            ManageGit::CreateTag { .. } => (t!("git.tag_created"), "git.management_failed"),
+            ManageGit::DeleteTag { .. } => (t!("git.tag_deleted"), "git.management_failed"),
+            ManageGit::PushTag { .. } => (t!("git.tag_pushed"), "git.management_failed"),
+            ManageGit::DeleteRemoteTag { .. } => {
+                (t!("git.remote_tag_deleted"), "git.management_failed")
+            }
             _ => (t!("git.management_finished"), "git.management_failed"),
         };
         let success = success.into_owned();
@@ -3171,6 +3949,16 @@ impl GitPanel {
                     }
                     use super::super::toast::{self, Message};
                     toast::post(Message::new(NotificationType::Success, success), window, cx);
+                    if let Some((name, oid, remote)) = follow_push_tag {
+                        if let Err(error) = this.run_management(
+                            ManageGit::PushTag { name, oid, remote },
+                            None,
+                            window,
+                            cx,
+                        ) {
+                            this.report_operation_error(error, window, cx);
+                        }
+                    }
                     if let Some(root) = created_root {
                         window.close_all_dialogs(cx);
                         this.open_managed_worktree(root, window, cx);

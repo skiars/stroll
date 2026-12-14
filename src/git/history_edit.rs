@@ -79,6 +79,11 @@ pub(crate) fn valid_message(message: &str) -> bool {
 pub(crate) enum HistoryEdit {
     Rebase(HistoryPlan),
     Amend(HistoryTip, super::CommitState, String),
+    Fixup {
+        tip: HistoryTip,
+        expected: super::CommitState,
+        target: String,
+    },
     UndoRewrite(RewriteRecord),
     Undo(HistoryTip),
     Reset(ResetPlan, ResetMode),
@@ -103,14 +108,19 @@ impl HistoryEdit {
     fn recording_tip(&self) -> Option<&HistoryTip> {
         match self {
             Self::Rebase(plan) if plan.rewrite.is_some() => Some(&plan.tip),
-            Self::Amend(tip, ..) | Self::CherryPick(tip, _) => Some(tip),
-            Self::Integrate(tip, _) => Some(tip),
+            Self::Amend(tip, ..)
+            | Self::Fixup { tip, .. }
+            | Self::CherryPick(tip, _)
+            | Self::Integrate(tip, _) => Some(tip),
             Self::Resume(
                 progress,
                 HistoryResolution::Continue
                 | HistoryResolution::RestoreSaved
                 | HistoryResolution::Skip,
-            ) if progress.owner.rewrite.is_some() => Some(&progress.owner.tip),
+            ) if progress.owner.rewrite.is_some() => match &progress.owner.operation {
+                Operation::Fixup { original_tip } => Some(original_tip),
+                _ => Some(&progress.owner.tip),
+            },
             _ => None,
         }
     }
@@ -130,11 +140,14 @@ pub(crate) struct ResetPlan {
     tip: HistoryTip,
     pub target: String,
     pub removed: usize,
+    #[serde(default)]
+    pub allow_non_ancestor: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Operation {
     Rebase,
+    Fixup { original_tip: HistoryTip },
     Revert(String),
     CherryPick(String),
     CherryPickSequence(Vec<String>),
@@ -188,7 +201,10 @@ impl HistoryProgress {
     }
 
     pub(crate) fn is_rebase(&self) -> bool {
-        matches!(self.owner.operation, Operation::Rebase)
+        matches!(
+            self.owner.operation,
+            Operation::Rebase | Operation::Fixup { .. }
+        )
     }
 
     pub(crate) fn cherry_pick_targets(&self) -> &[String] {
@@ -209,7 +225,7 @@ impl HistoryProgress {
 
     pub fn paused_label(&self) -> std::borrow::Cow<'static, str> {
         match self.owner.operation {
-            Operation::Rebase => t!("git.history_edit_rebase_paused"),
+            Operation::Rebase | Operation::Fixup { .. } => t!("git.history_edit_rebase_paused"),
             Operation::Integrate(IntegrationOperation::Rebase, _) => {
                 t!("git.history_edit_rebase_paused")
             }
@@ -274,6 +290,19 @@ impl Backend {
         self.history_edit_call(
             crate::remote::Request::HistoryResetPlan(tip.clone(), target.to_owned()),
             |root| prepare_history_reset(root, tip, target),
+        )
+    }
+
+    pub(crate) fn reflog_reset_plan(&self, tip: HistoryTip, target: &str) -> Result<ResetPlan> {
+        if let Some(ssh) = &self.ssh {
+            ensure!(
+                ssh.supports_reflog_and_history_tools(),
+                t!("git.upgrade_history_edit")
+            );
+        }
+        self.history_edit_call(
+            crate::remote::Request::HistoryReflogResetPlan(tip.clone(), target.to_owned()),
+            |root| prepare_reflog_reset(root, tip, target),
         )
     }
 
@@ -348,6 +377,15 @@ impl Backend {
                 return Ok((self.checked_out_head()?, None));
             }
             return Err(error);
+        }
+        if (matches!(&edit, HistoryEdit::Fixup { .. })
+            || matches!(&edit, HistoryEdit::Reset(plan, _) if plan.allow_non_ancestor))
+            && let Some(ssh) = &self.ssh
+        {
+            ensure!(
+                ssh.supports_reflog_and_history_tools(),
+                t!("git.upgrade_history_edit")
+            );
         }
         let reply = self.history_edit_call(
             crate::remote::Request::EditHistory(edit.clone(), confirmed),
@@ -533,6 +571,30 @@ pub(crate) fn prepare_history_reset(
         tip,
         target: target.to_owned(),
         removed,
+        allow_non_ancestor: false,
+    })
+}
+
+pub(crate) fn prepare_reflog_reset(
+    root: &Path,
+    tip: HistoryTip,
+    target: &str,
+) -> Result<ResetPlan> {
+    ready(root, &tip)?;
+    ensure!(
+        object_id(target) && target != tip.oid,
+        t!("git.reset_ancestor")
+    );
+    ensure!(
+        super::management::resolve_start(root, target)? == target,
+        t!("git.invalid_commit_id")
+    );
+    let removed = range_count(root, &tip.oid, Some(target), false)?;
+    Ok(ResetPlan {
+        tip,
+        target: target.to_owned(),
+        removed,
+        allow_non_ancestor: true,
     })
 }
 
@@ -567,7 +629,11 @@ fn check_published_range(
 }
 
 fn reset(root: &Path, plan: ResetPlan, mode: ResetMode, confirmed: bool) -> Result<()> {
-    let current = prepare_history_reset(root, plan.tip, &plan.target)?;
+    let current = if plan.allow_non_ancestor {
+        prepare_reflog_reset(root, plan.tip, &plan.target)?
+    } else {
+        prepare_history_reset(root, plan.tip, &plan.target)?
+    };
     check_published_range(
         root,
         &current.tip.oid,
@@ -716,7 +782,7 @@ fn active_commit(root: &Path, owner: &Owner) -> Option<Option<String>> {
         fs::read_to_string(git.join(path)).is_ok_and(|text| text.trim_end() == value)
     };
     match &owner.operation {
-        Operation::Rebase => {
+        Operation::Rebase | Operation::Fixup { .. } => {
             let attached = owner_at(&git.join("rebase-merge/git-rebase-todo.stroll"));
             if attached.as_ref() != Some(owner)
                 || !matches_file("rebase-merge/orig-head", &owner.tip.oid)
@@ -871,11 +937,21 @@ fn rewrite_paths<'a>(root: &Path, commits: impl Iterator<Item = &'a str>) -> Res
 }
 
 fn settle(root: &Path, owner: &Owner, result: Result<()>) -> Result<()> {
+    settle_with_record(root, owner, result, true)
+}
+
+fn settle_with_record(root: &Path, owner: &Owner, result: Result<()>, record: bool) -> Result<()> {
     if active_commit(root, owner).is_some() {
         return result;
     }
-    let recorded = match owner.rewrite.filter(|_| result.is_ok()) {
-        Some(kind) => rewrite::record_success(root, &owner.tip, kind),
+    let recorded = match owner.rewrite.filter(|_| record && result.is_ok()) {
+        Some(kind) => {
+            let before = match &owner.operation {
+                Operation::Fixup { original_tip } => original_tip,
+                _ => &owner.tip,
+            };
+            rewrite::record_success(root, before, kind)
+        }
         None => Ok(()),
     };
     let restore = (|| {
@@ -1013,6 +1089,39 @@ fn write_todo(directory: &Path, entries: &[HistoryEntry]) -> Result<()> {
     Ok(())
 }
 
+fn run_interactive_rebase(
+    root: &Path,
+    directory: &Path,
+    base: Option<&str>,
+    entries: &[HistoryEntry],
+) -> Result<()> {
+    write_todo(directory, entries)?;
+    let mut git = command(
+        root,
+        [
+            "-c",
+            "rebase.rescheduleFailedExec=true",
+            "rebase",
+            "--interactive",
+            "--no-autosquash",
+            "--no-autostash",
+            "--no-update-refs",
+            "--no-rebase-merges",
+            "--no-fork-point",
+            "--reapply-cherry-picks",
+            "--keep-empty",
+            "--force-rebase",
+        ]
+        .into_iter()
+        .chain([base.unwrap_or("--root")]),
+    );
+    // Git appends the todo path as an argument. The worktree's Git directory also survives a restart.
+    git.env("GIT_SEQUENCE_EDITOR", r#"sh -c 'p="$(git rev-parse --git-path stroll/history-edit)" && cp "$p/owner" "$1.stroll" && cat "$p/todo" > "$1"' stroll"#)
+        .env("GIT_EDITOR", ":");
+    capture_repository(git)?;
+    Ok(())
+}
+
 fn rebase(root: &Path, plan: HistoryPlan, confirmed: bool) -> Result<()> {
     ready(root, &plan.tip)?;
     ensure!(plan.valid(), t!("git.history_edit_plan_invalid"));
@@ -1054,32 +1163,110 @@ fn rebase(root: &Path, plan: HistoryPlan, confirmed: bool) -> Result<()> {
     };
     let touched = rewrite_paths(root, plan.entries.iter().map(|row| row.oid.as_str()))?;
     with_saved_changes(root, &owner, &touched, |directory| {
-        write_todo(directory, &plan.entries)?;
-        let mut git = command(
-            root,
-            [
-                "-c",
-                "rebase.rescheduleFailedExec=true",
-                "rebase",
-                "--interactive",
-                "--no-autosquash",
-                "--no-autostash",
-                "--no-update-refs",
-                "--no-rebase-merges",
-                "--no-fork-point",
-                "--reapply-cherry-picks",
-                "--keep-empty",
-                "--force-rebase",
-            ]
-            .into_iter()
-            .chain([plan.base.as_deref().unwrap_or("--root")]),
-        );
-        // Git appends the todo path as an argument. The worktree's Git directory also survives a restart.
-        git.env("GIT_SEQUENCE_EDITOR", r#"sh -c 'p="$(git rev-parse --git-path stroll/history-edit)" && cp "$p/owner" "$1.stroll" && cat "$p/todo" > "$1"' stroll"#)
-            .env("GIT_EDITOR", ":");
-        capture_repository(git)?;
-        Ok(())
+        run_interactive_rebase(root, directory, plan.base.as_deref(), &plan.entries)
     })
+}
+
+fn fixup(
+    root: &Path,
+    tip: HistoryTip,
+    expected: super::CommitState,
+    target: &str,
+    confirmed: bool,
+) -> Result<()> {
+    let current = ready(root, &tip)?;
+    ensure!(current == expected, t!("git.worktree_changed"));
+    ensure!(
+        current.ready && !current.blocked,
+        t!("git.nothing_to_commit")
+    );
+    let plan = take_entry(root, &tip, target)?;
+    check_published_range(
+        root,
+        &tip.oid,
+        plan.base.as_deref(),
+        plan.entries.len(),
+        confirmed,
+    )?;
+    if target == tip.oid {
+        capture_repository(command(
+            root,
+            ["commit", "--amend", "--no-edit", "--no-verify"],
+        ))?;
+        return rewrite::record_success(root, &tip, RewriteKind::Fixup);
+    }
+
+    let mut touched = rewrite_paths(root, plan.entries.iter().map(|row| row.oid.as_str()))?;
+    let staged = read(
+        root,
+        [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--",
+        ],
+    )?;
+    if !touched.is_empty() && !touched.ends_with(&[0]) {
+        touched.push(0);
+    }
+    touched.extend_from_slice(&staged);
+    backup::check_ignored_paths(root, &touched)?;
+
+    capture_repository(command(
+        root,
+        [
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            &format!("fixup! {target}"),
+        ],
+    ))?;
+    let fixup_oid = head(root)?.context(t!("git.history_edit_stale"))?;
+    let fixup_tip = HistoryTip {
+        branch: tip.branch.clone(),
+        oid: fixup_oid.clone(),
+    };
+    let mut entries = plan.entries;
+    let position = entries
+        .iter()
+        .position(|entry| entry.oid == target)
+        .context(t!("git.history_edit_linear"))?;
+    entries.insert(
+        position + 1,
+        HistoryEntry {
+            oid: fixup_oid.clone(),
+            subject: String::new(),
+            message: String::new(),
+            action: HistoryAction::Fixup,
+        },
+    );
+    let owner = Owner {
+        tip: fixup_tip.clone(),
+        operation: Operation::Fixup {
+            original_tip: tip.clone(),
+        },
+        rewrite: Some(RewriteKind::Fixup),
+    };
+    let directory = store(root, &owner)?;
+    if let Err(error) = backup::save(root, &owner, &touched) {
+        _ = clear_operation(root);
+        _ = apply_reset(root, &fixup_tip, &tip.oid, ResetMode::Soft);
+        return Err(error);
+    }
+    let result = check_tip(root, &owner.tip)
+        .and_then(|()| run_interactive_rebase(root, &directory, plan.base.as_deref(), &entries));
+    let settled = settle(root, &owner, result);
+    if settled.is_err()
+        && active_commit(root, &owner).is_none()
+        && backup::load(root)?.is_none()
+        && head(root)?.as_deref() == Some(fixup_oid.as_str())
+    {
+        _ = apply_reset(root, &fixup_tip, &tip.oid, ResetMode::Soft);
+    }
+    settled
 }
 
 fn check_amend(root: &Path, tip: &HistoryTip, expected: &super::CommitState) -> Result<()> {
@@ -1133,6 +1320,11 @@ fn execute_history_edit(root: &Path, edit: HistoryEdit, confirmed: bool) -> Resu
         HistoryEdit::Amend(tip, expected, message) => {
             amend(root, tip, expected, &message, confirmed)
         }
+        HistoryEdit::Fixup {
+            tip,
+            expected,
+            target,
+        } => fixup(root, tip, expected, &target, confirmed),
         HistoryEdit::UndoRewrite(record) => rewrite::undo(root, record, confirmed),
         HistoryEdit::Undo(tip) => {
             let plan = prepare_history_plan(root, tip.clone(), std::slice::from_ref(&tip.oid))?;
@@ -1234,7 +1426,7 @@ pub(super) fn run_history_resolution_unlocked(
         t!("git.history_edit_stale")
     );
     let subcommand = match current.owner.operation {
-        Operation::Rebase => "rebase",
+        Operation::Rebase | Operation::Fixup { .. } => "rebase",
         Operation::Integrate(IntegrationOperation::Rebase, _) => "rebase",
         Operation::Integrate(IntegrationOperation::Merge, _) => "merge",
         Operation::CherryPick(_) | Operation::CherryPickSequence(_) => "cherry-pick",
@@ -1295,7 +1487,15 @@ pub(super) fn run_history_resolution_unlocked(
     let mut git = command(root, [subcommand, flag]);
     git.env("GIT_EDITOR", ":").env("GIT_SEQUENCE_EDITOR", ":");
     let result = capture_repository(git).map(|_| ());
-    settle(root, &current.owner, result)
+    let abort = matches!(action, HistoryResolution::Abort);
+    settle_with_record(root, &current.owner, result, !abort)?;
+    if abort
+        && let Operation::Fixup { original_tip } = &current.owner.operation
+        && backup::load(root)?.is_none()
+    {
+        apply_reset(root, &current.owner.tip, &original_tip.oid, ResetMode::Soft)?;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "desktop"))]
@@ -2248,6 +2448,129 @@ mod tests {
             "independent work\n"
         );
         assert!(history_edit_progress(&repo.root).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fixup_into_tip_and_ancestor_preserve_unstaged_changes_and_support_undo_and_abort()
+    -> Result<()> {
+        // 1. Fixup into tip + UndoRewrite.
+        let repo = Fixture::new()?;
+        let base = repo.change("a.txt", "v1\n", "Base")?;
+        fs::write(repo.root.join("a.txt"), "v1\nfixup tip\n")?;
+        repo.git(["add", "a.txt"])?;
+        let state = commit_state(&repo.root)?;
+        let backend = Backend::new(repo.root.clone(), None);
+        let (after_tip, record) = backend.edit_history(HistoryEdit::Fixup {
+            tip: repo.tip()?,
+            expected: state,
+            target: base.clone(),
+        })?;
+        let after_tip = after_tip.unwrap();
+        let record = record.unwrap();
+        assert_eq!(record.kind, RewriteKind::Fixup);
+        assert_ne!(after_tip, base);
+        assert!(!commit_state(&repo.root)?.ready);
+        assert_eq!(
+            fs::read_to_string(repo.root.join("a.txt"))?,
+            "v1\nfixup tip\n"
+        );
+        backend.edit_history(HistoryEdit::UndoRewrite(record))?;
+        assert_eq!(repo.tip()?.oid, base);
+        assert!(commit_state(&repo.root)?.ready);
+        assert_eq!(repo.git(["show", ":a.txt"])?, "v1\nfixup tip");
+
+        // 2. Fixup into ancestor with unstaged changes + UndoRewrite.
+        let repo = Fixture::new()?;
+        let first = repo.change("first.txt", "one\n", "First")?;
+        let second = repo.change("second.txt", "two\n", "Second")?;
+        fs::write(repo.root.join("first.txt"), "one\nfixed\n")?;
+        repo.git(["add", "first.txt"])?;
+        fs::write(repo.root.join("second.txt"), "two\nunstaged\n")?;
+        let state = commit_state(&repo.root)?;
+        let backend = Backend::new(repo.root.clone(), None);
+        let (after_ancestor, record) = backend.edit_history(HistoryEdit::Fixup {
+            tip: repo.tip()?,
+            expected: state,
+            target: first.clone(),
+        })?;
+        let after_ancestor = after_ancestor.unwrap();
+        let record = record.unwrap();
+        assert_eq!(record.kind, RewriteKind::Fixup);
+        assert_ne!(after_ancestor, second);
+        let rewritten_second = super::super::commit(&repo.root, &after_ancestor)?;
+        assert_eq!(rewritten_second.subject, "Second");
+        let rewritten_first = super::super::commit(&repo.root, &rewritten_second.parents[0])?;
+        assert_eq!(rewritten_first.subject, "First");
+        assert_eq!(
+            repo.git(["show", &format!("{}:first.txt", rewritten_first.oid)])?,
+            "one\nfixed"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.root.join("second.txt"))?,
+            "two\nunstaged\n"
+        );
+        backend.edit_history(HistoryEdit::UndoRewrite(record))?;
+        assert_eq!(repo.tip()?.oid, second);
+        assert_eq!(repo.git(["show", ":first.txt"])?, "one\nfixed");
+        assert_eq!(
+            fs::read_to_string(repo.root.join("second.txt"))?,
+            "two\nunstaged\n"
+        );
+
+        // 3. Conflicted Fixup into ancestor -> Abort restores original_tip, staged changes, and unstaged worktree.
+        let repo = Fixture::new()?;
+        let target = repo.change("conflict.txt", "base\n", "Target")?;
+        let original = repo.change("conflict.txt", "base\nsecond\n", "Second")?;
+        fs::write(repo.root.join("conflict.txt"), "base\nfixup line\n")?;
+        repo.git(["add", "conflict.txt"])?;
+        fs::write(repo.root.join("other.txt"), "unstaged other\n")?;
+        let state = commit_state(&repo.root)?;
+        let backend = Backend::new(repo.root.clone(), None);
+        assert!(
+            backend
+                .edit_history(HistoryEdit::Fixup {
+                    tip: repo.tip()?,
+                    expected: state,
+                    target,
+                })
+                .is_err()
+        );
+        let progress = history_edit_progress(&repo.root).expect("paused fixup progress");
+        assert!(!progress.conflicts.is_empty());
+        backend.edit_history(HistoryEdit::Resume(progress, HistoryResolution::Abort))?;
+        assert!(history_edit_progress(&repo.root).is_none());
+        assert_eq!(repo.tip()?.oid, original);
+        assert!(commit_state(&repo.root)?.ready);
+        assert_eq!(repo.git(["show", ":conflict.txt"])?, "base\nfixup line");
+        assert_eq!(
+            fs::read_to_string(repo.root.join("other.txt"))?,
+            "unstaged other\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reflog_reset_allows_non_ancestor_commits() -> Result<()> {
+        let repo = Fixture::new()?;
+        let base = repo.change("file.txt", "base\n", "Base")?;
+        let abandoned = repo.change("file.txt", "abandoned\n", "Abandoned")?;
+        repo.git(["reset", "--hard", &base])?;
+        let current = repo.change("file.txt", "current\n", "Current")?;
+        assert_ne!(current, abandoned);
+
+        assert!(prepare_history_reset(&repo.root, repo.tip()?, &abandoned).is_err());
+        let plan = prepare_reflog_reset(&repo.root, repo.tip()?, &abandoned)?;
+        assert!(plan.allow_non_ancestor);
+        assert_eq!(plan.removed, 1);
+
+        let backend = Backend::new(repo.root.clone(), None);
+        let (head_after, _) = backend.edit_history(HistoryEdit::Reset(plan, ResetMode::Hard))?;
+        assert_eq!(head_after.as_deref(), Some(abandoned.as_str()));
+        assert_eq!(
+            fs::read_to_string(repo.root.join("file.txt"))?,
+            "abandoned\n"
+        );
         Ok(())
     }
 }

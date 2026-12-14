@@ -9,7 +9,10 @@ mod history;
 mod history_edit;
 mod management;
 mod operations;
+mod patch;
+mod reflog;
 mod repo;
+mod stash;
 pub(crate) mod watch;
 mod worktree_edit;
 
@@ -22,9 +25,12 @@ pub(crate) use history::*;
 pub(crate) use history_edit::*;
 pub(crate) use management::*;
 pub(crate) use operations::*;
+pub(crate) use patch::*;
+pub(crate) use reflog::*;
 #[cfg(feature = "desktop")]
 pub(crate) use repo::GitSession;
 pub(crate) use repo::{RepoState, session_for};
+pub(crate) use stash::*;
 pub(crate) use worktree_edit::*;
 
 pub(crate) fn worktree_operation_branch(root: &Path) -> Option<String> {
@@ -69,14 +75,28 @@ pub(crate) fn spawn_count() -> usize {
 }
 
 fn command(root: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
+    build_command(root, true, args)
+}
+
+pub(crate) fn command_without_literal_pathspecs(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Command {
+    build_command(root, false, args)
+}
+
+fn build_command(
+    root: &Path,
+    literal_pathspecs: bool,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Command {
     #[cfg(test)]
     GIT_SPAWNS.with(|count| count.set(count.get() + 1));
     let mut command = crate::process::background("git");
     command
+        .args(["--no-pager", "--no-optional-locks"])
+        .args(literal_pathspecs.then_some("--literal-pathspecs"))
         .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "--literal-pathspecs",
             "-c",
             "core.quotePath=false",
             "-c",
@@ -155,7 +175,7 @@ fn capture_output(
     let mut error = Vec::new();
     if truncated {
         bytes.truncate(limit);
-    } else if !status.success() {
+    } else {
         stderr.rewind()?;
         stderr.take(4096).read_to_end(&mut error)?;
     }
@@ -172,6 +192,11 @@ fn object_id(value: &str) -> bool {
 
 pub(crate) fn short(oid: &str) -> &str {
     oid.get(..7).unwrap_or(oid)
+}
+
+pub(crate) fn is_empty_tree(oid: &str) -> bool {
+    oid == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        || oid == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b4b939dd74decc5321"
 }
 
 pub(crate) fn openable(root: &Path, paths: &[Option<String>]) -> Vec<bool> {
@@ -326,6 +351,9 @@ impl Backend {
     }
 
     pub fn push_options(&self, source: String) -> Result<PushOptions> {
+        if self.ssh.is_some() && !self.is_current_checkout(&source) {
+            self.require_push_and_branch_tools()?;
+        }
         self.push_review_request(
             crate::remote::Request::PushOptions(source.clone()),
             |root| push_options(root, &source),
@@ -363,6 +391,9 @@ impl Backend {
     }
 
     pub fn preview_push(&self, target: PushTarget, include_branches: bool) -> Result<PushPreview> {
+        if self.ssh.is_some() && !self.is_current_checkout(&target.source) {
+            self.require_push_and_branch_tools()?;
+        }
         let request = PushPreviewRequest {
             target,
             include_branches,
@@ -415,9 +446,32 @@ impl Backend {
         ) {
             self.require_branch_operations()?;
         }
+        if self.ssh.is_some()
+            && (matches!(
+                &operation,
+                ManageGit::FastForwardBranch { .. }
+                    | ManageGit::DeleteRemoteBranch { .. }
+                    | ManageGit::DeleteBranches { .. }
+                    | ManageGit::MoveBranch { .. }
+                    | ManageGit::Fetch { prune: true, .. }
+            ) || matches!(
+                &operation,
+                ManageGit::PushReviewed { target, .. } if !self.is_current_checkout(&target.source)
+            ))
+        {
+            self.require_push_and_branch_tools()?;
+        }
         let result = if let Some(ssh) = &self.ssh {
             let version = if matches!(&operation, ManageGit::PushReviewed { .. }) {
                 crate::remote::PUSH_REVIEW_VERSION
+            } else if matches!(
+                &operation,
+                ManageGit::CreateTag { .. }
+                    | ManageGit::DeleteTag { .. }
+                    | ManageGit::PushTag { .. }
+                    | ManageGit::DeleteRemoteTag { .. }
+            ) {
+                crate::remote::GIT_TAGS_AND_STASH_VERSION
             } else if matches!(
                 &operation,
                 ManageGit::CreateBranch { .. } | ManageGit::UnsetUpstream { .. }
@@ -440,6 +494,8 @@ impl Backend {
             };
             let supported = if version == crate::remote::PUSH_REVIEW_VERSION {
                 ssh.supports_push_review()
+            } else if version == crate::remote::GIT_TAGS_AND_STASH_VERSION {
+                ssh.supports_tags_and_stash()
             } else {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version)
             };
@@ -467,6 +523,27 @@ impl Backend {
             anyhow::ensure!(
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
                 t!("git.upgrade_branch_operations")
+            );
+        }
+        Ok(())
+    }
+
+    fn is_current_checkout(&self, source: &str) -> bool {
+        !source.is_empty()
+            && self
+                .history()
+                .ok()
+                .and_then(|history| history.checkout)
+                .as_deref()
+                == Some(source)
+    }
+
+    fn require_push_and_branch_tools(&self) -> Result<()> {
+        if let Some(ssh) = &self.ssh {
+            let version = crate::remote::GIT_PUSH_AND_BRANCH_TOOLS_VERSION;
+            anyhow::ensure!(
+                ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
+                t!("git.upgrade_management")
             );
         }
         Ok(())
@@ -990,6 +1067,143 @@ impl Backend {
         result
     }
 
+    pub fn supports_tags_and_stash(&self) -> bool {
+        self.ssh
+            .as_ref()
+            .is_none_or(|ssh| ssh.supports_tags_and_stash())
+    }
+
+    fn require_tags_and_stash(&self) -> Result<()> {
+        anyhow::ensure!(self.supports_tags_and_stash(), t!("git.upgrade_management"));
+        Ok(())
+    }
+
+    pub fn stash_list(&self) -> Result<Vec<StashEntry>> {
+        self.require_tags_and_stash()?;
+        self.call(crate::remote::Request::StashList, |state| {
+            stash_list(state.root())
+        })
+    }
+
+    pub fn stash_save(&self, request: StashSaveRequest) -> Result<()> {
+        self.require_tags_and_stash()?;
+        let result = if let Some(ssh) = &self.ssh {
+            ssh.call(crate::remote::Request::StashSave(request))
+        } else {
+            stash_save(&self.root, request)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn stash_apply(&self, selector: &str, oid: &str, pop: bool) -> Result<StashApplyResult> {
+        self.require_tags_and_stash()?;
+        let result = if let Some(ssh) = &self.ssh {
+            ssh.call(crate::remote::Request::StashApply {
+                selector: selector.to_owned(),
+                oid: oid.to_owned(),
+                pop,
+            })
+        } else {
+            stash_apply(&self.root, selector, oid, pop)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn stash_drop(&self, selector: &str, oid: &str) -> Result<()> {
+        self.require_tags_and_stash()?;
+        let result = if let Some(ssh) = &self.ssh {
+            ssh.call(crate::remote::Request::StashDrop {
+                selector: selector.to_owned(),
+                oid: oid.to_owned(),
+            })
+        } else {
+            stash_drop(&self.root, selector, oid)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn supports_reflog_and_history_tools(&self) -> bool {
+        self.ssh
+            .as_ref()
+            .is_none_or(|ssh| ssh.supports_reflog_and_history_tools())
+    }
+
+    fn require_reflog_and_history_tools(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.supports_reflog_and_history_tools(),
+            t!("git.upgrade_management")
+        );
+        Ok(())
+    }
+
+    pub fn restore_file_from_revision(
+        &self,
+        revision: &str,
+        source_path: &str,
+        target_path: &str,
+    ) -> Result<Option<Operation>> {
+        self.require_reflog_and_history_tools()?;
+        let result = if let Some(ssh) = &self.ssh {
+            ssh.call(crate::remote::Request::RestoreFileFromRevision {
+                revision: revision.to_owned(),
+                source_path: source_path.to_owned(),
+                target_path: target_path.to_owned(),
+            })
+        } else {
+            restore_file_from_revision(&self.root, revision, source_path, target_path)
+        };
+        self.invalidate();
+        result
+    }
+
+    pub fn reflog(&self, reference: &str, query: &str, offset: usize) -> Result<ReflogPage> {
+        self.require_reflog_and_history_tools()?;
+        self.call(
+            crate::remote::Request::Reflog {
+                reference: reference.to_owned(),
+                query: query.to_owned(),
+                offset,
+            },
+            |state| reflog(state.root(), reference, query, offset),
+        )
+    }
+
+    pub fn export_patch(&self, source: PatchSource) -> Result<String> {
+        self.require_reflog_and_history_tools()?;
+        self.call(
+            crate::remote::Request::ExportPatch(source.clone()),
+            |state| export_patch(state.root(), &source),
+        )
+    }
+
+    pub fn preview_apply_patch(&self, patch: &str, three_way: bool) -> Result<PatchApplyPreview> {
+        self.require_reflog_and_history_tools()?;
+        self.call(
+            crate::remote::Request::PreviewApplyPatch {
+                patch: patch.to_owned(),
+                three_way,
+            },
+            |state| preview_apply_patch(state.root(), patch, three_way),
+        )
+    }
+
+    pub fn apply_patch(&self, patch: &str, three_way: bool) -> Result<()> {
+        self.require_reflog_and_history_tools()?;
+        let result = if let Some(ssh) = &self.ssh {
+            ssh.call(crate::remote::Request::ApplyPatch {
+                patch: patch.to_owned(),
+                three_way,
+            })
+        } else {
+            apply_patch(&self.root, patch, three_way)
+        };
+        self.invalidate();
+        result
+    }
+
     /// Invalidate the cache after this process modifies the index or HEAD.
     fn invalidate(&self) {
         if let Some(session) = &self.session {
@@ -1017,6 +1231,18 @@ impl Backend {
                     | Request::Snapshot(Comparison::Versions { .. }, ..)
             ) {
                 self.check_revision_comparison()?;
+            }
+            if matches!(
+                request,
+                Request::Changes(Comparison::Stash { .. })
+                    | Request::ReviewFiles(Comparison::Stash { .. })
+                    | Request::ReviewStats(Comparison::Stash { .. }, _)
+                    | Request::Patch(Comparison::Stash { .. }, ..)
+                    | Request::Snapshot(Comparison::Stash { .. }, ..)
+                    | Request::ImageDiffSide(Comparison::Stash { .. }, ..)
+                    | Request::ImageDiffResource(Comparison::Stash { .. }, ..)
+            ) {
+                self.require_tags_and_stash()?;
             }
             return ssh.call(request);
         }

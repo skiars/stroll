@@ -276,6 +276,7 @@ impl GitPanel {
             self.layout.show_details = false;
         }
         let restoring_commit = restoring && matches!(selection, Selection::Commit(..));
+        let restoring_stash = restoring && matches!(selection, Selection::Stash(..));
         let backend = self.backend.clone();
         let foreign = self
             .foreign_branch()
@@ -296,6 +297,28 @@ impl GitPanel {
                     Comparison::Commit {
                         commit: Box::new(commit),
                         parent,
+                    }
+                }
+                Selection::Stash(oid) => {
+                    let stashes = match backend.stash_list() {
+                        Ok(stashes) => stashes,
+                        Err(_) if restoring_stash && !backend.disconnected() => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    let Some(entry) = stashes.into_iter().find(|entry| entry.oid == oid) else {
+                        if restoring_stash {
+                            return Ok(None);
+                        }
+                        anyhow::bail!(t!("git.management_changed"));
+                    };
+                    let commit = match backend.commit(&entry.oid) {
+                        Ok(commit) => commit,
+                        Err(_) if restoring_stash && !backend.disconnected() => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    Comparison::Stash {
+                        entry: Box::new(entry),
+                        commit: Box::new(commit),
                     }
                 }
                 Selection::CommitRange { base, newest, .. } => {

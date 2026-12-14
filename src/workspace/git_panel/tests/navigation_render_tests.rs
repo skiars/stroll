@@ -3990,7 +3990,7 @@ fn git_push_reviews_edits_to_the_destination_and_pull_runs_directly() {
         );
     }
     visual.update(|_, cx| gpui_component::set_icon_resolver(cx, |_, _| None));
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("down down down enter");
     settle(visual);
     assert!(root.join("pulled.txt").is_file());
     assert!(visual.debug_bounds("git-management-apply").is_none());
@@ -4558,7 +4558,7 @@ fn git_creates_branches_and_worktrees_from_commits_tags_and_remote_branches() {
 
     // 3. Create and immediately open a worktree from an older commit.
     let wt_path = fixture.path().join("repo-wt-commit");
-    right_click_history(visual, 2, "down down down down down enter");
+    right_click_history(visual, 2, "down down down down down right enter");
     assert!(visual.debug_bounds("git-worktree-open-after").is_some());
     visual.simulate_input("wt-commit");
     settle(visual);
@@ -4809,7 +4809,7 @@ fn git_management_worktree_icons_context_menu_branch_actions_and_upstream() {
             Modifiers::default(),
         );
         settle(visual);
-        visual.simulate_keystrokes("down down down down down enter");
+        visual.simulate_keystrokes("down down down down down down enter");
         settle(visual);
     };
     open_set_upstream(visual);
@@ -5217,7 +5217,7 @@ fn git_forms_completion_validation_and_floating_popups() {
         Modifiers::default(),
     );
     settle(visual);
-    visual.simulate_keystrokes("down down down down down enter");
+    visual.simulate_keystrokes("down down down enter");
     settle(visual);
     let upstream_apply_closed = visual.debug_bounds("git-management-apply").unwrap();
     click(visual, "git-upstream-suggestions-toggle");

@@ -502,6 +502,7 @@ pub(in crate::workspace::git_panel) fn aligns_historical_snapshots(
     matches!(
         comparison,
         Comparison::Commit { .. }
+            | Comparison::Stash { .. }
             | Comparison::Versions { .. }
             | Comparison::Worktree { base: Some(_), .. }
     )

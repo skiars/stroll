@@ -448,7 +448,7 @@ impl GitPanel {
                 }
                 button
             }
-            Comparison::Versions { .. } => return None,
+            Comparison::Versions { .. } | Comparison::Stash { .. } => return None,
         };
         Some(control.into_any_element())
     }
@@ -476,7 +476,7 @@ impl GitPanel {
                         base.clone().or_else(|| self.history.as_ref()?.head.clone()),
                         None,
                     ),
-                    Comparison::Versions { .. } => return,
+                    Comparison::Versions { .. } | Comparison::Stash { .. } => return,
                 };
                 (base, target, selection.clone())
             }

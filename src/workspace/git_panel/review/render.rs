@@ -309,13 +309,44 @@ impl GitPanel {
             .review
             .as_ref()
             .is_some_and(|review| !review.directories.is_empty());
+        let patch_source = self
+            .backend
+            .supports_reflog_and_history_tools()
+            .then(|| {
+                self.review
+                    .as_ref()
+                    .and_then(|review| match &review.detail.comparison {
+                        Comparison::Commit { commit, .. } => Some((
+                            git::PatchSource::Commit(commit.oid.clone()),
+                            format!("{}.patch", commit.short),
+                        )),
+                        Comparison::Versions {
+                            base,
+                            target: Some(target),
+                        } => Some((
+                            git::PatchSource::CommitRange {
+                                base: base.clone(),
+                                newest: target.clone(),
+                            },
+                            format!("{}.patch", git::short(target)),
+                        )),
+                        Comparison::Worktree { mode, .. } => Some((
+                            git::PatchSource::Worktree { mode: *mode },
+                            "worktree.patch".to_owned(),
+                        )),
+                        _ => None,
+                    })
+            })
+            .flatten();
+        let apply_supported = self.backend.supports_reflog_and_history_tools();
+        let apply_disabled = !apply_supported || self.writes_busy(cx);
         icon_button(
             "git-reading-options",
             IconName::Ellipsis,
             t!("git.review_options"),
         )
         .debug_selector(|| "git-reading-options".into())
-        .dropdown_menu(move |menu, _, _| {
+        .dropdown_menu(move |menu, window, cx| {
             let whitespace_view = view.clone();
             let split_view = view.clone();
             let wrap_view = view.clone();
@@ -323,69 +354,125 @@ impl GitPanel {
             let previous = view.clone();
             let next = view.clone();
             let fold_view = view.clone();
-            menu.item(
-                PopupMenuItem::new(t!("git.ignore_whitespace"))
-                    .checked(whitespace)
-                    .on_click(move |_, window, cx| {
-                        _ = whitespace_view
-                            .update(cx, |this, cx| this.toggle_whitespace(window, cx));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(t!("git.split_diff"))
-                    .checked(split)
-                    .on_click(move |_, _, cx| {
-                        _ = split_view.update(cx, |this, cx| {
-                            this.layout.split = !this.layout.split;
-                            cx.notify();
+            let apply_view = view.clone();
+            let menu = menu
+                .item(
+                    PopupMenuItem::new(t!("git.ignore_whitespace"))
+                        .checked(whitespace)
+                        .on_click(move |_, window, cx| {
+                            _ = whitespace_view
+                                .update(cx, |this, cx| this.toggle_whitespace(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.split_diff"))
+                        .checked(split)
+                        .on_click(move |_, _, cx| {
+                            _ = split_view.update(cx, |this, cx| {
+                                this.layout.split = !this.layout.split;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.wrap_diff"))
+                        .checked(wrap)
+                        .on_click(move |_, window, cx| {
+                            _ = wrap_view.update(cx, |this, cx| this.toggle_wrap(window, cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("git.search_diff"))
+                        .icon(IconName::Search)
+                        .action(Box::new(FindInDocument))
+                        .on_click(move |_, window, _| {
+                            // Let the menu restore focus so find can pick the active diff column.
+                            let search_view = search_view.clone();
+                            window.on_next_frame(move |window, cx| {
+                                _ = search_view.update(cx, |this, cx| this.find(window, cx));
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.previous_hunk")).on_click(move |_, _, cx| {
+                        _ = previous.update(cx, |this, cx| {
+                            this.pending_file_reveal = None;
+                            this.pending_hunk_navigation = None;
+                            this.diff.update(cx, |diff, cx| diff.previous_change(cx))
                         });
                     }),
-            )
-            .item(
-                PopupMenuItem::new(t!("git.wrap_diff"))
-                    .checked(wrap)
-                    .on_click(move |_, window, cx| {
-                        _ = wrap_view.update(cx, |this, cx| this.toggle_wrap(window, cx));
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(t!("git.search_diff"))
-                    .icon(IconName::Search)
-                    .action(Box::new(FindInDocument))
-                    .on_click(move |_, window, _| {
-                        // Let the menu restore focus so find can pick the active diff column.
-                        let search_view = search_view.clone();
-                        window.on_next_frame(move |window, cx| {
-                            _ = search_view.update(cx, |this, cx| this.find(window, cx));
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.next_hunk")).on_click(move |_, _, cx| {
+                        _ = next.update(cx, |this, cx| {
+                            this.pending_file_reveal = None;
+                            this.pending_hunk_navigation = None;
+                            this.diff.update(cx, |diff, cx| diff.next_change(cx))
                         });
                     }),
-            )
-            .item(
-                PopupMenuItem::new(t!("git.previous_hunk")).on_click(move |_, _, cx| {
-                    _ = previous.update(cx, |this, cx| {
-                        this.pending_file_reveal = None;
-                        this.pending_hunk_navigation = None;
-                        this.diff.update(cx, |diff, cx| diff.previous_change(cx))
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new(t!("git.next_hunk")).on_click(move |_, _, cx| {
-                    _ = next.update(cx, |this, cx| {
-                        this.pending_file_reveal = None;
-                        this.pending_hunk_navigation = None;
-                        this.diff.update(cx, |diff, cx| diff.next_change(cx))
-                    });
-                }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(t!("git.collapse_closed_folder_diffs"))
-                    .disabled(!has_closed_folders)
-                    .on_click(move |_, _, cx| {
-                        _ = fold_view.update(cx, |this, cx| this.collapse_closed_folder_diffs(cx));
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("git.collapse_closed_folder_diffs"))
+                        .disabled(!has_closed_folders)
+                        .on_click(move |_, _, cx| {
+                            _ = fold_view
+                                .update(cx, |this, cx| this.collapse_closed_folder_diffs(cx));
+                        }),
+                );
+            if patch_source.is_none() && !apply_supported {
+                return menu;
+            }
+            let mut patch_items = Vec::new();
+            if let Some((source, suggested_name)) = &patch_source {
+                let copy_view = view.clone();
+                let copy_source = source.clone();
+                let export_view = view.clone();
+                let export_source = source.clone();
+                let export_name = suggested_name.clone();
+                patch_items.push(
+                    PopupMenuItem::new(t!("git.copy_patch"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, window, cx| {
+                            _ = copy_view.update(cx, |this, cx| {
+                                this.copy_patch(copy_source.clone(), window, cx);
+                            });
+                        }),
+                );
+                patch_items.push(
+                    PopupMenuItem::new(t!("git.export_patch_file"))
+                        .icon(IconName::Download)
+                        .on_click(move |_, window, cx| {
+                            _ = export_view.update(cx, |this, cx| {
+                                this.export_patch_file(
+                                    export_source.clone(),
+                                    export_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+                patch_items.push(PopupMenuItem::separator());
+            }
+            patch_items.push(
+                PopupMenuItem::new(t!("git.apply_patch_menu"))
+                    .icon(IconName::FileDiff)
+                    .disabled(apply_disabled)
+                    .on_click(move |_, window, cx| {
+                        _ = apply_view.update(cx, |this, cx| {
+                            this.open_apply_patch_dialog(window, cx);
+                        });
                     }),
+            );
+            append_submenu(
+                menu.separator(),
+                IconName::FileDiff,
+                t!("git.patch_menu"),
+                patch_items,
+                window,
+                cx,
             )
         })
     }
@@ -416,6 +503,23 @@ impl GitPanel {
                 )
                 .into(),
             ),
+            Comparison::Stash { entry, commit } => {
+                let branch = entry
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!("  ·  {branch}"))
+                    .unwrap_or_default();
+                (
+                    entry.message.clone().into(),
+                    format!(
+                        "{}{}  ·  {}",
+                        entry.selector,
+                        branch,
+                        display_date(&commit.committed_at)
+                    )
+                    .into(),
+                )
+            }
             Comparison::Worktree { mode, base } => {
                 let checkout = self
                     .history
@@ -453,6 +557,11 @@ impl GitPanel {
             Comparison::Commit { commit, .. } => Some(commit),
             _ => None,
         };
+        let stash = match &review.detail.comparison {
+            Comparison::Stash { entry, .. } => Some(entry.as_ref().clone()),
+            _ => None,
+        };
+        let busy = self.writes_busy(cx);
         v_flex()
             .id("git-review-summary")
             .debug_selector(|| "git-review-summary".into())
@@ -483,6 +592,74 @@ impl GitPanel {
                             .when(commit.is_none(), |title| title.truncate())
                             .child(title),
                     )
+                    .when_some(stash, |row, entry| {
+                        let apply_selector = entry.selector.clone();
+                        let apply_oid = entry.oid.clone();
+                        let pop_selector = entry.selector.clone();
+                        let pop_oid = entry.oid.clone();
+                        let drop_selector = entry.selector;
+                        let drop_oid = entry.oid;
+                        let drop_message = entry.message;
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    action_button("git-stash-review-apply")
+                                        .debug_selector(|| "git-stash-review-apply".into())
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::Play)
+                                        .label(t!("git.stash_apply"))
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_stash(
+                                                apply_selector.clone(),
+                                                apply_oid.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    action_button("git-stash-review-pop")
+                                        .debug_selector(|| "git-stash-review-pop".into())
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::ArrowUpRight)
+                                        .label(t!("git.stash_pop"))
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_stash(
+                                                pop_selector.clone(),
+                                                pop_oid.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    action_button("git-stash-review-drop")
+                                        .debug_selector(|| "git-stash-review-drop".into())
+                                        .small()
+                                        .danger()
+                                        .icon(IconName::Trash)
+                                        .label(t!("git.stash_drop"))
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_drop_stash(
+                                                drop_selector.clone(),
+                                                drop_oid.clone(),
+                                                drop_message.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
                     .when(commit.is_some(), |row| {
                         row.child(
                             icon_control(
@@ -988,7 +1165,7 @@ impl GitPanel {
                             .filter(|_| display.truncated.is_some())
                             .unwrap_or_else(|| t!("git.file_actions").into()),
                     )
-                    .dropdown_menu(move |mut menu, _, cx| {
+                    .dropdown_menu(move |mut menu, window, cx| {
                         let path_copy = path.clone();
                         menu = menu.item(PopupMenuItem::new(t!("git.copy_path")).on_click(
                             move |_, _, cx| {
@@ -1080,7 +1257,19 @@ impl GitPanel {
                                 menu = menu.item(item);
                             }
                         }
-                        menu
+                        let revision_items = super::super::tree::revision_restore_items(
+                            &view_for_menu,
+                            &menu_detail,
+                            ix,
+                            cx,
+                        );
+                        super::super::tree::append_revision_restore_submenu(
+                            menu,
+                            revision_items,
+                            true,
+                            window,
+                            cx,
+                        )
                     }),
                 )
                 .into_any_element()

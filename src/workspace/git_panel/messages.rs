@@ -243,6 +243,7 @@ pub(super) fn history_message(
         }
         HistoryEdit::Rebase(plan) => (&plan.tip, None, t!("git.message_history_edit")),
         HistoryEdit::Amend(tip, ..) => (tip, None, t!("git.message_amend")),
+        HistoryEdit::Fixup { tip, .. } => (tip, None, t!("git.message_fixup")),
         HistoryEdit::CherryPick(tip, _) => (tip, None, t!("git.message_cherry_pick")),
         HistoryEdit::Resume(_, HistoryResolution::Stage(_)) => return None,
         HistoryEdit::Resume(progress, _)
@@ -347,6 +348,10 @@ pub(super) fn history_message(
             t!("git.history_rewrite_amended"),
             commit.map(commit_preview).unwrap_or_default(),
         ),
+        HistoryEdit::Fixup { .. } => (
+            t!("git.history_rewrite_fixed_up"),
+            commit.map(commit_preview).unwrap_or_default(),
+        ),
         HistoryEdit::CherryPick(_, targets) => (
             t!("git.history_rewrite_cherry_picked"),
             cherry_pick_preview(targets),
@@ -362,6 +367,8 @@ pub(super) fn history_message(
                     )
                 } else if record.is_some_and(|record| record.kind == RewriteKind::Squash) {
                     (t!("git.history_rewrite_squashed"), String::new())
+                } else if record.is_some_and(|record| record.kind == RewriteKind::Fixup) {
+                    (t!("git.history_rewrite_fixed_up"), String::new())
                 } else {
                     (t!("git.history_rewrite_rebased"), String::new())
                 }
