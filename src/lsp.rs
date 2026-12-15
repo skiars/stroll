@@ -47,7 +47,7 @@ pub(crate) use indentation::{Newline, NewlineServer};
 pub(crate) use process_memory::{LanguageProcess, LocalProcess, RemoteProcess};
 use transport::Transport;
 
-const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const SLOW_STARTUP_DELAY: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const DOCUMENT_FORMATTING: &str = "textDocument/formatting";
 const WORKSPACE_CONFIGURATION_CHANGED: &str = "workspace/didChangeConfiguration";
@@ -103,6 +103,8 @@ impl From<&ServerCapabilities> for SymbolSupport {
 struct ClientHandle {
     events: Sender<Event>,
     state: Arc<Mutex<SessionState>>,
+    slow_startup: Arc<AtomicBool>,
+    stderr: Arc<Mutex<Vec<u8>>>,
     server_version: Arc<Mutex<Option<String>>>,
     state_changes: async_channel::Receiver<()>,
     progress: ActiveProgress,
@@ -129,7 +131,8 @@ pub(crate) struct ServerOptions {
     pub workspace: Option<Value>,
     pub startup_notifications: Vec<(String, Value)>,
     pub dynamic_formatting: bool,
-    pub initialize_timeout: Duration,
+    pub initialize_timeout: Option<Duration>,
+    pub slow_startup_delay: Duration,
     pub request_timeout: Duration,
 }
 
@@ -144,7 +147,8 @@ impl ServerOptions {
             workspace,
             startup_notifications: Vec::new(),
             dynamic_formatting,
-            initialize_timeout: INITIALIZE_TIMEOUT,
+            initialize_timeout: None,
+            slow_startup_delay: SLOW_STARTUP_DELAY,
             request_timeout: REQUEST_TIMEOUT,
         }
     }
@@ -194,6 +198,8 @@ impl Client {
         let local_process = (cwd.is_some() && ProcessMemory::SUPPORTED).then(LocalProcess::default);
         let (events, inbox) = mpsc::channel();
         let state = Arc::new(Mutex::new(SessionState::Starting));
+        let slow_startup = Arc::new(AtomicBool::new(false));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
         let server_version = Arc::new(Mutex::new(None));
         let (changed, state_changes) = async_channel::bounded(1);
         let (running, stopped) = async_channel::bounded(1);
@@ -207,6 +213,8 @@ impl Client {
         let handle = ClientHandle {
             events: events.clone(),
             state: state.clone(),
+            slow_startup: slow_startup.clone(),
+            stderr: stderr.clone(),
             server_version: server_version.clone(),
             state_changes,
             progress: progress.clone(),
@@ -224,7 +232,6 @@ impl Client {
         thread::Builder::new()
             .name("lsp-session".into())
             .spawn(move || {
-                let stderr = Arc::new(Mutex::new(Vec::new()));
                 let (stderr_done, stderr_drained) = mpsc::channel();
                 let mut program = "startup".to_owned();
                 let result = (|| {
@@ -240,26 +247,39 @@ impl Client {
                         events,
                         stderr.clone(),
                         stderr_done,
+                        slow_startup.clone(),
+                        changed.clone(),
                     )
                     .with_context(|| format!("Could not start {program}"))?;
                     let mut session =
                         Session::new(wire, inbox, options, progress.clone(), changed.clone());
-                    session.run(&uri, process_id, |capabilities, version| {
-                        *server_version.lock().unwrap() = version;
-                        *actions.lock().unwrap() = actions::Capabilities::from(capabilities);
-                        references.store(supports_references(capabilities), Ordering::Relaxed);
-                        folding_ranges
-                            .store(supports_folding_ranges(capabilities), Ordering::Relaxed);
-                        *symbols.lock().unwrap() = SymbolSupport::from(capabilities);
-                        *completion.lock().unwrap() = capabilities.completion_provider.clone();
-                        *signature.lock().unwrap() = capabilities.signature_help_provider.clone();
-                        let mut state = state.lock().unwrap();
-                        if *state == SessionState::Starting {
-                            *state = SessionState::Ready;
+                    session.run(
+                        &uri,
+                        process_id,
+                        || {
+                            slow_startup.store(true, Ordering::Relaxed);
                             _ = changed.try_send(());
-                        }
-                    })
+                        },
+                        |capabilities, version| {
+                            slow_startup.store(false, Ordering::Relaxed);
+                            *server_version.lock().unwrap() = version;
+                            *actions.lock().unwrap() = actions::Capabilities::from(capabilities);
+                            references.store(supports_references(capabilities), Ordering::Relaxed);
+                            folding_ranges
+                                .store(supports_folding_ranges(capabilities), Ordering::Relaxed);
+                            *symbols.lock().unwrap() = SymbolSupport::from(capabilities);
+                            *completion.lock().unwrap() = capabilities.completion_provider.clone();
+                            *signature.lock().unwrap() =
+                                capabilities.signature_help_provider.clone();
+                            let mut state = state.lock().unwrap();
+                            if *state == SessionState::Starting {
+                                *state = SessionState::Ready;
+                                _ = changed.try_send(());
+                            }
+                        },
+                    )
                 })();
+                slow_startup.store(false, Ordering::Relaxed);
                 let final_state = match result {
                     Ok(()) => SessionState::Stopped,
                     Err(error) => {
@@ -309,6 +329,14 @@ impl Client {
 
     pub(crate) fn state(&self) -> SessionState {
         self.0.state.lock().unwrap().clone()
+    }
+
+    pub(crate) fn is_slow_startup(&self) -> bool {
+        self.state() == SessionState::Starting && self.0.slow_startup.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stderr_tail(&self) -> Option<String> {
+        format_stderr_tail(&self.0.stderr.lock().unwrap())
     }
 
     pub(crate) fn server_version(&self) -> Option<String> {
@@ -856,6 +884,118 @@ fn reported_server_version(info: &Value) -> Option<String> {
     Some(version.to_owned())
 }
 
+fn format_stderr_tail(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    let cleaned = text
+        .split('\n')
+        .map(|line| {
+            line.rsplit('\r')
+                .find(|part| !part.is_empty())
+                .unwrap_or("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Default)]
+struct DeferredEvents(Vec<Event>);
+
+impl DeferredEvents {
+    fn document_id(event: &Event) -> Option<&DocumentId> {
+        match event {
+            Event::Open { document, .. }
+            | Event::Close(document)
+            | Event::Change(document, _)
+            | Event::Save(document, _)
+            | Event::Query { document, .. }
+            | Event::LeanRpcKeepAlive { document, .. }
+            | Event::LeanRpcRelease { document, .. }
+            | Event::Restart(document, _) => Some(document),
+            Event::Incoming(_) | Event::Disconnected(_) | Event::Stop => None,
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        match event {
+            Event::Open { ref document, .. } => {
+                let uri = document.uri.clone();
+                self.0
+                    .retain(|item| Self::document_id(item).is_none_or(|id| id.uri != uri));
+                self.0.push(event);
+            }
+            Event::Change(doc, text) => {
+                if let Some(Event::Open {
+                    text: open_text,
+                    updates,
+                    synced_version,
+                    ..
+                }) = self
+                    .0
+                    .iter_mut()
+                    .find(|item| matches!(item, Event::Open { document, .. } if *document == doc))
+                {
+                    if *open_text != text {
+                        *open_text = text;
+                        synced_version.fetch_add(1, Ordering::AcqRel);
+                    }
+                    updates.lock().unwrap().pending_changes -= 1;
+                }
+            }
+            Event::Save(doc, text) => {
+                if let Some(Event::Open {
+                    text: open_text,
+                    saved,
+                    synced_version,
+                    ..
+                }) = self
+                    .0
+                    .iter_mut()
+                    .find(|item| matches!(item, Event::Open { document, .. } if *document == doc))
+                {
+                    if *open_text != text {
+                        *open_text = text.clone();
+                        synced_version.fetch_add(1, Ordering::AcqRel);
+                    }
+                    *saved = text;
+                }
+            }
+            Event::Restart(doc, text) => {
+                if let Some(Event::Open {
+                    text: open_text,
+                    synced_version,
+                    ..
+                }) = self
+                    .0
+                    .iter_mut()
+                    .find(|item| matches!(item, Event::Open { document, .. } if *document == doc))
+                {
+                    *open_text = text;
+                    synced_version.store(1, Ordering::Release);
+                }
+            }
+            Event::Close(doc) => {
+                self.0.retain(|item| Self::document_id(item) != Some(&doc));
+            }
+            Event::Query { ref reply, .. } => {
+                self.0.retain(
+                    |item| !matches!(item, Event::Query { reply, .. } if reply.is_canceled()),
+                );
+                if !reply.is_canceled() {
+                    self.0.push(event);
+                }
+            }
+            Event::LeanRpcKeepAlive { .. } | Event::LeanRpcRelease { .. } => {}
+            Event::Incoming(_) | Event::Disconnected(_) | Event::Stop => {}
+        }
+    }
+
+    fn into_events(self) -> Vec<Event> {
+        self.0
+    }
+}
+
 struct Session {
     wire: Transport,
     inbox: Receiver<Event>,
@@ -901,6 +1041,7 @@ impl Session {
         &mut self,
         root_uri: &str,
         process_id: Option<u32>,
+        mut on_slow_startup: impl FnMut(),
         initialized: impl FnOnce(&ServerCapabilities, Option<String>),
     ) -> Result<()> {
         let uri = root_uri.to_owned();
@@ -970,15 +1111,30 @@ impl Session {
                 }
             }
         }))?;
-        let deadline = Instant::now() + self.options.initialize_timeout;
-        let mut deferred = Vec::new();
+        let started = Instant::now();
+        let slow_at = started + self.options.slow_startup_delay;
+        let hard_deadline = self
+            .options
+            .initialize_timeout
+            .map(|timeout| started + timeout);
+        let mut slow_reported = false;
+        let mut deferred = DeferredEvents::default();
         let version = loop {
-            match self
-                .inbox
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .context("LSP initialization timed out or disconnected")?
-            {
-                Event::Incoming(message)
+            let next_wake = [(!slow_reported).then_some(slow_at), hard_deadline]
+                .into_iter()
+                .flatten()
+                .min();
+            let event = match next_wake {
+                Some(deadline) => self
+                    .inbox
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                None => self
+                    .inbox
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match event {
+                Ok(Event::Incoming(message))
                     if message["id"] == 0 && message.get("method").is_none() =>
                 {
                     let initialization = response_value(&message)?;
@@ -995,12 +1151,25 @@ impl Session {
                     );
                     break reported_server_version(&initialization["serverInfo"]);
                 }
-                Event::Incoming(message) => self.incoming(message)?,
-                Event::Disconnected(error) => {
+                Ok(Event::Incoming(message)) => self.incoming(message)?,
+                Ok(Event::Disconnected(error)) => {
                     return Err(error.context("LSP initialization was interrupted"));
                 }
-                Event::Stop => return Ok(()),
-                event => deferred.push(event),
+                Ok(Event::Stop) => return Ok(()),
+                Ok(event) => deferred.push(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    if hard_deadline.is_some_and(|deadline| now >= deadline) {
+                        return Err(anyhow!("LSP initialization timed out or disconnected"));
+                    }
+                    if !slow_reported && now >= slow_at {
+                        slow_reported = true;
+                        on_slow_startup();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("LSP initialization timed out or disconnected"));
+                }
             }
         };
         self.notify("initialized", json!({}))?;
@@ -1014,7 +1183,7 @@ impl Session {
             self.notify(&method, params)?;
         }
         initialized(&self.capabilities, version);
-        for event in deferred {
+        for event in deferred.into_events() {
             self.handle(event)?;
         }
         loop {
@@ -1058,6 +1227,12 @@ impl Session {
                 let uri = document.uri;
                 let pull_due = self.diagnostic_deadline();
                 let (open_close, _) = self.sync_options();
+                let version = if open_close {
+                    synced_version.load(Ordering::Acquire)
+                } else {
+                    synced_version.store(1, Ordering::Release);
+                    1
+                };
                 if open_close {
                     if self.documents.contains_key(&uri) {
                         self.clear_lean_progress(&uri);
@@ -1067,7 +1242,7 @@ impl Session {
                         )?;
                     }
                     self.notify("textDocument/didOpen", json!({
-                        "textDocument": { "uri": uri, "languageId": language, "version": 1, "text": text.to_string() }
+                        "textDocument": { "uri": uri, "languageId": language, "version": version, "text": text.to_string() }
                     }))?;
                 }
                 self.documents.insert(
@@ -1076,7 +1251,7 @@ impl Session {
                         id: document.id,
                         language,
                         text: if open_close { text.clone() } else { saved },
-                        version: 1,
+                        version,
                         synced_version,
                         diagnostics: Vec::new(),
                         lean_progress: Vec::new(),
@@ -2572,6 +2747,298 @@ while header := stream.readline():
         assert_eq!(ranges[0].end_line, 3);
         assert_eq!(ranges[1].start_line, 5);
         assert_eq!(ranges[1].end_line, 8);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_startup_notifies_without_aborting_and_clears_when_ready() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = dir.path().join("gate");
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import json, os, sys, time
+gate = sys.argv[1]
+stream = sys.stdin.buffer
+out = sys.stdout.buffer
+while header := stream.readline():
+    length = int(header.split(b":", 1)[1])
+    while stream.readline().strip():
+        pass
+    message = json.loads(stream.read(length))
+    method = message.get("method")
+    if method == "initialize":
+        sys.stderr.write("info: downloading toolchain\n50%\r100%\n")
+        sys.stderr.flush()
+        while not os.path.exists(gate):
+            time.sleep(0.01)
+        result = {"capabilities": {"textDocumentSync": 1}}
+    elif "id" in message:
+        result = None
+    else:
+        continue
+    reply = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+    out.write(b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+    out.flush()
+"#,
+        ]);
+        command.arg(&gate);
+
+        let mut options = ServerOptions::new(Value::Null, None, true);
+        assert_eq!(options.initialize_timeout, None);
+        options.slow_startup_delay = Duration::from_millis(50);
+
+        let client =
+            Client::start_with_command(move || Ok(command), dir.path().to_owned(), options)?;
+        let changes = client.state_changes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_slow_startup() || client.stderr_tail().is_none() {
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for slow startup"
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            _ = block_on(race(
+                async {
+                    _ = changes.recv().await;
+                },
+                async {
+                    thread::sleep(remaining.min(Duration::from_millis(20)));
+                },
+            ));
+        }
+
+        assert_eq!(client.state(), SessionState::Starting);
+        let tail = client.stderr_tail().context("missing stderr tail")?;
+        assert!(!tail.contains('\r'));
+        assert!(!tail.contains("50%"));
+        assert!(tail.contains("info: downloading toolchain"));
+        assert!(tail.contains("100%"));
+
+        std::fs::write(&gate, b"go")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.state() != SessionState::Ready {
+            ensure!(Instant::now() < deadline, "timed out waiting for ready");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            _ = block_on(race(
+                async {
+                    _ = changes.recv().await;
+                },
+                async {
+                    thread::sleep(remaining.min(Duration::from_millis(20)));
+                },
+            ));
+        }
+        assert!(!client.is_slow_startup());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_events_coalesce_edits_and_preserve_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = dir.path().join("gate");
+        let log_path = dir.path().join("messages.jsonl");
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import json, os, sys, time
+gate, log_path = sys.argv[1], sys.argv[2]
+stream = sys.stdin.buffer
+out = sys.stdout.buffer
+def send(payload):
+    body = json.dumps(payload).encode()
+    out.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    out.flush()
+while header := stream.readline():
+    length = int(header.split(b":", 1)[1])
+    while stream.readline().strip():
+        pass
+    message = json.loads(stream.read(length))
+    method = message.get("method")
+    if method == "initialize":
+        while not os.path.exists(gate):
+            time.sleep(0.01)
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {"textDocumentSync": 1, "hoverProvider": True}}})
+        continue
+    if method not in ("initialized", "shutdown", "exit"):
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(json.dumps(message) + "\n")
+    if method == "textDocument/didOpen":
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": message["params"]["textDocument"]["uri"],
+                "diagnostics": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "message": "from-open"
+                }]
+            }
+        })
+    elif "id" in message:
+        send({"jsonrpc": "2.0", "id": message["id"], "result": None})
+"#,
+        ]);
+        command.args([&gate, &log_path]);
+
+        let mut options = ServerOptions::new(Value::Null, None, true);
+        options.slow_startup_delay = Duration::from_secs(5);
+        let client =
+            Client::start_with_command(move || Ok(command), dir.path().to_owned(), options)?;
+
+        let path_a = dir.path().join("A.rs");
+        let path_b = dir.path().join("B.rs");
+        let (doc_a, refresh_a) =
+            client.open_document(&path_a, "rust", Rope::from("v0\n"), Rope::from("v0\n"))?;
+        doc_a.changed(Rope::from("v1\n"));
+        doc_a.changed(Rope::from("v2\n"));
+        let (doc_b, _) =
+            client.open_document(&path_b, "rust", Rope::from("b\n"), Rope::from("b\n"))?;
+        drop(doc_b);
+        let canceled_hover = doc_a.hover(Rope::from("v2\n"), 0);
+        drop(canceled_hover);
+
+        // Give the session thread a moment to queue and coalesce all pre-init events.
+        thread::sleep(Duration::from_millis(50));
+        std::fs::write(&gate, b"go")?;
+
+        let latest = Rope::from("v2\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let diagnostics = loop {
+            if let (_, _, Some(diagnostics)) = doc_a.take_updates(&latest) {
+                break diagnostics;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for coalesced diagnostics"
+            );
+            _ = block_on(race(
+                async {
+                    _ = refresh_a.recv().await;
+                },
+                async {
+                    thread::sleep(Duration::from_millis(20));
+                },
+            ));
+        };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].message, "from-open");
+
+        client.stop();
+        _ = block_on(client.0.stopped.recv());
+
+        let logged: Vec<Value> = std::fs::read_to_string(&log_path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let methods: Vec<&str> = logged
+            .iter()
+            .filter_map(|msg| msg["method"].as_str())
+            .collect();
+        assert_eq!(methods, ["textDocument/didOpen"]);
+        assert_eq!(logged[0]["params"]["textDocument"]["text"], "v2\n");
+        assert!(
+            logged[0]["params"]["textDocument"]["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.ends_with("/A.rs"))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_during_startup_prefers_sigterm_then_escalates_to_sigkill() -> Result<()> {
+        // Case A: server traps SIGTERM and exits cleanly.
+        {
+            let dir = tempfile::tempdir()?;
+            let pid_file = dir.path().join("pid");
+            let marker = dir.path().join("sigterm");
+            let mut command = Command::new("python3");
+            command.args([
+                "-u",
+                "-c",
+                r#"
+import os, signal, sys, time
+pid_file, marker = sys.argv[1], sys.argv[2]
+def on_term(signum, frame):
+    with open(marker, "w") as f:
+        f.write("term")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+tmp_pid = pid_file + ".tmp"
+with open(tmp_pid, "w") as f:
+    f.write(str(os.getpid()))
+os.replace(tmp_pid, pid_file)
+while True:
+    time.sleep(0.1)
+"#,
+            ]);
+            command.args([&pid_file, &marker]);
+
+            let client = Client::start_with_command(
+                move || Ok(command),
+                dir.path().to_owned(),
+                Value::Null.into(),
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file.exists() {
+                ensure!(Instant::now() < deadline, "server A failed to start");
+                thread::sleep(Duration::from_millis(10));
+            }
+            client.stop();
+            _ = block_on(client.0.stopped.recv());
+            assert_eq!(client.state(), SessionState::Stopped);
+            assert!(marker.exists(), "expected graceful SIGTERM marker");
+        }
+
+        // Case B: server ignores SIGTERM, so transport escalates to SIGKILL.
+        {
+            let dir = tempfile::tempdir()?;
+            let pid_file = dir.path().join("pid");
+            let mut command = Command::new("python3");
+            command.args([
+                "-u",
+                "-c",
+                r#"
+import os, signal, sys, time
+pid_file = sys.argv[1]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+tmp_pid = pid_file + ".tmp"
+with open(tmp_pid, "w") as f:
+    f.write(str(os.getpid()))
+os.replace(tmp_pid, pid_file)
+while True:
+    time.sleep(0.1)
+"#,
+            ]);
+            command.arg(&pid_file);
+
+            let client = Client::start_with_command(
+                move || Ok(command),
+                dir.path().to_owned(),
+                Value::Null.into(),
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file.exists() {
+                ensure!(Instant::now() < deadline, "server B failed to start");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+            client.stop();
+            _ = block_on(client.0.stopped.recv());
+            assert_eq!(client.state(), SessionState::Stopped);
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
         Ok(())
     }
 }

@@ -305,7 +305,6 @@ impl LanguageServer {
             true,
         );
         if self == Self::Lean {
-            options.initialize_timeout = std::time::Duration::from_secs(30);
             options.request_timeout = std::time::Duration::from_secs(30);
         }
         options
@@ -569,8 +568,9 @@ mod tests {
             ("/opt/bin/lean-wrapper".into(), vec!["serve".into()])
         );
         let lean_options = LanguageServer::Lean.lsp_options();
+        assert_eq!(lean_options.initialize_timeout, None);
         assert_eq!(
-            lean_options.initialize_timeout,
+            lean_options.slow_startup_delay,
             std::time::Duration::from_secs(30)
         );
         assert_eq!(
@@ -592,9 +592,10 @@ mod tests {
             );
         }
         let rust_options = LanguageServer::Rust.lsp_options();
+        assert_eq!(rust_options.initialize_timeout, None);
         assert_eq!(
-            rust_options.initialize_timeout,
-            std::time::Duration::from_secs(12)
+            rust_options.slow_startup_delay,
+            std::time::Duration::from_secs(30)
         );
         assert_eq!(
             rust_options.request_timeout,

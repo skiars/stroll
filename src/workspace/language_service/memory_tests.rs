@@ -312,6 +312,17 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
             })?;
 
             // Row-level Start restarts alpha without leaving the list view.
+            wait(visual, "row-stopped alpha service stopped", |visual| {
+                visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .lsp
+                        .language_servers
+                        .get(&alpha)
+                        .and_then(|service| service.client())
+                        .is_some_and(|client| client.state() == SessionState::Stopped)
+                })
+            })?;
             click(visual, alpha_row_restart)?;
             wait(visual, "row-restarted alpha service ready", |visual| {
                 visual.update(|_, cx| {
@@ -338,6 +349,18 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
             }));
 
             // Footer Start All brings both alpha and beta back up.
+            wait(visual, "footer stop-all stops both services", |visual| {
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    [&alpha, &beta].into_iter().all(|key| {
+                        view.lsp
+                            .language_servers
+                            .get(key)
+                            .and_then(|service| service.client())
+                            .is_some_and(|client| client.state() == SessionState::Stopped)
+                    })
+                })
+            })?;
             click(visual, "language-service-restart-all")?;
             wait(
                 visual,

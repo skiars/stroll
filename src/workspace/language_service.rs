@@ -561,6 +561,7 @@ enum ServiceStatus {
     Installing,
     InstallFailed,
     Starting,
+    StartingSlow,
     Ready,
     Stopping,
     Stopped,
@@ -577,6 +578,7 @@ impl ServiceStatus {
             Self::Installing => t!("lsp.installing"),
             Self::InstallFailed => t!("lsp.install_failed"),
             Self::Starting => t!("common.starting"),
+            Self::StartingSlow => t!("lsp.starting_slow"),
             Self::Ready => t!("lsp.ready"),
             Self::Stopping => t!("lsp.stopping"),
             Self::Stopped => t!("lsp.stopped"),
@@ -596,12 +598,16 @@ impl ServiceStatus {
     }
 
     fn pending(&self) -> bool {
-        matches!(self, Self::Starting | Self::Stopping | Self::Installing)
+        matches!(
+            self,
+            Self::Starting | Self::StartingSlow | Self::Stopping | Self::Installing
+        )
     }
 
     fn signal(&self, working: bool) -> ServiceSignal {
         match self {
             Self::Failed(_) | Self::InstallFailed => ServiceSignal::Failed,
+            Self::StartingSlow => ServiceSignal::Slow,
             Self::Ready if working => ServiceSignal::Busy,
             Self::Ready => ServiceSignal::Ready,
             Self::NotInstalled => ServiceSignal::Missing,
@@ -614,6 +620,7 @@ impl ServiceStatus {
 #[derive(Clone, Copy)]
 enum ServiceSignal {
     Failed,
+    Slow,
     Busy,
     Missing,
     Ready,
@@ -621,8 +628,9 @@ enum ServiceSignal {
 }
 
 impl ServiceSignal {
-    const PRIORITY: [Self; 5] = [
+    const PRIORITY: [Self; 6] = [
         Self::Failed,
+        Self::Slow,
         Self::Busy,
         Self::Missing,
         Self::Ready,
@@ -632,6 +640,7 @@ impl ServiceSignal {
     fn count_label(self, count: usize) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Failed => t!("lsp.failed_count", count = count),
+            Self::Slow => t!("lsp.starting_slow_count", count = count),
             Self::Busy => t!("lsp.busy_count", count = count),
             Self::Missing => t!("lsp.missing_count", count = count),
             Self::Ready => t!("lsp.ready_count", count = count),
@@ -642,6 +651,7 @@ impl ServiceSignal {
     fn style(self, colors: Palette, cx: &App) -> (IconName, Hsla) {
         match self {
             Self::Failed => (IconName::CircleAlert, colors.danger),
+            Self::Slow => (IconName::Hourglass, colors.warning),
             Self::Busy => (IconName::Loader, colors.accent),
             Self::Missing => (IconName::Download, colors.warning),
             Self::Ready => (IconName::Check, cx.theme().success),
@@ -745,6 +755,10 @@ impl Workspace {
                 options.workspace.take(),
                 lsp_config_path,
             ));
+        }
+        #[cfg(test)]
+        if let Some(delay) = self.lsp.slow_startup_delay_override {
+            options.slow_startup_delay = delay;
         }
         options
     }
@@ -1361,6 +1375,7 @@ impl Workspace {
             Some(LanguageService::Setup(setup)) => setup.status(cx),
             Some(LanguageService::Failed(error)) => ServiceStatus::Failed(error.clone()),
             Some(LanguageService::Session { client, .. }) => match client.state() {
+                SessionState::Starting if client.is_slow_startup() => ServiceStatus::StartingSlow,
                 SessionState::Starting => ServiceStatus::Starting,
                 SessionState::Ready => ServiceStatus::Ready,
                 SessionState::Stopping => ServiceStatus::Stopping,
@@ -1459,47 +1474,83 @@ impl Workspace {
         status_size: f32,
         colors: Palette,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<AnyElement> {
         let project = file.server_project.as_ref()?;
-        let progress = self
-            .lsp
-            .language_servers
-            .get(&project.key)?
-            .client()?
-            .progress()?;
-        let label = progress_label(&progress);
-        Some(
-            baseline_aligned(
-                cx,
-                status_size,
-                status_size,
-                h_flex()
-                    .id("language-service-progress")
-                    .debug_selector(|| "language-service-progress".into())
-                    .min_w_0()
-                    .gap_1()
-                    .managed_tooltip({
-                        let label = label.clone();
-                        move |window, cx| Tooltip::new(label.clone()).build(window, cx)
-                    })
-                    .child(progress_circle(
-                        "language-service-progress-circle",
-                        &progress,
-                        &label,
-                        colors,
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .debug_selector(|| format!("language-service-progress: {label}"))
-                            .child(label),
-                    ),
-            )
-            .flex_1()
-            .max_w(px(280.))
-            .min_w_0(),
-        )
+        let client = self.lsp.language_servers.get(&project.key)?.client()?;
+        if let Some(progress) = client.progress() {
+            let label = progress_label(&progress);
+            return Some(
+                baseline_aligned(
+                    cx,
+                    status_size,
+                    status_size,
+                    h_flex()
+                        .id("language-service-progress")
+                        .debug_selector(|| "language-service-progress".into())
+                        .min_w_0()
+                        .gap_1()
+                        .managed_tooltip({
+                            let label = label.clone();
+                            move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                        })
+                        .child(progress_circle(
+                            "language-service-progress-circle",
+                            &progress,
+                            &label,
+                            colors,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .debug_selector(|| format!("language-service-progress: {label}"))
+                                .child(label),
+                        ),
+                )
+                .flex_1()
+                .max_w(px(280.))
+                .min_w_0()
+                .into_any_element(),
+            );
+        }
+        if client.is_slow_startup() {
+            let key = project.key.clone();
+            let label = t!("lsp.starting_slow");
+            let tooltip = t!("lsp.starting_slow_tooltip").into_owned();
+            return Some(
+                baseline_aligned(
+                    cx,
+                    status_size,
+                    status_size,
+                    h_flex()
+                        .id("language-service-slow-startup-status")
+                        .debug_selector(|| "language-service-slow-startup-status".into())
+                        .min_w_0()
+                        .gap_1()
+                        .cursor_pointer()
+                        .managed_tooltip(move |window, cx| {
+                            Tooltip::new(tooltip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_language_service_panel(Some(key.clone()), cx);
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::Hourglass, colors.warning, 12.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.warning)
+                                .child(label),
+                        ),
+                )
+                .flex_1()
+                .max_w(px(280.))
+                .min_w_0()
+                .into_any_element(),
+            );
+        }
+        None
     }
 
     fn language_service_overview(&self, cx: &App) -> (ServiceSignal, String) {
@@ -1545,11 +1596,17 @@ impl Workspace {
             )
             && status.controls();
         let running = status == ServiceStatus::Ready;
-        let starting = status == ServiceStatus::Starting;
+        let starting = matches!(
+            status,
+            ServiceStatus::Starting | ServiceStatus::StartingSlow
+        );
         let start_disabled = !controllable || status.pending();
         let stop_disabled = !controllable
             || !matches!(service, Some(LanguageService::Session { .. }))
-            || !matches!(status, ServiceStatus::Starting | ServiceStatus::Ready);
+            || !matches!(
+                status,
+                ServiceStatus::Starting | ServiceStatus::StartingSlow | ServiceStatus::Ready
+            );
         ServiceControlState {
             controllable,
             running,
@@ -1593,12 +1650,14 @@ impl Workspace {
                     .min_w(px(48.))
                     .label_size(label_size)
                     .accessibility_label(tooltip.clone())
-                    .when(matches!(signal, ServiceSignal::Busy), |button| {
-                        button.icon(Spinner::new().color(color))
-                    })
-                    .when(!matches!(signal, ServiceSignal::Busy), |button| {
-                        button.icon(icon(glyph, color, 12.))
-                    })
+                    .when(
+                        matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
+                        |button| button.icon(Spinner::new().color(color)),
+                    )
+                    .when(
+                        !matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
+                        |button| button.icon(icon(glyph, color, 12.)),
+                    )
                     .label("LSP"),
             )
             .content({
@@ -1783,12 +1842,16 @@ impl Workspace {
                             .flex_1()
                             .gap_1p5()
                             .items_center()
-                            .when(matches!(signal, ServiceSignal::Busy), |row| {
-                                row.child(Spinner::new().with_size(px(11.)).color(signal_color))
-                            })
-                            .when(!matches!(signal, ServiceSignal::Busy), |row| {
-                                row.child(icon(glyph, signal_color, 11.))
-                            })
+                            .when(
+                                matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
+                                |row| {
+                                    row.child(Spinner::new().with_size(px(11.)).color(signal_color))
+                                },
+                            )
+                            .when(
+                                !matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
+                                |row| row.child(icon(glyph, signal_color, 11.)),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -2201,6 +2264,13 @@ impl Workspace {
         let progress = service
             .and_then(LanguageService::client)
             .and_then(Client::progress);
+        let startup_output = (status == ServiceStatus::StartingSlow)
+            .then(|| {
+                service
+                    .and_then(LanguageService::client)
+                    .and_then(Client::stderr_tail)
+            })
+            .flatten();
         let status_label = status.label();
         let last_error_text = if let Some(setup) = setup {
             setup.error(cx)
@@ -2375,6 +2445,7 @@ impl Workspace {
             };
             let start_icon_color = action_icon_color(control.start_disabled, start_tint, colors);
             let stop_icon_color = action_icon_color(control.stop_disabled, colors.danger, colors);
+            let is_slow_startup = status == ServiceStatus::StartingSlow;
             panel = panel
                 .when_some(
                     match status {
@@ -2383,6 +2454,9 @@ impl Workspace {
                     },
                     |panel, error| panel.child(last_error(error, colors)),
                 )
+                .when(is_slow_startup, |panel| {
+                    panel.child(slow_startup_notice(startup_output, colors))
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -2549,6 +2623,70 @@ fn progress_circle(
         .accessibility_label(label.clone())
         .loading(progress.percentage.is_none())
         .value(progress.percentage.unwrap_or_default() as f32)
+}
+
+fn slow_startup_notice(output: Option<String>, colors: Palette) -> impl IntoElement {
+    let preview = output.as_deref().map(truncate_startup_output);
+    v_flex()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(colors.soft)
+        .text_color(colors.warning)
+        .debug_selector(|| "language-service-slow-startup".into())
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().font_semibold().child(t!("lsp.starting_slow_title")))
+                .when_some(output, |header, full_output| {
+                    header.child(
+                        compact_icon_button(
+                            "copy-lsp-startup-output",
+                            IconName::Copy,
+                            t!("lsp.copy_output"),
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_output.clone()));
+                        }),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .whitespace_normal()
+                .child(t!("lsp.starting_slow_detail")),
+        )
+        .when_some(preview, |panel, preview| {
+            panel.child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .whitespace_normal()
+                    .debug_selector(|| "language-service-startup-output".into())
+                    .child(preview),
+            )
+        })
+}
+
+fn truncate_startup_output(output: &str) -> String {
+    const MAX_LINES: usize = 6;
+    const MAX_CHARS: usize = 600;
+    let mut lines: Vec<&str> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.len() > MAX_LINES {
+        lines.drain(..lines.len() - MAX_LINES);
+    }
+    let joined = lines.join("\n");
+    let char_count = joined.chars().count();
+    if char_count > MAX_CHARS {
+        let skipped: String = joined.chars().skip(char_count - MAX_CHARS).collect();
+        format!("…{skipped}")
+    } else {
+        joined
+    }
 }
 
 fn last_error(error: String, colors: Palette) -> impl IntoElement {
@@ -3325,6 +3463,183 @@ while header := reader.read(4):
                     .is_some()
             );
         });
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_startup_shows_status_stderr_and_allows_user_stop() -> anyhow::Result<()> {
+        use super::*;
+        use crate::{
+            config::ConfigFile,
+            repository::{Location, Store},
+            workspace::WorkspaceView,
+        };
+        use gpui_component::Root;
+        use std::{
+            fs,
+            process::Command,
+            time::{Duration, Instant},
+        };
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let file = PathBuf::from("main.rs");
+        fs::write(root.join(&file), "fn main() {}\n")?;
+        let pid_file = fixture.path().join("pid");
+        let sigterm_marker = fixture.path().join("sigterm");
+        let script = fixture.path().join("slow_server.py");
+        fs::write(
+            &script,
+            r#"
+import os, signal, sys, time
+pid_file, marker = sys.argv[1], sys.argv[2]
+def on_term(signum, frame):
+    with open(marker, "w") as f:
+        f.write("term")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+tmp_pid = pid_file + ".tmp"
+with open(tmp_pid, "w") as f:
+    f.write(str(os.getpid()))
+os.replace(tmp_pid, pid_file)
+stream = sys.stdin.buffer
+header = stream.readline()
+if header:
+    length = int(header.split(b":", 1)[1])
+    while stream.readline().strip():
+        pass
+    stream.read(length)
+sys.stderr.write("info: downloading toolchain\n")
+sys.stderr.flush()
+while True:
+    time.sleep(0.1)
+"#,
+        )?;
+        let config_path = fixture.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[lsp.rust]\ncommand = 'python3 -u {} {} {}'\n",
+                script.display(),
+                pid_file.display(),
+                sigterm_marker.display(),
+            ),
+        )?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(860.), px(540.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.lsp.slow_startup_delay_override = Some(Duration::from_millis(50));
+                workspace.open_repository(
+                    Location {
+                        root,
+                        file: Some(file),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        let draw = |visual: &mut VisualTestContext| {
+            visual.executor().advance_clock(Duration::from_millis(20));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let slow_bounds = loop {
+            draw(visual);
+            if let Some(bounds) = visual.debug_bounds("language-service-slow-startup-status") {
+                break bounds;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for slow startup status indicator"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        visual.simulate_click(slow_bounds.center(), Modifiers::default());
+        draw(visual);
+
+        assert!(
+            visual
+                .debug_bounds("language-service-slow-startup")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("language-service-startup-output")
+                .is_some()
+        );
+        let stop_bounds = visual
+            .debug_bounds("stop-language-service")
+            .expect("stop-language-service button should be visible");
+
+        visual.simulate_click(stop_bounds.center(), Modifiers::default());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw(visual);
+            let stopped = visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                let key = &view
+                    .active_file()
+                    .unwrap()
+                    .server_project
+                    .as_ref()
+                    .unwrap()
+                    .key;
+                matches!(
+                    view.lsp.language_servers.get(key),
+                    Some(LanguageService::Session { client, .. })
+                        if client.state() == SessionState::Stopped
+                )
+            });
+            if stopped {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for server to stop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            visual
+                .debug_bounds("language-service-slow-startup-status")
+                .is_none()
+        );
+        assert!(sigterm_marker.exists(), "expected graceful SIGTERM on stop");
         Ok(())
     }
 }

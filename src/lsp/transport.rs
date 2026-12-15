@@ -4,9 +4,11 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender, SyncSender, TrySendError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,11 +18,13 @@ use super::{Event, LocalProcess};
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 4096;
+const GRACEFUL_TERM_TIMEOUT: Duration = Duration::from_millis(500);
+const TERM_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(super) struct Transport {
     child: Child,
     local_process: Option<LocalProcess>,
-    output: SyncSender<Value>,
+    output: Option<SyncSender<Value>>,
 }
 
 impl Transport {
@@ -31,6 +35,8 @@ impl Transport {
         events: Sender<Event>,
         stderr_tail: Arc<Mutex<Vec<u8>>>,
         stderr_done: Sender<()>,
+        slow_startup: Arc<AtomicBool>,
+        state_changed: async_channel::Sender<()>,
     ) -> Result<Self> {
         if let Some(root) = root {
             command.current_dir(root);
@@ -47,7 +53,7 @@ impl Transport {
         let transport = Self {
             child,
             local_process,
-            output: outgoing,
+            output: Some(outgoing),
         };
 
         thread::Builder::new()
@@ -65,6 +71,9 @@ impl Transport {
                         let excess = (tail.len() + bytes.len()).saturating_sub(STDERR_TAIL_BYTES);
                         tail.drain(..excess);
                         tail.extend_from_slice(bytes);
+                    }
+                    if slow_startup.load(Ordering::Relaxed) {
+                        _ = state_changed.try_send(());
                     }
                     stderr.consume(len);
                 }
@@ -107,11 +116,18 @@ impl Transport {
 
     pub(super) fn send(&self, message: Value) -> Result<()> {
         self.output
+            .as_ref()
+            .context("The LSP output queue is unavailable")?
             .send(message)
             .context("The LSP output queue is unavailable")
     }
     pub(super) fn try_send(&self, message: Value) -> Result<bool> {
-        match self.output.try_send(message) {
+        match self
+            .output
+            .as_ref()
+            .context("The LSP output queue is unavailable")?
+            .try_send(message)
+        {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => Ok(false),
             Err(error) => Err(error).context("The LSP output queue is unavailable"),
@@ -124,9 +140,32 @@ impl Drop for Transport {
         if let Some(process) = &self.local_process {
             process.set_pid(0);
         }
-        _ = self.child.kill();
-        _ = self.child.wait();
+        drop(self.output.take());
+        terminate_child(&mut self.child);
     }
+}
+
+fn terminate_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let deadline = Instant::now() + GRACEFUL_TERM_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => thread::sleep(TERM_POLL_INTERVAL),
+                    _ => break,
+                }
+            }
+        }
+    }
+    _ = child.kill();
+    _ = child.wait();
 }
 
 fn read_message(input: &mut impl BufRead) -> Result<Value> {

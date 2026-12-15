@@ -421,6 +421,8 @@ pub(in crate::workspace) struct LspState {
     pub(in crate::workspace) language_action_groups: BTreeMap<u64, Vec<PathBuf>>,
     pub(in crate::workspace) language_rename: Task<()>,
     pub(in crate::workspace) language_format: Task<()>,
+    #[cfg(test)]
+    pub(in crate::workspace) slow_startup_delay_override: Option<std::time::Duration>,
 }
 
 impl LspState {
@@ -434,6 +436,8 @@ impl LspState {
             language_action_groups: BTreeMap::new(),
             language_rename: Task::ready(()),
             language_format: Task::ready(()),
+            #[cfg(test)]
+            slow_startup_delay_override: None,
         }
     }
 }
