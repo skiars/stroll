@@ -1,5 +1,6 @@
 use rust_i18n::t;
 
+mod ai_agent_page;
 mod shortcut_page;
 
 use std::{borrow::Cow, rc::Rc, time::Duration};
@@ -12,7 +13,7 @@ use gpui_component::{
     button::ButtonVariants as _,
     h_flex,
     highlighter::HighlightTheme,
-    input::{Input, InputContentType, InputEvent, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     setting::{
@@ -28,7 +29,7 @@ use super::{
     associated_highlight, config_watch, shortcuts, source_highlighter_factory, ui_scale,
 };
 use crate::{
-    agent::{AgentProbeResult, AgentProfile, AgentProtocol, discovery::probe_profiles},
+    agent::{AgentProbeResult, AgentProtocol},
     config::{
         CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout, EDITOR_LINE_HEIGHT_RANGE,
         EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX,
@@ -196,12 +197,17 @@ pub(super) struct SettingsPage {
     agent_probes: Vec<AgentProbeResult>,
     agent_probe_task: Task<()>,
     agent_editing_id: Option<String>,
+    agent_last_edited_id: Option<String>,
+    agent_new_profile_open: bool,
+    agent_new_preset: Option<String>,
     agent_profile_id: Entity<InputState>,
     agent_profile_label: Entity<InputState>,
     agent_profile_protocol: AgentProtocol,
     agent_profile_command: Entity<InputState>,
     agent_profile_args: Entity<InputState>,
+    agent_profile_env: Entity<InputState>,
     agent_profile_error: Option<String>,
+    ai_provider_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -973,6 +979,8 @@ impl SettingsPage {
         let agent_profile_label = cx.new(|cx| InputState::new(window, cx));
         let agent_profile_command = cx.new(|cx| InputState::new(window, cx));
         let agent_profile_args = cx.new(|cx| InputState::new(window, cx));
+        let agent_profile_env = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("agent.profile_env_placeholder")));
         let mut page = Self {
             ai_base,
             ai_model,
@@ -999,12 +1007,17 @@ impl SettingsPage {
             agent_probes: Vec::new(),
             agent_probe_task: Task::ready(()),
             agent_editing_id: None,
+            agent_last_edited_id: None,
+            agent_new_profile_open: false,
+            agent_new_preset: None,
             agent_profile_id,
             agent_profile_label,
             agent_profile_protocol: AgentProtocol::PiRpc,
             agent_profile_command,
             agent_profile_args,
+            agent_profile_env,
             agent_profile_error: None,
+            ai_provider_open: false,
             _subscriptions: subscriptions,
         };
         page.probe_agent_profiles(window, cx);
@@ -1115,6 +1128,7 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         let update_ai = self.base.ai != current.ai || discard_ai_draft;
+        let update_agent = self.base.agent != current.agent;
         self.base = current.clone();
         self.shortcut_error = None;
         self.shortcut_recording = None;
@@ -1137,6 +1151,9 @@ impl SettingsPage {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.refresh_ai_key_mask(window, cx);
             self.clear_ai_models(cx);
+        }
+        if update_agent {
+            self.probe_agent_profiles(window, cx);
         }
         cx.notify();
     }
@@ -1380,7 +1397,7 @@ impl SettingsPage {
         workspace: Option<&Workspace>,
         page: WeakEntity<Self>,
         cx: &App,
-    ) -> [SettingPage; 9] {
+    ) -> [SettingPage; 8] {
         let default = Config::default();
         let appearance = SettingGroup::new().items([
             setting_item(t!("settings.theme"), self.theme_picker()),
@@ -1793,672 +1810,8 @@ impl SettingsPage {
                 .description(t!("settings.lsp_description"))
                 .group(lsp),
             self.shortcuts_page(page.clone(), cx),
-            SettingPage::new(t!("ai.page")).group(
-                SettingGroup::new()
-                    .item(self.provider_settings(page.clone()))
-                    .item(setting_item(
-                        t!("ai.translate_hover"),
-                        self.switch(default.ai.auto_translate, |config| {
-                            &mut config.ai.auto_translate
-                        }),
-                    )),
-            ),
-            self.agent_page(page, cx),
+            self.ai_and_agents_page(page, cx),
         ]
-    }
-
-    fn probe_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let profiles = self.draft.read(cx).agent.effective_profiles();
-        self.agent_probing = true;
-        self.agent_probe_task = cx.spawn_in(window, async move |this, cx| {
-            let results = blocking::unblock(move || probe_profiles(&profiles, None)).await;
-            _ = this.update(cx, |page, cx| {
-                page.agent_probing = false;
-                page.agent_probes = results;
-                cx.notify();
-            });
-        });
-    }
-
-    fn begin_edit_agent_profile(
-        &mut self,
-        profile: Option<AgentProfile>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.agent_profile_error = None;
-        if let Some(profile) = profile {
-            self.agent_editing_id = Some(profile.id.clone());
-            self.agent_profile_protocol = profile.protocol;
-            self.agent_profile_id
-                .update(cx, |s, cx| s.set_value(profile.id, window, cx));
-            self.agent_profile_label
-                .update(cx, |s, cx| s.set_value(profile.label, window, cx));
-            self.agent_profile_command
-                .update(cx, |s, cx| s.set_value(profile.command, window, cx));
-            let args = shlex::try_join(profile.args.iter().map(String::as_str))
-                .unwrap_or_else(|_| profile.args.join(" "));
-            self.agent_profile_args
-                .update(cx, |s, cx| s.set_value(args, window, cx));
-        } else {
-            self.agent_editing_id = Some(String::new());
-            self.agent_profile_protocol = AgentProtocol::PiRpc;
-            self.agent_profile_id
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agent_profile_label
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agent_profile_command
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agent_profile_args
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        cx.notify();
-    }
-
-    fn save_agent_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.agent_profile_id.read(cx).value().trim().to_owned();
-        if id.is_empty() || id.chars().any(char::is_control) {
-            self.agent_profile_error = Some(t!("agent.profile_id_required").into_owned());
-            cx.notify();
-            return;
-        }
-        let command = self
-            .agent_profile_command
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
-        if command.is_empty() || command.chars().any(char::is_control) {
-            self.agent_profile_error = Some(t!("agent.profile_command_required").into_owned());
-            cx.notify();
-            return;
-        }
-        let label = {
-            let raw = self.agent_profile_label.read(cx).value().trim().to_owned();
-            if raw.is_empty() { id.clone() } else { raw }
-        };
-        let args_raw = self.agent_profile_args.read(cx).value().to_string();
-        let args = shlex::split(&args_raw)
-            .unwrap_or_else(|| args_raw.split_whitespace().map(str::to_owned).collect());
-        let env = self
-            .draft
-            .read(cx)
-            .agent
-            .profiles
-            .get(&id)
-            .map(|existing| existing.env.clone())
-            .unwrap_or_default();
-        let profile = AgentProfile {
-            id: id.clone(),
-            label,
-            protocol: self.agent_profile_protocol,
-            command,
-            args,
-            env,
-        };
-        let previous_edit = self.agent_editing_id.take();
-        self.agent_profile_error = None;
-        self.draft.update(cx, |draft, cx| {
-            if let Some(prev_id) = previous_edit
-                && !prev_id.is_empty()
-                && prev_id != id
-                && prev_id != "pi"
-            {
-                draft.agent.profiles.remove(&prev_id);
-                if draft.agent.default == prev_id {
-                    draft.agent.default = id.clone();
-                }
-            }
-            draft.agent.profiles.insert(id, profile);
-            cx.notify();
-        });
-        self.probe_agent_profiles(window, cx);
-    }
-
-    fn remove_agent_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft.update(cx, |draft, cx| {
-            draft.agent.profiles.remove(id);
-            if draft.agent.default == id {
-                draft.agent.default = "pi".into();
-            }
-            cx.notify();
-        });
-        if self.agent_editing_id.as_deref() == Some(id) {
-            self.agent_editing_id = None;
-        }
-        self.probe_agent_profiles(window, cx);
-    }
-
-    fn agent_page(&self, page: WeakEntity<Self>, cx: &App) -> SettingPage {
-        let profiles = self.draft.read(cx).agent.effective_profiles();
-        let default_options: Vec<(SharedString, SharedString)> = profiles
-            .iter()
-            .map(|p| {
-                (
-                    SharedString::from(p.id.clone()),
-                    SharedString::from(p.label.clone()),
-                )
-            })
-            .collect();
-        let read_draft = self.draft.clone();
-        let write_draft = self.draft.clone();
-        let default_field = SettingField::dropdown(
-            default_options,
-            move |cx| SharedString::from(read_draft.read(cx).agent.default.clone()),
-            move |value, cx| {
-                write_draft.update(cx, |draft, cx| {
-                    draft.agent.default = value.to_string();
-                    cx.notify();
-                });
-            },
-        )
-        .default_value("pi");
-
-        let probing = self.agent_probing;
-        let probes = self.agent_probes.clone();
-        let probe_page = page.clone();
-        let probe_item = SettingItem::render(move |_, _, cx| {
-            let probe_page = probe_page.clone();
-            v_flex()
-                .debug_selector(|| "settings-agent-probes".into())
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().font_medium().child(t!("agent.probe_status")))
-                        .child(
-                            action_button("settings-agent-probe-refresh")
-                                .debug_selector(|| "settings-agent-probe-refresh".into())
-                                .secondary()
-                                .small()
-                                .loading(probing)
-                                .label(if probing {
-                                    t!("agent.probe_checking")
-                                } else {
-                                    t!("agent.probe_recheck")
-                                })
-                                .on_click(move |_, window, cx| {
-                                    _ = probe_page.update(cx, |page, cx| {
-                                        page.probe_agent_profiles(window, cx);
-                                    });
-                                }),
-                        ),
-                )
-                .children(probes.iter().map(|probe| {
-                    let status_text = if probe.available {
-                        probe
-                            .version
-                            .as_deref()
-                            .map(|v| format!("{} · {v}", t!("agent.probe_available")))
-                            .unwrap_or_else(|| t!("agent.probe_available").into_owned())
-                    } else {
-                        probe
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| t!("agent.probe_unavailable").into_owned())
-                    };
-                    h_flex()
-                        .debug_selector({
-                            let id = probe.profile_id.clone();
-                            move || format!("settings-agent-probe:{id}")
-                        })
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(6.))
-                        .bg(cx.theme().secondary.opacity(0.4))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(super::icon(
-                                    if probe.available {
-                                        IconName::Check
-                                    } else {
-                                        IconName::TriangleAlert
-                                    },
-                                    if probe.available {
-                                        cx.theme().success
-                                    } else {
-                                        cx.theme().warning
-                                    },
-                                    13.,
-                                ))
-                                .child(div().font_medium().child(probe.profile_id.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_right()
-                                .text_size(DESCRIPTION_FONT_SIZE)
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(status_text),
-                        )
-                }))
-        })
-        .keywords([t!("agent.probe_status"), t!("agent.settings_page")]);
-
-        let configured_overrides: std::collections::HashSet<String> =
-            self.draft.read(cx).agent.profiles.keys().cloned().collect();
-        let editing_id = self.agent_editing_id.clone();
-        let id_input = self.agent_profile_id.clone();
-        let label_input = self.agent_profile_label.clone();
-        let command_input = self.agent_profile_command.clone();
-        let args_input = self.agent_profile_args.clone();
-        let protocol = self.agent_profile_protocol;
-        let profile_error = self.agent_profile_error.clone();
-        let profiles_page = page.clone();
-
-        let profiles_item = SettingItem::render(move |_, _, cx| {
-            let add_page = profiles_page.clone();
-            let proto_pi_page = profiles_page.clone();
-            let proto_acp_page = profiles_page.clone();
-            let save_page = profiles_page.clone();
-            let cancel_page = profiles_page.clone();
-            let is_editing_pi = editing_id.as_deref() == Some("pi");
-
-            v_flex()
-                .debug_selector(|| "settings-agent-profiles".into())
-                .gap_2p5()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().font_medium().child(t!("agent.profiles_heading")))
-                        .child(
-                            action_button("settings-agent-add-profile")
-                                .debug_selector(|| "settings-agent-add-profile".into())
-                                .secondary()
-                                .small()
-                                .icon(Icon::new(IconName::Plus).size(px(12.)))
-                                .label(t!("agent.add_profile"))
-                                .on_click(move |_, window, cx| {
-                                    _ = add_page.update(cx, |page, cx| {
-                                        page.begin_edit_agent_profile(None, window, cx);
-                                    });
-                                }),
-                        ),
-                )
-                .children(profiles.iter().map(|profile| {
-                    let edit_page = profiles_page.clone();
-                    let remove_page = profiles_page.clone();
-                    let edit_profile = profile.clone();
-                    let remove_id = profile.id.clone();
-                    let is_overridden = configured_overrides.contains(&profile.id);
-                    let is_builtin_pi = profile.id == "pi";
-                    let proto_label = match profile.protocol {
-                        AgentProtocol::PiRpc => t!("agent.protocol_pi_rpc"),
-                        AgentProtocol::Acp => t!("agent.protocol_acp"),
-                    };
-                    let args_joined = shlex::try_join(profile.args.iter().map(String::as_str))
-                        .unwrap_or_else(|_| profile.args.join(" "));
-                    let cmd_summary = if args_joined.is_empty() {
-                        profile.command.clone()
-                    } else {
-                        format!("{} {args_joined}", profile.command)
-                    };
-
-                    h_flex()
-                        .debug_selector({
-                            let id = profile.id.clone();
-                            move || format!("settings-agent-profile:{id}")
-                        })
-                        .px_2p5()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(6.))
-                        .bg(cx.theme().secondary.opacity(0.35))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(div().font_medium().child(profile.label.clone()))
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(cx.theme().secondary)
-                                                .text_size(px(11.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(proto_label),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(DESCRIPTION_FONT_SIZE)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(cmd_summary),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    action_button(SharedString::from(format!(
-                                        "settings-agent-edit:{}",
-                                        profile.id
-                                    )))
-                                    .debug_selector({
-                                        let id = profile.id.clone();
-                                        move || format!("settings-agent-edit:{id}")
-                                    })
-                                    .secondary()
-                                    .small()
-                                    .label(t!("agent.edit_profile"))
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            _ = edit_page.update(cx, |page, cx| {
-                                                page.begin_edit_agent_profile(
-                                                    Some(edit_profile.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                                .when(!is_builtin_pi || is_overridden, |row| {
-                                    row.child(
-                                        action_button(SharedString::from(format!(
-                                            "settings-agent-remove:{}",
-                                            profile.id
-                                        )))
-                                        .secondary()
-                                        .small()
-                                        .label(if is_builtin_pi {
-                                            t!("agent.reset_profile")
-                                        } else {
-                                            t!("agent.remove_profile")
-                                        })
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                _ = remove_page.update(cx, |page, cx| {
-                                                    page.remove_agent_profile(
-                                                        &remove_id, window, cx,
-                                                    );
-                                                });
-                                            },
-                                        ),
-                                    )
-                                }),
-                        )
-                }))
-                .when(editing_id.is_some(), |col| {
-                    col.child(
-                        v_flex()
-                            .debug_selector(|| "settings-agent-profile-editor".into())
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(8.))
-                            .bg(cx.theme().secondary.opacity(0.45))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .gap_1()
-                                            .child(div().text_xs().child(t!("agent.profile_id")))
-                                            .child(
-                                                Input::new(&id_input)
-                                                    .small()
-                                                    .disabled(is_editing_pi)
-                                                    .aria_label(t!("agent.profile_id")),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .gap_1()
-                                            .child(div().text_xs().child(t!("agent.profile_label")))
-                                            .child(
-                                                Input::new(&label_input)
-                                                    .small()
-                                                    .aria_label(t!("agent.profile_label")),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_xs().child(t!("agent.profile_protocol")))
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .child(
-                                                action_button("settings-agent-proto-pi")
-                                                    .secondary()
-                                                    .small()
-                                                    .toggled(protocol == AgentProtocol::PiRpc)
-                                                    .label(t!("agent.protocol_pi_rpc"))
-                                                    .on_click(move |_, _, cx| {
-                                                        _ = proto_pi_page.update(cx, |page, cx| {
-                                                            page.agent_profile_protocol =
-                                                                AgentProtocol::PiRpc;
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                            )
-                                            .child(
-                                                action_button("settings-agent-proto-acp")
-                                                    .secondary()
-                                                    .small()
-                                                    .toggled(protocol == AgentProtocol::Acp)
-                                                    .label(t!("agent.protocol_acp"))
-                                                    .on_click(move |_, _, cx| {
-                                                        _ = proto_acp_page.update(
-                                                            cx,
-                                                            |page, cx| {
-                                                                page.agent_profile_protocol =
-                                                                    AgentProtocol::Acp;
-                                                                cx.notify();
-                                                            },
-                                                        );
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_xs().child(t!("agent.profile_command")))
-                                    .child(
-                                        Input::new(&command_input)
-                                            .small()
-                                            .aria_label(t!("agent.profile_command")),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_xs().child(t!("agent.profile_args")))
-                                    .child(
-                                        Input::new(&args_input)
-                                            .small()
-                                            .aria_label(t!("agent.profile_args")),
-                                    ),
-                            )
-                            .when_some(profile_error.clone(), |editor, error| {
-                                editor.child(
-                                    div()
-                                        .text_size(DESCRIPTION_FONT_SIZE)
-                                        .text_color(cx.theme().danger)
-                                        .child(error),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .justify_end()
-                                    .child(
-                                        action_button("settings-agent-profile-cancel")
-                                            .secondary()
-                                            .small()
-                                            .label(t!("common.cancel"))
-                                            .on_click(move |_, _, cx| {
-                                                _ = cancel_page.update(cx, |page, cx| {
-                                                    page.agent_editing_id = None;
-                                                    page.agent_profile_error = None;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        action_button("settings-agent-profile-save")
-                                            .debug_selector(|| "settings-agent-profile-save".into())
-                                            .primary()
-                                            .small()
-                                            .label(t!("agent.save_profile"))
-                                            .on_click(move |_, window, cx| {
-                                                _ = save_page.update(cx, |page, cx| {
-                                                    page.save_agent_profile(window, cx);
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                })
-        })
-        .keywords([
-            t!("agent.profiles_heading"),
-            t!("agent.profile_command"),
-            t!("agent.settings_page"),
-        ]);
-
-        SettingPage::new(t!("agent.settings_page"))
-            .description(t!("agent.settings_description"))
-            .group(
-                SettingGroup::new()
-                    .item(
-                        setting_item(t!("agent.default_profile"), default_field)
-                            .description(t!("agent.default_profile_description").into_owned()),
-                    )
-                    .item(probe_item),
-            )
-            .group(SettingGroup::new().item(profiles_item))
-    }
-
-    fn provider_settings(&self, page: WeakEntity<Self>) -> SettingItem {
-        let base = self.ai_base.clone();
-        let model = self.ai_model.clone();
-        let key = self.ai_key.clone();
-        let saving = self.ai_saving;
-        let fetching = self.ai_fetching_models;
-        let busy = saving || fetching;
-        let models = self.ai_models.as_ref().map(|(state, _)| state.clone());
-        let models_error = self.ai_models_error.clone();
-        SettingItem::render(move |_, _, cx| {
-            let page = page.clone();
-            let fetch_page = page.clone();
-            let field = |selector: &'static str, label: SharedString, input| {
-                v_flex()
-                    .debug_selector(move || selector.into())
-                    .gap_1()
-                    .child(label)
-                    .child(input)
-            };
-            v_flex()
-                .gap_3()
-                .child(t!("ai.provider_description").into_owned())
-                .child(field(
-                    "ai-base-url",
-                    t!("ai.base_url").into(),
-                    Input::new(&base)
-                        .disabled(busy)
-                        .aria_label(t!("ai.base_url")),
-                ))
-                .child(field(
-                    "ai-api-key",
-                    t!("ai.api_key").into(),
-                    Input::new(&key)
-                        .disabled(busy)
-                        .content_type(InputContentType::Password)
-                        .aria_label(t!("ai.api_key")),
-                ))
-                .child(
-                    v_flex()
-                        .debug_selector(|| "ai-model-id".into())
-                        .gap_1()
-                        .child(t!("ai.model"))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Input::new(&model)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .disabled(saving)
-                                        .aria_label(t!("ai.model")),
-                                )
-                                .child(
-                                    action_button("ai-fetch-models")
-                                        .debug_selector(|| "ai-fetch-models".into())
-                                        .secondary()
-                                        .small()
-                                        .label(t!("ai.fetch_models"))
-                                        .loading(fetching)
-                                        .disabled(busy)
-                                        .on_click(move |_, window, cx| {
-                                            _ = fetch_page.update(cx, |page, cx| {
-                                                page.fetch_ai_models(window, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                        .when_some(models.as_ref(), |view, models| {
-                            view.child(
-                                div().debug_selector(|| "ai-model-picker".into()).child(
-                                    Select::new(models)
-                                        .w_full()
-                                        .disabled(busy)
-                                        .label_tooltip_on_overflow()
-                                        .placeholder(t!("ai.choose_model"))
-                                        .accessibility_label(t!("ai.choose_model"))
-                                        .search_placeholder(t!("ai.search_models")),
-                                ),
-                            )
-                        }),
-                )
-                .when_some(models_error.clone(), |view, error| {
-                    view.child(div().text_color(cx.theme().muted_foreground).child(error))
-                })
-                .child(
-                    div().flex().justify_end().child(
-                        action_button("ai-save-provider")
-                            .debug_selector(|| "ai-save-provider".into())
-                            .secondary()
-                            .small()
-                            .label(t!("ai.save_provider"))
-                            .loading(saving)
-                            .disabled(busy)
-                            .on_click(move |_, window, cx| {
-                                _ = page.update(cx, |page, cx| page.save_ai_provider(window, cx));
-                            }),
-                    ),
-                )
-        })
-        .keywords([t!("ai.base_url"), t!("ai.api_key"), t!("ai.model")])
     }
 
     fn refresh_ai_key_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3698,6 +3051,290 @@ mod tests {
         );
         visual.update(|window, _| assert_eq!(window.rem_size(), px(UI_FONT_SIZE_MAX as f32)));
         assert_search_insets(visual);
+
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn ai_and_agents_merged_page_presets_and_animated_collapsibles() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(false);
+        });
+        let (owner, owner_window) = app.add_window_view(|window, cx| {
+            Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+        });
+        let owner_window = owner_window.update(|window, _| window.window_handle());
+        let mut settings_page = None;
+        let mut settings_draft = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let draft = cx.new(|cx| owner.read(cx).config.current().clone());
+            settings_draft = Some(draft.clone());
+            let page = cx.new(|cx| SettingsPage::new(owner, owner_window, draft, window, cx));
+            settings_page = Some(page.clone());
+            Root::new(page, window, cx)
+        });
+        let page = settings_page.unwrap();
+        let draft = settings_draft.unwrap();
+        visual.simulate_resize(size(px(820.), px(1400.)));
+
+        let step_frame = |visual: &mut VisualTestContext| {
+            visual.executor().advance_clock(Duration::from_millis(16));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        let settle = |visual: &mut VisualTestContext| {
+            for _ in 0..60 {
+                step_frame(visual);
+            }
+        };
+
+        settle(visual);
+
+        visual.update(|_, cx| {
+            let pages = page.read(cx).pages(None, page.downgrade(), cx);
+            assert_eq!(pages.len(), 8);
+        });
+
+        // Navigate to the merged "AI & Agents" page via settings search, then clear search.
+        let search_field = visual
+            .debug_bounds("settings-search-field")
+            .expect("settings search field");
+        visual.simulate_click(search_field.center(), Modifiers::default());
+        visual.simulate_input("Antigravity");
+        settle(visual);
+        visual.simulate_keystrokes("escape");
+        settle(visual);
+
+        assert!(visual.debug_bounds("settings-agent-profiles").is_some());
+        assert!(visual.debug_bounds("settings-ai-provider-toggle").is_some());
+        assert!(
+            visual
+                .debug_bounds("settings-agent-profile-editor")
+                .is_none()
+        );
+        assert_eq!(
+            visual
+                .debug_bounds("settings-agent-new-card")
+                .expect("new profile card")
+                .size
+                .height,
+            px(0.)
+        );
+
+        // Inline AI Provider starts collapsed in the unified page.
+        let ai_collapsed_h = visual
+            .debug_bounds("settings-ai-provider-card")
+            .expect("ai provider card")
+            .size
+            .height;
+        assert!(visual.update(|_, cx| !page.read(cx).ai_provider_open));
+
+        // Open Add profile -> verify smooth spring open -> select Antigravity & save -> repeat for Codex.
+        let add_btn = visual
+            .debug_bounds("settings-agent-add-profile")
+            .expect("Add profile button");
+        visual.simulate_click(add_btn.center(), Modifiers::default());
+        for _ in 0..4 {
+            step_frame(visual);
+        }
+        let mid_new_h = visual
+            .debug_bounds("settings-agent-new-card")
+            .expect("new profile card mid open")
+            .size
+            .height;
+        settle(visual);
+        let settled_new_h = visual
+            .debug_bounds("settings-agent-new-card")
+            .expect("new profile card settled")
+            .size
+            .height;
+        assert!(
+            px(0.) < mid_new_h && mid_new_h < settled_new_h,
+            "expected smooth new profile open height: mid={mid_new_h:?}, settled={settled_new_h:?}"
+        );
+
+        let agy_preset = visual
+            .debug_bounds("settings-agent-preset:agy")
+            .expect("Antigravity preset tab inside Add profile");
+        visual.simulate_click(agy_preset.center(), Modifiers::default());
+        settle(visual);
+        visual.update(|_, cx| {
+            let p = page.read(cx);
+            assert_eq!(p.agent_profile_id.read(cx).value(), "agy");
+            assert_eq!(p.agent_profile_label.read(cx).value(), "Antigravity");
+            assert_eq!(p.agent_profile_protocol, AgentProtocol::Acp);
+            assert_eq!(p.agent_profile_command.read(cx).value(), "agy");
+            assert_eq!(p.agent_profile_args.read(cx).value(), "acp");
+        });
+        let save_btn = visual
+            .debug_bounds("settings-agent-profile-save")
+            .expect("save profile button");
+        visual.simulate_click(save_btn.center(), Modifiers::default());
+        settle(visual);
+        assert_eq!(
+            visual
+                .debug_bounds("settings-agent-new-card")
+                .expect("new profile card closed after save")
+                .size
+                .height,
+            px(0.)
+        );
+
+        // Add Codex preset via Add profile -> Codex template -> Save.
+        let add_btn = visual
+            .debug_bounds("settings-agent-add-profile")
+            .expect("Add profile button");
+        visual.simulate_click(add_btn.center(), Modifiers::default());
+        settle(visual);
+        let codex_preset = visual
+            .debug_bounds("settings-agent-preset:codex")
+            .expect("Codex preset tab inside Add profile");
+        visual.simulate_click(codex_preset.center(), Modifiers::default());
+        settle(visual);
+        let save_btn = visual
+            .debug_bounds("settings-agent-profile-save")
+            .expect("save profile button");
+        visual.simulate_click(save_btn.center(), Modifiers::default());
+        settle(visual);
+
+        visual.update(|_, cx| {
+            let profiles = &draft.read(cx).agent.profiles;
+            let agy = profiles.get("agy").expect("agy preset saved");
+            assert_eq!(agy.label, "Antigravity");
+            assert_eq!(agy.protocol, AgentProtocol::Acp);
+            assert_eq!(agy.command, "agy");
+            assert_eq!(agy.args, vec!["acp".to_owned()]);
+
+            let codex = profiles.get("codex").expect("codex preset saved");
+            assert_eq!(codex.label, "Codex");
+            assert_eq!(codex.protocol, AgentProtocol::Acp);
+            assert_eq!(codex.command, "codex-acp");
+            assert!(codex.args.is_empty());
+        });
+
+        // Verify smooth opening and closing spring animation on Codex profile card.
+        assert!(
+            visual
+                .debug_bounds("settings-agent-profile-editor")
+                .is_none()
+        );
+        let collapsed_codex_h = visual
+            .debug_bounds("settings-agent-card:codex")
+            .expect("codex card")
+            .size
+            .height;
+
+        let codex_header = visual
+            .debug_bounds("settings-agent-profile:codex")
+            .expect("codex profile header");
+        visual.simulate_click(codex_header.center(), Modifiers::default());
+        for _ in 0..4 {
+            step_frame(visual);
+        }
+        let mid_open_codex_h = visual
+            .debug_bounds("settings-agent-card:codex")
+            .expect("codex card mid open")
+            .size
+            .height;
+        assert!(
+            visual
+                .debug_bounds("settings-agent-profile-editor")
+                .is_some()
+        );
+        settle(visual);
+        let settled_codex_h = visual
+            .debug_bounds("settings-agent-card:codex")
+            .expect("codex card settled")
+            .size
+            .height;
+        assert!(
+            collapsed_codex_h < mid_open_codex_h && mid_open_codex_h < settled_codex_h,
+            "expected smooth codex open height: collapsed={collapsed_codex_h:?}, mid={mid_open_codex_h:?}, settled={settled_codex_h:?}"
+        );
+
+        let codex_header = visual
+            .debug_bounds("settings-agent-profile:codex")
+            .expect("codex profile header");
+        visual.simulate_click(codex_header.center(), Modifiers::default());
+        for _ in 0..4 {
+            step_frame(visual);
+        }
+        let mid_close_codex_h = visual
+            .debug_bounds("settings-agent-card:codex")
+            .expect("codex card mid close")
+            .size
+            .height;
+        settle(visual);
+        let recollapsed_codex_h = visual
+            .debug_bounds("settings-agent-card:codex")
+            .expect("codex card recollapsed")
+            .size
+            .height;
+        assert!(
+            recollapsed_codex_h < mid_close_codex_h && mid_close_codex_h < settled_codex_h,
+            "expected smooth codex close height: recollapsed={recollapsed_codex_h:?}, mid={mid_close_codex_h:?}, settled={settled_codex_h:?}"
+        );
+
+        // Verify Inline AI Provider collapsible opens and closes smoothly.
+        let ai_toggle = visual
+            .debug_bounds("settings-ai-provider-toggle")
+            .expect("ai provider toggle");
+        visual.simulate_click(ai_toggle.center(), Modifiers::default());
+        for _ in 0..4 {
+            step_frame(visual);
+        }
+        let ai_mid_open_h = visual
+            .debug_bounds("settings-ai-provider-card")
+            .expect("ai provider card mid open")
+            .size
+            .height;
+        settle(visual);
+        let ai_expanded_h = visual
+            .debug_bounds("settings-ai-provider-card")
+            .expect("ai provider card expanded")
+            .size
+            .height;
+        assert!(
+            ai_collapsed_h < ai_mid_open_h && ai_mid_open_h < ai_expanded_h,
+            "expected smooth AI provider open height: collapsed={ai_collapsed_h:?}, mid={ai_mid_open_h:?}, expanded={ai_expanded_h:?}"
+        );
+        assert!(visual.debug_bounds("ai-base-url").is_some());
+
+        let ai_toggle = visual
+            .debug_bounds("settings-ai-provider-toggle")
+            .expect("ai provider toggle");
+        visual.simulate_click(ai_toggle.center(), Modifiers::default());
+        for _ in 0..4 {
+            step_frame(visual);
+        }
+        let ai_mid_close_h = visual
+            .debug_bounds("settings-ai-provider-card")
+            .expect("ai provider card mid close")
+            .size
+            .height;
+        settle(visual);
+        let ai_recollapsed_h = visual
+            .debug_bounds("settings-ai-provider-card")
+            .expect("ai provider card recollapsed")
+            .size
+            .height;
+        assert!(
+            ai_recollapsed_h < ai_mid_close_h && ai_mid_close_h < ai_expanded_h,
+            "expected smooth AI provider close height: recollapsed={ai_recollapsed_h:?}, mid={ai_mid_close_h:?}, expanded={ai_expanded_h:?}"
+        );
+        assert_eq!(ai_recollapsed_h, ai_collapsed_h);
 
         Ok(())
     }

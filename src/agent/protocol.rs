@@ -306,6 +306,7 @@ pub(crate) enum AgentCommand {
     Fork {
         entry_id: String,
     },
+    ListSessions,
     RefreshState,
     Shutdown,
 }
@@ -415,6 +416,7 @@ pub(crate) enum AgentEvent {
     },
     TitleChanged(String),
     EditorTextRequested(String),
+    SessionsListed(Vec<super::AgentSessionSummary>),
     Error(String),
     Exited {
         stderr_tail: String,

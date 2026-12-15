@@ -12,7 +12,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{AgentProbeResult, AgentProfile, AgentSessionSummary};
+use super::{AgentProbeResult, AgentProfile, AgentProtocol, AgentSessionSummary};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
@@ -54,7 +54,7 @@ fn probe_profile(
         };
     };
 
-    match run_version_probe(&executable, env, &profile.env, PROBE_TIMEOUT) {
+    match run_flag_probe(&executable, "--version", env, &profile.env, PROBE_TIMEOUT) {
         Ok(version) => AgentProbeResult {
             profile_id: profile.id.clone(),
             available: true,
@@ -62,12 +62,30 @@ fn probe_profile(
             version,
             error: None,
         },
-        Err(error) => AgentProbeResult {
+        Err(ProbeFailure::NonZeroExit(version_err)) if profile.protocol == AgentProtocol::Acp => {
+            match run_flag_probe(&executable, "--help", env, &profile.env, PROBE_TIMEOUT) {
+                Ok(_) => AgentProbeResult {
+                    profile_id: profile.id.clone(),
+                    available: true,
+                    executable_path: Some(executable),
+                    version: None,
+                    error: None,
+                },
+                Err(_) => AgentProbeResult {
+                    profile_id: profile.id.clone(),
+                    available: false,
+                    executable_path: Some(executable),
+                    version: None,
+                    error: Some(version_err),
+                },
+            }
+        }
+        Err(failure) => AgentProbeResult {
             profile_id: profile.id.clone(),
             available: false,
             executable_path: Some(executable),
             version: None,
-            error: Some(error),
+            error: Some(failure.into_message()),
         },
     }
 }
@@ -138,14 +156,28 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn run_version_probe(
+enum ProbeFailure {
+    NonZeroExit(String),
+    Other(String),
+}
+
+impl ProbeFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::NonZeroExit(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn run_flag_probe(
     executable: &Path,
+    flag: &str,
     env: Option<&HashMap<OsString, OsString>>,
     profile_env: &BTreeMap<String, String>,
     timeout: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ProbeFailure> {
     let mut cmd = crate::process::background(executable);
-    cmd.arg("--version")
+    cmd.arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -156,9 +188,9 @@ fn run_version_probe(
         cmd.envs(profile_env);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("Could not run {}: {error}", executable.display()))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        ProbeFailure::Other(format!("Could not run {}: {error}", executable.display()))
+    })?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -173,19 +205,19 @@ fn run_version_probe(
                 if Instant::now() >= deadline {
                     _ = child.kill();
                     _ = child.wait();
-                    break Err(format!(
-                        "Timed out waiting for {} --version",
+                    break Err(ProbeFailure::Other(format!(
+                        "Timed out waiting for {} {flag}",
                         executable.display()
-                    ));
+                    )));
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(error) => {
                 _ = child.kill();
-                break Err(format!(
+                break Err(ProbeFailure::Other(format!(
                     "Failed waiting for {}: {error}",
                     executable.display()
-                ));
+                )));
             }
         }
     };
@@ -198,7 +230,7 @@ fn run_version_probe(
         let detail = first_non_empty_line(&stderr_text)
             .or_else(|| first_non_empty_line(&stdout_text))
             .unwrap_or_else(|| format!("exited with {status}"));
-        return Err(detail);
+        return Err(ProbeFailure::NonZeroExit(detail));
     }
 
     Ok(first_non_empty_line(&stdout_text).or_else(|| first_non_empty_line(&stderr_text)))

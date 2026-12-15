@@ -281,7 +281,25 @@ impl Workspace {
                                     };
                                     (summary.is_main_worktree, label)
                                 });
-                                let count_text = if summary.message_count == 1 {
+                                let meta_text = if summary.updated_at_ms > 0 {
+                                    let updated_secs = (summary.updated_at_ms / 1000) as i64;
+                                    let age =
+                                        git_time::relative_age((now_secs - updated_secs).max(0));
+                                    if summary.message_count == 0 {
+                                        age.into_owned()
+                                    } else {
+                                        let count_text = if summary.message_count == 1 {
+                                            t!("agent.session_messages_one", count = 1).into_owned()
+                                        } else {
+                                            t!(
+                                                "agent.session_messages_other",
+                                                count = summary.message_count
+                                            )
+                                            .into_owned()
+                                        };
+                                        format!("{age} · {count_text}")
+                                    }
+                                } else if summary.message_count == 1 {
                                     t!("agent.session_messages_one", count = 1).into_owned()
                                 } else {
                                     t!(
@@ -289,14 +307,6 @@ impl Workspace {
                                         count = summary.message_count
                                     )
                                     .into_owned()
-                                };
-                                let meta_text = if summary.updated_at_ms > 0 {
-                                    let updated_secs = (summary.updated_at_ms / 1000) as i64;
-                                    let age =
-                                        git_time::relative_age((now_secs - updated_secs).max(0));
-                                    format!("{age} · {count_text}")
-                                } else {
-                                    count_text
                                 };
 
                                 let is_selected = idx == selected_idx;

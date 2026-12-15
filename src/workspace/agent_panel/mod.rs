@@ -24,8 +24,8 @@ use rust_i18n::t;
 
 use crate::{
     agent::{
-        AgentEndpoint, AgentLaunch, AgentProbeResult, AgentProfile, AgentSessionHandle,
-        AgentSessionSummary, ProjectAgentHub,
+        AgentEndpoint, AgentLaunch, AgentProbeResult, AgentProfile, AgentProtocol,
+        AgentSessionHandle, AgentSessionSummary, ProjectAgentHub,
         protocol::{
             AgentCapabilities, AgentCommand, AgentEvent, AgentModelInfo, AgentRunState,
             AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode, ExtensionWidget,
@@ -1002,7 +1002,8 @@ impl Workspace {
 
     fn restorable_agent_session_path(&mut self, is_remote: bool) -> Option<PathBuf> {
         let path = self.session.agent_session_path.clone()?;
-        if is_remote || path.is_file() {
+        if is_remote || self.active_agent_profile().protocol == AgentProtocol::Acp || path.is_file()
+        {
             Some(path)
         } else {
             self.session.agent_session_path = None;
@@ -1036,6 +1037,26 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+        }
+        if self.active_agent_profile().protocol == AgentProtocol::Acp {
+            self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.picker_worktree_count = 1;
+            if let Some(handle) = &self.agent_panel.active_handle {
+                match handle.driver.send(AgentCommand::ListSessions) {
+                    Ok(()) => {
+                        self.agent_panel.sessions_loading = true;
+                        self.agent_panel.sessions_error = None;
+                    }
+                    Err(error) => {
+                        self.agent_panel.sessions_loading = false;
+                        self.agent_panel.sessions_error = Some(error.to_string());
+                    }
+                }
+            } else {
+                self.agent_panel.sessions_loading = false;
+                self.agent_panel.sessions_error = None;
+            }
+            return;
         }
         let endpoint = AgentEndpoint::from_repository(&repo);
         let profiles = self.config.current().agent.effective_profiles();
@@ -1085,6 +1106,26 @@ impl Workspace {
         if let Some(ssh) = &repo.ssh
             && (!ssh.supports_agent() || ssh.failure().is_some())
         {
+            return;
+        }
+        if self.active_agent_profile().protocol == AgentProtocol::Acp {
+            self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.picker_worktree_count = 1;
+            if let Some(handle) = &self.agent_panel.active_handle {
+                match handle.driver.send(AgentCommand::ListSessions) {
+                    Ok(()) => {
+                        self.agent_panel.sessions_loading = true;
+                        self.agent_panel.sessions_error = None;
+                    }
+                    Err(error) => {
+                        self.agent_panel.sessions_loading = false;
+                        self.agent_panel.sessions_error = Some(error.to_string());
+                    }
+                }
+            } else {
+                self.agent_panel.sessions_loading = false;
+                self.agent_panel.sessions_error = None;
+            }
             return;
         }
         let endpoint = AgentEndpoint::from_repository(&repo);
@@ -1332,8 +1373,11 @@ impl Workspace {
         }
         self.discard_pending_edit_preserving_original(None, window, cx);
         self.session.agent_profile = Some(profile_id);
+        self.session.agent_session_path = None;
+        self.agent_panel.sessions.clear();
+        self.agent_panel.sessions_error = None;
         self.window_session.session_revision += 1;
-        self.spawn_agent_session(self.session.agent_session_path.clone(), window, cx);
+        self.spawn_agent_session(None, window, cx);
         cx.notify();
     }
 
@@ -1883,6 +1927,9 @@ impl Workspace {
                     );
                 });
                 self.sync_composer_placeholder(window, cx);
+                if self.active_agent_profile().protocol == AgentProtocol::Acp {
+                    self.refresh_agent_sessions(window, cx);
+                }
             }
             AgentEvent::RunStateChanged(run_state) => {
                 let is_streaming = matches!(run_state, AgentRunState::Streaming);
@@ -1894,6 +1941,9 @@ impl Workspace {
                     view.set_streaming(is_streaming, cx);
                 });
                 self.sync_composer_placeholder(window, cx);
+                if self.active_agent_profile().protocol == AgentProtocol::Acp {
+                    self.refresh_agent_sessions(window, cx);
+                }
             }
             AgentEvent::TranscriptReplaced(items) => {
                 self.agent_panel.transcript = items;
@@ -2078,13 +2128,20 @@ impl Workspace {
                 notify_workspace = false;
                 if !is_error {
                     let lower = tool_name.to_ascii_lowercase();
-                    if matches!(lower.as_str(), "edit" | "write" | "bash") {
-                        let paths = self
+                    let is_file_modifying = matches!(lower.as_str(), "edit" | "write" | "bash")
+                        || ["edit", "write", "delete", "move", "execute", "bash"]
+                            .iter()
+                            .any(|kw| lower.contains(kw));
+                    if is_file_modifying {
+                        let mut paths = self
                             .agent_panel
                             .tool_repo_paths
                             .get(&tool_call_id)
                             .cloned()
                             .unwrap_or_default();
+                        if paths.is_empty() {
+                            paths = self.tool_call_repo_paths(&tool_call_id);
+                        }
                         if !paths.is_empty() {
                             let sync_paths: Vec<PathBuf> = paths
                                 .into_iter()
@@ -2092,7 +2149,12 @@ impl Workspace {
                                 .collect();
                             self.sync_document_paths(sync_paths, window, cx);
                         }
-                        if lower == "bash" || lower == "write" {
+                        if lower.contains("bash")
+                            || lower.contains("write")
+                            || lower.contains("delete")
+                            || lower.contains("move")
+                            || lower.contains("execute")
+                        {
                             self.rescan_workspace(window, cx);
                         }
                     }
@@ -2303,6 +2365,11 @@ impl Workspace {
                 });
                 self.focus_agent_composer(window, cx);
             }
+            AgentEvent::SessionsListed(sessions) => {
+                self.agent_panel.sessions = sessions;
+                self.agent_panel.sessions_loading = false;
+                self.agent_panel.sessions_error = None;
+            }
             AgentEvent::Error(message) => {
                 self.set_agent_last_error(Some(message), cx);
                 self.agent_panel.request_scroll_to_bottom(false, cx);
@@ -2319,6 +2386,9 @@ impl Workspace {
                     self.set_agent_last_error(Some(stderr_tail), cx);
                 }
                 self.sync_composer_placeholder(window, cx);
+                if self.active_agent_profile().protocol == AgentProtocol::Acp {
+                    self.refresh_agent_sessions(window, cx);
+                }
             }
         }
         if notify_workspace {
@@ -2344,6 +2414,21 @@ impl Workspace {
             }
         }
         None
+    }
+
+    fn tool_call_repo_paths(&self, tool_call_id: &str) -> Vec<String> {
+        for item in self.agent_panel.transcript.iter().rev() {
+            if let TranscriptItem::Assistant { blocks, .. } = item {
+                for block in blocks {
+                    if let AssistantBlock::ToolCall { id, repo_paths, .. } = block
+                        && id == tool_call_id
+                    {
+                        return repo_paths.clone();
+                    }
+                }
+            }
+        }
+        Vec::new()
     }
 
     fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

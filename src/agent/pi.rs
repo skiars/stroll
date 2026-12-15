@@ -160,7 +160,7 @@ impl AgentDriver for PiDriver {
     }
 }
 
-fn resolve_repo_root(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> PathBuf {
+pub(crate) fn resolve_repo_root(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> PathBuf {
     match endpoint {
         AgentEndpoint::Local => launch.repository.clone(),
         AgentEndpoint::Remote(_ssh) => crate::remote::SshTarget::parse(&launch.repository)
@@ -510,7 +510,7 @@ impl PiSession {
                     json!({ "type": "get_session_stats" }),
                 );
             }
-            AgentCommand::Shutdown => {}
+            AgentCommand::ListSessions | AgentCommand::Shutdown => {}
         }
     }
 

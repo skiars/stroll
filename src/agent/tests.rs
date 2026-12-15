@@ -258,6 +258,46 @@ fn probe_profiles_finds_executables_and_reports_versions() {
     assert!(results[3].error.is_some());
 }
 
+#[cfg(unix)]
+#[test]
+fn probe_acp_falls_back_to_help_when_version_exits_nonzero() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let help_only = bin_dir.join("acp-help-only");
+    fs::write(
+        &help_only,
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: acp'; exit 0; fi\necho 'unknown --version' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&help_only, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(OsString::from("PATH"), bin_dir.as_os_str().to_os_string());
+
+    let results = discovery::probe_profiles(
+        &[AgentProfile {
+            id: "agy".into(),
+            label: "Antigravity".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp-help-only".into(),
+            args: vec!["acp".into()],
+            env: BTreeMap::new(),
+        }],
+        Some(&env),
+    );
+    assert_eq!(results.len(), 1);
+    assert!(results[0].available, "{results:?}");
+    assert_eq!(
+        results[0].executable_path.as_deref(),
+        Some(help_only.as_path())
+    );
+    assert_eq!(results[0].version, None);
+    assert_eq!(results[0].error, None);
+}
+
 #[cfg(feature = "desktop")]
 mod desktop_tests {
     use std::{
@@ -272,11 +312,16 @@ mod desktop_tests {
     use super::*;
     use crate::agent::{
         AgentEndpoint, AgentLaunch, ProjectAgentHub,
-        acp::{AcpDriver, AcpError, AcpInitializeParams, JsonRpcRequest},
+        acp::{
+            AcpClientCapabilities, AcpDriver, AcpFsCapabilities, AcpInitializeParams,
+            JsonRpcRequest,
+        },
+        launch_args,
         pi::normalize_repo_path,
         protocol::{
             AgentCommand, AgentEvent, AgentRunState, AssistantBlock, DeliveryMode,
-            InteractionRequest, InteractionResponse, NotifyLevel, TranscriptItem, WidgetPlacement,
+            InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus, TranscriptItem,
+            WidgetPlacement,
         },
         transport::read_lf_record,
     };
@@ -326,43 +371,895 @@ mod desktop_tests {
     }
 
     #[test]
-    fn acp_skeleton_returns_explicit_unsupported_error() {
+    fn launch_args_omits_session_flag_for_acp() {
         let caps = AcpDriver::capabilities_spec();
         assert!(!caps.supports_steering);
+        assert!(!caps.supports_follow_up);
+        assert!(!caps.supports_compaction);
+        assert!(!caps.supports_bash);
+        assert!(!caps.supports_fork);
+        assert!(caps.supports_model_selection);
+        assert!(caps.supports_thinking_level);
         assert!(caps.supports_session_switching);
+        assert!(caps.supports_extension_ui);
 
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
             id: json!(1),
             method: "initialize".into(),
-            params: Some(serde_json::to_value(AcpInitializeParams::default()).unwrap()),
+            params: Some(
+                serde_json::to_value(AcpInitializeParams {
+                    protocol_version: 1,
+                    client_capabilities: AcpClientCapabilities {
+                        fs: AcpFsCapabilities {
+                            read_text_file: false,
+                            write_text_file: false,
+                        },
+                        terminal: false,
+                    },
+                    client_info: None,
+                })
+                .unwrap(),
+            ),
         };
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: JsonRpcRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
 
+        let presets = AgentProfile::acp_presets();
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0], AgentProfile::preset_antigravity());
+        assert_eq!(presets[1], AgentProfile::preset_codex());
+        assert_eq!(presets[0].command, "agy");
+        assert_eq!(presets[0].args, vec!["acp"]);
+        assert_eq!(presets[1].command, "codex-acp");
+        assert!(presets[1].args.is_empty());
+
+        for profile in presets {
+            let launch = AgentLaunch {
+                repository: PathBuf::from("/tmp/repo"),
+                cwd: PathBuf::from("/tmp/repo"),
+                profile: profile.clone(),
+                session_path: Some(PathBuf::from("acp-session-123")),
+            };
+            assert_eq!(launch_args(&launch), profile.args);
+        }
+    }
+
+    fn write_mock_acp_script(dir: &Path) -> PathBuf {
+        let script_path = dir.join("mock_acp.py");
+        let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+if "--version" in sys.argv:
+    if os.environ.get("MOCK_ACP_NO_VERSION") == "1":
+        print("unknown flag --version", file=sys.stderr)
+        sys.exit(2)
+    print("acp-mock 0.2.0")
+    sys.exit(0)
+
+if "--help" in sys.argv:
+    print("usage: mock-acp")
+    sys.exit(0)
+
+if "--session" in sys.argv or any(a.startswith("--session=") for a in sys.argv):
+    print("ACP must not receive --session CLI arg", file=sys.stderr)
+    sys.exit(3)
+
+log_path = os.environ.get("MOCK_ACP_LOG")
+repo_root = os.environ.get("MOCK_ACP_ROOT", os.getcwd())
+use_legacy_models = os.environ.get("MOCK_ACP_LEGACY_MODELS") == "1"
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+def session_config_payload():
+    if use_legacy_models:
+        return {
+            "models": {
+                "currentModelId": "legacy-model-a",
+                "availableModels": [
+                    {"modelId": "legacy-model-a", "name": "Legacy Model A"},
+                    {"modelId": "legacy-model-b", "name": "Legacy Model B"},
+                ],
+            }
+        }
+    return {
+        "configOptions": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "claude-sonnet",
+                "options": [
+                    {"value": "claude-sonnet", "name": "Claude Sonnet"},
+                    {
+                        "group": "openai",
+                        "name": "OpenAI",
+                        "options": [
+                            {"value": "gpt-5", "name": "GPT-5"}
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Thinking",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                ],
+            },
+        ]
+    }
+
+active_session = "acp-sess-1"
+session_seq = 1
+pending_prompt_id = None
+pending_prompt_mode = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
+                    "sessionCapabilities": {"list": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        session_seq += 1
+        active_session = f"acp-sess-{session_seq}"
+        res = {"sessionId": active_session}
+        res.update(session_config_payload())
+        emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+    elif method == "session/load":
+        sid = params.get("sessionId", "acp-loaded")
+        active_session = sid
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Replay user question"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Replay thought"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Replay assistant answer"},
+                },
+            },
+        })
+        res = {"sessionId": sid}
+        res.update(session_config_payload())
+        emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+    elif method == "session/list":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessions": [
+                    {
+                        "sessionId": "acp-old-1",
+                        "cwd": repo_root,
+                        "title": "Older ACP Task",
+                        "updatedAt": "2026-01-01T10:00:00Z",
+                    },
+                    {
+                        "sessionId": "acp-old-2",
+                        "cwd": repo_root,
+                        "title": "Newer ACP Task",
+                        "updatedAt": "2026-01-02T12:00:00Z",
+                    },
+                ]
+            },
+        })
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        payload = session_config_payload()
+        for opt in payload.get("configOptions", []):
+            if opt["id"] == cid:
+                opt["currentValue"] = val
+        emit({"jsonrpc": "2.0", "id": req_id, "result": payload})
+    elif method == "session/set_model":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        prompt_blocks = params.get("prompt", [])
+        text = " ".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+        sid = params.get("sessionId", active_session)
+        target_file = os.path.join(repo_root, "src", "lib.rs")
+
+        if "ask-permission-allow" in text or "ask-permission-cancel" in text:
+            pending_prompt_id = req_id
+            pending_prompt_mode = text
+            emit({
+                "jsonrpc": "2.0",
+                "id": "perm-rpc-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "acp-tc-perm",
+                        "title": "Edit src/lib.rs",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            })
+        elif "stay-streaming" in text:
+            pending_prompt_id = req_id
+            pending_prompt_mode = "cancel"
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Working..."},
+                    },
+                },
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "Thinking about repo"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "acp-tc-1",
+                        "title": "Edit src/lib.rs",
+                        "kind": "edit",
+                        "status": "in_progress",
+                        "rawInput": {"path": target_file},
+                        "locations": [{"path": target_file, "line": 1}],
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "acp-tc-1",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "diff",
+                                "path": target_file,
+                                "oldText": "41",
+                                "newText": "42",
+                            }
+                        ],
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Done editing src/lib.rs."},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 1200,
+                        "size": 100000,
+                        "cost": {"amount": 0.02, "currency": "USD"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "session_info_update",
+                        "title": "ACP Edited Lib",
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 50, "outputTokens": 25, "totalTokens": 75},
+                },
+            })
+    elif method == "session/cancel":
+        if pending_prompt_id is not None:
+            pid = pending_prompt_id
+            pending_prompt_id = None
+            emit({
+                "jsonrpc": "2.0",
+                "id": pid,
+                "result": {"stopReason": "cancelled"},
+            })
+    elif method is None and req_id == "perm-rpc-1":
+        outcome = (msg.get("result") or {}).get("outcome") or {}
+        if pending_prompt_id is not None:
+            pid = pending_prompt_id
+            pending_prompt_id = None
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": active_session,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"Permission outcome: {outcome.get('outcome')}"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+    elif method is not None and req_id is not None:
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": "Method not found"},
+        })
+"#;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&script_path, script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    #[test]
+    fn local_acp_e2e_streaming_tools_permissions_models_sessions_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n").unwrap();
+        let log_path = dir.path().join("acp-commands.jsonl");
+        let mock_acp = write_mock_acp_script(dir.path());
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_ACP_ROOT".into(), repo.to_string_lossy().into_owned());
+
         let launch = AgentLaunch {
-            repository: PathBuf::from("/tmp/repo"),
-            cwd: PathBuf::from("/tmp/repo"),
+            repository: repo.clone(),
+            cwd: repo.clone(),
             profile: AgentProfile {
-                id: "acp".into(),
-                label: "ACP".into(),
+                id: "agy".into(),
+                label: "Antigravity".into(),
                 protocol: AgentProtocol::Acp,
-                command: "acp-agent".into(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
+                command: mock_acp.to_string_lossy().into_owned(),
+                args: vec!["acp".into()],
+                env,
             },
             session_path: None,
         };
-        let err = AcpDriver::start(AgentEndpoint::Local, launch)
-            .err()
-            .expect("ACP driver must return unsupported error");
+
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        let events = driver.events();
+
+        let (state, models, levels) = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state,
+                models,
+                thinking_levels,
+                ..
+            } => Some((state.clone(), models.clone(), thinking_levels.clone())),
+            AgentEvent::Error(err) => panic!("unexpected ACP error: {err}"),
+            _ => None,
+        });
+        assert!(state.session_id.is_some());
+        assert_eq!(state.session_file, None);
         assert_eq!(
-            err.downcast_ref::<AcpError>(),
-            Some(&AcpError::Unsupported(
-                "ACP driver is planned for a follow-up phase"
-            ))
+            state.model.as_ref().map(|m| m.id.as_str()),
+            Some("claude-sonnet")
         );
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].provider, "openai");
+        assert_eq!(models[1].id, "gpt-5");
+        assert_eq!(levels, vec!["low", "medium", "high"]);
+        assert_eq!(state.thinking_level.as_deref(), Some("medium"));
+
+        // 1. Streaming thought + text + tool_call + tool_call_update + usage + session_info_update.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "edit lib".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_tool_start = false;
+        let mut saw_tool_end = false;
+        let mut saw_usage = false;
+        let mut saw_session_title = false;
+        let mut ended_assistant = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::ToolExecutionStarted {
+                    tool_name,
+                    repo_paths,
+                    ..
+                } => {
+                    assert_eq!(tool_name, "Edit src/lib.rs");
+                    assert_eq!(repo_paths, vec!["src/lib.rs"]);
+                    saw_tool_start = true;
+                }
+                AgentEvent::ToolExecutionEnded {
+                    output, is_error, ..
+                } => {
+                    assert!(!is_error);
+                    let out = output.expect("diff tool output");
+                    assert!(out.contains("- 41") && out.contains("+ 42"), "{out}");
+                    saw_tool_end = true;
+                }
+                AgentEvent::UsageUpdated(u) => {
+                    if u.context_tokens == Some(1200) {
+                        assert_eq!(u.context_window, Some(100_000));
+                        saw_usage = true;
+                    }
+                }
+                AgentEvent::SessionInfoChanged { name, .. }
+                    if name.as_deref() == Some("ACP Edited Lib") =>
+                {
+                    saw_session_title = true;
+                }
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant { blocks, .. },
+                } => {
+                    ended_assistant = Some(blocks);
+                }
+                AgentEvent::AgentSettled { aborted: false } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_tool_start && saw_tool_end && saw_usage && saw_session_title);
+        let blocks = ended_assistant.expect("assistant message ended");
+        assert!(blocks.iter().any(|b| matches!(b, AssistantBlock::Thinking { thinking, .. } if thinking == "Thinking about repo")));
+        assert!(blocks.iter().any(
+            |b| matches!(b, AssistantBlock::Text { text } if text == "Done editing src/lib.rs.")
+        ));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::ToolCall {
+                status: ToolCallStatus::Completed,
+                ..
+            }
+        )));
+
+        // 2. Permission request: select & cancel.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "ask-permission-allow".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let req_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Select {
+                id, options, ..
+            }) => {
+                assert_eq!(options, &["Allow once", "Reject"]);
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: req_id,
+                    value: "Allow once".into(),
+                },
+            ))
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "ask-permission-cancel".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let req_id2 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Select { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Cancel { id: req_id2 },
+            ))
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // 3. Model & thinking level switching via session/set_config_option.
+        driver
+            .send(AgentCommand::SetModel {
+                provider: "openai".into(),
+                model_id: "gpt-5".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ModelChanged { model: Some(m) } if m.id == "gpt-5" => Some(()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "high".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level } if level == "high" => Some(()),
+            _ => None,
+        });
+
+        // 4. session/list and session/load replay.
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let listed = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed(list) => Some(list.clone()),
+            _ => None,
+        });
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "acp-old-2");
+        assert_eq!(listed[0].title, "Newer ACP Task");
+        assert!(listed[0].updated_at_ms > listed[1].updated_at_ms);
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("acp-old-2"),
+            })
+            .unwrap();
+        let replayed = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state, messages, ..
+            } if state.session_id.as_deref() == Some("acp-old-2") => Some(messages.clone()),
+            _ => None,
+        });
+        assert_eq!(replayed.len(), 2);
+        assert!(
+            matches!(&replayed[0], TranscriptItem::User { text, .. } if text == "Replay user question")
+        );
+        assert!(matches!(
+            &replayed[1],
+            TranscriptItem::Assistant { blocks, streaming: false, .. }
+            if blocks.iter().any(|b| matches!(b, AssistantBlock::Thinking { thinking, .. } if thinking == "Replay thought"))
+                && blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text == "Replay assistant answer"))
+        ));
+
+        // 5. Abort / session/cancel.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "stay-streaming".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::RunStateChanged(AgentRunState::Streaming) => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::Abort).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: true } => Some(()),
+            _ => None,
+        });
+
+        // 6. Orderly shutdown.
+        driver.send(AgentCommand::Shutdown).unwrap();
+        drop(driver);
+        thread::sleep(Duration::from_millis(100));
+
+        let logged_records: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        let init = logged_records
+            .iter()
+            .find(|r| r["method"] == "initialize")
+            .expect("initialize logged");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert_eq!(
+            init["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            false
+        );
+        assert_eq!(
+            init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            false
+        );
+        assert_eq!(init["params"]["clientCapabilities"]["terminal"], false);
+        assert_eq!(init["params"]["clientInfo"]["name"], "stroll");
+        assert!(logged_records.iter().any(|r| {
+            r["id"] == "perm-rpc-1"
+                && r["result"]["outcome"]["outcome"] == "selected"
+                && r["result"]["outcome"]["optionId"] == "allow_once"
+        }));
+        assert!(logged_records.iter().any(|r| {
+            r["id"] == "perm-rpc-1" && r["result"]["outcome"]["outcome"] == "cancelled"
+        }));
+        assert!(logged_records.iter().any(|r| {
+            r["method"] == "session/set_config_option"
+                && r["params"]["configId"] == "model"
+                && r["params"]["value"] == "gpt-5"
+        }));
+        assert!(
+            logged_records
+                .iter()
+                .any(|r| r["method"] == "session/cancel")
+        );
+
+        // 7. Legacy `models` field fallback when `configOptions` is omitted.
+        let mut legacy_env = BTreeMap::new();
+        legacy_env.insert("MOCK_ACP_LEGACY_MODELS".into(), "1".into());
+        legacy_env.insert("MOCK_ACP_ROOT".into(), repo.to_string_lossy().into_owned());
+        let legacy_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "agy-legacy".into(),
+                    label: "Antigravity Legacy".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: mock_acp.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: legacy_env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let legacy_events = legacy_driver.events();
+        let (legacy_state, legacy_models) =
+            recv_until(&legacy_events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::Ready { state, models, .. } => Some((state.clone(), models.clone())),
+                _ => None,
+            });
+        assert_eq!(
+            legacy_state.model.as_ref().map(|m| m.id.as_str()),
+            Some("legacy-model-a")
+        );
+        assert_eq!(legacy_models.len(), 2);
+        assert_eq!(legacy_models[1].id, "legacy-model-b");
+        legacy_driver
+            .send(AgentCommand::SetModel {
+                provider: String::new(),
+                model_id: "legacy-model-b".into(),
+            })
+            .unwrap();
+        recv_until(&legacy_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ModelChanged { model: Some(m) } if m.id == "legacy-model-b" => Some(()),
+            _ => None,
+        });
+        drop(legacy_driver);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_acp_e2e_through_stroll_remote_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(stroll_remote) = find_stroll_remote_binary() else {
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--no-default-features",
+                    "--bin",
+                    "stroll-remote",
+                ])
+                .args(if cfg!(debug_assertions) {
+                    &[][..]
+                } else {
+                    &["--release"][..]
+                })
+                .status()
+                .unwrap();
+            assert!(status.success(), "building stroll-remote failed");
+            return remote_acp_e2e_through_stroll_remote_binary();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_repo = dir.path().join("remote-repo");
+        fs::create_dir_all(raw_repo.join("src")).unwrap();
+        init_git_repo(&raw_repo);
+        let repo = raw_repo.canonicalize().unwrap();
+
+        let log_path = dir.path().join("remote-acp.jsonl");
+        let mock_acp = write_mock_acp_script(dir.path());
+
+        let login_shell = dir.path().join("login-sh");
+        let bin_dir = dir.path().join("remote-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let acp_in_path = bin_dir.join("agy");
+        fs::copy(&mock_acp, &acp_in_path).unwrap();
+        fs::set_permissions(&acp_in_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexport MOCK_ACP_NO_VERSION=1\nprintf '\\0stroll-env\\0'\nexec env -0\n",
+                bin_dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper = dir.path().join("stroll-remote-wrap");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport SHELL=\"{}\"\nexec \"{}\" \"$@\"\n",
+                login_shell.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = crate::remote::SshTarget {
+            host: "fixture".into(),
+            port: None,
+            path: repo.clone(),
+        };
+        let ssh = crate::remote::SshSession::connect_test_helper_program(target.clone(), &wrapper)
+            .unwrap();
+        let _info: crate::repository::RepositoryInfo = ssh
+            .call(crate::remote::Request::OpenWorkspace(repo.clone()))
+            .unwrap();
+
+        let endpoint = AgentEndpoint::Remote(Arc::new(ssh));
+        let probes = endpoint
+            .probe_profiles(&[AgentProfile::preset_antigravity()])
+            .unwrap();
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].available, "{probes:?}");
+        assert_eq!(probes[0].version, None);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_ACP_ROOT".into(), repo.to_string_lossy().into_owned());
+        let mut profile = AgentProfile::preset_antigravity();
+        profile.env = env;
+
+        let launch = AgentLaunch {
+            repository: target.locator(&repo),
+            cwd: target.locator(&repo),
+            profile,
+            session_path: None,
+        };
+        let driver = endpoint.start_driver(launch).unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => {
+                assert!(state.session_id.is_some());
+                Some(())
+            }
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "hello remote acp".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut normalized_path = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::ToolExecutionStarted { repo_paths, .. } => {
+                    assert_eq!(repo_paths, vec!["src/lib.rs"]);
+                    normalized_path = true;
+                }
+                AgentEvent::AgentSettled { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(normalized_path);
+
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let sessions = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed(list) => Some(list.clone()),
+            _ => None,
+        });
+        assert_eq!(sessions.len(), 2);
+
+        drop(driver);
     }
 
     fn write_mock_pi_script(dir: &Path, log_path: &Path) -> PathBuf {

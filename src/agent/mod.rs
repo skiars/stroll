@@ -63,6 +63,35 @@ impl AgentProfile {
             env: BTreeMap::new(),
         }
     }
+
+    /// Preset ACP profile for Antigravity (`agy acp`).
+    pub(crate) fn preset_antigravity() -> Self {
+        Self {
+            id: "agy".into(),
+            label: "Antigravity".into(),
+            protocol: AgentProtocol::Acp,
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Preset ACP profile for Codex (`codex-acp`).
+    pub(crate) fn preset_codex() -> Self {
+        Self {
+            id: "codex".into(),
+            label: "Codex".into(),
+            protocol: AgentProtocol::Acp,
+            command: "codex-acp".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Returns all built-in ACP preset profiles.
+    pub(crate) fn acp_presets() -> Vec<Self> {
+        vec![Self::preset_antigravity(), Self::preset_codex()]
+    }
 }
 
 /// `[agent]` configuration section in `config.toml`.
@@ -162,25 +191,26 @@ pub(crate) struct AgentLaunch {
     pub session_path: Option<PathBuf>,
 }
 
-/// Computes effective CLI arguments for `launch`, ensuring `--mode rpc` for Pi profiles
-/// and `--session <path>` when resuming a session.
+/// Computes effective CLI arguments for `launch`, ensuring `--mode rpc` and
+/// `--session <path>` for Pi RPC profiles.
 pub(crate) fn launch_args(launch: &AgentLaunch) -> Vec<String> {
     let mut args = launch.profile.args.clone();
-    if launch.profile.protocol == AgentProtocol::PiRpc
-        && !args
+    if launch.profile.protocol == AgentProtocol::PiRpc {
+        if !args
             .iter()
             .any(|arg| arg == "--mode" || arg.starts_with("--mode="))
-    {
-        args.push("--mode".into());
-        args.push("rpc".into());
-    }
-    if let Some(session_path) = &launch.session_path
-        && !args
-            .iter()
-            .any(|arg| arg == "--session" || arg.starts_with("--session="))
-    {
-        args.push("--session".into());
-        args.push(session_path.to_string_lossy().into_owned());
+        {
+            args.push("--mode".into());
+            args.push("rpc".into());
+        }
+        if let Some(session_path) = &launch.session_path
+            && !args
+                .iter()
+                .any(|arg| arg == "--session" || arg.starts_with("--session="))
+        {
+            args.push("--session".into());
+            args.push(session_path.to_string_lossy().into_owned());
+        }
     }
     args
 }

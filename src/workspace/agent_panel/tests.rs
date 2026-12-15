@@ -21,7 +21,9 @@ use gpui_component::Root;
 use super::ToggleAgentPanel;
 use super::transcript_view::{MAX_INLINE_OUTPUT_BYTES, MAX_TEXT_VIEW_CACHE};
 use crate::{
-    agent::protocol::{AgentEvent, AgentRunState, AssistantBlock, ToolCallStatus, TranscriptItem},
+    agent::protocol::{
+        AgentCommand, AgentEvent, AgentRunState, AssistantBlock, ToolCallStatus, TranscriptItem,
+    },
     config::ConfigFile,
     repository::{Location, Store},
     session::{RightInspectorLayout, RightInspectorTab},
@@ -3612,6 +3614,412 @@ fn agent_panel_vim_shortcuts_and_focus_restoration() -> Result<()> {
                 })
         },
     )?;
+
+    Ok(())
+}
+
+fn write_mock_acp_panel_script(dir: &Path, log_path: &Path, root: &Path) -> Result<PathBuf> {
+    let script_path = dir.join("mock_acp_panel.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG_PATH = {log_path:?}
+DEFAULT_ROOT = {root:?}
+
+if "--version" in sys.argv:
+    print("acp-panel-mock 1.0")
+    sys.exit(0)
+
+if "--session" in sys.argv or any(a.startswith("--session=") for a in sys.argv):
+    print("ACP must not receive --session CLI arg", file=sys.stderr)
+    sys.exit(3)
+
+def log(entry):
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def make_config(model_val="claude-sonnet", think_val="low"):
+    return [
+        {{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model_val,
+            "options": [
+                {{"value": "claude-sonnet", "name": "Claude Sonnet"}},
+                {{"value": "gpt-5", "name": "GPT-5"}},
+            ],
+        }},
+        {{
+            "id": "thought_level",
+            "name": "Thinking",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": think_val,
+            "options": [
+                {{"value": "low", "name": "low"}},
+                {{"value": "high", "name": "high"}},
+            ],
+        }},
+    ]
+
+current_model = "claude-sonnet"
+current_think = "low"
+active_session = "acp-panel-1"
+pending_prompt_id = None
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+
+    if method == "initialize":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "promptCapabilities": {{"image": True}},
+                    "sessionCapabilities": {{"list": {{}}}},
+                }},
+            }},
+        }})
+    elif method == "session/new":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": active_session,
+                "configOptions": make_config(current_model, current_think),
+            }},
+        }})
+    elif method == "session/list":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessions": [
+                    {{
+                        "sessionId": "acp-hist-1",
+                        "cwd": DEFAULT_ROOT,
+                        "title": "Previous ACP Chat",
+                        "updatedAt": "2026-01-02T12:00:00Z",
+                    }}
+                ]
+            }},
+        }})
+    elif method == "session/load":
+        sid = params.get("sessionId", "acp-hist-1")
+        active_session = sid
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {{"type": "text", "text": "Loaded ACP prompt"}},
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": "Loaded ACP reply"}},
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": sid,
+                "configOptions": make_config(current_model, current_think),
+            }},
+        }})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            current_model = params.get("value", current_model)
+        elif params.get("configId") == "thought_level":
+            current_think = params.get("value", current_think)
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"configOptions": make_config(current_model, current_think)}},
+        }})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", active_session)
+        target_file = os.path.join(DEFAULT_ROOT, "src", "lib.rs")
+        pending_prompt_id = req_id
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {{"type": "text", "text": "Checking ACP edit."}},
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp-tc-1",
+                    "title": "Edit src/lib.rs",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "locations": [{{"path": target_file, "line": 1}}],
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp-tc-1",
+                    "status": "completed",
+                    "content": [{{"type": "diff", "path": target_file, "oldText": "1", "newText": "2"}}],
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "id": "acp-perm-1",
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": sid,
+                "toolCall": {{"toolCallId": "acp-tc-2", "title": "Apply ACP change", "kind": "edit"}},
+                "options": [
+                    {{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}},
+                    {{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}},
+                ],
+            }},
+        }})
+    elif method is None and req_id == "acp-perm-1":
+        if pending_prompt_id is not None:
+            pid = pending_prompt_id
+            pending_prompt_id = None
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": active_session,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "ACP edit complete."}},
+                    }},
+                }},
+            }})
+            emit({{"jsonrpc": "2.0", "id": pid, "result": {{"stopReason": "end_turn"}}}})
+    elif method is not None and req_id is not None:
+        emit({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "Method not found"}}}})
+"#
+    );
+    fs::write(&script_path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(script_path)
+}
+
+#[test]
+fn agent_panel_acp_profile_streaming_permission_model_and_session_switch() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let pi_log = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+    let acp_log = fixture.path().join("mock_acp_log.jsonl");
+    let mock_acp = write_mock_acp_panel_script(fixture.path(), &acp_log, &root)?;
+
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\nargs = [\"acp\"]\n",
+        mock_pi.to_string_lossy(),
+        mock_acp.to_string_lossy(),
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi agent ready", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    // Switch profile to ACP
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.select_agent_profile("acp".into(), window, cx);
+        });
+    });
+
+    wait(
+        visual,
+        "acp agent ready with models and sessions",
+        |visual| {
+            visual.debug_bounds("agent-model-picker").is_some()
+                && visual.debug_bounds("agent-thinking-picker").is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                        && ws.agent_panel.models.len() == 2
+                        && ws.agent_panel.thinking_levels == ["low", "high"]
+                        && ws.agent_panel.sessions.len() == 1
+                        && ws.agent_panel.sessions[0].id == "acp-hist-1"
+                })
+        },
+    )?;
+
+    // Send prompt -> tool call + permission request -> click Allow once -> turn settles
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("edit with permission", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "acp permission option rendered", |visual| {
+        visual.debug_bounds("agent-interaction-option:0").is_some()
+    })?;
+    let allow_bounds = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    visual.simulate_click(allow_bounds.center(), Modifiers::none());
+
+    wait(visual, "acp turn settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active()
+                && ws.agent_panel.pending_interaction.is_none()
+                && ws.agent_panel.transcript.iter().any(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Assistant { blocks, streaming: false, .. }
+                        if blocks.iter().any(|b| matches!(b, AssistantBlock::Thinking { .. }))
+                            && blocks.iter().any(|b| matches!(b, AssistantBlock::ToolCall { status: ToolCallStatus::Completed, .. }))
+                            && blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text == "ACP edit complete."))
+                    )
+                })
+        })
+    })?;
+    if visual.debug_bounds("agent-tool-path:src/lib.rs").is_none()
+        && let Some(summary_bounds) = visual.debug_bounds("agent-turn-steps:acp-msg-1")
+    {
+        visual.simulate_click(summary_bounds.center(), Modifiers::none());
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("agent-tool-path:src/lib.rs").is_some(),
+        "expected src/lib.rs tool path after expanding settled turn steps"
+    );
+
+    // Switch model & thinking level
+    visual.update(|_, cx| {
+        let handle = workspace
+            .read(cx)
+            .agent_panel
+            .active_handle
+            .clone()
+            .unwrap();
+        handle
+            .driver
+            .send(AgentCommand::SetModel {
+                provider: String::new(),
+                model_id: "gpt-5".into(),
+            })
+            .unwrap();
+        handle
+            .driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "high".into(),
+            })
+            .unwrap();
+    });
+    wait(visual, "acp model and thinking updated", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .snapshot
+                .model
+                .as_ref()
+                .is_some_and(|m| m.id == "gpt-5")
+                && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+        })
+    })?;
+
+    // Open session picker and switch to acp-hist-1 -> session/load replays history
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger rendered");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "acp session row rendered", |visual| {
+        visual
+            .debug_bounds("agent-session-row:acp-hist-1")
+            .is_some()
+    })?;
+    let row_bounds = visual.debug_bounds("agent-session-row:acp-hist-1").unwrap();
+    visual.simulate_click(row_bounds.center(), Modifiers::none());
+
+    wait(visual, "acp session switched and replayed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.session_picker_open
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-hist-1")
+                && ws
+                    .agent_panel
+                    .transcript
+                    .iter()
+                    .any(|item| matches!(item, TranscriptItem::User { text, .. } if text == "Loaded ACP prompt"))
+                && ws.agent_panel.transcript.iter().any(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Assistant { blocks, .. }
+                        if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text == "Loaded ACP reply"))
+                    )
+                })
+        })
+    })?;
 
     Ok(())
 }
