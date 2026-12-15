@@ -102,11 +102,11 @@ pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
 pub use blink_cursor::CursorBlink;
 pub use cursor::Selection;
 pub use decorations::{
-    GutterDecoration, GutterDecorationCollection, GutterHunk, GutterHunkSection,
-    HUNK_TOOLBAR_HEIGHT, LineBackground, LineOverlay, OverviewRulerDecoration,
-    OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
-    VirtualLineSection, hovered_hunk_top,
+    GutterDecoration, GutterDecorationCollection, GutterDecorationPlacement, GutterHunk,
+    GutterHunkSection, GutterIcon, GutterIconCollection, GutterIconKind, HUNK_TOOLBAR_HEIGHT,
+    LineBackground, LineOverlay, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+    OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    TextDecoration, TextDecorationCollection, VirtualLineSection, hovered_hunk_top,
 };
 pub use diagnostics::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,

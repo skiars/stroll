@@ -518,6 +518,7 @@ impl Workspace {
             *handle.session_id.borrow_mut() = None;
         }
         self.lean_infoview.progress.remove(&path);
+        self.sync_lean_gutter_indicators(&path, cx);
         server.document.restart(text);
         self.refresh_lean_infoview(&editor, true, cx);
         cx.notify();
@@ -525,6 +526,12 @@ impl Workspace {
 
     pub(super) fn forget_lean_infoview(&mut self, path: &Path) {
         self.lean_infoview.progress.remove(path);
+        if let Some(file) = self.files.get_mut(path) {
+            file.lean_gutter.declarations.clear();
+            file.lean_gutter.declarations_revision = 0;
+            file.lean_gutter.icon_targets.clear();
+            file.lean_gutter.symbols_task = Task::ready(());
+        }
         if self
             .lean_infoview
             .live
@@ -556,6 +563,12 @@ impl Workspace {
     pub(super) fn forget_all_lean_infoview(&mut self) {
         self.lean_infoview.debounce_task = Task::ready(());
         self.lean_infoview.progress.clear();
+        for file in self.files.values_mut() {
+            file.lean_gutter.declarations.clear();
+            file.lean_gutter.declarations_revision = 0;
+            file.lean_gutter.icon_targets.clear();
+            file.lean_gutter.symbols_task = Task::ready(());
+        }
         self.lean_infoview.hovered_subexpr = None;
         self.lean_infoview.expanded_instance_goals.clear();
         self.lean_infoview.release_all_refs();
@@ -657,6 +670,7 @@ impl Workspace {
             return;
         }
         let mut should_refresh = false;
+        let mut progress_finished = false;
         if let Some(items) = progress {
             let was_busy = self
                 .lean_infoview
@@ -671,6 +685,7 @@ impl Workspace {
             }
             if was_busy && !now_busy {
                 should_refresh = true;
+                progress_finished = true;
             }
             cx.notify();
         }
@@ -685,6 +700,11 @@ impl Workspace {
             } else {
                 cx.notify();
             }
+        }
+        self.sync_lean_gutter_indicators(path, cx);
+        if progress_finished {
+            self.schedule_lsp_folding_refresh(path, 0, cx);
+            self.schedule_lean_symbols_refresh(path, 0, cx);
         }
         if should_refresh
             && !self.lean_infoview.paused
@@ -1764,6 +1784,17 @@ impl Workspace {
                 let type_pos = entry.position;
                 let type_ctx = entry.context.clone();
                 let type_info = entry.info.clone();
+                let copy_text = match (
+                    entry.popup.expr_explicit.as_ref(),
+                    entry.popup.type_.as_ref(),
+                ) {
+                    (Some(expr), Some(ty)) => {
+                        format!("{} : {}", expr.plain_text(), ty.plain_text())
+                    }
+                    (Some(expr), None) => expr.plain_text(),
+                    (None, Some(ty)) => ty.plain_text(),
+                    (None, None) => String::new(),
+                };
                 header.child(
                     h_flex()
                         .flex_wrap()
@@ -1807,7 +1838,23 @@ impl Workspace {
                                         cx,
                                     );
                                 })),
-                        ),
+                        )
+                        .when(!copy_text.is_empty(), |row| {
+                            row.child(
+                                compact_icon_button(
+                                    "lean-infoview-inspector-copy",
+                                    IconName::Copy,
+                                    t!("lean_infoview.copy_inspector"),
+                                )
+                                .debug_selector(|| "lean-infoview-inspector-copy".into())
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    toast::info(window, cx, t!("messages.copied"));
+                                }),
+                            )
+                        }),
                 )
             });
 

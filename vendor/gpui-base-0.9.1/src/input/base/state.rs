@@ -232,6 +232,7 @@ actions!(
 #[derive(Clone)]
 pub enum InputEvent {
     GutterClick(usize),
+    GutterIconClick(usize),
     Change,
     PressEnter { secondary: bool, shift: bool },
     Focus,
@@ -630,6 +631,8 @@ pub struct InputBaseState<M: InputModeKind> {
     #[cfg(test)]
     pub(super) last_line_background_bounds: Vec<Bounds<Pixels>>,
     pub(super) display_map: DisplayMap,
+    highlighter_fold_candidates: Vec<crate::input::FoldRange>,
+    lsp_fold_candidates: Option<Vec<crate::input::FoldRange>>,
     pub(super) undo_manager: UndoManager,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
     invalid_utf8: std::sync::Arc<Vec<super::InvalidUtf8>>,
@@ -1309,6 +1312,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_handle: ScrollHandle::new(),
             scroll_bounce: crate::ScrollBounce::enabled_by_default(),
             overscroll: Overscroll::default(),
+            highlighter_fold_candidates: Vec::new(),
+            lsp_fold_candidates: None,
             scroll_size: gpui::size(px(0.), px(0.)),
             editor_scrollbar_snapshot: Cell::new(None),
             overview_ruler_rows: Default::default(),
@@ -1513,8 +1518,28 @@ impl<M: InputModeKind> InputBaseState<M> {
         candidates: Vec<crate::input::FoldRange>,
         cx: &mut Context<Self>,
     ) {
-        if self.mode.is_folding() {
+        self.highlighter_fold_candidates = candidates.clone();
+        if self.mode.is_folding() && self.lsp_fold_candidates.is_none() {
             self.display_map.set_fold_candidates(candidates);
+        }
+        cx.notify();
+    }
+
+    /// Override fold candidates with ranges supplied by a language server, or
+    /// pass `None` to fall back to the highlighter's fold candidates.
+    pub fn set_lsp_fold_candidates(
+        &mut self,
+        candidates: Option<Vec<crate::input::FoldRange>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_fold_candidates = candidates.clone();
+        if self.mode.is_folding() {
+            match candidates {
+                Some(ranges) => self.display_map.set_fold_candidates(ranges),
+                None => self
+                    .display_map
+                    .set_fold_candidates(self.highlighter_fold_candidates.clone()),
+            }
         }
         cx.notify();
     }
@@ -6775,7 +6800,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Update fold candidates from tree-sitter syntax tree (full extraction).
     /// Used only on initial load or language changes.
     fn update_fold_candidates(&mut self) {
-        if !self.mode.is_folding() {
+        if !self.mode.is_folding() || self.lsp_fold_candidates.is_some() {
             return;
         }
 
@@ -6789,13 +6814,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
 
         let fold_ranges = highlighter.fold_ranges(&self.text);
+        self.highlighter_fold_candidates = fold_ranges.clone();
         self.display_map.set_fold_candidates(fold_ranges);
     }
 
     /// Incrementally update fold candidates after a text edit.
     /// Only traverses the edited region of the syntax tree instead of the full tree.
     fn update_fold_candidates_incremental(&mut self, edit_range: &Range<usize>, new_text: &str) {
-        if !self.mode.is_folding() {
+        if !self.mode.is_folding() || self.lsp_fold_candidates.is_some() {
             return;
         }
 

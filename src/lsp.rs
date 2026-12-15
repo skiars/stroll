@@ -112,6 +112,7 @@ struct ClientHandle {
     stopped: async_channel::Receiver<()>,
     actions: Arc<Mutex<actions::Capabilities>>,
     references: Arc<AtomicBool>,
+    folding_ranges: Arc<AtomicBool>,
     symbols: Arc<Mutex<SymbolSupport>>,
     completion: Arc<Mutex<Option<CompletionOptions>>>,
     signature: Arc<Mutex<Option<lsp_types::SignatureHelpOptions>>>,
@@ -198,6 +199,7 @@ impl Client {
         let (running, stopped) = async_channel::bounded(1);
         let actions = Arc::new(Mutex::new(actions::Capabilities::default()));
         let references = Arc::new(AtomicBool::new(false));
+        let folding_ranges = Arc::new(AtomicBool::new(false));
         let symbols = Arc::new(Mutex::new(SymbolSupport::default()));
         let completion = Arc::new(Mutex::new(None));
         let signature = Arc::new(Mutex::new(None));
@@ -214,6 +216,7 @@ impl Client {
             stopped,
             actions: actions.clone(),
             references: references.clone(),
+            folding_ranges: folding_ranges.clone(),
             symbols: symbols.clone(),
             completion: completion.clone(),
             signature: signature.clone(),
@@ -245,6 +248,8 @@ impl Client {
                         *server_version.lock().unwrap() = version;
                         *actions.lock().unwrap() = actions::Capabilities::from(capabilities);
                         references.store(supports_references(capabilities), Ordering::Relaxed);
+                        folding_ranges
+                            .store(supports_folding_ranges(capabilities), Ordering::Relaxed);
                         *symbols.lock().unwrap() = SymbolSupport::from(capabilities);
                         *completion.lock().unwrap() = capabilities.completion_provider.clone();
                         *signature.lock().unwrap() = capabilities.signature_help_provider.clone();
@@ -607,9 +612,26 @@ impl Document {
         Ok(self.request(query, text).await?.value)
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        self.client.state() == SessionState::Ready
+    }
+
     pub(crate) fn supports_references(&self) -> bool {
         self.client.state() == SessionState::Ready
             && self.client.0.references.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn supports_folding_ranges(&self) -> bool {
+        self.client.state() == SessionState::Ready
+            && self.client.0.folding_ranges.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn folding_ranges(&self, text: Rope) -> Result<Vec<lsp_types::FoldingRange>> {
+        let response = self.request(Query::FoldingRanges, text).await?;
+        Ok(
+            serde_json::from_value::<Option<Vec<lsp_types::FoldingRange>>>(response.value)?
+                .unwrap_or_default(),
+        )
     }
 
     pub(crate) async fn references(
@@ -698,6 +720,7 @@ enum Query {
     References(Position, bool),
     Tokens(Range),
     InlayHints(Range),
+    FoldingRanges,
     DocumentSymbols,
     WorkspaceSymbols(String),
     ResolveSymbol(Value),
@@ -921,6 +944,7 @@ impl Session {
                         "definition": { "linkSupport": true },
                         "references": {},
                         "inlayHint": {},
+                        "foldingRange": { "lineFoldingOnly": true },
                         "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                         "publishDiagnostics": { "versionSupport": true },
                         "diagnostic": { "relatedDocumentSupport": false },
@@ -1297,6 +1321,7 @@ impl Session {
             query,
             Query::Tokens(_)
                 | Query::InlayHints(_)
+                | Query::FoldingRanges
                 | Query::LeanPlainGoal(_)
                 | Query::LeanPlainTermGoal(_)
                 | Query::LeanRpcConnect
@@ -1533,6 +1558,9 @@ impl Session {
             Query::DocumentSymbols if SymbolSupport::from(&self.capabilities).document => {
                 (Some("textDocument/documentSymbol"), None)
             }
+            Query::FoldingRanges if supports_folding_ranges(&self.capabilities) => {
+                (Some("textDocument/foldingRange"), None)
+            }
             Query::WorkspaceSymbols(query) if SymbolSupport::from(&self.capabilities).workspace => {
                 params = json!({ "query": query });
                 (Some("workspace/symbol"), None)
@@ -1547,6 +1575,7 @@ impl Session {
                 (Some("workspaceSymbol/resolve"), None)
             }
             Query::References(..)
+            | Query::FoldingRanges
             | Query::DocumentSymbols
             | Query::WorkspaceSymbols(_)
             | Query::ResolveSymbol(_) => {
@@ -2142,6 +2171,18 @@ fn supports_references(capabilities: &ServerCapabilities) -> bool {
         .is_some_and(|provider| *provider != OneOf::Left(false))
 }
 
+fn supports_folding_ranges(capabilities: &ServerCapabilities) -> bool {
+    capabilities
+        .folding_range_provider
+        .as_ref()
+        .is_some_and(|provider| {
+            !matches!(
+                provider,
+                lsp_types::FoldingRangeProviderCapability::Simple(false)
+            )
+        })
+}
+
 fn file_uri(path: &Path) -> Result<String> {
     Url::from_file_path(path)
         .map(String::from)
@@ -2470,6 +2511,67 @@ while header := stream.readline():
         );
         assert_eq!(seen[3][0], "onType");
         assert_eq!(seen[3][1], json!({"tabSize": 8, "insertSpaces": false}));
+        Ok(())
+    }
+
+    #[test]
+    fn folding_ranges_capability_and_query_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import json, sys
+stream = sys.stdin.buffer
+out = sys.stdout.buffer
+while header := stream.readline():
+    length = int(header.split(b":", 1)[1])
+    while stream.readline().strip():
+        pass
+    message = json.loads(stream.read(length))
+    if "id" not in message:
+        continue
+    method = message.get("method")
+    result = None
+    if method == "initialize":
+        result = {
+            "capabilities": {
+                "textDocumentSync": 1,
+                "foldingRangeProvider": True
+            }
+        }
+    elif method == "textDocument/foldingRange":
+        result = [
+            {"startLine": 0, "endLine": 3, "kind": "region"},
+            {"startLine": 5, "endLine": 8}
+        ]
+    reply = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+    out.write(b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+    out.flush()
+"#,
+        ]);
+
+        let client = Client::start_with_command(
+            move || Ok(command),
+            dir.path().to_owned(),
+            ServerOptions::new(Value::Null, None, true),
+        )?;
+        let text = Rope::from("theorem a : True := by\n  trivial\n");
+        let (document, _) = client.open_document(
+            &dir.path().join("Main.lean"),
+            "lean4",
+            text.clone(),
+            text.clone(),
+        )?;
+        // Wait for initialize to finish so supports_folding_ranges reflects server capabilities.
+        let ranges = block_on(document.folding_ranges(text))?;
+        assert!(document.supports_folding_ranges());
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].start_line, 0);
+        assert_eq!(ranges[0].end_line, 3);
+        assert_eq!(ranges[1].start_line, 5);
+        assert_eq!(ranges[1].end_line, 8);
         Ok(())
     }
 }

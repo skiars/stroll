@@ -54,6 +54,7 @@ pub(super) struct DiagnosticSettler {
     edited_row: Option<usize>,
     pending: Option<(u64, Vec<lsp_types::Diagnostic>)>,
     settle_task: Task<()>,
+    on_flush: Option<Rc<dyn Fn(&mut App)>>,
 }
 
 impl Default for DiagnosticSettler {
@@ -63,11 +64,16 @@ impl Default for DiagnosticSettler {
             edited_row: None,
             pending: None,
             settle_task: Task::ready(()),
+            on_flush: None,
         }
     }
 }
 
 impl DiagnosticSettler {
+    pub(super) fn set_on_flush(&mut self, handler: impl Fn(&mut App) + 'static) {
+        self.on_flush = Some(Rc::new(handler));
+    }
+
     pub(super) fn reset(&mut self) {
         self.typing_active = false;
         self.edited_row = None;
@@ -124,32 +130,36 @@ impl DiagnosticSettler {
         editor: &Entity<gpui_component::input::EditorState>,
         cx: &mut App,
     ) {
-        let pending = {
+        let (pending, on_flush) = {
             let mut guard = settler.borrow_mut();
             guard.typing_active = false;
             guard.edited_row = None;
             guard.settle_task = Task::ready(());
-            guard.pending.take()
+            (guard.pending.take(), guard.on_flush.clone())
         };
         let Some((revision, next)) = pending else {
             return;
         };
-        editor.update(cx, |editor, cx| {
+        let updated = editor.update(cx, |editor, cx| {
             if editor.document_revision() != revision {
-                return;
+                return false;
             }
             let text = editor.text().clone();
             let Some(set) = editor.diagnostics_mut() else {
-                return;
+                return false;
             };
             if set.equals_lsp(&text, &next) {
-                return;
+                return false;
             }
             set.reset(&text);
             set.extend(next);
             editor.invalidate_code_action_indicator();
             cx.notify();
+            true
         });
+        if updated && let Some(on_flush) = on_flush {
+            on_flush(cx);
+        }
     }
 
     fn apply_or_defer(
@@ -871,9 +881,32 @@ impl Workspace {
         client.stop_on_quit(cx);
         let changes = client.state_changes();
         let watched_key = key.clone();
+        let mut was_ready = client.state() == SessionState::Ready;
         let watch = cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        let is_ready = matches!(
+                            this.lsp.language_servers.get(&watched_key),
+                            Some(LanguageService::Session { client, .. })
+                                if client.state() == SessionState::Ready
+                        );
+                        if is_ready && !was_ready {
+                            was_ready = true;
+                            for path in this.language_service_files(&watched_key) {
+                                this.schedule_lsp_folding_refresh(&path, 0, cx);
+                                if this.is_lean_file(&path) {
+                                    this.schedule_lean_symbols_refresh(&path, 0, cx);
+                                    this.sync_lean_gutter_indicators(&path, cx);
+                                }
+                            }
+                        } else if !is_ready {
+                            was_ready = false;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1230,6 +1263,13 @@ impl Workspace {
                 panel.invalidate_source_inlay_hints(path, cx);
                 panel.schedule_snapshot_alignment(cx);
             });
+        }
+        self.schedule_lsp_folding_refresh(path, 0, cx);
+        if self.is_lean_file(path) {
+            self.schedule_lean_symbols_refresh(path, 0, cx);
+            self.sync_lean_gutter_indicators(path, cx);
+        } else if let Some(file) = self.files.get_mut(path) {
+            file.lean_gutter.clear(cx);
         }
         if self.tabs.active() == Some(path)
             && self.is_lean_file(path)

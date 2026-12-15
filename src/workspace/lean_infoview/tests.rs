@@ -75,6 +75,30 @@ def log(entry):
         f.write(json.dumps(entry) + "\n")
 
 session_counter = 0
+documents = {{}}
+
+def scan_blocks(text):
+    lines = text.splitlines()
+    symbols = []
+    folds = []
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        for kw in ("theorem ", "lemma ", "example", "def "):
+            if stripped.startswith(kw):
+                end = i
+                while end + 1 < len(lines) and (lines[end + 1].startswith("  ") or lines[end + 1].startswith("\t")):
+                    end += 1
+                name = stripped.split()[1] if len(stripped.split()) > 1 and kw != "example" else kw.strip()
+                symbols.append({{
+                    "name": name,
+                    "kind": 6,
+                    "range": {{"start": {{"line": i, "character": 0}}, "end": {{"line": end, "character": len(lines[end])}}}},
+                    "selectionRange": {{"start": {{"line": i, "character": 0}}, "end": {{"line": i, "character": len(line)}}}}
+                }})
+                if end > i:
+                    folds.append({{"startLine": i, "endLine": end, "kind": "region"}})
+                break
+    return symbols, folds
 
 while header := stream.readline():
     length = int(header.split(b":", 1)[1])
@@ -86,6 +110,7 @@ while header := stream.readline():
         log({{"notification": method, "params": msg.get("params")}})
         if method == "textDocument/didOpen":
             uri = msg["params"]["textDocument"]["uri"]
+            documents[uri] = msg["params"]["textDocument"]["text"]
             send({{
                 "jsonrpc": "2.0",
                 "method": "$/lean/fileProgress",
@@ -96,6 +121,7 @@ while header := stream.readline():
             }})
         continue
 
+    msg_id_placeholder = None
     req_id = msg["id"]
     params = msg.get("params", {{}})
     log({{"request": method, "params": params}})
@@ -106,10 +132,20 @@ while header := stream.readline():
             "id": req_id,
             "result": {{
                 "capabilities": {{
-                    "textDocumentSync": 2
+                    "textDocumentSync": 2,
+                    "documentSymbolProvider": True,
+                    "foldingRangeProvider": True
                 }}
             }}
         }})
+    elif method == "textDocument/documentSymbol":
+        uri = params.get("textDocument", {{}}).get("uri", "")
+        symbols, _ = scan_blocks(documents.get(uri, ""))
+        send({{"jsonrpc": "2.0", "id": req_id, "result": symbols}})
+    elif method == "textDocument/foldingRange":
+        uri = params.get("textDocument", {{}}).get("uri", "")
+        _, folds = scan_blocks(documents.get(uri, ""))
+        send({{"jsonrpc": "2.0", "id": req_id, "result": folds}})
     elif method == "$/lean/rpc/connect":
         if plain_only:
             send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "Method not found"}}}})
@@ -515,6 +551,17 @@ fn lean_infoview_subexpr_click_opens_inspector_and_goto_jumps() -> Result<()> {
         frame(visual);
 
         assert!(visual.debug_bounds("lean-infoview-inspector").is_some());
+        let copy_btn = visual.debug_bounds("lean-infoview-inspector-copy").unwrap();
+        visual.simulate_click(copy_btn.center(), Modifiers::none());
+        frame(visual);
+        assert_eq!(
+            visual
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("@Eq ℕ n n : Prop")
+        );
+
         let goto_def = visual
             .debug_bounds("lean-infoview-inspector-goto-def")
             .unwrap();
@@ -949,6 +996,162 @@ fn lean_infoview_stale_utf8_hovered_subexpr_does_not_panic_on_render() -> Result
         });
         frame(visual);
         assert!(visual.debug_bounds("lean-infoview-goals").is_some());
+        Ok(())
+    })
+}
+
+#[test]
+fn lean_gutter_proof_status_progress_and_lsp_folding() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    with_lean_workspace(fixture.path(), false, |visual, workspace, editor, _| {
+        wait(visual, "lean symbols and lsp folding populated", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let path = Path::new("Main.lean");
+                let file = ws.files.get(path)?;
+                let has_fold = file.editor.read(cx).display_map().is_fold_candidate(1);
+                let has_decl = !file.lean_gutter.declarations.is_empty();
+                Some(has_fold && has_decl)
+            }) == Some(true)
+        })?;
+        frame(visual);
+
+        // LSP folding survives TextMate empty highlighter fold updates.
+        visual.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.apply_highlighter_fold_candidates(Vec::new(), cx);
+                assert!(ed.display_map().is_fold_candidate(1));
+            });
+        });
+        frame(visual);
+
+        // Verified theorem shows check icon; non-sorry warning keeps check icon.
+        assert!(visual.debug_bounds("gutter-icon-check-1").is_some());
+        let path = std::path::PathBuf::from("Main.lean");
+        visual.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                let text = ed.text().clone();
+                if let Some(set) = ed.diagnostics_mut() {
+                    set.reset(&text);
+                    set.extend(vec![lsp_types::Diagnostic {
+                        range: lsp_types::Range::new(
+                            lsp_types::Position::new(1, 14),
+                            lsp_types::Position::new(1, 15),
+                        ),
+                        severity: Some(lsp_types::DiagnosticSeverity::WARNING),
+                        message: "unused variable `n`".into(),
+                        ..Default::default()
+                    }]);
+                }
+                cx.notify();
+            });
+            workspace.update(cx, |this, cx| {
+                this.on_lean_document_updated(&path, None, true, cx);
+            });
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("gutter-icon-check-1").is_some());
+
+        // `sorry` warning shows amber warning icon.
+        visual.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                let text = ed.text().clone();
+                if let Some(set) = ed.diagnostics_mut() {
+                    set.reset(&text);
+                    set.extend(vec![lsp_types::Diagnostic {
+                        range: lsp_types::Range::new(
+                            lsp_types::Position::new(2, 2),
+                            lsp_types::Position::new(2, 7),
+                        ),
+                        severity: Some(lsp_types::DiagnosticSeverity::WARNING),
+                        message: "declaration uses `sorry`".into(),
+                        ..Default::default()
+                    }]);
+                }
+                cx.notify();
+            });
+            workspace.update(cx, |this, cx| {
+                this.on_lean_document_updated(&path, None, true, cx);
+            });
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("gutter-icon-warning-1").is_some());
+
+        // Active fileProgress shows spinner icon and fold-edge progress bar.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.on_lean_document_updated(
+                    &path,
+                    Some(vec![crate::lsp::lean::FileProgressProcessingInfo {
+                        range: lsp_types::Range::new(
+                            lsp_types::Position::new(1, 0),
+                            lsp_types::Position::new(3, 0),
+                        ),
+                        kind: Some(crate::lsp::lean::FILE_PROGRESS_PROCESSING),
+                    }]),
+                    false,
+                    cx,
+                );
+                let ranges = this.files[&path].lean_gutter.progress_marks.get_ranges(cx);
+                assert_eq!(ranges.len(), 1);
+            });
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("gutter-icon-spinner-1").is_some());
+
+        // Fatal progress shows error icon.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.on_lean_document_updated(
+                    &path,
+                    Some(vec![crate::lsp::lean::FileProgressProcessingInfo {
+                        range: lsp_types::Range::new(
+                            lsp_types::Position::new(1, 0),
+                            lsp_types::Position::new(3, 0),
+                        ),
+                        kind: Some(crate::lsp::lean::FILE_PROGRESS_FATAL_ERROR),
+                    }]),
+                    false,
+                    cx,
+                );
+            });
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("gutter-icon-error-1").is_some());
+
+        // Clear progress & diagnostics, add a non-foldable decl on line 0, and click its icon.
+        visual.update(|window, cx| {
+            editor.update(cx, |ed, cx| {
+                if let Some(set) = ed.diagnostics_mut() {
+                    set.clear();
+                }
+                ed.set_cursor_position(lsp_types::Position::new(2, 0), window, cx);
+                cx.notify();
+            });
+            workspace.update(cx, |this, cx| {
+                this.lean_infoview.progress.remove(&path);
+                if let Some(file) = this.files.get_mut(&path) {
+                    file.lean_gutter.symbols_task = gpui::Task::ready(());
+                    file.lean_gutter.declarations.push(
+                        crate::workspace::lean_gutter::LeanProofDecl {
+                            name: "ex".into(),
+                            header_line: 0,
+                            start_line: 0,
+                            end_line: 0,
+                        },
+                    );
+                }
+                this.sync_lean_gutter_indicators(&path, cx);
+            });
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("gutter-icon-check-1").is_some());
+        let ex_icon = visual.debug_bounds("gutter-icon-0").unwrap();
+        visual.simulate_click(ex_icon.center(), Modifiers::none());
+        frame(visual);
+        visual.update(|_, cx| {
+            assert_eq!(editor.read(cx).cursor_position().line, 0);
+        });
         Ok(())
     })
 }

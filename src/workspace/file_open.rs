@@ -1171,9 +1171,26 @@ impl Workspace {
         let caret_hints = editor.update(cx, |editor, cx| caret_hints::CaretHints::new(editor, cx));
         let selection_highlight = editor.update(cx, selection_highlight::SelectionHighlight::new);
         let git = editor_git::EditorGit::new(&editor, cx);
+        let lean_gutter = super::lean_gutter::LeanGutterState::new(&editor, cx);
         let conflict = conflict_editor::ConflictBufferState::new(&editor, cx);
         let inlay_hints = inlay_hints::InlayHints::new(&editor, cx);
         inlay_hints.set_enabled(!large_file && self.config.current().editor.inlay_hints, cx);
+        let diagnostic_settler = Rc::new(RefCell::new(
+            super::language_service::DiagnosticSettler::default(),
+        ));
+        {
+            let weak_workspace = cx.weak_entity();
+            let path_owned = path.to_owned();
+            diagnostic_settler.borrow_mut().set_on_flush(move |cx| {
+                let weak_workspace = weak_workspace.clone();
+                let path_owned = path_owned.clone();
+                cx.defer(move |cx| {
+                    _ = weak_workspace.update(cx, |this, cx| {
+                        this.sync_lean_gutter_indicators(&path_owned, cx);
+                    });
+                });
+            });
+        }
         let changes = cx.subscribe_in(
             &editor,
             window,
@@ -1198,6 +1215,16 @@ impl Workspace {
                         .map(|file| file.path.clone())
                     {
                         this.toggle_editor_git(&path, *action, cx);
+                    }
+                }
+                InputEvent::GutterIconClick(action) => {
+                    if let Some(path) = this
+                        .files
+                        .values()
+                        .find(|file| &file.editor == editor)
+                        .map(|file| file.path.clone())
+                    {
+                        this.handle_lean_gutter_icon_click(&path, *action, window, cx);
                     }
                 }
                 _ => {}
@@ -1234,7 +1261,9 @@ impl Workspace {
                 language_server: None,
                 _lsp_resolve: Task::ready(()),
                 _lsp_refresh: Task::ready(()),
-                diagnostic_settler: Rc::default(),
+                lsp_folding_task: Task::ready(()),
+                diagnostic_settler,
+                lean_gutter,
                 inlay_hints,
                 caret_hints,
                 selection_highlight,
@@ -1474,6 +1503,8 @@ impl Workspace {
             }
             self.schedule_draft_write(window, cx);
             self.refresh_auto_language(&path, true, window, cx);
+            self.schedule_lsp_folding_refresh(&path, 250, cx);
+            self.schedule_lean_symbols_refresh(&path, 250, cx);
             self.on_lean_file_edited(&path, revision);
             self.refresh_lean_infoview(&editor, false, cx);
             cx.notify();
@@ -1520,6 +1551,8 @@ impl Workspace {
         }
         self.schedule_draft_write(window, cx);
         self.refresh_auto_language(&path, true, window, cx);
+        self.schedule_lsp_folding_refresh(&path, super::lean_gutter::FOLD_DEBOUNCE_MS, cx);
+        self.schedule_lean_symbols_refresh(&path, super::lean_gutter::SYMBOL_DEBOUNCE_MS, cx);
         self.on_lean_file_edited(&path, revision);
         self.refresh_lean_infoview(&editor, false, cx);
         cx.notify();

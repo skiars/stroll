@@ -264,6 +264,13 @@ fn lean4_editing() -> LanguageConfig {
             .into_iter()
             .map(|pair| pair.not_in([SyntaxContext::String, SyntaxContext::Comment])),
         )
+        .indentation_rules(IndentationRules::new(
+            regex::Regex::new(
+                r"^\s*(?:(?:[^-\s]|-[^-])(?:[^-]|-[^-])*)?(?:\b(?:by|where|do|with)\b|:=|=>|[({\[]|⟨)\s*(?:--.*)?$",
+            )
+            .unwrap(),
+            regex::Regex::new(r"^\s*[)}\]⟩]").unwrap(),
+        ))
 }
 
 fn hash_comment_editing() -> LanguageConfig {
@@ -294,4 +301,49 @@ fn vue_editing() -> LanguageConfig {
             .unwrap(),
         regex::Regex::new(r"^\s*(?:[)}\]]|</)").unwrap(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lean4_indentation_rules_match_proof_and_block_openers() {
+        let rules = lean4_editing().indentation_rules.unwrap();
+        let increase = rules.increase_indent_pattern.as_ref().unwrap();
+        let decrease = rules.decrease_indent_pattern.as_ref().unwrap();
+        for line in [
+            "theorem foo : True := by",
+            "theorem foo : True := by -- start proof",
+            "def f (x : Nat) : Nat :=",
+            "  | 0 =>",
+            "  match x with",
+            "  where",
+            "  do",
+            "  ⟨",
+        ] {
+            assert!(
+                increase.is_match(line),
+                "expected increase match for {line:?}"
+            );
+        }
+        for line in [
+            "-- theorem foo : True := by",
+            "  -- comment ending with where",
+            "def f : Nat := 42",
+            "  | 0 => x",
+            "theorem foo : True := trivial",
+        ] {
+            assert!(
+                !increase.is_match(line),
+                "did not expect increase match for {line:?}"
+            );
+        }
+        for line in ["}", "  )", "  ]", "  ⟩"] {
+            assert!(
+                decrease.is_match(line),
+                "expected decrease match for {line:?}"
+            );
+        }
+    }
 }

@@ -64,6 +64,17 @@ impl RangeDecoration {
     }
 }
 
+/// Where a [`GutterDecoration`] paints in the editor gutter.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GutterDecorationPlacement {
+    /// Paint in the strip on the editor's outer left edge before line numbers.
+    #[default]
+    LeftEdge,
+    /// Paint as a thin 2 px bar along the right edge of the fold column, beside the code.
+    FoldEdge,
+}
+
 /// A mark that the editor draws in a strip of the gutter, before the line numbers.
 ///
 /// A non-empty range marks every line it touches. This matches Monaco's
@@ -85,6 +96,7 @@ pub struct GutterDecoration {
     fallback: bool,
     tooltip: Option<gpui::SharedString>,
     hide_from_overview: bool,
+    placement: GutterDecorationPlacement,
 }
 
 /// The hanging action label attaches to the first displayed row of a diff block.
@@ -170,6 +182,7 @@ impl GutterDecoration {
             fallback: false,
             tooltip: None,
             hide_from_overview: false,
+            placement: GutterDecorationPlacement::default(),
         }
     }
 
@@ -249,6 +262,86 @@ impl GutterDecoration {
 
     pub(crate) fn is_outlined(&self) -> bool {
         self.outlined
+    }
+
+    /// Choose where this mark draws in the gutter.
+    pub fn with_placement(mut self, placement: GutterDecorationPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// Where this mark draws in the gutter.
+    pub fn placement(&self) -> GutterDecorationPlacement {
+        self.placement
+    }
+}
+
+/// Built-in status glyphs for [`GutterIcon`]s rendered in the fold gutter column.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GutterIconKind {
+    Check,
+    Warning,
+    Error,
+    Spinner,
+}
+
+/// An icon anchored to a UTF-8 byte range, painted in the editor's fold gutter column.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct GutterIcon {
+    range: Range<usize>,
+    kind: GutterIconKind,
+    color: Hsla,
+    tooltip: Option<gpui::SharedString>,
+    action: Option<usize>,
+}
+
+impl GutterIcon {
+    /// Create a gutter icon anchored at `range` with `kind` and `color`.
+    pub fn new(range: Range<usize>, kind: GutterIconKind, color: Hsla) -> Self {
+        Self {
+            range,
+            kind,
+            color,
+            tooltip: None,
+            action: None,
+        }
+    }
+
+    /// The icon's half-open range of UTF-8 byte offsets.
+    pub fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+
+    /// The glyph variant to render.
+    pub fn kind(&self) -> GutterIconKind {
+        self.kind
+    }
+
+    /// The glyph color.
+    pub fn color(&self) -> Hsla {
+        self.color
+    }
+
+    /// Attach a hover tooltip to this icon.
+    pub fn with_tooltip(mut self, label: impl Into<gpui::SharedString>) -> Self {
+        self.tooltip = Some(label.into());
+        self
+    }
+
+    /// Identify this icon in an [`InputEvent::GutterIconClick`](super::InputEvent::GutterIconClick) event.
+    pub fn with_action(mut self, action: usize) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    pub(crate) fn tooltip(&self) -> Option<&gpui::SharedString> {
+        self.tooltip.as_ref()
+    }
+
+    pub(crate) fn action(&self) -> Option<usize> {
+        self.action
     }
 }
 
@@ -556,6 +649,69 @@ impl GutterDecorationCollection {
     }
 }
 
+/// An independently managed collection of [`GutterIcon`] values.
+///
+/// Each clone refers to the same collection. Dropping a handle does not clear it.
+/// Call [`Self::clear`] to empty it or [`Self::dispose`] to release it. Calls after
+/// disposal or after the editor is dropped do nothing.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct GutterIconCollection {
+    state: WeakEntity<InputBaseState<EditorMode>>,
+    id: DecorationCollectionId,
+}
+
+impl Default for GutterIconCollection {
+    fn default() -> Self {
+        Self {
+            state: WeakEntity::new_invalid(),
+            id: DecorationCollectionId(0),
+        }
+    }
+}
+
+impl GutterIconCollection {
+    /// Replace this collection's icons and clip ranges to UTF-8 boundaries.
+    pub fn set(&self, icons: Vec<GutterIcon>, cx: &mut App) {
+        let _ = self.state.update(cx, |state, cx| {
+            let icons = normalize(&state.text, icons);
+            if state.extras.gutter_icons.set(self.id, icons) {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Empty this collection and keep its handles usable.
+    pub fn clear(&self, cx: &mut App) {
+        self.set(Vec::new(), cx);
+    }
+
+    /// Release this collection. Its cloned handles stop working.
+    pub fn dispose(&self, cx: &mut App) {
+        let _ = self.state.update(cx, |state, cx| {
+            if state.extras.gutter_icons.remove(self.id) {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Return tracked UTF-8 byte ranges in insertion order.
+    pub fn get_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.state
+            .read_with(cx, |state, _| {
+                state
+                    .extras
+                    .gutter_icons
+                    .get(self.id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|icon| icon.range.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// An independently managed collection of [`OverviewRulerDecoration`] values.
 ///
 /// Each clone refers to the same collection. Dropping a handle does not clear it.
@@ -669,6 +825,17 @@ impl TrackedDecoration for RangeDecoration {
 }
 
 impl TrackedDecoration for GutterDecoration {
+    const KEEPS_EMPTY: bool = true;
+
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+}
+
+impl TrackedDecoration for GutterIcon {
     const KEEPS_EMPTY: bool = true;
 
     fn range(&self) -> &Range<usize> {
@@ -1209,6 +1376,23 @@ impl InputBaseState<EditorMode> {
     pub fn clear_gutter_hunk(&mut self, cx: &mut Context<Self>) {
         if self.extras.gutter_hunk.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// Create a collection of status icons rendered in the editor's fold gutter column.
+    pub fn create_gutter_icons_collection(
+        &mut self,
+        icons: Vec<GutterIcon>,
+        cx: &mut Context<Self>,
+    ) -> GutterIconCollection {
+        let id = self
+            .extras
+            .gutter_icons
+            .create(normalize(&self.text, icons));
+        cx.notify();
+        GutterIconCollection {
+            state: cx.entity().downgrade(),
+            id,
         }
     }
 }

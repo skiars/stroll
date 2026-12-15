@@ -8,8 +8,9 @@ use gpui::{
 use gpui_component::{
     Root,
     input::{
-        AddCursorBelow, Editor, EditorState, InlayHint, Input, InputState, Position, RopeExt as _,
-        SelectNextOccurrence, Textarea, TextareaState,
+        AddCursorBelow, Editor, EditorState, FoldRange, GutterDecoration,
+        GutterDecorationPlacement, GutterIcon, GutterIconKind, InlayHint, Input, InputEvent,
+        InputState, Position, RopeExt as _, SelectNextOccurrence, Textarea, TextareaState,
     },
 };
 
@@ -1562,5 +1563,187 @@ fn non_editor_inputs_and_textareas_do_not_create_multiple_cursors() {
     );
     visual.update(|_, cx| {
         assert_eq!(textarea.read(cx).selection_endpoints().count(), 1);
+    });
+}
+
+#[gpui::test]
+fn lsp_fold_candidates_override_highlighter_and_restore_on_clear(_cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    const SOURCE: &str = "fn a() {\n    let x = {\n        1\n    };\n}\n";
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    let mut editor = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("rust")
+                .folding(true)
+                .default_value(SOURCE);
+            state.ensure_highlighter_factory(
+                gpui_component::highlighter::input_highlighter_factory(),
+            );
+            state.prepare_language(window, cx);
+            state
+        });
+        editor = Some(state.clone());
+        let root = cx.new(|_| EditorView {
+            editor: state,
+            readonly: false,
+        });
+        Root::new(root, window, cx)
+    });
+    let editor = editor.unwrap();
+    visual.simulate_resize(size(px(400.), px(240.)));
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    draw(visual);
+
+    visual.update(|_, cx| {
+        assert!(editor.read(cx).display_map().is_fold_candidate(0));
+        editor.update(cx, |state, cx| {
+            state.set_lsp_fold_candidates(Some(vec![FoldRange::new(2, 4)]), cx);
+        });
+    });
+    draw(visual);
+    visual.update(|_, cx| {
+        let map = editor.read(cx).display_map();
+        assert!(!map.is_fold_candidate(0));
+        assert!(map.is_fold_candidate(2));
+
+        // Subsequent empty/highlighter updates must not clobber LSP fold candidates.
+        editor.update(cx, |state, cx| {
+            state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 4)], cx);
+        });
+        let map = editor.read(cx).display_map();
+        assert!(!map.is_fold_candidate(0));
+        assert!(map.is_fold_candidate(2));
+
+        // Clearing LSP fold candidates restores the highlighter's ranges.
+        editor.update(cx, |state, cx| {
+            state.set_lsp_fold_candidates(None, cx);
+        });
+        let map = editor.read(cx).display_map();
+        assert!(map.is_fold_candidate(0));
+        assert!(!map.is_fold_candidate(2));
+    });
+}
+
+#[gpui::test]
+fn gutter_icons_share_fold_column_and_emit_clicks_and_fold_edge_bars(_cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const SOURCE: &str =
+        "theorem a := by\n  trivial\nexample : True := trivial\ntheorem b := by\n  trivial\n";
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    let mut editor = None;
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let clicks_sub = clicks.clone();
+    let (_, visual) = app.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .folding(true)
+                .default_value(SOURCE)
+        });
+        cx.subscribe(&state, move |_, _, event: &InputEvent, _| {
+            if let InputEvent::GutterIconClick(action) = event {
+                clicks_sub.borrow_mut().push(*action);
+            }
+        })
+        .detach();
+        editor = Some(state.clone());
+        let root = cx.new(|_| EditorView {
+            editor: state,
+            readonly: false,
+        });
+        Root::new(root, window, cx)
+    });
+    let editor = editor.unwrap();
+    visual.simulate_resize(size(px(480.), px(240.)));
+
+    let (icons, _progress) = visual.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_lsp_fold_candidates(
+                Some(vec![FoldRange::new(0, 1), FoldRange::new(3, 4)]),
+                cx,
+            );
+            let l0 = state.text().line_start_offset(0);
+            let l2 = state.text().line_start_offset(2);
+            let l3 = state.text().line_start_offset(3);
+            let icons = state.create_gutter_icons_collection(
+                vec![
+                    GutterIcon::new(l0..l0, GutterIconKind::Check, gpui::green()).with_action(0),
+                    GutterIcon::new(l2..l2, GutterIconKind::Warning, gpui::yellow()).with_action(1),
+                    GutterIcon::new(l3..l3, GutterIconKind::Error, gpui::red()).with_action(2),
+                ],
+                cx,
+            );
+            let progress = state.create_gutter_decorations_collection(
+                vec![
+                    GutterDecoration::new(l0..state.text().line_end_offset(1))
+                        .with_color(gpui::blue())
+                        .with_placement(GutterDecorationPlacement::FoldEdge)
+                        .without_overview_marker(),
+                ],
+                cx,
+            );
+            (icons, progress)
+        })
+    });
+    draw(visual);
+
+    assert!(visual.debug_bounds("gutter-icon-check-0").is_some());
+    assert!(visual.debug_bounds("gutter-icon-warning-2").is_some());
+    assert!(visual.debug_bounds("gutter-icon-error-3").is_some());
+    // Current line (0) keeps its status icon when mouse is not hovering its fold slot.
+    assert!(visual.debug_bounds("fold-slot-0").is_none());
+
+    // Hovering foldable line 0 switches ONLY line 0 to fold-slot-0; sibling icons stay visible.
+    let slot0 = visual.debug_bounds("gutter-icon-0").unwrap();
+    visual.simulate_mouse_move(slot0.center(), None, Modifiers::default());
+    draw(visual);
+    assert!(visual.debug_bounds("fold-slot-0").is_some());
+    assert!(visual.debug_bounds("gutter-icon-warning-2").is_some());
+    assert!(visual.debug_bounds("gutter-icon-error-3").is_some());
+
+    // Clicking line 0 folds it, and moving the pointer out keeps the unfolded/folded chevron.
+    let fold0 = visual.debug_bounds("fold-slot-0").unwrap();
+    visual.simulate_click(fold0.center(), Modifiers::default());
+    visual.simulate_mouse_move(gpui::point(px(300.), px(200.)), None, Modifiers::default());
+    draw(visual);
+    visual.update(|_, cx| assert!(editor.read(cx).display_map().is_folded_at(0)));
+    assert!(visual.debug_bounds("fold-slot-0").is_some());
+
+    // Clicking non-foldable line 2 icon emits GutterIconClick(1).
+    let icon2 = visual.debug_bounds("gutter-icon-2").unwrap();
+    visual.simulate_click(icon2.center(), Modifiers::default());
+    assert_eq!(*clicks.borrow(), vec![1]);
+
+    // Unfold line 0 and verify GutterIconCollection tracks edits at the start of the buffer.
+    let fold0 = visual.debug_bounds("fold-slot-0").unwrap();
+    visual.simulate_click(fold0.center(), Modifiers::default());
+    draw(visual);
+    visual.update(|window, cx| {
+        let shifted_l2 = editor.update(cx, |state, cx| {
+            assert!(!state.display_map().is_folded_at(0));
+            state.set_selected_range(0..0, cx);
+            state.replace("\n", window, cx);
+            state.text().line_start_offset(3)
+        });
+        assert_eq!(icons.get_ranges(cx)[1], shifted_l2..shifted_l2);
     });
 }

@@ -286,7 +286,7 @@ impl RepositoryUi {
                             cx.notify();
                         }
                         InputEvent::PressEnter { .. } => this.confirm_ssh_host(window, cx),
-                        InputEvent::GutterClick(_) => {}
+                        InputEvent::GutterClick(_) | InputEvent::GutterIconClick(_) => {}
                     });
                 (
                     Some(input),

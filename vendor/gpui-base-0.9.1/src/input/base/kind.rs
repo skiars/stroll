@@ -108,6 +108,16 @@ pub trait InputExtras: Default + 'static {
         Vec::new()
     }
 
+    /// Return gutter icons touching a UTF-8 byte range, in insertion order.
+    fn gutter_icons(&self, _range: std::ops::Range<usize>) -> Vec<&super::GutterIcon> {
+        Vec::new()
+    }
+
+    /// Whether any gutter icon collection exists on this editor.
+    fn has_gutter_icons(&self) -> bool {
+        false
+    }
+
     /// Return all overview ruler decorations in paint order.
     fn overview_ruler_decorations(&self) -> Vec<&OverviewRulerDecoration> {
         Vec::new()
@@ -450,6 +460,7 @@ pub struct EditorExtras {
     pub(crate) decorations: DecorationCollections,
     pub(crate) range_decorations: DecorationCollections<RangeDecoration>,
     pub(crate) gutter_decorations: DecorationCollections<GutterDecoration>,
+    pub(crate) gutter_icons: DecorationCollections<super::GutterIcon>,
     pub(crate) gutter_decorations_width: gpui::Pixels,
     pub(crate) interactive_gutter: bool,
     pub(crate) gutter_hunk: Option<super::GutterHunk>,
@@ -470,6 +481,7 @@ impl Default for EditorExtras {
             decorations: DecorationCollections::default(),
             range_decorations: DecorationCollections::default(),
             gutter_decorations: DecorationCollections::default(),
+            gutter_icons: DecorationCollections::default(),
             gutter_decorations_width: gpui::px(3.),
             interactive_gutter: false,
             gutter_hunk: None,

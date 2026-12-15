@@ -62,6 +62,7 @@ impl InputModeKind for EditorMode {
         state.extras.decorations.clear();
         state.extras.range_decorations.clear();
         state.extras.gutter_decorations.clear();
+        state.extras.gutter_icons.clear();
         state.extras.gutter_hunk = None;
         state.extras.overview_ruler_decorations.clear();
     }
@@ -89,6 +90,7 @@ impl InputModeKind for EditorMode {
             .extras
             .gutter_decorations
             .adjust_for_edit(range, new_len);
+        state.extras.gutter_icons.adjust_for_edit(range, new_len);
         state
             .extras
             .overview_ruler_decorations
@@ -441,6 +443,14 @@ impl crate::input::InputExtras for super::EditorExtras {
 
     fn gutter_decorations(&self, range: std::ops::Range<usize>) -> Vec<&super::GutterDecoration> {
         self.gutter_decorations.intersecting(&[range])
+    }
+
+    fn gutter_icons(&self, range: std::ops::Range<usize>) -> Vec<&super::GutterIcon> {
+        self.gutter_icons.intersecting(&[range])
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        self.gutter_icons.iter().any(|icons| !icons.is_empty())
     }
 
     fn overview_ruler_decorations(&self) -> Vec<&super::OverviewRulerDecoration> {

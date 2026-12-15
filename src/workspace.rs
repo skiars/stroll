@@ -39,6 +39,7 @@ mod language_actions;
 mod language_picker;
 mod language_service;
 mod large_file;
+mod lean_gutter;
 mod lean_infoview;
 mod line_alignment;
 mod locator;
@@ -270,7 +271,9 @@ pub(in crate::workspace) struct OpenFile {
     pub(in crate::workspace) language_server: Option<Rc<EditorLsp>>,
     pub(in crate::workspace) _lsp_resolve: Task<()>,
     pub(in crate::workspace) _lsp_refresh: Task<()>,
+    pub(in crate::workspace) lsp_folding_task: Task<()>,
     pub(in crate::workspace) diagnostic_settler: Rc<RefCell<language_service::DiagnosticSettler>>,
+    pub(in crate::workspace) lean_gutter: lean_gutter::LeanGutterState,
     pub(in crate::workspace) inlay_hints: inlay_hints::InlayHints,
     pub(in crate::workspace) caret_hints: caret_hints::CaretHints,
     pub(in crate::workspace) selection_highlight: selection_highlight::SelectionHighlight,

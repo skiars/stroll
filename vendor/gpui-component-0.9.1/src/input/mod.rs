@@ -43,6 +43,7 @@ pub use gpui_base::input::{
     DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart, DisplayMap, DisplayPoint,
     DocumentColorProvider, DocumentRangeSemanticTokensProvider, EditorState, Enter, Escape,
     FoldRange, GoToDefinition, GutterDecoration, GutterDecorationCollection,
+    GutterDecorationPlacement, GutterIcon, GutterIconCollection, GutterIconKind,
     HighlightStyleResolver, HoverDocumentation, HoverParagraph, HoverPopoverState, HoverProvider,
     Indent, IndentInline, InlayHint, InputEdit, InputEditsEvent, InputEvent, InputHighlighter,
     InputHighlighterFactory, InputState, Lsp, MaskPattern, MoveDown, MoveEnd, MoveHome, MoveLeft,

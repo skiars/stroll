@@ -1,9 +1,9 @@
 use crate::input::{
-    DiagnosticColors, DiagnosticSeverity, DisplayMap, FoldRange, InputExtras as _, InputModeKind,
-    OverviewRulerLane, inlay_hints::InlayLine,
+    DiagnosticColors, DiagnosticSeverity, DisplayMap, FoldRange, GutterDecorationPlacement,
+    GutterIcon, GutterIconKind, InputExtras as _, InputModeKind, OverviewRulerLane,
+    inlay_hints::InlayLine,
 };
-use gpui::Corners;
-use gpui::Half;
+use gpui::{Animation, AnimationExt as _, Corners, Half, TransformationMatrix, percentage};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Edges, Element, ElementId, ElementInputHandler, Entity,
     Font, FontWeight, GlobalElementId,
@@ -98,6 +98,8 @@ pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
 const FOLD_BUTTON_MAX_SIZE: Pixels = px(18.);
 const FOLD_ICON_GLYPH_SIZE: Pixels = px(14.);
 const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
+const FOLD_EDGE_BAR_WIDTH: Pixels = px(2.);
+const GUTTER_ICON_GLYPH_SIZE: Pixels = px(13.);
 /// Space between the gutter decoration strip and the line numbers.
 const GUTTER_DECORATION_GAP: Pixels = px(4.);
 const GUTTER_ACTION_MARK_WIDTH: Pixels = px(5.);
@@ -309,6 +311,10 @@ fn displayed_line_number(number: usize) -> usize {
 }
 const FOLD_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
 const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
+const GUTTER_ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
+const GUTTER_ICON_WARNING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#;
+const GUTTER_ICON_ERROR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+const GUTTER_ICON_SPINNER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"#;
 
 /// Combine highlight lists into ordered, non-overlapping runs.
 ///
@@ -1178,16 +1184,25 @@ struct LaidOutLineOverlay {
     was_hovered: bool,
 }
 
-/// Layout information for fold icons.
+struct FoldSlot {
+    buffer_line: usize,
+    is_folded: bool,
+    slot_hitbox: Option<Hitbox>,
+    fold_icon: Option<gpui::AnyElement>,
+    gutter_icon: Option<gpui::AnyElement>,
+}
+
+/// Layout information for fold icons and fold-column gutter icons.
 struct FoldIconLayout {
     /// Hitbox for the line number area (used for hover detection)
     line_number_hitbox: Hitbox,
-    /// List of (display_row, is_folded, icon_element) pairs for each fold candidate
-    icons: Vec<(usize, bool, gpui::AnyElement)>,
+    /// Per-row slot items in the fold column
+    slots: Vec<FoldSlot>,
 }
 
 struct GutterMark {
     quad: PaintQuad,
+    placement: GutterDecorationPlacement,
     action: Option<usize>,
     hitbox: Option<Hitbox>,
     fallback: bool,
@@ -1196,6 +1211,15 @@ struct GutterMark {
 }
 
 fn prioritize_gutter_marks(marks: Vec<GutterMark>) -> Vec<GutterMark> {
+    let (fold_edge, left_edge): (Vec<_>, Vec<_>) = marks
+        .into_iter()
+        .partition(|mark| mark.placement == GutterDecorationPlacement::FoldEdge);
+    let mut prioritized = prioritize_left_edge_gutter_marks(left_edge);
+    prioritized.extend(fold_edge);
+    prioritized
+}
+
+fn prioritize_left_edge_gutter_marks(marks: Vec<GutterMark>) -> Vec<GutterMark> {
     if marks.iter().all(|mark| !mark.fallback) {
         return marks;
     }
@@ -1226,6 +1250,7 @@ fn prioritize_gutter_marks(marks: Vec<GutterMark>) -> Vec<GutterMark> {
             quad.bounds.size.height = to - from;
             marks.push(GutterMark {
                 quad,
+                placement: GutterDecorationPlacement::LeftEdge,
                 action: mark.action,
                 hitbox: None,
                 fallback: true,
@@ -2864,6 +2889,7 @@ impl<M: InputModeKind> TextElement<M> {
                     }
                     marks.push(GutterMark {
                         quad,
+                        placement: GutterDecorationPlacement::LeftEdge,
                         action: Some(action),
                         hitbox: None,
                         fallback,
@@ -3295,8 +3321,8 @@ impl<M: InputModeKind> TextElement<M> {
             px(0.)
         };
 
-        if state.mode.is_folding() {
-            // Add extra space for fold icons
+        if state.mode.is_folding() || state.extras.has_gutter_icons() {
+            // Add extra space for fold / status icons
             line_number_width += FOLD_ICON_HITBOX_WIDTH
         }
 
@@ -3472,12 +3498,11 @@ impl<M: InputModeKind> TextElement<M> {
         cx: &App,
     ) -> Vec<GutterMark> {
         let state = self.state.read(cx);
-        let Some(width) = state.extras.gutter_decorations_width() else {
-            return Vec::new();
-        };
+        let left_width = state.extras.gutter_decorations_width();
         // The editor pads its text element, but the gutter is part of the
         // window-facing border: start the strip where the editor itself starts.
         let origin_x = viewport.left() - state.editor_paddings.left;
+        let fold_edge_x = viewport.left() + last_layout.line_number_width - FOLD_EDGE_BAR_WIDTH;
         let line_height = last_layout.line_height;
         let span = visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
         let top = |row: usize| {
@@ -3486,16 +3511,6 @@ impl<M: InputModeKind> TextElement<M> {
                 .map_or(px(0.), |(_, height)| height);
             bounds.origin.y + state.display_map.display_row_top(row, line_height) + ghost
         };
-        let bar = |rows: Range<usize>, color: Hsla| {
-            let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
-            fill(
-                Bounds::from_corners(
-                    point(origin_x, top(rows.start)),
-                    point(origin_x + width, bottom),
-                ),
-                color,
-            )
-        };
 
         let foreground = state.editor_style.foreground;
         state
@@ -3503,22 +3518,31 @@ impl<M: InputModeKind> TextElement<M> {
             // One past the end, so a boundary below the last visible line is found.
             .gutter_decorations(span.start..span.end + 1)
             .into_iter()
-            .flat_map(|decoration| {
+            .filter_map(|decoration| {
+                let placement = decoration.placement();
+                let (mark_x, mark_width) = match placement {
+                    GutterDecorationPlacement::LeftEdge => {
+                        let width = left_width?;
+                        let mark_width = if decoration.action().is_some() {
+                            width.min(GUTTER_ACTION_MARK_WIDTH)
+                        } else {
+                            width
+                        };
+                        (origin_x, mark_width)
+                    }
+                    GutterDecorationPlacement::FoldEdge => (fold_edge_x, FOLD_EDGE_BAR_WIDTH),
+                };
                 let color = decoration.color().unwrap_or(foreground);
                 let mut marks = SmallVec::<[PaintQuad; 2]>::new();
-                let mark_width = if decoration.action().is_some() {
-                    width.min(GUTTER_ACTION_MARK_WIDTH)
-                } else {
-                    width
-                };
-                // Actionable marks are the gutter's edge line, so they share
-                // the strip's left edge instead of hugging the line numbers.
-                let mark_x = origin_x;
                 let bar = |rows: Range<usize>, color| {
-                    let mut quad = bar(rows, color);
-                    quad.bounds.origin.x = mark_x;
-                    quad.bounds.size.width = mark_width;
-                    quad
+                    let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
+                    fill(
+                        Bounds::from_corners(
+                            point(mark_x, top(rows.start)),
+                            point(mark_x + mark_width, bottom),
+                        ),
+                        color,
+                    )
                 };
                 match decoration_rows(&state.text, &state.display_map, decoration.range()) {
                     DecorationRows::Lines {
@@ -3548,7 +3572,7 @@ impl<M: InputModeKind> TextElement<M> {
                         .corner_radii(mark_width.half()),
                     ),
                 }
-                marks.into_iter().map(move |mut quad| {
+                Some(marks.into_iter().map(move |mut quad| {
                     if decoration.is_outlined() {
                         quad.border_widths = Edges::all(px(1.));
                         quad.border_color = color;
@@ -3556,14 +3580,16 @@ impl<M: InputModeKind> TextElement<M> {
                     }
                     GutterMark {
                         quad,
+                        placement,
                         action: decoration.action(),
                         hitbox: None,
                         fallback: decoration.is_fallback(),
                         tooltip: decoration.tooltip().cloned(),
                         tooltip_trigger: None,
                     }
-                })
+                }))
             })
+            .flatten()
             .filter(|mark| {
                 mark.quad.bounds.bottom() >= viewport.top()
                     && mark.quad.bounds.top() <= viewport.bottom()
@@ -3628,13 +3654,16 @@ impl<M: InputModeKind> TextElement<M> {
 
         for GutterMark {
             mut quad,
+            placement,
             action,
             hitbox,
             mut tooltip_trigger,
             ..
         } in marks
         {
-            if let (Some(width), Some(action)) = (interactive_width, action) {
+            if placement == GutterDecorationPlacement::LeftEdge
+                && let (Some(width), Some(action)) = (interactive_width, action)
+            {
                 let progress = *progress.entry(action).or_insert_with(|| {
                     window.with_element_namespace(("gutter", self.state.entity_id()), |window| {
                         let transition = window
@@ -3684,7 +3713,7 @@ impl<M: InputModeKind> TextElement<M> {
         }
     }
 
-    /// Layout fold icon hitboxes during prepaint phase.
+    /// Layout fold icons and fold-column gutter icons during prepaint phase.
     ///
     /// This creates hitboxes for the fold icon area, positioned in the channel
     /// between line numbers and code text. Icons are created and prepainted here
@@ -3698,11 +3727,11 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
         cx: &mut App,
     ) -> FoldIconLayout {
-        // First pass: collect fold information from state
-        struct FoldInfo {
+        struct SlotInfo {
             buffer_line: usize,
+            is_fold_candidate: bool,
             is_folded: bool,
-            display_row: usize,
+            gutter_icon: Option<GutterIcon>,
             offset_y: Pixels,
         }
 
@@ -3716,25 +3745,40 @@ impl<M: InputModeKind> TextElement<M> {
 
         let mut icon_layout = FoldIconLayout {
             line_number_hitbox,
-            icons: vec![],
+            slots: vec![],
         };
 
-        let fold_infos: Vec<FoldInfo> = {
+        let slot_infos: Vec<SlotInfo> = {
             let state = self.state.read(cx);
-            if !state.mode.is_folding() {
+            let folding = state.mode.is_folding();
+            let has_icons = state.extras.has_gutter_icons();
+            if !folding && !has_icons {
                 return icon_layout;
+            }
+
+            let mut icons_by_line: BTreeMap<usize, GutterIcon> = BTreeMap::new();
+            if has_icons {
+                let span =
+                    visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
+                for icon in state.extras.gutter_icons(span.start..span.end + 1) {
+                    let row = state.text.offset_to_point(icon.range().start).row;
+                    icons_by_line.entry(row).or_insert_with(|| icon.clone());
+                }
             }
 
             let mut infos = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let mut ghost_offset = px(0.);
             for (ix, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
                 let offset_y = last_layout.line_top(ix) + ghost_offset;
-                if state.display_map.is_fold_candidate(buffer_line) {
-                    let is_folded = state.display_map.is_folded_at(buffer_line);
-                    infos.push(FoldInfo {
+                let is_fold_candidate = folding && state.display_map.is_fold_candidate(buffer_line);
+                let gutter_icon = icons_by_line.remove(&buffer_line);
+                if is_fold_candidate || gutter_icon.is_some() {
+                    let is_folded = is_fold_candidate && state.display_map.is_folded_at(buffer_line);
+                    infos.push(SlotInfo {
                         buffer_line,
+                        is_fold_candidate,
                         is_folded,
-                        display_row: buffer_line,
+                        gutter_icon,
                         offset_y,
                     });
                 }
@@ -3754,88 +3798,236 @@ impl<M: InputModeKind> TextElement<M> {
         let slot_width = FOLD_ICON_HITBOX_WIDTH + LINE_NUMBER_RIGHT_MARGIN;
         let slot_x = origin_x + last_layout.line_number_width - slot_width;
         let button_size = FOLD_BUTTON_MAX_SIZE.min(line_height).max(px(0.));
-        let icon_size = FOLD_ICON_GLYPH_SIZE.min(button_size);
+        let fold_icon_size = FOLD_ICON_GLYPH_SIZE.min(button_size);
+        let status_icon_size = GUTTER_ICON_GLYPH_SIZE.min(button_size);
 
-        for (ix, info) in fold_infos.iter().enumerate() {
-            // Position fold slot between line numbers and code text.
+        let mut fold_ix = 0usize;
+        for info in slot_infos {
+            // Position slot between line numbers and code text.
             // Use origin_x (unscrolled) so icons stay fixed in the gutter during horizontal scroll.
             let fold_slot_bounds = Bounds::new(
                 point(slot_x, bounds.origin.y + info.offset_y),
                 size(slot_width, line_height),
             );
-
-            // Create and prepaint icon
-            let child = self
-                .state
-                .read(cx)
-                .editor_style
-                .fold_icon_renderer
+            let buffer_line = info.buffer_line;
+            let status_tooltip = info
+                .gutter_icon
                 .as_ref()
-                .map(|render| render(ix, info.is_folded, button_size, icon_size))
-                .unwrap_or_else(|| {
-                    let (path, svg) = if info.is_folded {
-                        ("input-fold-chevron-right", FOLD_CHEVRON_RIGHT_SVG)
-                    } else {
-                        ("input-fold-chevron-down", FOLD_CHEVRON_DOWN_SVG)
-                    };
+                .and_then(|icon| icon.tooltip().cloned());
+
+            let fold_icon = if info.is_fold_candidate {
+                let ix = fold_ix;
+                fold_ix += 1;
+                let child = self
+                    .state
+                    .read(cx)
+                    .editor_style
+                    .fold_icon_renderer
+                    .as_ref()
+                    .map(|render| render(ix, info.is_folded, button_size, fold_icon_size))
+                    .unwrap_or_else(|| {
+                        let (path, svg) = if info.is_folded {
+                            ("input-fold-chevron-right", FOLD_CHEVRON_RIGHT_SVG)
+                        } else {
+                            ("input-fold-chevron-down", FOLD_CHEVRON_DOWN_SVG)
+                        };
+                        gpui::div()
+                            .size(button_size)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                gpui::canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, cx| {
+                                        let color = window.text_style().color;
+                                        let _ = window.paint_svg(
+                                            bounds,
+                                            path.into(),
+                                            Some(svg),
+                                            gpui::TransformationMatrix::default(),
+                                            color,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .size(fold_icon_size),
+                            )
+                            .into_any_element()
+                    });
+                use gpui::{AppContext as _, StatefulInteractiveElement as _};
+                let mut el = gpui::div()
+                    .id(("fold", ix))
+                    .debug_selector(move || format!("fold-slot-{buffer_line}"))
+                    .w(slot_width)
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(child)
+                    .on_mouse_down(MouseButton::Left, {
+                        let state = self.state.clone();
+                        move |_, _: &mut Window, cx: &mut App| {
+                            cx.stop_propagation();
+
+                            state.update(cx, |state, cx| {
+                                state.display_map.toggle_fold(buffer_line);
+                                cx.notify();
+                            });
+                        }
+                    });
+                if let Some(label) = status_tooltip.clone() {
+                    el = el.tooltip(move |_, cx| cx.new(|_| GutterTooltip(label.clone())).into());
+                }
+                let mut el = el.into_any_element();
+                el.prepaint_as_root(
+                    fold_slot_bounds.origin,
+                    fold_slot_bounds.size.into(),
+                    window,
+                    cx,
+                );
+                Some(el)
+            } else {
+                None
+            };
+
+            let gutter_icon = if let Some(icon) = info.gutter_icon {
+                let kind = icon.kind();
+                let color = icon.color();
+                let (kind_name, path, svg) = match kind {
+                    GutterIconKind::Check => (
+                        "check",
+                        "input-gutter-icon-check",
+                        GUTTER_ICON_CHECK_SVG,
+                    ),
+                    GutterIconKind::Warning => (
+                        "warning",
+                        "input-gutter-icon-warning",
+                        GUTTER_ICON_WARNING_SVG,
+                    ),
+                    GutterIconKind::Error => (
+                        "error",
+                        "input-gutter-icon-error",
+                        GUTTER_ICON_ERROR_SVG,
+                    ),
+                    GutterIconKind::Spinner => (
+                        "spinner",
+                        "input-gutter-icon-spinner",
+                        GUTTER_ICON_SPINNER_SVG,
+                    ),
+                };
+                let glyph = if kind == GutterIconKind::Spinner {
                     gpui::div()
-                        .size(button_size)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .size(status_icon_size)
+                        .debug_selector(move || format!("gutter-icon-{kind_name}-{buffer_line}"))
+                        .with_animation(
+                            ("gutter-icon-spinner", buffer_line),
+                            Animation::new(Duration::from_millis(800)).repeat(),
+                            move |el, delta| {
+                                el.child(
+                                    gpui::canvas(
+                                        |_, _, _| {},
+                                        move |bounds, _, window, cx| {
+                                            let scale = window.scale_factor();
+                                            let center = bounds.center();
+                                            let matrix = TransformationMatrix::unit()
+                                                .translate(center.scale(scale))
+                                                .rotate(percentage(delta).into())
+                                                .translate(center.scale(-scale));
+                                            let _ = window.paint_svg(
+                                                bounds,
+                                                path.into(),
+                                                Some(svg),
+                                                matrix,
+                                                color,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .size(status_icon_size),
+                                )
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    gpui::div()
+                        .size(status_icon_size)
+                        .debug_selector(move || format!("gutter-icon-{kind_name}-{buffer_line}"))
                         .child(
                             gpui::canvas(
                                 |_, _, _| {},
                                 move |bounds, _, window, cx| {
-                                    let color = window.text_style().color;
                                     let _ = window.paint_svg(
                                         bounds,
                                         path.into(),
                                         Some(svg),
-                                        gpui::TransformationMatrix::default(),
+                                        TransformationMatrix::default(),
                                         color,
                                         cx,
                                     );
                                 },
                             )
-                            .size(icon_size),
+                            .size(status_icon_size),
                         )
                         .into_any_element()
-                });
-            let buffer_line = info.buffer_line;
-            let mut icon = gpui::div()
-                .id(("fold", ix))
-                .debug_selector(move || format!("fold-slot-{buffer_line}"))
-                .w(slot_width)
-                .h(line_height)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .child(child)
-                .on_mouse_down(MouseButton::Left, {
+                };
+                use gpui::{AppContext as _, StatefulInteractiveElement as _};
+                let mut el = gpui::div()
+                    .id(("gutter-icon-slot", buffer_line))
+                    .debug_selector(move || format!("gutter-icon-{buffer_line}"))
+                    .w(slot_width)
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::div()
+                            .size(button_size)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(glyph),
+                    );
+                if let Some(label) = icon.tooltip().cloned() {
+                    el = el.tooltip(move |_, cx| cx.new(|_| GutterTooltip(label.clone())).into());
+                }
+                if let Some(action) = icon.action() {
                     let state = self.state.clone();
-                    move |_, _: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
+                    el = el.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            state.update(cx, |_, cx| {
+                                cx.emit(super::InputEvent::GutterIconClick(action));
+                            });
+                        },
+                    );
+                }
+                let mut el = el.into_any_element();
+                el.prepaint_as_root(
+                    fold_slot_bounds.origin,
+                    fold_slot_bounds.size.into(),
+                    window,
+                    cx,
+                );
+                Some(el)
+            } else {
+                None
+            };
 
-                        state.update(cx, |state, cx| {
-                            state.display_map.toggle_fold(buffer_line);
-                            cx.notify();
-                        });
-                    }
-                })
-                .into_any_element();
+            let slot_hitbox =
+                (fold_icon.is_some() && gutter_icon.is_some() && !info.is_folded)
+                    .then(|| window.insert_hitbox(fold_slot_bounds, HitboxBehavior::Normal));
 
-            icon.prepaint_as_root(
-                fold_slot_bounds.origin,
-                fold_slot_bounds.size.into(),
-                window,
-                cx,
-            );
-
-            icon_layout
-                .icons
-                .push((info.display_row, info.is_folded, icon));
+            icon_layout.slots.push(FoldSlot {
+                buffer_line,
+                is_folded: info.is_folded,
+                slot_hitbox,
+                fold_icon,
+                gutter_icon,
+            });
         }
 
         icon_layout
@@ -3965,25 +4157,62 @@ impl<M: InputModeKind> TextElement<M> {
             &fold_icon_layout.line_number_hitbox,
         );
         let is_hovered = fold_icon_layout.line_number_hitbox.is_hovered(window);
-        if !fold_icon_layout.icons.is_empty() {
+        let hovered_slot = fold_icon_layout.slots.iter().find_map(|slot| {
+            slot.slot_hitbox
+                .as_ref()
+                .is_some_and(|hb| hb.is_hovered(window))
+                .then_some(slot.buffer_line)
+        });
+        let has_fold_icons = fold_icon_layout
+            .slots
+            .iter()
+            .any(|slot| slot.fold_icon.is_some());
+        if has_fold_icons {
             // Mouse moves do not repaint the editor, so repaint when the pointer
-            // enters or leaves the gutter to show or hide the hover chevrons.
+            // enters or leaves the gutter or a per-row icon/fold slot.
             let hitbox = fold_icon_layout.line_number_hitbox.clone();
+            let slot_hitboxes: Vec<(usize, Hitbox)> = fold_icon_layout
+                .slots
+                .iter()
+                .filter_map(|slot| Some((slot.buffer_line, slot.slot_hitbox.clone()?)))
+                .collect();
             let entity_id = self.state.entity_id();
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase.bubble() && hitbox.is_hovered(window) != is_hovered {
-                    cx.notify(entity_id);
+                if phase.bubble() {
+                    let next_hovered = hitbox.is_hovered(window);
+                    let next_slot = slot_hitboxes
+                        .iter()
+                        .find_map(|(line, hb)| hb.is_hovered(window).then_some(*line));
+                    if next_hovered != is_hovered || next_slot != hovered_slot {
+                        cx.notify(entity_id);
+                    }
                 }
             });
         }
-        for (display_row, is_folded, icon) in fold_icon_layout.icons.iter_mut() {
-            let is_current_line = current_row == Some(*display_row);
-
-            if !is_hovered && !is_current_line && !*is_folded {
+        for slot in &mut fold_icon_layout.slots {
+            if slot.is_folded {
+                if let Some(fold_icon) = slot.fold_icon.as_mut() {
+                    fold_icon.paint(window, cx);
+                }
                 continue;
             }
-
-            icon.paint(window, cx);
+            if let Some(gutter_icon) = slot.gutter_icon.as_mut() {
+                let slot_hovered = hovered_slot == Some(slot.buffer_line);
+                if slot_hovered
+                    && let Some(fold_icon) = slot.fold_icon.as_mut()
+                {
+                    fold_icon.paint(window, cx);
+                } else {
+                    gutter_icon.paint(window, cx);
+                }
+                continue;
+            }
+            if let Some(fold_icon) = slot.fold_icon.as_mut() {
+                let is_current_line = current_row == Some(slot.buffer_line);
+                if is_hovered || is_current_line {
+                    fold_icon.paint(window, cx);
+                }
+            }
         }
     }
 
@@ -6574,7 +6803,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
             ),
         );
         for (index, mark) in gutter_decorations.iter_mut().enumerate() {
-            if let Some(action) = mark.action {
+            if mark.placement == GutterDecorationPlacement::LeftEdge
+                && let Some(action) = mark.action
+            {
                 let mut bounds = mark.quad.bounds;
                 if let Some(width) = interactive_gutter_width {
                     bounds.origin.x = mark_hitbox_bounds.left();
