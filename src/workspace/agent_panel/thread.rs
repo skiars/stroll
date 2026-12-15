@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt,
@@ -13,12 +15,18 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::protocol::{AgentRunState, InteractionRequest, InteractionResponse, WidgetPlacement},
+    agent::protocol::{
+        AgentRunState, InteractionRequest, InteractionResponse, PermissionOptionKind,
+        WidgetPlacement,
+    },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
-        Palette, Workspace, action_button, compact_icon_button, icon, quiet_button, shortcuts,
+        Palette, Workspace, action_button, compact_icon_button, file_name, icon, quiet_button,
+        shortcuts, toast, ui_code_font,
     },
 };
+
+use super::transcript_view::split_path_and_line;
 
 impl Workspace {
     pub(super) fn render_agent_panel(
@@ -31,6 +39,7 @@ impl Workspace {
         let header = self.render_agent_header(lean_coexisting, cx, colors);
         let body = self.render_agent_body(cx, colors);
         let composer = self.render_agent_composer(window, cx, colors);
+        let plan_strip = self.render_agent_plan_strip(cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
         let run_status_banner = self.render_agent_status_banner(cx, colors);
@@ -52,6 +61,7 @@ impl Workspace {
             .when_some(status_strip, |panel, strip| panel.child(strip))
             .when_some(above_widgets, |panel, w| panel.child(w))
             .when_some(run_status_banner, |panel, banner| panel.child(banner))
+            .when_some(plan_strip, |panel, strip| panel.child(strip))
             .when_some(interaction, |panel, bar| panel.child(bar))
             .child(composer)
             .when_some(below_widgets, |panel, w| panel.child(w))
@@ -72,7 +82,6 @@ impl Workspace {
         let workspace = cx.weak_entity();
         let expanded = self.session.agent_expanded == Some(true);
         let renaming = self.agent_panel.renaming_session;
-        let has_handle = self.agent_panel.active_handle.is_some();
         let body_size = cx.theme().font_size;
         let meta_size = (body_size - px(1.)).max(px(11.));
         let layout = self
@@ -202,21 +211,140 @@ impl Workspace {
                                     }),
                             ),
                         )
-                        .when(has_handle, |left| {
-                            left.child(
-                                compact_icon_button(
-                                    "agent-rename-session",
-                                    IconName::Pencil,
-                                    t!("agent.rename_session"),
-                                )
-                                .debug_selector(|| "agent-rename-session".into())
-                                .size(px(22.))
-                                .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.begin_rename_agent_session(window, cx);
-                                    },
-                                )),
+                        .child({
+                            let actions_ws = workspace.clone();
+                            compact_icon_button(
+                                "agent-session-actions",
+                                IconName::Ellipsis,
+                                t!("agent.session_actions"),
+                            )
+                            .debug_selector(|| "agent-session-actions".into())
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                move |mut menu, _, cx| {
+                                    menu = menu.max_h(px(260.));
+                                    let Some((
+                                        has_handle,
+                                        running,
+                                        can_fork_session,
+                                        session_id,
+                                        deeplink,
+                                        resume_cmd,
+                                        has_repo,
+                                    )) = actions_ws
+                                        .read_with(cx, |this, _| {
+                                            (
+                                                this.agent_panel.active_handle.is_some(),
+                                                this.agent_panel.is_streaming_or_active(),
+                                                this.agent_panel.capabilities.supports_session_fork,
+                                                this.agent_panel
+                                                    .snapshot
+                                                    .session_id
+                                                    .clone()
+                                                    .filter(|s| !s.trim().is_empty()),
+                                                this.agent_session_deeplink(),
+                                                this.agent_resume_command(),
+                                                this.repository.is_some(),
+                                            )
+                                        })
+                                        .ok()
+                                    else {
+                                        return menu;
+                                    };
+
+                                    let ws_rename = actions_ws.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t!("agent.rename_session"))
+                                            .disabled(running || !has_handle)
+                                            .on_click(move |_, window, cx| {
+                                                _ = ws_rename.update(cx, |this, cx| {
+                                                    this.begin_rename_agent_session(window, cx);
+                                                });
+                                            }),
+                                    );
+
+                                    if can_fork_session && session_id.is_some() {
+                                        let ws_fork = actions_ws.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(t!("agent.fork_session"))
+                                                .disabled(running)
+                                                .on_click(move |_, window, cx| {
+                                                    _ = ws_fork.update(cx, |this, cx| {
+                                                        this.fork_current_agent_session(window, cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+
+                                    let has_copy_items = session_id.is_some()
+                                        || deeplink.is_some()
+                                        || resume_cmd.is_some();
+                                    if has_copy_items {
+                                        menu = menu.separator();
+                                        if let Some(sid) = session_id {
+                                            menu = menu.item(
+                                                PopupMenuItem::new(t!("agent.copy_session_id"))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(sid.clone()),
+                                                        );
+                                                        toast::info(
+                                                            window,
+                                                            cx,
+                                                            t!("agent.copied_session_id"),
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        if let Some(link) = deeplink {
+                                            menu = menu.item(
+                                                PopupMenuItem::new(t!("agent.copy_deeplink"))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(link.clone()),
+                                                        );
+                                                        toast::info(
+                                                            window,
+                                                            cx,
+                                                            t!("agent.copied_deeplink"),
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        if let Some(cmd) = resume_cmd {
+                                            menu = menu.item(
+                                                PopupMenuItem::new(t!("agent.copy_resume_command"))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(cmd.clone()),
+                                                        );
+                                                        toast::info(
+                                                            window,
+                                                            cx,
+                                                            t!("agent.copied_resume_command"),
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                    }
+
+                                    menu = menu.separator();
+                                    let ws_restart = actions_ws.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t!("agent.restart_session"))
+                                            .disabled(!has_repo)
+                                            .on_click(move |_, window, cx| {
+                                                _ = ws_restart.update(cx, |this, cx| {
+                                                    let path =
+                                                        this.session.agent_session_path.clone();
+                                                    this.spawn_agent_session(path, window, cx);
+                                                });
+                                            }),
+                                    );
+                                    menu
+                                },
                             )
                         })
                         .child(
@@ -252,15 +380,30 @@ impl Workspace {
                             .label_tooltip_on_overflow()
                             .label(active_profile.label.clone())
                             .tooltip(t!("agent.profile"))
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                                let probes = workspace
+                                    .read_with(cx, |this, _| this.agent_panel.probes.clone())
+                                    .unwrap_or_default();
                                 for profile in &profiles {
                                     let ws = workspace.clone();
                                     let id = profile.id.clone();
                                     let checked = profile.id == active_profile.id;
+                                    let unavailable = probes
+                                        .iter()
+                                        .find(|p| p.profile_id == profile.id)
+                                        .is_some_and(|p| !p.available);
+                                    let label = if unavailable {
+                                        format!(
+                                            "{} · {}",
+                                            profile.label,
+                                            t!("agent.probe_unavailable")
+                                        )
+                                    } else {
+                                        profile.label.clone()
+                                    };
                                     menu = menu.item(
-                                        PopupMenuItem::new(profile.label.clone())
-                                            .checked(checked)
-                                            .on_click(move |_, window, cx| {
+                                        PopupMenuItem::new(label).checked(checked).on_click(
+                                            move |_, window, cx| {
                                                 _ = ws.update(cx, |this, cx| {
                                                     this.select_agent_profile(
                                                         id.clone(),
@@ -268,7 +411,8 @@ impl Workspace {
                                                         cx,
                                                     );
                                                 });
-                                            }),
+                                            },
+                                        ),
                                     );
                                 }
                                 menu
@@ -354,6 +498,33 @@ impl Workspace {
         }
 
         if self.agent_panel.transcript.is_empty() {
+            if self.agent_panel.session_loading
+                || (matches!(self.agent_panel.run_state, AgentRunState::Starting)
+                    && self.session.agent_session_path.is_some())
+            {
+                return v_flex()
+                    .id("agent-session-loading")
+                    .debug_selector(|| "agent-session-loading".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_4()
+                    .child(
+                        Spinner::new()
+                            .with_size(gpui_component::Size::Small)
+                            .color(colors.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size((cx.theme().font_size - px(1.)).max(px(11.)))
+                            .text_color(colors.muted)
+                            .child(t!("agent.loading_session")),
+                    )
+                    .into_any_element();
+            }
             return self.render_agent_empty_state(cx, colors);
         }
 
@@ -430,6 +601,7 @@ impl Workspace {
 
         let body_size = cx.theme().font_size;
         let meta_size = (body_size - px(1.)).max(px(11.));
+        let login_cmd = auth_login_command(&active_profile, &detail);
 
         Some(
             v_flex()
@@ -461,6 +633,7 @@ impl Workspace {
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .pt_1()
                         .gap_2()
                         .when(can_reconnect, |row| {
@@ -487,6 +660,25 @@ impl Workspace {
                                     this.ensure_agent_started(window, cx);
                                 })),
                         )
+                        .when_some(login_cmd, |row, cmd| {
+                            row.child(
+                                action_button("agent-diag-copy-login")
+                                    .debug_selector(|| "agent-diag-copy-login".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t!("agent.copy_login_command"))
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            cmd.to_owned(),
+                                        ));
+                                        toast::info(
+                                            window,
+                                            cx,
+                                            t!("agent.copied_login_command", command = cmd),
+                                        );
+                                    }),
+                            )
+                        })
                         .when(show_settings, |row| {
                             row.child(
                                 action_button("agent-diag-settings")
@@ -786,6 +978,129 @@ impl Workspace {
         )
     }
 
+    fn render_agent_plan_strip(&self, cx: &Context<Self>, colors: Palette) -> Option<AnyElement> {
+        let entries = &self.agent_panel.plan_entries;
+        if entries.is_empty() {
+            return None;
+        }
+        let completed = entries.iter().filter(|e| e.status == "completed").count();
+        let total = entries.len();
+        let collapsed = self.agent_panel.plan_collapsed;
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+
+        Some(
+            v_flex()
+                .id("agent-plan-strip")
+                .debug_selector(|| "agent-plan-strip".into())
+                .mx_2()
+                .mb_1p5()
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.5))
+                .border_1()
+                .border_color(colors.border.opacity(0.4))
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id("agent-plan-toggle")
+                        .debug_selector(|| "agent-plan-toggle".into())
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agent_panel.plan_collapsed = !this.agent_panel.plan_collapsed;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            colors.muted,
+                            11.,
+                        ))
+                        .child(
+                            div()
+                                .text_size(meta_size)
+                                .font_medium()
+                                .text_color(colors.ink)
+                                .child(t!(
+                                    "agent.plan_progress",
+                                    completed = completed,
+                                    total = total
+                                )),
+                        ),
+                )
+                .when(!collapsed, |strip| {
+                    strip.child(
+                        v_flex()
+                            .id("agent-plan-entries")
+                            .debug_selector(|| "agent-plan-entries".into())
+                            .max_h(px(130.))
+                            .overflow_y_scroll()
+                            .px_2p5()
+                            .pb_1p5()
+                            .gap_1()
+                            .children(entries.iter().map(|entry| {
+                                let status_icon = match entry.status.as_str() {
+                                    "completed" => div()
+                                        .size(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(icon(IconName::Check, cx.theme().success, 11.))
+                                        .into_any_element(),
+                                    "in_progress" => div()
+                                        .size(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Spinner::new()
+                                                .with_size(gpui_component::Size::XSmall)
+                                                .color(colors.accent),
+                                        )
+                                        .into_any_element(),
+                                    _ => div()
+                                        .size(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(colors.muted),
+                                        )
+                                        .into_any_element(),
+                                };
+                                h_flex().gap_1p5().items_start().child(status_icon).child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(micro_size)
+                                        .text_color(if entry.status == "completed" {
+                                            colors.muted
+                                        } else {
+                                            colors.ink
+                                        })
+                                        .child(entry.content.clone()),
+                                )
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_agent_widgets(
         &self,
         placement: WidgetPlacement,
@@ -835,7 +1150,8 @@ impl Workspace {
             InteractionRequest::Select { id, .. }
             | InteractionRequest::Confirm { id, .. }
             | InteractionRequest::Input { id, .. }
-            | InteractionRequest::Editor { id, .. } => id.clone(),
+            | InteractionRequest::Editor { id, .. }
+            | InteractionRequest::Permission { id, .. } => id.clone(),
         };
 
         let bar = match req {
@@ -1071,6 +1387,211 @@ impl Workspace {
                     )
                     .into_any_element()
             }
+            InteractionRequest::Permission {
+                id,
+                title,
+                detail,
+                locations,
+                options,
+            } => {
+                let esc_id = cancel_id.clone();
+                let key_id = id.clone();
+                let key_options = options.clone();
+                let selected = self
+                    .agent_panel
+                    .interaction_selected
+                    .min(options.len().saturating_sub(1));
+                let code_font = ui_code_font(cx);
+                let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+                v_flex()
+                    .id("agent-interaction-bar")
+                    .debug_selector(|| "agent-interaction-bar".into())
+                    .track_focus(&self.agent_panel.interaction_focus)
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        let len = key_options.len();
+                        match key {
+                            "down" | "right" if len > 0 => {
+                                cx.stop_propagation();
+                                this.agent_panel.interaction_selected =
+                                    (this.agent_panel.interaction_selected + 1) % len;
+                                cx.notify();
+                            }
+                            "up" | "left" if len > 0 => {
+                                cx.stop_propagation();
+                                this.agent_panel.interaction_selected =
+                                    if this.agent_panel.interaction_selected == 0 {
+                                        len - 1
+                                    } else {
+                                        this.agent_panel.interaction_selected - 1
+                                    };
+                                cx.notify();
+                            }
+                            "enter" if !event.keystroke.modifiers.modified() => {
+                                cx.stop_propagation();
+                                let idx = this
+                                    .agent_panel
+                                    .interaction_selected
+                                    .min(len.saturating_sub(1));
+                                if let Some(option) = key_options.get(idx) {
+                                    this.respond_agent_interaction(
+                                        InteractionResponse::Value {
+                                            id: key_id.clone(),
+                                            value: option.id.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            "escape" => {
+                                cx.stop_propagation();
+                                this.respond_agent_interaction(
+                                    InteractionResponse::Cancel { id: esc_id.clone() },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .mx_2()
+                    .mb_1p5()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded(px(10.))
+                    .bg(colors.soft.opacity(0.85))
+                    .border_1()
+                    .border_color(colors.accent.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(colors.ink)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    "agent-interaction-dismiss",
+                                    IconName::X,
+                                    t!("agent.interaction_cancel"),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.respond_agent_interaction(
+                                            InteractionResponse::Cancel {
+                                                id: cancel_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .when_some(
+                        detail.as_ref().filter(|d| !d.trim().is_empty()),
+                        |bar, d| {
+                            bar.child(
+                                div()
+                                    .id("agent-permission-detail")
+                                    .debug_selector(|| "agent-permission-detail".into())
+                                    .max_h(px(72.))
+                                    .overflow_y_scroll()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(colors.bg.opacity(0.6))
+                                    .font_family(code_font)
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(d.clone()),
+                            )
+                        },
+                    )
+                    .when(!locations.is_empty(), |bar| {
+                        bar.child(h_flex().flex_wrap().gap_1().children(
+                            locations.iter().enumerate().map(|(loc_idx, loc)| {
+                                let (raw_path, line) = split_path_and_line(loc);
+                                let rel_path = self.agent_display_path(Path::new(raw_path));
+                                let chip_label = match line {
+                                    Some(l) => format!("{}:{l}", file_name(Path::new(&rel_path))),
+                                    None => file_name(Path::new(&rel_path)).to_owned(),
+                                };
+                                let jump_path = rel_path.clone();
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "agent-permission-loc:{loc_idx}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("agent-permission-loc:{loc_idx}")
+                                    })
+                                    .h(px(20.))
+                                    .px_1p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .bg(colors.bg.opacity(0.7))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_agent_repo_path(&jump_path, line, window, cx);
+                                    }))
+                                    .child(icon(IconName::FileText, colors.accent, 10.))
+                                    .child(
+                                        div()
+                                            .text_size(micro_size)
+                                            .text_color(colors.ink)
+                                            .child(chip_label),
+                                    )
+                            }),
+                        ))
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(options.iter().enumerate().map(|(opt_idx, option)| {
+                                let opt_id = id.clone();
+                                let value = option.id.clone();
+                                let is_selected = opt_idx == selected;
+                                let btn = action_button(SharedString::from(format!(
+                                    "agent-interaction-option:{opt_idx}"
+                                )))
+                                .debug_selector(move || {
+                                    format!("agent-interaction-option:{opt_idx}")
+                                });
+                                let btn = match option.kind {
+                                    PermissionOptionKind::AllowOnce => btn.primary(),
+                                    PermissionOptionKind::RejectOnce
+                                    | PermissionOptionKind::RejectAlways => btn.danger(),
+                                    PermissionOptionKind::AllowAlways
+                                    | PermissionOptionKind::Other => btn.secondary(),
+                                };
+                                btn.small()
+                                    .when(is_selected, |b| b.border_1().border_color(colors.accent))
+                                    .label(option.label.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.respond_agent_interaction(
+                                            InteractionResponse::Value {
+                                                id: opt_id.clone(),
+                                                value: value.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })),
+                    )
+                    .into_any_element()
+            }
             InteractionRequest::Input { id, title, .. }
             | InteractionRequest::Editor { id, title, .. } => {
                 let submit_id = id.clone();
@@ -1168,5 +1689,29 @@ impl Workspace {
         };
 
         Some(bar)
+    }
+}
+
+fn auth_login_command(profile: &crate::agent::AgentProfile, detail: &str) -> Option<&'static str> {
+    let lower = detail.to_ascii_lowercase();
+    let mentions_auth = lower.contains("authentication")
+        || lower.contains("login")
+        || lower.contains("agy")
+        || lower.contains("codex login");
+    if !mentions_auth {
+        return None;
+    }
+    let cmd_name = Path::new(&profile.command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&profile.command)
+        .to_ascii_lowercase();
+    let cmd_stem = cmd_name.strip_suffix(".exe").unwrap_or(&cmd_name);
+    if cmd_stem == "agy" || profile.id == "agy" {
+        Some("agy")
+    } else if cmd_stem == "codex" || cmd_stem == "codex-acp" || profile.id == "codex" {
+        Some("codex login")
+    } else {
+        None
     }
 }

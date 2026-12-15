@@ -18,6 +18,72 @@ pub(crate) struct AgentCapabilities {
     pub supports_compaction: bool,
     pub supports_bash: bool,
     pub supports_fork: bool,
+    pub supports_session_fork: bool,
+    pub supports_session_rename: bool,
+    pub supports_modes: bool,
+}
+
+/// Slash command or skill advertised by an agent or discovered locally.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentCommandInfo {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+    pub is_skill: bool,
+}
+
+/// Operating mode advertised by an ACP agent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentModeInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Selectable value for an ACP session configuration option.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentConfigChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Extra session configuration option advertised by an ACP agent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub description: Option<String>,
+    pub current_value: String,
+    pub options: Vec<AgentConfigChoice>,
+}
+
+/// Task plan entry published by an ACP agent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentPlanEntry {
+    pub content: String,
+    pub status: String,
+    pub priority: Option<String>,
+}
+
+/// Semantic kind of an ACP permission option.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PermissionOptionKind {
+    #[default]
+    Other,
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+/// Selectable option in an ACP `session/request_permission` prompt.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PermissionOption {
+    pub id: String,
+    pub label: String,
+    pub kind: PermissionOptionKind,
 }
 
 /// User message entry eligible as a fork/branch target in a session tree.
@@ -219,6 +285,13 @@ pub(crate) enum InteractionRequest {
         prefill: Option<String>,
         timeout_ms: Option<u64>,
     },
+    Permission {
+        id: String,
+        title: String,
+        detail: Option<String>,
+        locations: Vec<String>,
+        options: Vec<PermissionOption>,
+    },
 }
 
 /// Client response to an `InteractionRequest`.
@@ -289,6 +362,13 @@ pub(crate) enum AgentCommand {
     SetThinkingLevel {
         level: String,
     },
+    SetMode {
+        mode_id: String,
+    },
+    SetConfigOption {
+        config_id: String,
+        value: String,
+    },
     RespondInteraction(InteractionResponse),
     Compact {
         custom_instructions: Option<String>,
@@ -303,10 +383,14 @@ pub(crate) enum AgentCommand {
     SetSessionName {
         name: String,
     },
+    ForkSession,
     Fork {
         entry_id: String,
     },
     ListSessions,
+    ListSessionsMore {
+        cursor: String,
+    },
     RefreshState,
     Shutdown,
 }
@@ -416,7 +500,26 @@ pub(crate) enum AgentEvent {
     },
     TitleChanged(String),
     EditorTextRequested(String),
-    SessionsListed(Vec<super::AgentSessionSummary>),
+    CapabilitiesUpdated(AgentCapabilities),
+    AvailableCommandsUpdated(Vec<AgentCommandInfo>),
+    ModesUpdated {
+        modes: Vec<AgentModeInfo>,
+        current_mode_id: Option<String>,
+    },
+    ModeChanged {
+        mode_id: String,
+    },
+    ConfigOptionsUpdated(Vec<AgentConfigOption>),
+    PlanUpdated(Vec<AgentPlanEntry>),
+    SessionForked {
+        session_id: String,
+        session_name: Option<String>,
+    },
+    SessionsListed {
+        sessions: Vec<super::AgentSessionSummary>,
+        next_cursor: Option<String>,
+        append: bool,
+    },
     Error(String),
     Exited {
         stderr_tail: String,

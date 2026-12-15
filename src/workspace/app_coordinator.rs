@@ -1049,13 +1049,27 @@ impl AppCoordinator {
     pub fn handle_open_urls(urls: Vec<String>, cx: &mut App) {
         let mut local_paths = Vec::new();
         let mut ssh_roots = Vec::new();
+        let mut agent_deeplinks: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
         for raw in urls {
             if raw.starts_with("ssh://") {
                 ssh_roots.push(PathBuf::from(raw));
                 continue;
             }
             if let Ok(url) = url::Url::parse(&raw) {
-                if url.scheme() == "file"
+                if url.scheme() == "stroll" && url.host_str() == Some("agent") {
+                    let mut repo = None;
+                    let mut profile = None;
+                    let mut session = None;
+                    for (k, v) in url.query_pairs() {
+                        match k.as_ref() {
+                            "repo" if !v.trim().is_empty() => repo = Some(v.into_owned()),
+                            "profile" if !v.trim().is_empty() => profile = Some(v.into_owned()),
+                            "session" if !v.trim().is_empty() => session = Some(v.into_owned()),
+                            _ => {}
+                        }
+                    }
+                    agent_deeplinks.push((repo, profile, session));
+                } else if url.scheme() == "file"
                     && let Ok(path) = url.to_file_path()
                 {
                     local_paths.push(path);
@@ -1065,6 +1079,47 @@ impl AppCoordinator {
             let path = PathBuf::from(&raw);
             if path.exists() {
                 local_paths.push(path);
+            }
+        }
+        for (repo, profile, session) in agent_deeplinks {
+            if let Some(repo_str) = repo {
+                let (loc, directory) =
+                    resolve_repository_location(PathBuf::from(repo_str), None, cx);
+                let root = loc.root.clone();
+                if let Ok(win_handle) = Self::open_repository_window_with_directory(
+                    Some(loc),
+                    directory,
+                    RepositoryOpen::Direct,
+                    None,
+                    false,
+                    false,
+                    cx,
+                ) {
+                    let target = Self::find_repository_window(&root, cx).or_else(|| {
+                        Self::windows_by_recency(cx)
+                            .into_iter()
+                            .find(|(h, _)| *h == win_handle)
+                    });
+                    if let Some((handle, workspace)) = target {
+                        _ = handle.update(cx, |_, window, cx| {
+                            workspace.update(cx, |this, cx| {
+                                this.open_agent_deeplink(profile, session, window, cx);
+                            });
+                        });
+                    }
+                }
+            } else if let Some((handle, workspace)) =
+                Self::windows_by_recency(cx).into_iter().find(|(_, ws)| {
+                    let ws = ws.read(cx);
+                    !ws.standalone_state.standalone && ws.repository.is_some()
+                })
+            {
+                _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    workspace.update(cx, |this, cx| {
+                        this.open_agent_deeplink(profile, session, window, cx);
+                    });
+                });
             }
         }
         for root in ssh_roots {

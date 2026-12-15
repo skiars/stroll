@@ -298,6 +298,58 @@ fn probe_acp_falls_back_to_help_when_version_exits_nonzero() {
     assert_eq!(results[0].error, None);
 }
 
+#[cfg(unix)]
+#[test]
+fn probe_profiles_runs_concurrently_and_preserves_order() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    for (name, delay, ver) in [
+        ("slow-first", "0.22", "v1"),
+        ("fast-second", "0.01", "v2"),
+        ("med-third", "0.18", "v3"),
+        ("fast-fourth", "0.01", "v4"),
+    ] {
+        let bin = bin_dir.join(name);
+        fs::write(&bin, format!("#!/bin/sh\nsleep {delay}\necho '{ver}'\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut env = HashMap::new();
+    env.insert(OsString::from("PATH"), bin_dir.as_os_str().to_os_string());
+
+    let profiles: Vec<AgentProfile> = ["slow-first", "fast-second", "med-third", "fast-fourth"]
+        .into_iter()
+        .map(|id| AgentProfile {
+            id: id.into(),
+            label: id.into(),
+            protocol: AgentProtocol::PiRpc,
+            command: id.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        })
+        .collect();
+
+    let start = std::time::Instant::now();
+    let results = discovery::probe_profiles(&profiles, Some(&env));
+    let elapsed = start.elapsed();
+
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].profile_id, "slow-first");
+    assert_eq!(results[0].version.as_deref(), Some("v1"));
+    assert_eq!(results[1].profile_id, "fast-second");
+    assert_eq!(results[1].version.as_deref(), Some("v2"));
+    assert_eq!(results[2].profile_id, "med-third");
+    assert_eq!(results[2].version.as_deref(), Some("v3"));
+    assert_eq!(results[3].profile_id, "fast-fourth");
+    assert_eq!(results[3].version.as_deref(), Some("v4"));
+    // Sequential would take >= 0.42s; concurrent takes ~0.22s.
+    assert!(elapsed < Duration::from_millis(390), "took {elapsed:?}");
+}
+
 #[cfg(feature = "desktop")]
 mod desktop_tests {
     use std::{
@@ -320,8 +372,8 @@ mod desktop_tests {
         pi::normalize_repo_path,
         protocol::{
             AgentCommand, AgentEvent, AgentRunState, AssistantBlock, DeliveryMode,
-            InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus, TranscriptItem,
-            WidgetPlacement,
+            InteractionRequest, InteractionResponse, NotifyLevel, PermissionOptionKind,
+            ToolCallStatus, TranscriptItem, WidgetPlacement,
         },
         transport::read_lf_record,
     };
@@ -860,11 +912,13 @@ for raw in sys.stdin.buffer:
             match events.recv_blocking().unwrap() {
                 AgentEvent::ToolExecutionStarted {
                     tool_name,
+                    args,
                     repo_paths,
                     ..
                 } => {
                     assert_eq!(tool_name, "Edit src/lib.rs");
                     assert_eq!(repo_paths, vec!["src/lib.rs"]);
+                    assert_eq!(args["line"], 1);
                     saw_tool_start = true;
                 }
                 AgentEvent::ToolExecutionEnded {
@@ -918,10 +972,14 @@ for raw in sys.stdin.buffer:
             })
             .unwrap();
         let req_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::InteractionRequested(InteractionRequest::Select {
-                id, options, ..
+            AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                id,
+                options,
+                ..
             }) => {
-                assert_eq!(options, &["Allow once", "Reject"]);
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[0].label, "Allow once");
+                assert_eq!(options[1].label, "Reject");
                 Some(id.clone())
             }
             _ => None,
@@ -947,7 +1005,7 @@ for raw in sys.stdin.buffer:
             })
             .unwrap();
         let req_id2 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::InteractionRequested(InteractionRequest::Select { id, .. }) => {
+            AgentEvent::InteractionRequested(InteractionRequest::Permission { id, .. }) => {
                 Some(id.clone())
             }
             _ => None,
@@ -986,7 +1044,7 @@ for raw in sys.stdin.buffer:
         // 4. session/list and session/load replay.
         driver.send(AgentCommand::ListSessions).unwrap();
         let listed = recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::SessionsListed(list) => Some(list.clone()),
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
             _ => None,
         });
         assert_eq!(listed.len(), 2);
@@ -1254,7 +1312,7 @@ for raw in sys.stdin.buffer:
 
         driver.send(AgentCommand::ListSessions).unwrap();
         let sessions = recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::SessionsListed(list) => Some(list.clone()),
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
             _ => None,
         });
         assert_eq!(sessions.len(), 2);
@@ -1387,6 +1445,19 @@ for raw in sys.stdin.buffer:
                 "tokens": {"input": 10, "output": 5, "cacheRead": 2, "cacheWrite": 1, "total": 18},
                 "cost": 0.01,
                 "contextUsage": {"tokens": 4200, "contextWindow": 200000, "percent": 2.1}
+            }
+        })
+    elif ctype == "get_commands":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_commands",
+            "success": True,
+            "data": {
+                "commands": [
+                    {"name": "/compact", "description": "Compact context", "source": "builtin"},
+                    {"name": "skill:deploy", "description": "Deploy service", "source": "skill"}
+                ]
             }
         })
     elif ctype == "prompt":
@@ -1535,6 +1606,7 @@ for raw in sys.stdin.buffer:
         let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
         assert!(driver.capabilities().supports_steering);
         assert!(driver.capabilities().supports_extension_ui);
+        assert!(driver.capabilities().supports_session_rename);
         let events = driver.events();
 
         let (models, levels) = recv_until(&events, Duration::from_secs(5), |ev| match ev {
@@ -1552,6 +1624,15 @@ for raw in sys.stdin.buffer:
         });
         assert_eq!(models.len(), 2);
         assert_eq!(levels, vec!["off", "low", "medium", "high"]);
+        let cmds = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AvailableCommandsUpdated(cmds) => Some(cmds.clone()),
+            _ => None,
+        });
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].name, "compact");
+        assert!(!cmds[0].is_skill);
+        assert_eq!(cmds[1].name, "skill:deploy");
+        assert!(cmds[1].is_skill);
 
         // 1. Handled extension command does not emit AgentSettled.
         driver
@@ -2483,5 +2564,690 @@ while True:
 
         _ = driver.send(AgentCommand::Shutdown);
         drop(driver);
+    }
+
+    #[test]
+    fn scan_local_skills_parses_yaml_and_prefers_repo_over_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let home = dir.path().join("home");
+
+        fs::create_dir_all(repo.join(".agents/skills/shared")).unwrap();
+        fs::write(
+            repo.join(".agents/skills/shared/SKILL.md"),
+            "---\nname: shared-skill\ndescription: \"Repo agents version\"\n---\n# Body\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(repo.join(".codex/skills/fallback-dir")).unwrap();
+        fs::write(
+            repo.join(".codex/skills/fallback-dir/SKILL.md"),
+            "---\ndescription: 'Codex repo skill'\n---\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(".agents/skills/shared")).unwrap();
+        fs::write(
+            home.join(".agents/skills/shared/SKILL.md"),
+            "---\nname: shared-skill\ndescription: Home version should lose\n---\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(".codex/skills/home-only")).unwrap();
+        fs::write(
+            home.join(".codex/skills/home-only/SKILL.md"),
+            "---\nname: custom-home\ndescription: Home codex skill\n---\n",
+        )
+        .unwrap();
+
+        // Subdir without SKILL.md should be ignored.
+        fs::create_dir_all(repo.join(".agents/skills/not-a-skill")).unwrap();
+
+        let skills = discovery::scan_local_skills_with_home(&repo, Some(&home));
+        assert_eq!(skills.len(), 3);
+        assert_eq!(skills[0].name, "shared-skill");
+        assert_eq!(skills[0].description, "Repo agents version");
+        assert!(skills[0].is_skill);
+
+        assert_eq!(skills[1].name, "fallback-dir");
+        assert_eq!(skills[1].description, "Codex repo skill");
+        assert!(skills[1].is_skill);
+
+        assert_eq!(skills[2].name, "custom-home");
+        assert_eq!(skills[2].description, "Home codex skill");
+        assert!(skills[2].is_skill);
+    }
+
+    #[test]
+    fn acp_extended_capabilities_modes_fork_rewind_pagination_and_stale_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let log_path = dir.path().join("acp-ext.jsonl");
+        let script_path = dir.path().join("mock_acp_ext.py");
+
+        let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+log_path = os.environ["MOCK_ACP_EXT_LOG"]
+repo_root = os.environ["MOCK_ACP_EXT_ROOT"]
+mode_flag = os.environ.get("MOCK_ACP_EXT_MODE", "fork")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+def config_payload(sandbox_val="read-only"):
+    return {
+        "modes": {
+            "availableModes": [
+                {"id": "code", "name": "Code", "description": "Write code"},
+                {"id": "architect", "name": "Architect", "description": "Plan only"}
+            ],
+            "currentModeId": "code"
+        },
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "gpt-5",
+                "options": [{"value": "gpt-5", "name": "GPT-5", "provider": "openai"}]
+            },
+            {
+                "id": "sandbox",
+                "name": "Sandbox",
+                "category": "sandbox",
+                "description": "Execution policy",
+                "currentValue": sandbox_val,
+                "options": [
+                    {"value": "read-only", "name": "Read Only"},
+                    {"value": "workspace-write", "name": "Workspace Write"}
+                ]
+            }
+        ]
+    }
+
+seq = 1
+turn = 0
+pending_perm_prompt = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        if mode_flag == "rewind":
+            caps = {
+                "loadSession": True,
+                "sessionCapabilities": {
+                    "list": {},
+                    "_meta": {"jetbrains.air.rewind": True}
+                }
+            }
+        else:
+            caps = {
+                "loadSession": True,
+                "promptCapabilities": {"image": True},
+                "sessionCapabilities": {
+                    "list": {},
+                    "fork": {},
+                    "title": {},
+                    "_meta": {"jetbrains": {"air": {"fork": True}}}
+                }
+            }
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": caps}
+        })
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "stale-missing":
+            time.sleep(0.05)
+            emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "Session not found"}})
+        elif sid == "replay-msgid":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "user_message_chunk", "messageId": "ru-0", "content": {"type": "text", "text": "Replay turn 0"}}
+                }
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "messageId": "ra-0", "content": {"type": "text", "text": "Replay ans 0"}}
+                }
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "user_message_chunk", "messageId": "ru-1", "content": {"type": "text", "text": "Replay turn 1"}}
+                }
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "messageId": "ra-1", "content": {"type": "text", "text": "Replay ans 1"}}
+                }
+            })
+            res = {"sessionId": sid}
+            res.update(config_payload())
+            emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+    elif method == "session/new":
+        seq += 1
+        res = {"sessionId": f"new-{seq}"}
+        res.update(config_payload())
+        emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+    elif method == "session/list":
+        cursor = params.get("cursor")
+        if cursor == "page-2":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [{"sessionId": "s-2", "cwd": repo_root, "title": "Page 2", "updatedAt": "2026-01-01T00:00:00Z"}]
+                }
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [{"sessionId": "s-1", "title": "No CWD", "updatedAt": "2026-01-02T00:00:00Z"}],
+                    "nextCursor": "page-2"
+                }
+            })
+    elif method == "session/set_mode":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": params.get("modeId")}}
+        })
+    elif method == "session/set_config_option":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": config_payload(params.get("value", "read-only"))})
+    elif method == "session/set_title":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/fork":
+        seq += 1
+        res = {"sessionId": f"fork-{seq}"}
+        res.update(config_payload())
+        emit({"jsonrpc": "2.0", "id": req_id, "result": res})
+    elif method == "_session/rewind":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        turn += 1
+        text = " ".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        if "with-extras" in text:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            {"name": "/review", "description": "Review code", "input": {"hint": "<branch>"}},
+                            {"name": "skill:lint", "description": "Run linter", "category": "skill"}
+                        ]
+                    }
+                }
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "plan",
+                        "entries": [
+                            {"content": "Inspect files", "status": "completed", "priority": "high"},
+                            {"content": "Apply patch", "status": "in_progress"}
+                        ]
+                    }
+                }
+            })
+            pending_perm_prompt = (req_id, turn)
+            emit({
+                "jsonrpc": "2.0",
+                "id": "perm-ext-1",
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "toolCallId": "tc-perm",
+                        "title": "Run cargo test",
+                        "rawInput": {"command": "cargo test --lib"},
+                        "locations": [{"path": os.path.join(repo_root, "src", "lib.rs"), "line": 3}]
+                    },
+                    "options": [
+                        {"optionId": "allow_always", "name": "Always Allow", "kind": "allow_always"},
+                        {"optionId": "allow_once", "name": "Allow Once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "cursor_update", "cursorId": f"cur-{turn}"}}
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "messageId": f"amsg-{turn}", "content": {"type": "text", "text": f"Reply {turn}"}}}
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "userMessageId": f"umsg-{turn}"}})
+    elif method is None and req_id == "perm-ext-1":
+        pid, pturn = pending_perm_prompt
+        pending_perm_prompt = None
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "cursor_update", "cursorId": f"cur-{pturn}"}}
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "agent_message_chunk", "messageId": f"amsg-{pturn}", "content": {"type": "text", "text": f"Perm ok"}}}
+        })
+        emit({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn", "userMessageId": f"umsg-{pturn}"}})
+"#;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&script_path, script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::write(&script_path, script).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_EXT_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "MOCK_ACP_EXT_ROOT".into(),
+            repo.to_string_lossy().into_owned(),
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "acp-ext".into(),
+                    label: "ACP Ext".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: env.clone(),
+                },
+                session_path: Some(PathBuf::from("stale-missing")),
+            })
+            .unwrap();
+        let events = driver.events();
+        let mut buffered: Vec<AgentEvent> = Vec::new();
+        fn take_event<T>(
+            events: &async_channel::Receiver<AgentEvent>,
+            buffered: &mut Vec<AgentEvent>,
+            mut matcher: impl FnMut(&AgentEvent) -> Option<T>,
+        ) -> T {
+            for idx in 0..buffered.len() {
+                if let Some(val) = matcher(&buffered[idx]) {
+                    buffered.remove(idx);
+                    return val;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                while let Ok(ev) = events.try_recv() {
+                    if let Some(val) = matcher(&ev) {
+                        return val;
+                    }
+                    buffered.push(ev);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("Timed out waiting for agent event; buffered={buffered:?}");
+        }
+
+        // Send ListSessions immediately before Ready arrives; should run right after initialize!
+        driver.send(AgentCommand::ListSessions).unwrap();
+
+        let init_caps = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) => Some(caps.clone()),
+            _ => None,
+        });
+        assert!(init_caps.supports_fork);
+        assert!(init_caps.supports_session_fork);
+        assert!(init_caps.supports_session_rename);
+
+        let (page1, cursor1, append1) = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                append,
+            } => Some((sessions.clone(), next_cursor.clone(), *append)),
+            _ => None,
+        });
+        assert!(!append1);
+        assert_eq!(cursor1.as_deref(), Some("page-2"));
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].cwd, PathBuf::new());
+
+        driver
+            .send(AgentCommand::ListSessionsMore {
+                cursor: "page-2".into(),
+            })
+            .unwrap();
+        let (page2, cursor2, append2) = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                append,
+            } => Some((sessions.clone(), next_cursor.clone(), *append)),
+            _ => None,
+        });
+        assert!(append2);
+        assert_eq!(cursor2, None);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, "s-2");
+
+        // Stale session/load notification + fallback to session/new + Ready + Modes + ConfigOptions.
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::Notification {
+                level: NotifyLevel::Info,
+                message,
+            } if message.contains("not found") => Some(()),
+            _ => None,
+        });
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("new-2") => {
+                Some(())
+            }
+            _ => None,
+        });
+        let (modes, cur_mode) = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ModesUpdated {
+                modes,
+                current_mode_id,
+            } => Some((modes.clone(), current_mode_id.clone())),
+            _ => None,
+        });
+        assert_eq!(modes.len(), 2);
+        assert_eq!(cur_mode.as_deref(), Some("code"));
+        let extra_cfg = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ConfigOptionsUpdated(opts) => Some(opts.clone()),
+            _ => None,
+        });
+        assert_eq!(extra_cfg.len(), 1);
+        assert_eq!(extra_cfg[0].id, "sandbox");
+        assert_eq!(extra_cfg[0].current_value, "read-only");
+
+        let ready_caps = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) => Some(caps.clone()),
+            _ => None,
+        });
+        assert!(ready_caps.supports_modes);
+
+        // SetMode + SetConfigOption.
+        driver
+            .send(AgentCommand::SetMode {
+                mode_id: "architect".into(),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ModeChanged { mode_id } if mode_id == "architect" => Some(()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::SetConfigOption {
+                config_id: "sandbox".into(),
+                value: "workspace-write".into(),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ConfigOptionsUpdated(opts)
+                if opts.first().map(|o| o.current_value.as_str()) == Some("workspace-write") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // Prompt 1: commands, plan, rich permission.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "with-extras".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let cmds = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::AvailableCommandsUpdated(cmds) => Some(cmds.clone()),
+            _ => None,
+        });
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].name, "review");
+        assert_eq!(cmds[0].input_hint.as_deref(), Some("<branch>"));
+        assert!(!cmds[0].is_skill);
+        assert_eq!(cmds[1].name, "skill:lint");
+        assert!(cmds[1].is_skill);
+
+        let plan = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::PlanUpdated(entries) => Some(entries.clone()),
+            _ => None,
+        });
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].priority.as_deref(), Some("high"));
+
+        let perm_id = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                id,
+                title,
+                detail,
+                locations,
+                options,
+            }) => {
+                assert_eq!(title, "Run cargo test");
+                assert_eq!(detail.as_deref(), Some("cargo test --lib"));
+                assert_eq!(locations, &["src/lib.rs"]);
+                assert_eq!(options[0].kind, PermissionOptionKind::AllowAlways);
+                assert_eq!(options[1].kind, PermissionOptionKind::AllowOnce);
+                assert_eq!(options[2].kind, PermissionOptionKind::RejectOnce);
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: perm_id,
+                    value: "allow_always".into(),
+                },
+            ))
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // SetSessionName + ForkSession + second turn + Fork via cursorId.
+        driver
+            .send(AgentCommand::SetSessionName {
+                name: "Renamed ACP".into(),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::SessionInfoChanged {
+                name: Some(name), ..
+            } if name == "Renamed ACP" => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::ForkSession).unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::SessionForked { session_id, .. } if session_id == "fork-3" => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "second turn".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let fork_msgs = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs) if msgs.len() == 2 => Some(msgs.clone()),
+            _ => None,
+        });
+        assert_eq!(fork_msgs[0].entry_id, "acp-turn-0");
+        assert_eq!(fork_msgs[1].entry_id, "acp-turn-1");
+
+        // Fork at turn 1 (uses cursorId: "cur-1").
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-1".into(),
+            })
+            .unwrap();
+        let truncated = take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::TranscriptReplaced(items) => Some(items.clone()),
+            _ => None,
+        });
+        assert_eq!(truncated.len(), 2);
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "second turn" => Some(()),
+            _ => None,
+        });
+
+        // SwitchSession to replay-msgid (no cursorId, only messageId) -> Fork turn 1 via jetbrains.air.fork, then turn 0 via session/new.
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("replay-msgid"),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::PlanUpdated(entries) if entries.is_empty() => Some(()),
+            _ => None,
+        });
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs) if msgs.len() == 2 => Some(msgs.clone()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-1".into(),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "Replay turn 1" => Some(()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-0".into(),
+            })
+            .unwrap();
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::TranscriptReplaced(items) if items.is_empty() => Some(()),
+            _ => None,
+        });
+        take_event(&events, &mut buffered, |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "Replay turn 0" => Some(()),
+            _ => None,
+        });
+        drop(driver);
+
+        // Verify rewind mode (_session/rewind).
+        let mut rewind_env = env;
+        rewind_env.insert("MOCK_ACP_EXT_MODE".into(), "rewind".into());
+        let rewind_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-rewind".into(),
+                    label: "ACP Rewind".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: rewind_env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let rewind_events = rewind_driver.events();
+        recv_until(&rewind_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        for prompt in ["t0", "t1"] {
+            rewind_driver
+                .send(AgentCommand::Prompt {
+                    text: prompt.into(),
+                    delivery: DeliveryMode::Normal,
+                    images: Vec::new(),
+                })
+                .unwrap();
+            recv_until(&rewind_events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::AgentSettled { .. } => Some(()),
+                _ => None,
+            });
+        }
+        rewind_driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-1".into(),
+            })
+            .unwrap();
+        recv_until(&rewind_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "t1" => Some(()),
+            _ => None,
+        });
+        drop(rewind_driver);
+        thread::sleep(Duration::from_millis(50));
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(logged.iter().any(|r| {
+            r["method"] == "session/set_title" && r["params"]["title"] == "Renamed ACP"
+        }));
+        assert!(
+            logged
+                .iter()
+                .any(|r| { r["method"] == "session/fork" && r["params"]["cursorId"] == "cur-1" })
+        );
+        assert!(logged.iter().any(|r| {
+            r["method"] == "session/fork"
+                && r["params"]["_meta"]["jetbrains.air.fork"]["messageId"] == "ra-0"
+        }));
+        assert!(
+            logged.iter().any(|r| {
+                r["method"] == "_session/rewind" && r["params"]["messageId"] == "umsg-2"
+            })
+        );
     }
 }

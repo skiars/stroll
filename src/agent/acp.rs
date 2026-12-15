@@ -13,9 +13,11 @@ use super::{
     AgentEndpoint, AgentLaunch, AgentSessionSummary,
     pi::{normalize_repo_path, resolve_repo_root},
     protocol::{
-        AgentCapabilities, AgentCommand, AgentDriver, AgentEvent, AgentModelInfo, AgentRunState,
-        AgentSessionSnapshot, AgentUsage, AssistantBlock, InteractionRequest, InteractionResponse,
-        ToolCallStatus, TranscriptItem,
+        AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice, AgentConfigOption,
+        AgentDriver, AgentEvent, AgentModeInfo, AgentModelInfo, AgentPlanEntry, AgentRunState,
+        AgentSessionSnapshot, AgentUsage, AssistantBlock, ForkMessage, InteractionRequest,
+        InteractionResponse, NotifyLevel, PermissionOption, PermissionOptionKind, ToolCallStatus,
+        TranscriptItem,
     },
     transport::{Transport, TransportEvent},
 };
@@ -116,6 +118,14 @@ pub(crate) struct AcpInitializeParams {
 pub(crate) struct AcpSessionCapabilities {
     #[serde(default)]
     pub list: Option<Value>,
+    #[serde(default)]
+    pub fork: Option<Value>,
+    #[serde(default)]
+    pub title: Option<Value>,
+    #[serde(default)]
+    pub rewind: Option<Value>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 /// ACP `initialize` handshake result.
@@ -128,6 +138,8 @@ pub(crate) struct AcpInitializeResult {
     pub agent_capabilities: AcpCapabilities,
     #[serde(default)]
     pub auth_methods: Vec<Value>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 /// Agent capability flags reported by an ACP server.
@@ -141,6 +153,8 @@ pub(crate) struct AcpCapabilities {
     pub prompt_capabilities: AcpPromptCapabilities,
     #[serde(default)]
     pub session_capabilities: AcpSessionCapabilities,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 /// Prompt content modalities accepted by an ACP agent.
@@ -165,11 +179,46 @@ enum SessionInput {
 enum PendingRpc {
     Initialize,
     NewSession,
-    LoadSession { requested_id: String },
+    LoadSession {
+        requested_id: String,
+        initial_restore: bool,
+    },
     Prompt,
-    SetModel { model_id: String, provider: String },
-    SetThinkingLevel { level: String },
-    ListSessions,
+    SetModel {
+        model_id: String,
+        provider: String,
+    },
+    SetThinkingLevel {
+        level: String,
+    },
+    SetMode {
+        mode_id: String,
+    },
+    SetConfigOption,
+    SetSessionTitle {
+        title: String,
+    },
+    ForkSession,
+    ForkViaNew {
+        restored_text: String,
+    },
+    RewindToMessage {
+        turn_idx: usize,
+        transcript_index: usize,
+        restored_text: String,
+        prev_cursor_id: Option<String>,
+        prev_message_id: Option<String>,
+    },
+    ForkAtMessage {
+        turn_idx: usize,
+        transcript_index: usize,
+        restored_text: String,
+        prev_cursor_id: Option<String>,
+        prev_message_id: Option<String>,
+    },
+    ListSessions {
+        append: bool,
+    },
 }
 
 struct StreamingAssistant {
@@ -178,16 +227,32 @@ struct StreamingAssistant {
     usage: Option<AgentUsage>,
 }
 
+#[derive(Clone, Debug)]
+struct AcpUserTurn {
+    entry_id: String,
+    transcript_index: usize,
+    text: String,
+    is_first: bool,
+    prev_cursor_id: Option<String>,
+    prev_message_id: Option<String>,
+    user_message_id: Option<String>,
+}
+
 #[derive(Default)]
 struct ReplayState {
     messages: Vec<TranscriptItem>,
     pending_user_text: String,
+    pending_user_message_id: Option<String>,
     pending_assistant: Option<Vec<AssistantBlock>>,
+    pending_assistant_message_id: Option<String>,
+    latest_cursor_id: Option<String>,
+    last_assistant_message_id: Option<String>,
+    user_turns: Vec<AcpUserTurn>,
 }
 
 struct PendingPermission {
     rpc_id: Value,
-    options: Vec<(String, String)>,
+    options: Vec<PermissionOption>,
 }
 
 /// Agent Client Protocol (ACP) JSON-RPC 2.0 driver implementing `AgentDriver`.
@@ -208,6 +273,9 @@ impl AcpDriver {
             supports_compaction: false,
             supports_bash: false,
             supports_fork: false,
+            supports_session_fork: false,
+            supports_session_rename: false,
+            supports_modes: false,
         }
     }
 
@@ -312,22 +380,36 @@ struct AcpSession {
     next_interaction_seq: u64,
     load_session: bool,
     supports_list_sessions: bool,
+    supports_session_fork: bool,
+    supports_jetbrains_fork: bool,
+    supports_set_title: bool,
+    supports_rewind: bool,
     supports_image_prompt: bool,
+    initialized: bool,
     is_ready: bool,
     is_streaming: bool,
     pending_list_sessions: bool,
+    list_sessions_in_flight: bool,
     session_id: Option<String>,
     session_name: Option<String>,
     model_config_id: Option<String>,
     thinking_config_id: Option<String>,
+    mode_config_id: Option<String>,
     models: Vec<AgentModelInfo>,
     current_model: Option<AgentModelInfo>,
     thinking_levels: Vec<String>,
     current_thinking_level: Option<String>,
+    modes: Vec<AgentModeInfo>,
+    current_mode_id: Option<String>,
+    extra_config_options: Vec<AgentConfigOption>,
     transcript: Vec<TranscriptItem>,
     streaming_assistant: Option<StreamingAssistant>,
     replay_buffer: Option<ReplayState>,
     pending_permissions: HashMap<String, PendingPermission>,
+    latest_cursor_id: Option<String>,
+    last_assistant_message_id: Option<String>,
+    user_turns: Vec<AcpUserTurn>,
+    active_prompt_turn_idx: Option<usize>,
 }
 
 impl AcpSession {
@@ -350,22 +432,36 @@ impl AcpSession {
             next_interaction_seq: 1,
             load_session: false,
             supports_list_sessions: false,
+            supports_session_fork: false,
+            supports_jetbrains_fork: false,
+            supports_set_title: false,
+            supports_rewind: false,
             supports_image_prompt: false,
+            initialized: false,
             is_ready: false,
             is_streaming: false,
             pending_list_sessions: false,
+            list_sessions_in_flight: false,
             session_id: None,
             session_name: None,
             model_config_id: None,
             thinking_config_id: None,
+            mode_config_id: None,
             models: Vec::new(),
             current_model: None,
             thinking_levels: Vec::new(),
             current_thinking_level: None,
+            modes: Vec::new(),
+            current_mode_id: None,
+            extra_config_options: Vec::new(),
             transcript: Vec::new(),
             streaming_assistant: None,
             replay_buffer: None,
             pending_permissions: HashMap::new(),
+            latest_cursor_id: None,
+            last_assistant_message_id: None,
+            user_turns: Vec::new(),
+            active_prompt_turn_idx: None,
         }
     }
 
@@ -516,11 +612,12 @@ impl AcpSession {
         );
     }
 
-    fn send_load_session(&mut self, session_id: String) {
+    fn send_load_session(&mut self, session_id: String, initial_restore: bool) {
         self.replay_buffer = Some(ReplayState::default());
         self.send_rpc_request(
             PendingRpc::LoadSession {
                 requested_id: session_id.clone(),
+                initial_restore,
             },
             "session/load",
             json!({
@@ -529,6 +626,36 @@ impl AcpSession {
                 "mcpServers": [],
             }),
         );
+    }
+
+    fn current_capabilities(&self) -> AgentCapabilities {
+        let mut caps = AcpDriver::capabilities_spec();
+        caps.supports_fork = true;
+        caps.supports_session_fork = self.supports_session_fork;
+        caps.supports_session_rename = self.supports_set_title;
+        caps.supports_modes = !self.modes.is_empty() || self.mode_config_id.is_some();
+        caps
+    }
+
+    fn is_turn_fork_eligible(&self, turn: &AcpUserTurn) -> bool {
+        if turn.is_first {
+            return true;
+        }
+        (self.supports_rewind && turn.user_message_id.is_some())
+            || (self.supports_session_fork && turn.prev_cursor_id.is_some())
+            || ((self.supports_session_fork || self.supports_jetbrains_fork)
+                && turn.prev_message_id.is_some())
+    }
+
+    fn eligible_fork_messages(&self) -> Vec<ForkMessage> {
+        self.user_turns
+            .iter()
+            .filter(|turn| self.is_turn_fork_eligible(turn))
+            .map(|turn| ForkMessage {
+                entry_id: turn.entry_id.clone(),
+                text: turn.text.clone(),
+            })
+            .collect()
     }
 
     fn current_snapshot(&self) -> AgentSessionSnapshot {
@@ -570,6 +697,21 @@ impl AcpSession {
                     }
                 }
 
+                let transcript_index = self.transcript.len();
+                let is_first = self.user_turns.is_empty();
+                let turn_idx = self.user_turns.len();
+                let entry_id = format!("acp-turn-{turn_idx}");
+                self.user_turns.push(AcpUserTurn {
+                    entry_id,
+                    transcript_index,
+                    text: text.clone(),
+                    is_first,
+                    prev_cursor_id: self.latest_cursor_id.clone(),
+                    prev_message_id: self.last_assistant_message_id.clone(),
+                    user_message_id: None,
+                });
+                self.active_prompt_turn_idx = Some(turn_idx);
+
                 let user_item = TranscriptItem::User {
                     id: self.next_msg_id(),
                     text,
@@ -601,6 +743,7 @@ impl AcpSession {
             AgentCommand::NewSession => {
                 self.cancel_all_pending_permissions();
                 self.reset_conversation_state();
+                self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.send_new_session();
             }
             AgentCommand::SwitchSession { path } => {
@@ -615,8 +758,9 @@ impl AcpSession {
                     return;
                 }
                 self.reset_conversation_state();
+                self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 let session_id = path.to_string_lossy().into_owned();
-                self.send_load_session(session_id);
+                self.send_load_session(session_id, false);
             }
             AgentCommand::SetModel { provider, model_id } => {
                 let Some(session_id) = self.session_id.clone() else {
@@ -667,23 +811,127 @@ impl AcpSession {
                     );
                 }
             }
+            AgentCommand::SetMode { mode_id } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                if let Some(config_id) = self.mode_config_id.clone() {
+                    self.send_rpc_request(
+                        PendingRpc::SetMode {
+                            mode_id: mode_id.clone(),
+                        },
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": mode_id,
+                        }),
+                    );
+                } else {
+                    self.send_rpc_request(
+                        PendingRpc::SetMode {
+                            mode_id: mode_id.clone(),
+                        },
+                        "session/set_mode",
+                        json!({
+                            "sessionId": session_id,
+                            "modeId": mode_id,
+                        }),
+                    );
+                }
+            }
+            AgentCommand::SetConfigOption { config_id, value } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                self.send_rpc_request(
+                    PendingRpc::SetConfigOption,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                );
+            }
             AgentCommand::RespondInteraction(response) => {
                 self.handle_interaction_response(response);
             }
             AgentCommand::ListSessions => {
-                if !self.is_ready {
+                if !self.initialized {
                     self.pending_list_sessions = true;
                     return;
                 }
                 if !self.supports_list_sessions {
-                    self.emit(AgentEvent::SessionsListed(Vec::new()));
+                    self.emit(AgentEvent::SessionsListed {
+                        sessions: Vec::new(),
+                        next_cursor: None,
+                        append: false,
+                    });
                     return;
                 }
+                if self.list_sessions_in_flight {
+                    return;
+                }
+                self.list_sessions_in_flight = true;
                 self.send_rpc_request(
-                    PendingRpc::ListSessions,
+                    PendingRpc::ListSessions { append: false },
                     "session/list",
                     json!({ "cwd": self.cwd }),
                 );
+            }
+            AgentCommand::ListSessionsMore { cursor } => {
+                if !self.initialized || !self.supports_list_sessions || cursor.trim().is_empty() {
+                    return;
+                }
+                self.send_rpc_request(
+                    PendingRpc::ListSessions { append: true },
+                    "session/list",
+                    json!({
+                        "cwd": self.cwd,
+                        "cursor": cursor,
+                    }),
+                );
+            }
+            AgentCommand::SetSessionName { name } => {
+                if self.supports_set_title
+                    && let Some(session_id) = self.session_id.clone()
+                {
+                    self.send_rpc_request(
+                        PendingRpc::SetSessionTitle {
+                            title: name.clone(),
+                        },
+                        "session/set_title",
+                        json!({
+                            "sessionId": session_id,
+                            "title": name,
+                        }),
+                    );
+                } else {
+                    self.session_name = Some(name.clone());
+                    self.emit(AgentEvent::SessionInfoChanged {
+                        name: Some(name),
+                        session_id: self.session_id.clone(),
+                        session_file: None,
+                    });
+                }
+            }
+            AgentCommand::ForkSession => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                self.send_rpc_request(
+                    PendingRpc::ForkSession,
+                    "session/fork",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": self.cwd,
+                        "mcpServers": [],
+                    }),
+                );
+            }
+            AgentCommand::Fork { entry_id } => {
+                self.handle_fork_at_message(&entry_id);
             }
             AgentCommand::RefreshState => {
                 if self.is_ready {
@@ -693,16 +941,129 @@ impl AcpSession {
                         thinking_levels: self.thinking_levels.clone(),
                         messages: self.transcript.clone(),
                     });
+                    self.emit(AgentEvent::ModesUpdated {
+                        modes: self.modes.clone(),
+                        current_mode_id: self.current_mode_id.clone(),
+                    });
+                    self.emit(AgentEvent::ConfigOptionsUpdated(
+                        self.extra_config_options.clone(),
+                    ));
+                    self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+                    self.emit(AgentEvent::ForkMessagesUpdated(
+                        self.eligible_fork_messages(),
+                    ));
                 }
             }
             AgentCommand::Compact { .. }
             | AgentCommand::SetAutoCompaction { .. }
             | AgentCommand::SetAutoRetry { .. }
             | AgentCommand::AbortRetry
-            | AgentCommand::SetSessionName { .. }
-            | AgentCommand::Fork { .. }
             | AgentCommand::Shutdown => {}
         }
+    }
+
+    fn handle_fork_at_message(&mut self, entry_id: &str) {
+        let Some(turn_idx) = self
+            .user_turns
+            .iter()
+            .position(|turn| turn.entry_id == entry_id)
+        else {
+            self.emit(AgentEvent::Error(format!(
+                "Cannot fork at unknown message '{entry_id}'"
+            )));
+            return;
+        };
+        let turn = self.user_turns[turn_idx].clone();
+        if turn.is_first {
+            self.send_rpc_request(
+                PendingRpc::ForkViaNew {
+                    restored_text: turn.text,
+                },
+                "session/new",
+                json!({
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                }),
+            );
+            return;
+        }
+
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        if self.supports_rewind
+            && let Some(message_id) = turn.user_message_id.clone()
+        {
+            self.send_rpc_request(
+                PendingRpc::RewindToMessage {
+                    turn_idx,
+                    transcript_index: turn.transcript_index,
+                    restored_text: turn.text,
+                    prev_cursor_id: turn.prev_cursor_id,
+                    prev_message_id: turn.prev_message_id,
+                },
+                "_session/rewind",
+                json!({
+                    "sessionId": session_id,
+                    "messageId": message_id,
+                }),
+            );
+            return;
+        }
+
+        if self.supports_session_fork
+            && let Some(cursor_id) = turn.prev_cursor_id.clone()
+        {
+            self.send_rpc_request(
+                PendingRpc::ForkAtMessage {
+                    turn_idx,
+                    transcript_index: turn.transcript_index,
+                    restored_text: turn.text,
+                    prev_cursor_id: turn.prev_cursor_id,
+                    prev_message_id: turn.prev_message_id,
+                },
+                "session/fork",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                    "cursorId": cursor_id,
+                }),
+            );
+            return;
+        }
+
+        if (self.supports_session_fork || self.supports_jetbrains_fork)
+            && let Some(message_id) = turn.prev_message_id.clone()
+        {
+            self.send_rpc_request(
+                PendingRpc::ForkAtMessage {
+                    turn_idx,
+                    transcript_index: turn.transcript_index,
+                    restored_text: turn.text,
+                    prev_cursor_id: turn.prev_cursor_id,
+                    prev_message_id: turn.prev_message_id,
+                },
+                "session/fork",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                    "_meta": {
+                        "jetbrains.air.fork": {
+                            "version": 1,
+                            "inclusive": true,
+                            "messageId": message_id,
+                        }
+                    }
+                }),
+            );
+            return;
+        }
+
+        self.emit(AgentEvent::Error(
+            "This ACP session does not support forking at that message".into(),
+        ));
     }
 
     fn reset_conversation_state(&mut self) {
@@ -713,6 +1074,10 @@ impl AcpSession {
         self.is_streaming = false;
         self.session_name = None;
         self.replay_buffer = None;
+        self.latest_cursor_id = None;
+        self.last_assistant_message_id = None;
+        self.user_turns.clear();
+        self.active_prompt_turn_idx = None;
     }
 
     fn handle_interaction_response(&mut self, response: InteractionResponse) {
@@ -724,11 +1089,11 @@ impl AcpSession {
                 let outcome = pending
                     .options
                     .iter()
-                    .find(|(label, _)| *label == value)
-                    .map(|(_, option_id)| {
+                    .find(|opt| opt.id == value || opt.label == value)
+                    .map(|opt| {
                         json!({
                             "outcome": "selected",
-                            "optionId": option_id,
+                            "optionId": opt.id,
                         })
                     })
                     .unwrap_or_else(|| json!({ "outcome": "cancelled" }));
@@ -745,11 +1110,18 @@ impl AcpSession {
                 let outcome = if confirmed {
                     pending
                         .options
-                        .first()
-                        .map(|(_, option_id)| {
+                        .iter()
+                        .find(|opt| {
+                            matches!(
+                                opt.kind,
+                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+                            )
+                        })
+                        .or_else(|| pending.options.first())
+                        .map(|opt| {
                             json!({
                                 "outcome": "selected",
-                                "optionId": option_id,
+                                "optionId": opt.id,
                             })
                         })
                         .unwrap_or_else(|| json!({ "outcome": "cancelled" }))
@@ -838,8 +1210,7 @@ impl AcpSession {
                 .unwrap_or("Permission requested")
                 .to_owned();
 
-            let mut option_pairs = Vec::new();
-            let mut labels = Vec::new();
+            let mut parsed_options = Vec::new();
             if let Some(options) = params.get("options").and_then(Value::as_array) {
                 for opt in options {
                     let Some(option_id) = opt
@@ -856,12 +1227,22 @@ impl AcpSession {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(option_id)
                         .to_owned();
-                    labels.push(label.clone());
-                    option_pairs.push((label, option_id.to_owned()));
+                    let kind = match opt.get("kind").and_then(Value::as_str) {
+                        Some("allow_once") => PermissionOptionKind::AllowOnce,
+                        Some("allow_always") => PermissionOptionKind::AllowAlways,
+                        Some("reject_once") => PermissionOptionKind::RejectOnce,
+                        Some("reject_always") => PermissionOptionKind::RejectAlways,
+                        _ => PermissionOptionKind::Other,
+                    };
+                    parsed_options.push(PermissionOption {
+                        id: option_id.to_owned(),
+                        label,
+                        kind,
+                    });
                 }
             }
 
-            if option_pairs.is_empty() {
+            if parsed_options.is_empty() {
                 self.send_raw_json(json!({
                     "jsonrpc": "2.0",
                     "id": rpc_id,
@@ -872,21 +1253,24 @@ impl AcpSession {
                 return;
             }
 
+            let detail = extract_permission_detail(tool_call.get("rawInput"));
+            let locations = extract_acp_repo_paths(tool_call, &self.repo_root);
             let interaction_id = format!("perm-{}", self.next_interaction_seq);
             self.next_interaction_seq += 1;
             self.pending_permissions.insert(
                 interaction_id.clone(),
                 PendingPermission {
                     rpc_id,
-                    options: option_pairs,
+                    options: parsed_options.clone(),
                 },
             );
             self.emit(AgentEvent::InteractionRequested(
-                InteractionRequest::Select {
+                InteractionRequest::Permission {
                     id: interaction_id,
                     title,
-                    options: labels,
-                    timeout_ms: None,
+                    detail,
+                    locations,
+                    options: parsed_options,
                 },
             ));
             return;
@@ -933,15 +1317,36 @@ impl AcpSession {
                     .cloned()
                     .and_then(|val| serde_json::from_value::<AcpInitializeResult>(val).ok())
                     .unwrap_or_default();
+                let sc = &init.agent_capabilities.session_capabilities;
+                let meta_sources = [
+                    sc.meta.as_ref(),
+                    init.agent_capabilities.meta.as_ref(),
+                    init.meta.as_ref(),
+                ];
+
                 self.load_session = init.agent_capabilities.load_session;
-                self.supports_list_sessions =
-                    init.agent_capabilities.session_capabilities.list.is_some();
+                self.supports_list_sessions = capability_enabled(sc.list.as_ref());
+                self.supports_session_fork = capability_enabled(sc.fork.as_ref());
+                self.supports_jetbrains_fork =
+                    has_meta_capability(&meta_sources, &["jetbrains", "air", "fork"]);
+                self.supports_set_title = capability_enabled(sc.title.as_ref());
+                self.supports_rewind = capability_enabled(sc.rewind.as_ref())
+                    || has_meta_capability(&meta_sources, &["rewind"])
+                    || has_meta_capability(&meta_sources, &["jetbrains", "air", "rewind"]);
                 self.supports_image_prompt = init.agent_capabilities.prompt_capabilities.image;
+                self.initialized = true;
+
+                self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+
+                if self.pending_list_sessions {
+                    self.pending_list_sessions = false;
+                    self.handle_command(AgentCommand::ListSessions);
+                }
 
                 if let Some(session_id) = self.initial_session_id.take()
                     && self.load_session
                 {
-                    self.send_load_session(session_id);
+                    self.send_load_session(session_id, true);
                 } else {
                     self.send_new_session();
                 }
@@ -969,11 +1374,31 @@ impl AcpSession {
                     self.emit(AgentEvent::Error(msg));
                     return;
                 }
+                self.user_turns.clear();
+                self.latest_cursor_id = None;
+                self.last_assistant_message_id = None;
+                self.active_prompt_turn_idx = None;
                 self.finish_session_start(session_id, result, Vec::new());
             }
-            PendingRpc::LoadSession { requested_id } => {
+            PendingRpc::LoadSession {
+                requested_id,
+                initial_restore,
+            } => {
                 if let Some(err) = error {
                     self.replay_buffer = None;
+                    let lower = err.message.to_ascii_lowercase();
+                    let is_not_found = err.code == -32002
+                        || lower.contains("not found")
+                        || lower.contains("does not exist");
+                    if initial_restore && is_not_found {
+                        self.emit(AgentEvent::Notification {
+                            message: "Previous session was not found; started a new session."
+                                .into(),
+                            level: NotifyLevel::Info,
+                        });
+                        self.send_new_session();
+                        return;
+                    }
                     let msg = format_session_start_error("session/load", &err);
                     self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                         msg.clone(),
@@ -988,12 +1413,13 @@ impl AcpSession {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or(requested_id);
-                let replayed = self.take_replayed_messages();
+                let replayed = self.take_replayed_state();
                 self.finish_session_start(session_id, result, replayed);
             }
             PendingRpc::Prompt => {
                 self.is_streaming = false;
                 if let Some(err) = error {
+                    self.active_prompt_turn_idx = None;
                     let msg = format_rpc_error("ACP prompt failed", &err);
                     if let Some(assistant) = self.streaming_assistant.take() {
                         let item = TranscriptItem::Assistant {
@@ -1017,10 +1443,28 @@ impl AcpSession {
                     self.emit(AgentEvent::Error(msg));
                     self.emit(AgentEvent::AgentSettled { aborted: false });
                     self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+                    self.emit(AgentEvent::ForkMessagesUpdated(
+                        self.eligible_fork_messages(),
+                    ));
                     return;
                 }
 
                 let result = result.unwrap_or(&Value::Null);
+                let user_message_id = result
+                    .get("userMessageId")
+                    .or_else(|| result.get("messageId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(turn_idx) = self.active_prompt_turn_idx.take()
+                    && let Some(mid) = user_message_id
+                    && let Some(turn) = self.user_turns.get_mut(turn_idx)
+                    && turn.user_message_id.is_none()
+                {
+                    turn.user_message_id = Some(mid);
+                }
+
                 let stop_reason = result
                     .get("stopReason")
                     .and_then(Value::as_str)
@@ -1052,6 +1496,9 @@ impl AcpSession {
                 let aborted = stop_reason.as_deref() == Some("cancelled");
                 self.emit(AgentEvent::AgentSettled { aborted });
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+                self.emit(AgentEvent::ForkMessagesUpdated(
+                    self.eligible_fork_messages(),
+                ));
             }
             PendingRpc::SetModel { model_id, provider } => {
                 if let Some(err) = error {
@@ -1082,19 +1529,12 @@ impl AcpSession {
                         });
                 }
                 if config_updated {
-                    self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
-                    self.emit(AgentEvent::ThinkingLevelsUpdated(
-                        self.thinking_levels.clone(),
-                    ));
-                    if let Some(level) = &self.current_thinking_level {
-                        self.emit(AgentEvent::ThinkingLevelChanged {
-                            level: level.clone(),
-                        });
-                    }
+                    self.emit_config_updates();
+                } else {
+                    self.emit(AgentEvent::ModelChanged {
+                        model: self.current_model.clone(),
+                    });
                 }
-                self.emit(AgentEvent::ModelChanged {
-                    model: self.current_model.clone(),
-                });
             }
             PendingRpc::SetThinkingLevel { level } => {
                 if let Some(err) = error {
@@ -1112,18 +1552,217 @@ impl AcpSession {
                     self.current_thinking_level = Some(level.clone());
                 }
                 if config_updated {
-                    self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
-                    self.emit(AgentEvent::ModelChanged {
-                        model: self.current_model.clone(),
-                    });
-                    self.emit(AgentEvent::ThinkingLevelsUpdated(
-                        self.thinking_levels.clone(),
-                    ));
+                    self.emit_config_updates();
+                } else {
+                    let final_level = self.current_thinking_level.clone().unwrap_or(level);
+                    self.emit(AgentEvent::ThinkingLevelChanged { level: final_level });
                 }
-                let final_level = self.current_thinking_level.clone().unwrap_or(level);
-                self.emit(AgentEvent::ThinkingLevelChanged { level: final_level });
             }
-            PendingRpc::ListSessions => {
+            PendingRpc::SetMode { mode_id } => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to set ACP mode",
+                        &err,
+                    )));
+                    return;
+                }
+                let mut config_updated = false;
+                if let Some(options) = result.and_then(|r| r.get("configOptions")) {
+                    config_updated = self.apply_config_options(options);
+                }
+                if !config_updated || self.current_mode_id.is_none() {
+                    self.current_mode_id = Some(mode_id);
+                }
+                if config_updated {
+                    self.emit_config_updates();
+                }
+                if let Some(current) = &self.current_mode_id {
+                    self.emit(AgentEvent::ModeChanged {
+                        mode_id: current.clone(),
+                    });
+                }
+            }
+            PendingRpc::SetConfigOption => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to set ACP config option",
+                        &err,
+                    )));
+                    return;
+                }
+                if let Some(options) = result.and_then(|r| r.get("configOptions")) {
+                    self.apply_config_options(options);
+                    self.emit_config_updates();
+                }
+            }
+            PendingRpc::SetSessionTitle { title } => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to rename ACP session",
+                        &err,
+                    )));
+                    return;
+                }
+                self.session_name = Some(title.clone());
+                self.emit(AgentEvent::SessionInfoChanged {
+                    name: Some(title),
+                    session_id: self.session_id.clone(),
+                    session_file: None,
+                });
+            }
+            PendingRpc::ForkSession => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to fork ACP session",
+                        &err,
+                    )));
+                    return;
+                }
+                let result = result.unwrap_or(&Value::Null);
+                let Some(new_sid) = result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    self.emit(AgentEvent::Error(
+                        "ACP session/fork response omitted sessionId".into(),
+                    ));
+                    return;
+                };
+                self.session_id = Some(new_sid.clone());
+                self.session_name = None;
+                self.apply_session_payload(result);
+                self.emit(AgentEvent::SessionForked {
+                    session_id: new_sid.clone(),
+                    session_name: None,
+                });
+                self.emit(AgentEvent::SessionInfoChanged {
+                    name: None,
+                    session_id: Some(new_sid),
+                    session_file: None,
+                });
+                self.emit_config_updates();
+            }
+            PendingRpc::ForkViaNew { restored_text } => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to fork ACP session",
+                        &err,
+                    )));
+                    return;
+                }
+                let result = result.unwrap_or(&Value::Null);
+                let Some(new_sid) = result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    self.emit(AgentEvent::Error(
+                        "ACP session/new response omitted sessionId".into(),
+                    ));
+                    return;
+                };
+                self.session_id = Some(new_sid.clone());
+                self.session_name = None;
+                self.transcript.clear();
+                self.user_turns.clear();
+                self.latest_cursor_id = None;
+                self.last_assistant_message_id = None;
+                self.streaming_assistant = None;
+                self.active_prompt_turn_idx = None;
+                self.apply_session_payload(result);
+                self.emit(AgentEvent::TranscriptReplaced(Vec::new()));
+                self.emit(AgentEvent::ForkMessagesUpdated(Vec::new()));
+                self.emit(AgentEvent::Forked { restored_text });
+                self.emit(AgentEvent::SessionInfoChanged {
+                    name: None,
+                    session_id: Some(new_sid),
+                    session_file: None,
+                });
+                self.emit_config_updates();
+            }
+            PendingRpc::RewindToMessage {
+                turn_idx,
+                transcript_index,
+                restored_text,
+                prev_cursor_id,
+                prev_message_id,
+            } => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to rewind ACP session",
+                        &err,
+                    )));
+                    return;
+                }
+                self.transcript.truncate(transcript_index);
+                self.user_turns.truncate(turn_idx);
+                self.latest_cursor_id = prev_cursor_id;
+                self.last_assistant_message_id = prev_message_id;
+                self.streaming_assistant = None;
+                self.active_prompt_turn_idx = None;
+                self.emit(AgentEvent::TranscriptReplaced(self.transcript.clone()));
+                self.emit(AgentEvent::ForkMessagesUpdated(
+                    self.eligible_fork_messages(),
+                ));
+                self.emit(AgentEvent::Forked { restored_text });
+            }
+            PendingRpc::ForkAtMessage {
+                turn_idx,
+                transcript_index,
+                restored_text,
+                prev_cursor_id,
+                prev_message_id,
+            } => {
+                if let Some(err) = error {
+                    self.emit(AgentEvent::Error(format_rpc_error(
+                        "Failed to fork ACP session",
+                        &err,
+                    )));
+                    return;
+                }
+                let result = result.unwrap_or(&Value::Null);
+                let Some(new_sid) = result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    self.emit(AgentEvent::Error(
+                        "ACP session/fork response omitted sessionId".into(),
+                    ));
+                    return;
+                };
+                self.session_id = Some(new_sid.clone());
+                self.session_name = None;
+                self.transcript.truncate(transcript_index);
+                self.user_turns.truncate(turn_idx);
+                self.latest_cursor_id = prev_cursor_id;
+                self.last_assistant_message_id = prev_message_id;
+                self.streaming_assistant = None;
+                self.active_prompt_turn_idx = None;
+                self.apply_session_payload(result);
+                self.emit(AgentEvent::SessionInfoChanged {
+                    name: None,
+                    session_id: Some(new_sid),
+                    session_file: None,
+                });
+                self.emit(AgentEvent::TranscriptReplaced(self.transcript.clone()));
+                self.emit(AgentEvent::ForkMessagesUpdated(
+                    self.eligible_fork_messages(),
+                ));
+                self.emit(AgentEvent::Forked { restored_text });
+                self.emit_config_updates();
+            }
+            PendingRpc::ListSessions { append } => {
+                if !append {
+                    self.list_sessions_in_flight = false;
+                }
                 if let Some(err) = error {
                     if err.code != -32601 {
                         self.emit(AgentEvent::Error(format_rpc_error(
@@ -1131,13 +1770,25 @@ impl AcpSession {
                             &err,
                         )));
                     }
-                    self.emit(AgentEvent::SessionsListed(Vec::new()));
+                    self.emit(AgentEvent::SessionsListed {
+                        sessions: Vec::new(),
+                        next_cursor: None,
+                        append,
+                    });
                     return;
                 }
-                let summaries = result
-                    .map(|r| parse_session_list(r, &self.cwd))
-                    .unwrap_or_default();
-                self.emit(AgentEvent::SessionsListed(summaries));
+                let sessions = result.map(parse_session_list).unwrap_or_default();
+                let next_cursor = result
+                    .and_then(|r| r.get("nextCursor"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                self.emit(AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                });
             }
         }
     }
@@ -1153,20 +1804,16 @@ impl AcpSession {
         self.is_streaming = false;
         self.model_config_id = None;
         self.thinking_config_id = None;
+        self.mode_config_id = None;
         self.models.clear();
         self.current_model = None;
         self.thinking_levels.clear();
         self.current_thinking_level = None;
+        self.modes.clear();
+        self.current_mode_id = None;
+        self.extra_config_options.clear();
 
-        let mut parsed_model_from_config = false;
-        if let Some(config_options) = result.get("configOptions") {
-            parsed_model_from_config = self.apply_config_options(config_options);
-        }
-        if (!parsed_model_from_config || self.models.is_empty())
-            && let Some(models_obj) = result.get("models")
-        {
-            self.apply_legacy_models(models_obj);
-        }
+        self.apply_session_payload(result);
 
         self.transcript = replayed_messages.clone();
         self.emit(AgentEvent::Ready {
@@ -1176,6 +1823,17 @@ impl AcpSession {
             messages: replayed_messages,
         });
         self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+        self.emit(AgentEvent::ModesUpdated {
+            modes: self.modes.clone(),
+            current_mode_id: self.current_mode_id.clone(),
+        });
+        self.emit(AgentEvent::ConfigOptionsUpdated(
+            self.extra_config_options.clone(),
+        ));
+        self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+        self.emit(AgentEvent::ForkMessagesUpdated(
+            self.eligible_fork_messages(),
+        ));
 
         if self.pending_list_sessions {
             self.pending_list_sessions = false;
@@ -1183,12 +1841,56 @@ impl AcpSession {
         }
     }
 
-    fn take_replayed_messages(&mut self) -> Vec<TranscriptItem> {
+    fn apply_session_payload(&mut self, result: &Value) {
+        if let Some(modes_obj) = result.get("modes") {
+            self.apply_legacy_modes(modes_obj);
+        }
+        let mut parsed_model_from_config = false;
+        if let Some(config_options) = result.get("configOptions") {
+            parsed_model_from_config = self.apply_config_options(config_options);
+        }
+        if (!parsed_model_from_config || self.models.is_empty())
+            && let Some(models_obj) = result.get("models")
+        {
+            self.apply_legacy_models(models_obj);
+        }
+    }
+
+    fn emit_config_updates(&self) {
+        self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
+        self.emit(AgentEvent::ModelChanged {
+            model: self.current_model.clone(),
+        });
+        self.emit(AgentEvent::ThinkingLevelsUpdated(
+            self.thinking_levels.clone(),
+        ));
+        if let Some(level) = &self.current_thinking_level {
+            self.emit(AgentEvent::ThinkingLevelChanged {
+                level: level.clone(),
+            });
+        }
+        self.emit(AgentEvent::ModesUpdated {
+            modes: self.modes.clone(),
+            current_mode_id: self.current_mode_id.clone(),
+        });
+        self.emit(AgentEvent::ConfigOptionsUpdated(
+            self.extra_config_options.clone(),
+        ));
+        self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+    }
+
+    fn take_replayed_state(&mut self) -> Vec<TranscriptItem> {
         let Some(mut replay) = self.replay_buffer.take() else {
+            self.user_turns.clear();
+            self.latest_cursor_id = None;
+            self.last_assistant_message_id = None;
             return Vec::new();
         };
         flush_replay_user(&mut replay, &mut self.next_message_seq);
         flush_replay_assistant(&mut replay, &mut self.next_message_seq, &self.current_model);
+        self.user_turns = replay.user_turns;
+        self.latest_cursor_id = replay.latest_cursor_id;
+        self.last_assistant_message_id = replay.last_assistant_message_id;
         replay.messages
     }
 
@@ -1214,6 +1916,31 @@ impl AcpSession {
             return;
         };
 
+        let msg_id = update
+            .get("messageId")
+            .or_else(|| params.get("messageId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cursor_id = if kind == "cursor_update" {
+            update.get("cursorId").or_else(|| update.get("cursor"))
+        } else {
+            update.get("cursorId")
+        }
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+        if let Some(cid) = cursor_id {
+            if let Some(replay) = self.replay_buffer.as_mut() {
+                replay.latest_cursor_id = Some(cid);
+            } else {
+                self.latest_cursor_id = Some(cid);
+            }
+        }
+
         match kind {
             "user_message_chunk" => {
                 let text = update
@@ -1223,6 +1950,15 @@ impl AcpSession {
                 if let Some(replay) = self.replay_buffer.as_mut() {
                     flush_replay_assistant(replay, &mut self.next_message_seq, &self.current_model);
                     replay.pending_user_text.push_str(&text);
+                    if replay.pending_user_message_id.is_none() {
+                        replay.pending_user_message_id = msg_id;
+                    }
+                } else if let Some(mid) = msg_id
+                    && let Some(turn_idx) = self.active_prompt_turn_idx
+                    && let Some(turn) = self.user_turns.get_mut(turn_idx)
+                    && turn.user_message_id.is_none()
+                {
+                    turn.user_message_id = Some(mid);
                 }
             }
             "agent_message_chunk" => {
@@ -1232,9 +1968,15 @@ impl AcpSession {
                     .unwrap_or_default();
                 if let Some(replay) = self.replay_buffer.as_mut() {
                     flush_replay_user(replay, &mut self.next_message_seq);
+                    if let Some(mid) = msg_id {
+                        replay.pending_assistant_message_id = Some(mid);
+                    }
                     let blocks = replay.pending_assistant.get_or_insert_with(Vec::new);
                     append_text_block(blocks, &text);
                 } else {
+                    if let Some(mid) = msg_id {
+                        self.last_assistant_message_id = Some(mid);
+                    }
                     self.ensure_streaming_assistant();
                     if let Some(assistant) = self.streaming_assistant.as_mut() {
                         append_text_block(&mut assistant.blocks, &text);
@@ -1254,9 +1996,15 @@ impl AcpSession {
                     .unwrap_or_default();
                 if let Some(replay) = self.replay_buffer.as_mut() {
                     flush_replay_user(replay, &mut self.next_message_seq);
+                    if let Some(mid) = msg_id {
+                        replay.pending_assistant_message_id = Some(mid);
+                    }
                     let blocks = replay.pending_assistant.get_or_insert_with(Vec::new);
                     append_thinking_block(blocks, &text);
                 } else {
+                    if let Some(mid) = msg_id {
+                        self.last_assistant_message_id = Some(mid);
+                    }
                     self.ensure_streaming_assistant();
                     if let Some(assistant) = self.streaming_assistant.as_mut() {
                         append_thinking_block(&mut assistant.blocks, &text);
@@ -1270,28 +2018,40 @@ impl AcpSession {
                 }
             }
             "tool_call" => {
-                self.handle_tool_call_update(update, true);
+                self.handle_tool_call_update(update, true, msg_id);
             }
             "tool_call_update" => {
-                self.handle_tool_call_update(update, false);
+                self.handle_tool_call_update(update, false, msg_id);
             }
             "config_option_update" | "config_options_update" => {
                 if let Some(options) = update.get("configOptions") {
                     self.apply_config_options(options);
-                    self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
-                    self.emit(AgentEvent::ModelChanged {
-                        model: self.current_model.clone(),
-                    });
-                    self.emit(AgentEvent::ThinkingLevelsUpdated(
-                        self.thinking_levels.clone(),
-                    ));
-                    if let Some(level) = &self.current_thinking_level {
-                        self.emit(AgentEvent::ThinkingLevelChanged {
-                            level: level.clone(),
-                        });
-                    }
+                    self.emit_config_updates();
                 }
             }
+            "current_mode_update" => {
+                if let Some(mode_id) = update
+                    .get("currentModeId")
+                    .or_else(|| update.get("modeId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.current_mode_id = Some(mode_id.to_owned());
+                    self.emit(AgentEvent::ModeChanged {
+                        mode_id: mode_id.to_owned(),
+                    });
+                }
+            }
+            "available_commands_update" => {
+                let commands = parse_available_commands(update);
+                self.emit(AgentEvent::AvailableCommandsUpdated(commands));
+            }
+            "plan" => {
+                let entries = parse_plan_entries(update);
+                self.emit(AgentEvent::PlanUpdated(entries));
+            }
+            "cursor_update" => {}
             "session_info_update" => {
                 let title = update
                     .get("title")
@@ -1351,7 +2111,12 @@ impl AcpSession {
         });
     }
 
-    fn handle_tool_call_update(&mut self, update: &Value, is_initial: bool) {
+    fn handle_tool_call_update(
+        &mut self,
+        update: &Value,
+        is_initial: bool,
+        msg_id: Option<String>,
+    ) {
         let Some(tool_call_id) = update
             .get("toolCallId")
             .and_then(Value::as_str)
@@ -1375,11 +2140,21 @@ impl AcpSession {
             .map(ToOwned::to_owned);
         let status_str = update.get("status").and_then(Value::as_str);
         let raw_input = update.get("rawInput").cloned();
+        let location_line = update
+            .get("locations")
+            .and_then(Value::as_array)
+            .and_then(|locs| locs.first())
+            .and_then(|loc| loc.get("line"))
+            .and_then(Value::as_u64)
+            .filter(|line| *line > 0);
         let extracted_paths = extract_acp_repo_paths(update, &self.repo_root);
         let output_text = format_acp_tool_output(update.get("content"), update.get("rawOutput"));
 
         if let Some(replay) = self.replay_buffer.as_mut() {
             flush_replay_user(replay, &mut self.next_message_seq);
+            if let Some(mid) = msg_id {
+                replay.pending_assistant_message_id = Some(mid);
+            }
             let blocks = replay.pending_assistant.get_or_insert_with(Vec::new);
             upsert_tool_call_block(
                 blocks,
@@ -1388,12 +2163,16 @@ impl AcpSession {
                 kind,
                 status_str,
                 raw_input,
+                location_line,
                 extracted_paths,
                 output_text,
             );
             return;
         }
 
+        if let Some(mid) = msg_id {
+            self.last_assistant_message_id = Some(mid);
+        }
         self.ensure_streaming_assistant();
         let Some(assistant) = self.streaming_assistant.as_mut() else {
             return;
@@ -1410,6 +2189,7 @@ impl AcpSession {
             kind,
             status_str,
             raw_input,
+            location_line,
             extracted_paths,
             output_text.clone(),
         );
@@ -1463,6 +2243,7 @@ impl AcpSession {
             return false;
         };
         let mut found_model = false;
+        self.extra_config_options.clear();
 
         for option in options_array {
             let Some(id) = option.get("id").and_then(Value::as_str) else {
@@ -1499,10 +2280,85 @@ impl AcpSession {
                 self.thinking_config_id = Some(id.to_owned());
                 self.thinking_levels = parse_config_values(choices);
                 self.current_thinking_level = current_value;
+            } else if category == Some("mode") || id == "mode" {
+                self.mode_config_id = Some(id.to_owned());
+                self.modes = parse_config_modes(choices);
+                self.current_mode_id = current_value;
+            } else {
+                let name = option
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_owned();
+                let description = option
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                self.extra_config_options.push(AgentConfigOption {
+                    id: id.to_owned(),
+                    name,
+                    category: category
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    description,
+                    current_value: current_value.unwrap_or_default(),
+                    options: parse_config_choices(choices),
+                });
             }
         }
 
         found_model
+    }
+
+    fn apply_legacy_modes(&mut self, modes_obj: &Value) {
+        let available = modes_obj
+            .get("availableModes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item
+                            .get("id")
+                            .or_else(|| item.get("modeId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_owned();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&id)
+                            .to_owned();
+                        let description = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        Some(AgentModeInfo {
+                            id,
+                            name,
+                            description,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.modes = available;
+        self.current_mode_id = modes_obj
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
     }
 
     fn apply_legacy_models(&mut self, models_obj: &Value) {
@@ -1571,6 +2427,19 @@ fn flush_replay_user(replay: &mut ReplayState, seq: &mut u64) {
         return;
     }
     let text = std::mem::take(&mut replay.pending_user_text);
+    let user_message_id = replay.pending_user_message_id.take();
+    let transcript_index = replay.messages.len();
+    let is_first = replay.user_turns.is_empty();
+    let entry_id = format!("acp-turn-{}", replay.user_turns.len());
+    replay.user_turns.push(AcpUserTurn {
+        entry_id,
+        transcript_index,
+        text: text.clone(),
+        is_first,
+        prev_cursor_id: replay.latest_cursor_id.clone(),
+        prev_message_id: replay.last_assistant_message_id.clone(),
+        user_message_id,
+    });
     replay.messages.push(TranscriptItem::User {
         id: alloc_msg_id(seq),
         text,
@@ -1583,6 +2452,9 @@ fn flush_replay_assistant(
     seq: &mut u64,
     current_model: &Option<AgentModelInfo>,
 ) {
+    if let Some(mid) = replay.pending_assistant_message_id.take() {
+        replay.last_assistant_message_id = Some(mid);
+    }
     let Some(blocks) = replay.pending_assistant.take() else {
         return;
     };
@@ -1640,6 +2512,7 @@ fn upsert_tool_call_block(
     kind: Option<String>,
     status_str: Option<&str>,
     raw_input: Option<Value>,
+    location_line: Option<u64>,
     extracted_paths: Vec<String>,
     output_text: Option<String>,
 ) -> (
@@ -1678,6 +2551,17 @@ fn upsert_tool_call_block(
             *arguments_raw = serde_json::to_string(&next_args).unwrap_or_default();
             *arguments = next_args;
         }
+        if let Some(line) = location_line {
+            if arguments.is_null() {
+                *arguments = json!({ "line": line });
+                *arguments_raw = serde_json::to_string(arguments).unwrap_or_default();
+            } else if let Some(map) = arguments.as_object_mut()
+                && !map.contains_key("line")
+            {
+                map.insert("line".into(), json!(line));
+                *arguments_raw = serde_json::to_string(arguments).unwrap_or_default();
+            }
+        }
         for path in extracted_paths {
             if !repo_paths.contains(&path) {
                 repo_paths.push(path);
@@ -1713,7 +2597,14 @@ fn upsert_tool_call_block(
     }
 
     let name = title.or(kind).unwrap_or_else(|| "tool".into());
-    let arguments = raw_input.unwrap_or(Value::Null);
+    let mut arguments = raw_input.unwrap_or(Value::Null);
+    if let Some(line) = location_line {
+        if arguments.is_null() {
+            arguments = json!({ "line": line });
+        } else if let Some(map) = arguments.as_object_mut() {
+            map.entry("line").or_insert_with(|| json!(line));
+        }
+    }
     let arguments_raw = if arguments.is_null() {
         String::new()
     } else {
@@ -1813,6 +2704,219 @@ fn parse_config_values(choices: Option<&Value>) -> Vec<String> {
         }
     }
     out
+}
+
+fn capability_enabled(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(_) => true,
+    }
+}
+
+fn has_meta_capability(meta_sources: &[Option<&Value>], parts: &[&str]) -> bool {
+    let dotted = parts.join(".");
+    for meta in meta_sources.iter().flatten() {
+        if capability_enabled(meta.get(&dotted)) {
+            return true;
+        }
+        let mut cur = *meta;
+        let mut matched = true;
+        for part in parts {
+            let Some(next) = cur.get(*part) else {
+                matched = false;
+                break;
+            };
+            cur = next;
+        }
+        if matched && capability_enabled(Some(cur)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_permission_detail(raw_input: Option<&Value>) -> Option<String> {
+    let raw = raw_input?;
+    if raw.is_null() {
+        return None;
+    }
+    let text = if let Some(map) = raw.as_object() {
+        if map.is_empty() {
+            return None;
+        }
+        let preferred = ["command", "cmd", "description", "path", "file_path"]
+            .iter()
+            .find_map(|key| {
+                map.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        match preferred {
+            Some(val) => val,
+            None => serde_json::to_string(raw).ok()?,
+        }
+    } else if let Some(arr) = raw.as_array() {
+        if arr.is_empty() {
+            return None;
+        }
+        serde_json::to_string(raw).ok()?
+    } else if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed.to_owned()
+    } else {
+        raw.to_string()
+    };
+
+    const MAX_DETAIL_CHARS: usize = 240;
+    let mut chars = text.chars();
+    let snippet: String = chars.by_ref().take(MAX_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{snippet}..."))
+    } else {
+        Some(snippet)
+    }
+}
+
+fn parse_config_modes(choices: Option<&Value>) -> Vec<AgentModeInfo> {
+    parse_config_choices(choices)
+        .into_iter()
+        .map(|choice| AgentModeInfo {
+            id: choice.value,
+            name: choice.name,
+            description: choice.description,
+        })
+        .collect()
+}
+
+fn parse_config_choices(choices: Option<&Value>) -> Vec<AgentConfigChoice> {
+    let Some(items) = choices.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            for sub in nested {
+                if let Some(choice) = parse_config_choice_entry(sub) {
+                    out.push(choice);
+                }
+            }
+        } else if let Some(choice) = parse_config_choice_entry(item) {
+            out.push(choice);
+        }
+    }
+    out
+}
+
+fn parse_config_choice_entry(item: &Value) -> Option<AgentConfigChoice> {
+    let value = item
+        .get("value")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&value)
+        .to_owned();
+    let description = item
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(AgentConfigChoice {
+        value,
+        name,
+        description,
+    })
+}
+
+fn parse_available_commands(update: &Value) -> Vec<AgentCommandInfo> {
+    let Some(items) = update.get("availableCommands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let raw_name = item.get("name").and_then(Value::as_str)?.trim();
+            let name = raw_name.strip_prefix('/').unwrap_or(raw_name).trim();
+            if name.is_empty() {
+                return None;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let input_hint = item
+                .get("input")
+                .and_then(|input| input.get("hint"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let is_skill = raw_name.starts_with("skill:")
+                || name.starts_with("skill:")
+                || item.get("type").and_then(Value::as_str) == Some("skill")
+                || item.get("category").and_then(Value::as_str) == Some("skill")
+                || item
+                    .get("_meta")
+                    .and_then(|meta| meta.get("skill"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            Some(AgentCommandInfo {
+                name: name.to_owned(),
+                description,
+                input_hint,
+                is_skill,
+            })
+        })
+        .collect()
+}
+
+fn parse_plan_entries(update: &Value) -> Vec<AgentPlanEntry> {
+    let Some(items) = update.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|entry| {
+            let content = entry
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pending")
+                .to_owned();
+            let priority = entry
+                .get("priority")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            Some(AgentPlanEntry {
+                content,
+                status,
+                priority,
+            })
+        })
+        .collect()
 }
 
 fn extract_acp_content_text(content: &Value) -> String {
@@ -2066,7 +3170,7 @@ fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
     })
 }
 
-fn parse_session_list(result: &Value, default_cwd: &str) -> Vec<AgentSessionSummary> {
+fn parse_session_list(result: &Value) -> Vec<AgentSessionSummary> {
     let Some(sessions) = result.get("sessions").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -2083,9 +3187,10 @@ fn parse_session_list(result: &Value, default_cwd: &str) -> Vec<AgentSessionSumm
         let cwd = entry
             .get("cwd")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(default_cwd));
+            .unwrap_or_default();
         let title = entry
             .get("title")
             .and_then(Value::as_str)

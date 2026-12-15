@@ -1,6 +1,8 @@
+use std::path::{Path, PathBuf};
+
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, StyledExt, h_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt, h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
     popover::PopoverState,
     spinner::Spinner,
@@ -11,11 +13,68 @@ use rust_i18n::t;
 
 use crate::{
     agent::AgentSessionSummary,
-    workspace::{Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar},
+    workspace::{
+        Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar, quiet_button,
+    },
 };
 
+struct PartitionedSession<'a> {
+    summary: &'a AgentSessionSummary,
+    worktree_name: Option<String>,
+    is_main_worktree: bool,
+    is_other_project: bool,
+}
+
+fn normalize_string_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_session_path(path: &Path, is_remote: bool) -> PathBuf {
+    if is_remote {
+        let raw = crate::remote::SshTarget::parse(path)
+            .ok()
+            .flatten()
+            .map_or_else(|| path.to_path_buf(), |target| target.path);
+        normalize_string_path(&raw)
+    } else {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        crate::paths::simplified(&canonical)
+    }
+}
+
+fn compact_folder_badge(cwd: &Path) -> String {
+    let mut parts: Vec<String> = cwd
+        .components()
+        .filter_map(|comp| match comp {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.len() > 2 {
+        parts.drain(..parts.len() - 2);
+    }
+    if parts.is_empty() {
+        crate::paths::display(cwd)
+    } else {
+        parts.join("/")
+    }
+}
+
 impl Workspace {
-    fn filtered_agent_sessions(&self, cx: &App) -> Vec<&AgentSessionSummary> {
+    fn partitioned_agent_sessions(
+        &self,
+        cx: &App,
+    ) -> (Vec<PartitionedSession<'_>>, Vec<PartitionedSession<'_>>) {
         let query = self
             .agent_panel
             .session_filter
@@ -23,21 +82,79 @@ impl Workspace {
             .value()
             .trim()
             .to_ascii_lowercase();
-        self.agent_panel
-            .sessions
-            .iter()
-            .filter(|summary| {
-                if query.is_empty() {
-                    return true;
-                }
-                summary.title.to_ascii_lowercase().contains(&query)
+        let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
+        let raw_roots: Vec<(PathBuf, Option<String>, bool)> =
+            if !self.agent_panel.picker_worktree_roots.is_empty() {
+                self.agent_panel.picker_worktree_roots.clone()
+            } else if let Some(repo) = &self.repository {
+                vec![(repo.root.clone(), Some(repo.branch.clone()), true)]
+            } else {
+                Vec::new()
+            };
+        let norm_roots: Vec<(PathBuf, Option<String>, bool)> = raw_roots
+            .into_iter()
+            .map(|(root, label, is_main)| {
+                (normalize_session_path(&root, is_remote), label, is_main)
+            })
+            .collect();
+
+        let mut current_project = Vec::new();
+        let mut other_projects = Vec::new();
+
+        for summary in &self.agent_panel.sessions {
+            if !query.is_empty() {
+                let matches_query = summary.title.to_ascii_lowercase().contains(&query)
                     || summary.id.to_ascii_lowercase().contains(&query)
                     || summary
                         .worktree_name
                         .as_deref()
                         .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
-            })
-            .collect()
+                    || summary
+                        .cwd
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query);
+                if !matches_query {
+                    continue;
+                }
+            }
+
+            let matched_root = if summary.cwd.as_os_str().is_empty() {
+                None
+            } else {
+                let norm_cwd = normalize_session_path(&summary.cwd, is_remote);
+                norm_roots
+                    .iter()
+                    .filter(|(root, _, _)| norm_cwd == *root || norm_cwd.starts_with(root))
+                    .max_by_key(|(root, _, _)| root.as_os_str().len())
+            };
+
+            if let Some((_, wt_label, is_main)) = matched_root {
+                current_project.push(PartitionedSession {
+                    summary,
+                    worktree_name: summary.worktree_name.clone().or_else(|| wt_label.clone()),
+                    is_main_worktree: summary.is_main_worktree || *is_main,
+                    is_other_project: false,
+                });
+            } else {
+                other_projects.push(PartitionedSession {
+                    summary,
+                    worktree_name: summary.worktree_name.clone(),
+                    is_main_worktree: summary.is_main_worktree,
+                    is_other_project: true,
+                });
+            }
+        }
+
+        (current_project, other_projects)
+    }
+
+    fn visible_agent_sessions(&self, cx: &App) -> Vec<PartitionedSession<'_>> {
+        let (mut current_project, other_projects) = self.partitioned_agent_sessions(cx);
+        if self.agent_panel.sessions_show_all_projects && !other_projects.is_empty() {
+            current_project.extend(other_projects);
+        }
+        current_project
     }
 
     pub(super) fn render_agent_session_picker(
@@ -62,11 +179,20 @@ impl Workspace {
             .min(px(360.))
             .min((window.viewport_size().width - px(24.)).max(px(200.)));
 
-        let filtered = self.filtered_agent_sessions(cx);
+        let (current_project, other_projects) = self.partitioned_agent_sessions(cx);
+        let current_count = current_project.len();
+        let total_count = current_count + other_projects.len();
+        let has_other_projects = !other_projects.is_empty();
+        let show_all = self.agent_panel.sessions_show_all_projects && has_other_projects;
+
+        let mut displayed = current_project;
+        if show_all {
+            displayed.extend(other_projects);
+        }
         let selected_idx = self
             .agent_panel
             .session_picker_selected
-            .min(filtered.len().saturating_sub(1));
+            .min(displayed.len().saturating_sub(1));
 
         let move_down_ws = workspace.clone();
         let move_up_ws = workspace.clone();
@@ -77,16 +203,194 @@ impl Workspace {
         let new_ws = workspace.clone();
         let new_popup = popup.clone();
         let refresh_ws = workspace.clone();
+        let this_proj_ws = workspace.clone();
+        let all_proj_ws = workspace.clone();
+        let load_more_ws = workspace.clone();
+
+        let render_row = |idx: usize, item: PartitionedSession<'_>| {
+            let summary = item.summary;
+            let is_current = active_session_file.is_some_and(|p| p == summary.path.as_path())
+                || active_session_id.is_some_and(|id| id == summary.id);
+            let path = summary.path.clone();
+            let session_id = summary.id.clone();
+            let title = summary.title.clone();
+            let worktree_badge = (!item.is_other_project && show_worktree_badge).then(|| {
+                let label = if item.is_main_worktree {
+                    item.worktree_name
+                        .clone()
+                        .unwrap_or_else(|| t!("agent.main_worktree").into_owned())
+                } else {
+                    item.worktree_name.clone().unwrap_or_default()
+                };
+                (item.is_main_worktree, label)
+            });
+            let folder_badge = (item.is_other_project && !summary.cwd.as_os_str().is_empty())
+                .then(|| compact_folder_badge(&summary.cwd));
+            let meta_text = if summary.updated_at_ms > 0 {
+                let updated_secs = (summary.updated_at_ms / 1000) as i64;
+                let age = git_time::relative_age((now_secs - updated_secs).max(0));
+                if summary.message_count == 0 {
+                    age.into_owned()
+                } else {
+                    let count_text = if summary.message_count == 1 {
+                        t!("agent.session_messages_one", count = 1).into_owned()
+                    } else {
+                        t!(
+                            "agent.session_messages_other",
+                            count = summary.message_count
+                        )
+                        .into_owned()
+                    };
+                    format!("{age} · {count_text}")
+                }
+            } else if summary.message_count == 1 {
+                t!("agent.session_messages_one", count = 1).into_owned()
+            } else {
+                t!(
+                    "agent.session_messages_other",
+                    count = summary.message_count
+                )
+                .into_owned()
+            };
+
+            let is_selected = idx == selected_idx;
+            let row_ws = workspace.clone();
+            let row_popup = popup.clone();
+            h_flex()
+                .id(SharedString::from(format!("agent-session-row:{idx}")))
+                .debug_selector(move || format!("agent-session-row:{session_id}"))
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(is_selected || is_current, |row| row.bg(colors.hover))
+                .hover(|s| s.bg(colors.hover))
+                .on_click(move |_, window, cx| {
+                    _ = row_ws.update(cx, |this, cx| {
+                        this.switch_agent_session(path.clone(), window, cx);
+                    });
+                    _ = row_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                })
+                .child(
+                    div()
+                        .w(px(8.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .when(is_current, |dot| {
+                            let color = if active_attention {
+                                colors.warning
+                            } else if active_running {
+                                colors.accent
+                            } else {
+                                cx.theme().success
+                            };
+                            dot.child(div().size(px(6.)).rounded_full().bg(color))
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(meta_size)
+                                        .font_medium()
+                                        .text_color(colors.ink)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .when_some(folder_badge, |row, folder| {
+                                    row.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(colors.soft)
+                                            .text_size(micro_size)
+                                            .text_color(colors.muted)
+                                            .child(icon(IconName::Folder, colors.muted, 10.))
+                                            .child(div().max_w(px(100.)).truncate().child(folder)),
+                                    )
+                                })
+                                .when_some(worktree_badge, |row, (is_main, label)| {
+                                    let badge_icon = if is_main {
+                                        IconName::FolderGit2
+                                    } else {
+                                        IconName::GitBranch
+                                    };
+                                    row.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(colors.soft)
+                                            .text_size(micro_size)
+                                            .text_color(colors.muted)
+                                            .child(icon(badge_icon, colors.muted, 10.))
+                                            .when(!label.is_empty(), |b| {
+                                                b.child(
+                                                    div().max_w(px(90.)).truncate().child(label),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(micro_size)
+                                .text_color(colors.muted)
+                                .child(meta_text),
+                        ),
+                )
+        };
+
+        let mut list_children: Vec<AnyElement> = Vec::new();
+        let mut inserted_other_divider = false;
+        for (idx, item) in displayed.into_iter().enumerate() {
+            if show_all && item.is_other_project && !inserted_other_divider {
+                inserted_other_divider = true;
+                list_children.push(
+                    div()
+                        .debug_selector(|| "agent-sessions-other-projects".into())
+                        .px_2()
+                        .pt_1p5()
+                        .pb_0p5()
+                        .text_size(micro_size)
+                        .font_medium()
+                        .text_color(colors.muted)
+                        .child(t!("agent.other_projects"))
+                        .into_any_element(),
+                );
+            }
+            list_children.push(render_row(idx, item).into_any_element());
+        }
+        let has_rows = !list_children.is_empty();
 
         v_flex()
             .id("agent-session-picker")
             .debug_selector(|| "agent-session-picker".into())
             .w(width)
-            .max_h(px(320.))
+            .max_h(px(280.))
             .overflow_hidden()
             .capture_action(move |_: &MoveDown, window, cx| {
                 _ = move_down_ws.update(cx, |this, cx| {
-                    let count = this.filtered_agent_sessions(cx).len();
+                    let count = this.visible_agent_sessions(cx).len();
                     if count > 0 {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -99,7 +403,7 @@ impl Workspace {
             })
             .capture_action(move |_: &MoveUp, window, cx| {
                 _ = move_up_ws.update(cx, |this, cx| {
-                    let count = this.filtered_agent_sessions(cx).len();
+                    let count = this.visible_agent_sessions(cx).len();
                     if count > 0 {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -120,13 +424,13 @@ impl Workspace {
                 }
                 let switched = enter_ws
                     .update(cx, |this, cx| {
-                        let filtered = this.filtered_agent_sessions(cx);
+                        let visible = this.visible_agent_sessions(cx);
                         let idx = this
                             .agent_panel
                             .session_picker_selected
-                            .min(filtered.len().saturating_sub(1));
-                        if let Some(summary) = filtered.get(idx) {
-                            let path = summary.path.clone();
+                            .min(visible.len().saturating_sub(1));
+                        if let Some(item) = visible.get(idx) {
+                            let path = item.summary.path.clone();
                             window.prevent_default();
                             cx.stop_propagation();
                             this.switch_agent_session(path, window, cx);
@@ -197,13 +501,56 @@ impl Workspace {
                         }),
                     ),
             )
+            .when(has_other_projects, |picker| {
+                picker.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(colors.border.opacity(0.35))
+                        .child(
+                            quiet_button("agent-sessions-this-project")
+                                .debug_selector(|| "agent-sessions-this-project".into())
+                                .h(px(20.))
+                                .px_1p5()
+                                .label_size(micro_size)
+                                .toggled(!show_all)
+                                .label(t!("agent.this_project", count = current_count))
+                                .on_click(move |_, _, cx| {
+                                    _ = this_proj_ws.update(cx, |this, cx| {
+                                        this.agent_panel.sessions_show_all_projects = false;
+                                        this.agent_panel.session_picker_selected = 0;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            quiet_button("agent-sessions-all-projects")
+                                .debug_selector(|| "agent-sessions-all-projects".into())
+                                .h(px(20.))
+                                .px_1p5()
+                                .label_size(micro_size)
+                                .toggled(show_all)
+                                .label(t!("agent.all_projects", count = total_count))
+                                .on_click(move |_, _, cx| {
+                                    _ = all_proj_ws.update(cx, |this, cx| {
+                                        this.agent_panel.sessions_show_all_projects = true;
+                                        this.agent_panel.session_picker_selected = 0;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .id("agent-session-picker-scroll-wrap")
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .max_h(px(260.))
+                    .max_h(px(210.))
                     .child(
                         v_flex()
                             .id("agent-session-picker-list")
@@ -214,30 +561,26 @@ impl Workspace {
                             .track_scroll(&self.agent_panel.session_picker_scroll)
                             .p_1()
                             .gap_0p5()
-                            .when(
-                                self.agent_panel.sessions_loading && filtered.is_empty(),
-                                |list| {
-                                    list.child(
-                                        h_flex()
-                                            .px_2()
-                                            .py_2()
-                                            .gap_2()
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(colors.muted)
-                                            .child(
-                                                Spinner::new()
-                                                    .with_size(gpui_component::Size::XSmall),
-                                            )
-                                            .child(t!("agent.loading_sessions")),
-                                    )
-                                },
-                            )
+                            .when(self.agent_panel.sessions_loading && !has_rows, |list| {
+                                list.child(
+                                    h_flex()
+                                        .px_2()
+                                        .py_2()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .child(
+                                            Spinner::new().with_size(gpui_component::Size::XSmall),
+                                        )
+                                        .child(t!("agent.loading_sessions")),
+                                )
+                            })
                             .when_some(
                                 self.agent_panel
                                     .sessions_error
                                     .as_ref()
-                                    .filter(|_| filtered.is_empty()),
+                                    .filter(|_| !has_rows),
                                 |list, error| {
                                     list.child(
                                         div()
@@ -252,7 +595,7 @@ impl Workspace {
                             .when(
                                 !self.agent_panel.sessions_loading
                                     && self.agent_panel.sessions_error.is_none()
-                                    && filtered.is_empty(),
+                                    && !has_rows,
                                 |list| {
                                     list.child(
                                         div()
@@ -264,157 +607,32 @@ impl Workspace {
                                     )
                                 },
                             )
-                            .children(filtered.into_iter().enumerate().map(|(idx, summary)| {
-                                let is_current = active_session_file
-                                    .is_some_and(|p| p == summary.path.as_path())
-                                    || active_session_id.is_some_and(|id| id == summary.id);
-                                let path = summary.path.clone();
-                                let session_id = summary.id.clone();
-                                let title = summary.title.clone();
-                                let worktree_badge = show_worktree_badge.then(|| {
-                                    let label = if summary.is_main_worktree {
-                                        summary.worktree_name.clone().unwrap_or_else(|| {
-                                            t!("agent.main_worktree").into_owned()
-                                        })
-                                    } else {
-                                        summary.worktree_name.clone().unwrap_or_default()
-                                    };
-                                    (summary.is_main_worktree, label)
-                                });
-                                let meta_text = if summary.updated_at_ms > 0 {
-                                    let updated_secs = (summary.updated_at_ms / 1000) as i64;
-                                    let age =
-                                        git_time::relative_age((now_secs - updated_secs).max(0));
-                                    if summary.message_count == 0 {
-                                        age.into_owned()
-                                    } else {
-                                        let count_text = if summary.message_count == 1 {
-                                            t!("agent.session_messages_one", count = 1).into_owned()
-                                        } else {
-                                            t!(
-                                                "agent.session_messages_other",
-                                                count = summary.message_count
-                                            )
-                                            .into_owned()
-                                        };
-                                        format!("{age} · {count_text}")
-                                    }
-                                } else if summary.message_count == 1 {
-                                    t!("agent.session_messages_one", count = 1).into_owned()
-                                } else {
-                                    t!(
-                                        "agent.session_messages_other",
-                                        count = summary.message_count
-                                    )
-                                    .into_owned()
-                                };
-
-                                let is_selected = idx == selected_idx;
-                                let row_ws = workspace.clone();
-                                let row_popup = popup.clone();
-                                h_flex()
-                                    .id(SharedString::from(format!("agent-session-row:{idx}")))
-                                    .debug_selector(move || {
-                                        format!("agent-session-row:{session_id}")
-                                    })
-                                    .w_full()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .when(is_selected || is_current, |row| row.bg(colors.hover))
-                                    .hover(|s| s.bg(colors.hover))
-                                    .on_click(move |_, window, cx| {
-                                        _ = row_ws.update(cx, |this, cx| {
-                                            this.switch_agent_session(path.clone(), window, cx);
-                                        });
-                                        _ = row_popup
-                                            .update(cx, |state, cx| state.dismiss(window, cx));
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(8.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .justify_center()
-                                            .when(is_current, |dot| {
-                                                let color = if active_attention {
-                                                    colors.warning
-                                                } else if active_running {
-                                                    colors.accent
-                                                } else {
-                                                    cx.theme().success
-                                                };
-                                                dot.child(
-                                                    div().size(px(6.)).rounded_full().bg(color),
+                            .children(list_children)
+                            .when(self.agent_panel.sessions_next_cursor.is_some(), |list| {
+                                let loading_more = self.agent_panel.sessions_loading_more;
+                                list.child(
+                                    h_flex().pt_1().justify_center().child(
+                                        quiet_button("agent-sessions-load-more")
+                                            .debug_selector(|| "agent-sessions-load-more".into())
+                                            .h(px(22.))
+                                            .px_2()
+                                            .label_size(micro_size)
+                                            .disabled(loading_more)
+                                            .when(loading_more, |btn| {
+                                                btn.icon(
+                                                    Spinner::new()
+                                                        .with_size(gpui_component::Size::XSmall),
                                                 )
+                                            })
+                                            .label(t!("agent.load_more_sessions"))
+                                            .on_click(move |_, _, cx| {
+                                                _ = load_more_ws.update(cx, |this, cx| {
+                                                    this.load_more_agent_sessions(cx);
+                                                });
                                             }),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                h_flex()
-                                                    .min_w_0()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_size(meta_size)
-                                                            .font_medium()
-                                                            .text_color(colors.ink)
-                                                            .truncate()
-                                                            .child(title),
-                                                    )
-                                                    .when_some(
-                                                        worktree_badge,
-                                                        |row, (is_main, label)| {
-                                                            let badge_icon = if is_main {
-                                                                IconName::FolderGit2
-                                                            } else {
-                                                                IconName::GitBranch
-                                                            };
-                                                            row.child(
-                                                                h_flex()
-                                                                    .flex_shrink_0()
-                                                                    .gap_1()
-                                                                    .px_1p5()
-                                                                    .py(px(1.))
-                                                                    .rounded(px(5.))
-                                                                    .bg(colors.soft)
-                                                                    .text_size(micro_size)
-                                                                    .text_color(colors.muted)
-                                                                    .child(icon(
-                                                                        badge_icon,
-                                                                        colors.muted,
-                                                                        10.,
-                                                                    ))
-                                                                    .when(!label.is_empty(), |b| {
-                                                                        b.child(
-                                                                            div()
-                                                                                .max_w(px(90.))
-                                                                                .truncate()
-                                                                                .child(label),
-                                                                        )
-                                                                    }),
-                                                            )
-                                                        },
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(micro_size)
-                                                    .text_color(colors.muted)
-                                                    .child(meta_text),
-                                            ),
-                                    )
-                            })),
+                                    ),
+                                )
+                            }),
                     )
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )

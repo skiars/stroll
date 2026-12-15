@@ -92,6 +92,8 @@ pub(crate) struct WorktreeSession {
     pub agent_session_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_session_titles: BTreeMap<String, String>,
     pub source_history: SourceHistory,
     pub document: Option<PathBuf>,
     pub documents: BTreeMap<PathBuf, DocumentPosition>,
@@ -390,7 +392,7 @@ pub(crate) struct StandaloneSession {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, path::PathBuf};
 
     use super::{RightInspectorLayout, RightInspectorTab, WorktreeSession};
 
@@ -431,6 +433,7 @@ mod tests {
         assert_eq!(legacy.agent_lean_active_tab, None);
         assert_eq!(legacy.agent_session_path, None);
         assert_eq!(legacy.agent_profile, None);
+        assert!(legacy.agent_session_titles.is_empty());
 
         let serialized = serde_json::to_string(&legacy).unwrap();
         for key in [
@@ -442,6 +445,7 @@ mod tests {
             "agent_lean_active_tab",
             "agent_session_path",
             "agent_profile",
+            "agent_session_titles",
         ] {
             assert!(!serialized.contains(key), "unexpected key {key}");
         }
@@ -455,6 +459,7 @@ mod tests {
             agent_lean_active_tab: Some(RightInspectorTab::LeanInfoView),
             agent_session_path: Some(PathBuf::from("/tmp/session.jsonl")),
             agent_profile: Some("pi".into()),
+            agent_session_titles: BTreeMap::from([("acp-session-1".into(), "Saved Title".into())]),
             ..Default::default()
         };
         let json = serde_json::to_string(&session).unwrap();

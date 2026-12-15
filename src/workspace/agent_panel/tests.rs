@@ -1617,7 +1617,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
             workspace
                 .read(cx)
                 .agent_panel
-                .at_completion
+                .completion
                 .as_ref()
                 .is_some_and(|s| s.selected_index == 1)
         })
@@ -1628,7 +1628,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
             workspace
                 .read(cx)
                 .agent_panel
-                .at_completion
+                .completion
                 .as_ref()
                 .is_some_and(|s| s.selected_index == 0)
         })
@@ -2962,14 +2962,25 @@ fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
         .expect("abort retry button");
     visual.simulate_click(abort_retry_bounds.center(), Modifiers::none());
     frame(visual);
-
-    // Inline session rename in header.
-    let rename_btn = visual
-        .debug_bounds("agent-rename-session")
-        .expect("rename session button");
-    visual.simulate_click(rename_btn.center(), Modifiers::none());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(AgentEvent::RunStateChanged(AgentRunState::Idle), window, cx);
+        });
+    });
     frame(visual);
-    assert!(visual.debug_bounds("agent-session-rename-input").is_some());
+
+    // Inline session rename via session actions dropdown menu.
+    let actions_btn = visual
+        .debug_bounds("agent-session-actions")
+        .expect("session actions button");
+    visual.simulate_click(actions_btn.center(), Modifiers::none());
+    wait(visual, "session actions menu open", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down enter");
+    wait(visual, "session rename input open", |visual| {
+        visual.debug_bounds("agent-session-rename-input").is_some()
+    })?;
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
             this.agent_panel
@@ -3267,7 +3278,7 @@ fn agent_panel_narrow_width_prevents_header_and_composer_squeezing() -> Result<(
     assert_non_overlapping(
         &[
             "agent-session-picker-trigger",
-            "agent-rename-session",
+            "agent-session-actions",
             "agent-new-session",
             "agent-profile-badge",
             "agent-expand-toggle",
@@ -3300,6 +3311,41 @@ fn agent_panel_narrow_width_prevents_header_and_composer_squeezing() -> Result<(
             bounds.size.height
         );
     }
+
+    // Rename session via session actions dropdown even at narrow panel width.
+    let actions_btn = visual
+        .debug_bounds("agent-session-actions")
+        .expect("session actions button");
+    visual.simulate_click(actions_btn.center(), Modifiers::none());
+    wait(visual, "narrow session actions menu open", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down enter");
+    wait(visual, "narrow session rename input open", |visual| {
+        visual.debug_bounds("agent-session-rename-input").is_some()
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel
+                .session_rename_input
+                .update(cx, |input, cx| {
+                    input.set_value("Renamed Narrow", window, cx);
+                });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "narrow session renamed", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_name
+                .as_deref()
+                == Some("Renamed Narrow")
+        })
+    })?;
 
     Ok(())
 }
@@ -4020,6 +4066,1184 @@ fn agent_panel_acp_profile_streaming_permission_model_and_session_switch() -> Re
                 })
         })
     })?;
+
+    Ok(())
+}
+
+fn write_mock_acp_full_script(dir: &Path, log_path: &Path, root: &Path) -> Result<PathBuf> {
+    let script_path = dir.join("mock_acp_full.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+LOG_PATH = {log_path:?}
+STATE_PATH = LOG_PATH + ".state.json"
+DEFAULT_ROOT = {root:?}
+
+if "--version" in sys.argv:
+    print("acp-full-mock 1.0")
+    sys.exit(0)
+
+if "--session" in sys.argv or any(a.startswith("--session=") for a in sys.argv):
+    print("ACP must not receive --session CLI arg", file=sys.stderr)
+    sys.exit(3)
+
+def log(entry):
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def make_modes(mode_val="code"):
+    return {{
+        "currentModeId": mode_val,
+        "availableModes": [
+            {{"id": "code", "name": "Code"}},
+            {{"id": "ask", "name": "Ask"}},
+        ],
+    }}
+
+def make_config(model_val="claude-sonnet", think_val="low", approval_val="ask"):
+    return [
+        {{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model_val,
+            "options": [
+                {{"value": "claude-sonnet", "name": "Claude Sonnet"}},
+                {{"value": "gpt-5", "name": "GPT-5"}},
+            ],
+        }},
+        {{
+            "id": "thought_level",
+            "name": "Thinking",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": think_val,
+            "options": [
+                {{"value": "low", "name": "low"}},
+                {{"value": "high", "name": "high"}},
+            ],
+        }},
+        {{
+            "id": "approval_policy",
+            "name": "Approval",
+            "category": "other",
+            "type": "select",
+            "currentValue": approval_val,
+            "options": [
+                {{"value": "ask", "name": "Ask"}},
+                {{"value": "auto", "name": "Auto"}},
+            ],
+        }},
+    ]
+
+def emit_commands(sid):
+    cmds = [
+        {{"name": "review", "description": "Review target file", "input": {{"hint": "<file>"}}}}
+    ]
+    for i in range(1, 10):
+        cmds.append({{"name": f"cmd{{i}}", "description": f"Mock slash command {{i}}"}})
+    emit({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{
+            "sessionId": sid,
+            "update": {{
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": cmds,
+            }},
+        }},
+    }})
+
+current_model = "claude-sonnet"
+current_think = "low"
+current_mode = "code"
+current_approval = "ask"
+active_session = "acp-panel-1"
+default_turns = {{
+    "acp-boot-1": [("Boot prompt", "Boot reply", "cursor-boot-1")],
+    "acp-proj-1": [("Proj 1 prompt", "Proj 1 reply", "cursor-proj1-1")],
+    "acp-proj-2": [("Proj 2 prompt", "Proj 2 reply", "cursor-proj2-1")],
+    "acp-other-1": [("Other prompt", "Other reply", "cursor-other-1")],
+    "acp-nocwd-1": [("Nocwd prompt", "Nocwd reply", "cursor-nocwd-1")],
+}}
+
+def load_state():
+    if os.path.isfile(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {{
+        "new_seq": 0,
+        "fork_seq": 0,
+        "turn_seq": 0,
+        "perm_seq": 0,
+        "session_turns": default_turns,
+    }}
+
+def save_state():
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+state = load_state()
+session_turns = state["session_turns"]
+pending_prompt = None
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    log({{"method": method, "id": req_id, "params": params}})
+
+    if method == "initialize":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "sessionCapabilities": {{
+                        "list": {{}},
+                        "fork": {{}},
+                        "title": {{}},
+                    }},
+                }},
+            }},
+        }})
+    elif method == "session/new":
+        state["new_seq"] += 1
+        new_seq = state["new_seq"]
+        active_session = "acp-panel-1" if new_seq == 1 else f"acp-new-{{new_seq}}"
+        session_turns.setdefault(active_session, [])
+        save_state()
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": active_session,
+                "modes": make_modes(current_mode),
+                "configOptions": make_config(current_model, current_think, current_approval),
+            }},
+        }})
+        emit_commands(active_session)
+    elif method == "session/list":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessions": [
+                    {{
+                        "sessionId": "acp-proj-1",
+                        "cwd": DEFAULT_ROOT,
+                        "title": "Project Session One",
+                        "updatedAt": "2026-01-04T12:00:00Z",
+                    }},
+                    {{
+                        "sessionId": "acp-proj-2",
+                        "cwd": DEFAULT_ROOT,
+                        "title": "Project Session Two",
+                        "updatedAt": "2026-01-03T12:00:00Z",
+                    }},
+                    {{
+                        "sessionId": "acp-other-1",
+                        "cwd": "/tmp/other-repo",
+                        "title": "Other Repo Chat",
+                        "updatedAt": "2026-01-02T12:00:00Z",
+                    }},
+                    {{
+                        "sessionId": "acp-nocwd-1",
+                        "title": "Unscoped Chat",
+                        "updatedAt": "2026-01-01T12:00:00Z",
+                    }},
+                ]
+            }},
+        }})
+    elif method == "session/load":
+        sid = params.get("sessionId", "acp-proj-1")
+        if sid == "acp-proj-2":
+            time.sleep(0.08)
+        active_session = sid
+        for u_text, a_text, cid in session_turns.get(sid, []):
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "user_message_chunk",
+                        "content": {{"type": "text", "text": u_text}},
+                    }},
+                }},
+            }})
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": a_text}},
+                    }},
+                }},
+            }})
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "cursor_update",
+                        "cursorId": cid,
+                    }},
+                }},
+            }})
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": sid,
+                "modes": make_modes(current_mode),
+                "configOptions": make_config(current_model, current_think, current_approval),
+            }},
+        }})
+        emit_commands(sid)
+    elif method == "session/fork":
+        state["fork_seq"] += 1
+        fork_seq = state["fork_seq"]
+        src_sid = params.get("sessionId", active_session)
+        new_sid = f"{{src_sid}}-fork-{{fork_seq}}"
+        turns = list(session_turns.get(src_sid, []))
+        cursor_id = params.get("cursorId")
+        if cursor_id:
+            kept = []
+            for t in turns:
+                kept.append(t)
+                if t[2] == cursor_id:
+                    break
+            session_turns[new_sid] = kept
+        else:
+            session_turns[new_sid] = turns
+        active_session = new_sid
+        save_state()
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": new_sid,
+                "modes": make_modes(current_mode),
+                "configOptions": make_config(current_model, current_think, current_approval),
+            }},
+        }})
+        emit_commands(new_sid)
+    elif method == "session/set_mode":
+        current_mode = params.get("modeId", current_mode)
+        emit({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": active_session,
+                "update": {{
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": current_mode,
+                }},
+            }},
+        }})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val:
+            current_model = val
+        elif cid == "thought_level" and val:
+            current_think = val
+        elif cid == "approval_policy" and val:
+            current_approval = val
+        emit({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"configOptions": make_config(current_model, current_think, current_approval)}},
+        }})
+    elif method == "session/set_title":
+        emit({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", active_session)
+        prompt_items = params.get("prompt") or []
+        prompt_text = " ".join(p.get("text", "") for p in prompt_items if p.get("type") == "text")
+        target_file = os.path.join(DEFAULT_ROOT, "src", "lib.rs")
+        state["turn_seq"] += 1
+        turn_seq = state["turn_seq"]
+        cid = f"cursor-{{turn_seq}}"
+        save_state()
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {{"content": "Inspect repository state", "status": "completed"}},
+                        {{"content": "Apply requested edit", "status": "in_progress"}},
+                        {{"content": "Run targeted tests", "status": "pending"}},
+                    ],
+                }},
+            }},
+        }})
+        if "with-permission" in prompt_text or "stream-slow" in prompt_text:
+            state["perm_seq"] += 1
+            perm_seq = state["perm_seq"]
+            perm_id = f"acp-perm-{{perm_seq}}"
+            save_state()
+            pending_prompt = (req_id, sid, prompt_text, cid, perm_id)
+            if "with-permission" in prompt_text:
+                emit({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": sid,
+                        "update": {{
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {{"type": "text", "text": "Checking ACP edit."}},
+                        }},
+                    }},
+                }})
+                emit({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": sid,
+                        "update": {{
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": f"acp-tc-{{turn_seq}}",
+                            "title": "Edit src/lib.rs",
+                            "kind": "edit",
+                            "status": "completed",
+                            "locations": [{{"path": target_file, "line": 1}}],
+                        }},
+                    }},
+                }})
+            else:
+                emit({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": sid,
+                        "update": {{
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {{"type": "text", "text": "Streaming response..."}},
+                        }},
+                    }},
+                }})
+            emit({{
+                "jsonrpc": "2.0",
+                "id": perm_id,
+                "method": "session/request_permission",
+                "params": {{
+                    "sessionId": sid,
+                    "toolCall": {{
+                        "toolCallId": f"acp-perm-tc-{{turn_seq}}",
+                        "title": "Apply ACP change",
+                        "kind": "edit",
+                        "rawInput": {{"command": "cargo test --lib"}},
+                        "locations": [{{"path": target_file, "line": 1}}],
+                    }},
+                    "options": [
+                        {{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}},
+                        {{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}},
+                    ],
+                }},
+            }})
+        else:
+            reply_text = f"Reply to: {{prompt_text}}"
+            session_turns.setdefault(sid, []).append((prompt_text, reply_text, cid))
+            save_state()
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": reply_text}},
+                    }},
+                }},
+            }})
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "cursor_update",
+                        "cursorId": cid,
+                    }},
+                }},
+            }})
+            emit({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method is None and pending_prompt is not None and req_id == pending_prompt[4]:
+        pid, sid, prompt_text, cid, _ = pending_prompt
+        pending_prompt = None
+        reply_text = "ACP edit complete." if "with-permission" in prompt_text else "Slow stream done."
+        session_turns.setdefault(sid, []).append((prompt_text, reply_text, cid))
+        save_state()
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": reply_text}},
+                }},
+            }},
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": cid,
+                }},
+            }},
+        }})
+        emit({{"jsonrpc": "2.0", "id": pid, "result": {{"stopReason": "end_turn"}}}})
+    elif method is not None and req_id is not None:
+        emit({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "Method not found"}}}})
+"#
+    );
+    fs::write(&script_path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(script_path)
+}
+
+#[test]
+fn agent_panel_acp_restart_persistence_and_project_session_filtering() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> bool { true }\n")?;
+    init_git_repo(&root)?;
+
+    let pi_log = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+    let acp_log = fixture.path().join("mock_acp_log.jsonl");
+    let mock_acp = write_mock_acp_full_script(fixture.path(), &acp_log, &root)?;
+
+    // Default profile is `pi`, but persisted session selects `acp`.
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\nargs = [\"acp\"]\n",
+        mock_pi.to_string_lossy(),
+        mock_acp.to_string_lossy(),
+    );
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, &config_toml)?;
+    let state_dir = fixture.path().join("state");
+
+    {
+        let repo = crate::repository::Repository::open(&root)?;
+        let store = Store::new(state_dir.clone())?;
+        store.save_session(
+            &repo,
+            &crate::session::WorktreeSession {
+                agent_open: Some(true),
+                agent_profile: Some("acp".into()),
+                agent_session_path: Some(PathBuf::from("acp-boot-1")),
+                ..Default::default()
+            },
+        )?;
+    }
+
+    let open_workspace =
+        |session_root: &Path| -> Result<(TestAppContext, Entity<Workspace>, AnyWindowHandle)> {
+            let config = ConfigFile::load(Some(config_path.clone()));
+            let store = Arc::new(Store::new(state_dir.clone())?);
+            let mut app = TestAppContext::build_with_text_system(
+                TestDispatcher::new(0),
+                None,
+                crate::test_support::text_system(cfg!(target_os = "linux")),
+            );
+            app.update(gpui_component::init);
+            let mut workspace = None;
+            let (_, visual) = app.add_window_view(|window, cx| {
+                let view = cx.new(|cx| {
+                    Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+                });
+                workspace = Some(view.clone());
+                Root::new(view, window, cx)
+            });
+            let workspace = workspace.unwrap();
+            let handle = visual.update(|window, _| window.window_handle());
+            visual.simulate_resize(size(px(1100.), px(720.)));
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_repository(
+                        Location {
+                            root: session_root.to_path_buf(),
+                            file: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            });
+            Ok((app, workspace, handle))
+        };
+
+    // Boot #1: must automatically start ACP (NOT pi) and load sessions without manual profile switch.
+    {
+        let (app, workspace, handle) = open_workspace(&root)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        wait(visual, "acp booted and sessions loaded", |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.active_agent_profile().id == "acp"
+                        && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-boot-1")
+                        && ws.agent_panel.sessions.len() == 4
+                })
+        })?;
+        assert!(
+            !pi_log.exists(),
+            "pi must not start when session profile is acp"
+        );
+
+        // Open session picker -> by default `This project` is selected and only 2 current-repo sessions show.
+        let trigger = visual
+            .debug_bounds("agent-session-picker-trigger")
+            .expect("session picker trigger");
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        wait(visual, "project-filtered session picker open", |visual| {
+            visual.debug_bounds("agent-session-picker").is_some()
+                && visual.debug_bounds("agent-sessions-this-project").is_some()
+                && visual.debug_bounds("agent-sessions-all-projects").is_some()
+                && visual
+                    .debug_bounds("agent-session-row:acp-proj-1")
+                    .is_some()
+                && visual
+                    .debug_bounds("agent-session-row:acp-proj-2")
+                    .is_some()
+        })?;
+        assert!(
+            visual
+                .debug_bounds("agent-session-row:acp-other-1")
+                .is_none()
+        );
+        assert!(
+            visual
+                .debug_bounds("agent-session-row:acp-nocwd-1")
+                .is_none()
+        );
+        assert!(
+            visual
+                .debug_bounds("agent-sessions-other-projects")
+                .is_none()
+        );
+
+        // Toggle `All` -> other-project & unknown-cwd sessions appear under `Other projects`.
+        let all_btn = visual
+            .debug_bounds("agent-sessions-all-projects")
+            .expect("all projects button");
+        visual.simulate_click(all_btn.center(), Modifiers::none());
+        wait(visual, "all-projects sessions shown", |visual| {
+            visual
+                .debug_bounds("agent-sessions-other-projects")
+                .is_some()
+                && visual
+                    .debug_bounds("agent-session-row:acp-other-1")
+                    .is_some()
+                && visual
+                    .debug_bounds("agent-session-row:acp-nocwd-1")
+                    .is_some()
+        })?;
+
+        // Switch to `acp-proj-2` -> observe loading indicator, title backfill, and persisted session ID.
+        let row2 = visual
+            .debug_bounds("agent-session-row:acp-proj-2")
+            .expect("acp-proj-2 row");
+        visual.simulate_click(row2.center(), Modifiers::none());
+        wait(visual, "session loading indicator visible", |visual| {
+            visual.debug_bounds("agent-session-loading").is_some()
+        })?;
+        wait(
+            visual,
+            "acp-proj-2 loaded with backfilled title",
+            |visual| {
+                visual.debug_bounds("agent-session-loading").is_none()
+                    && visual.update(|_, cx| {
+                        let ws = workspace.read(cx);
+                        ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-proj-2")
+                            && ws.derived_session_title() == "Project Session Two"
+                            && ws.session.agent_session_path.as_deref()
+                                == Some(Path::new("acp-proj-2"))
+                    })
+            },
+        )?;
+
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.flush_session(cx).unwrap();
+            });
+        });
+    }
+
+    // Boot #2: verify restart restores `acp-proj-2` via `session/load`.
+    let acp_log_len_before_reboot = fs::read_to_string(&acp_log)?.lines().count();
+    {
+        let (app, workspace, handle) = open_workspace(&root)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        wait(visual, "rebooted workspace restored acp-proj-2", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.active_agent_profile().id == "acp"
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-proj-2")
+                    && ws.session.agent_session_path.as_deref() == Some(Path::new("acp-proj-2"))
+            })
+        })?;
+        let new_lines: Vec<&str> = fs::read_to_string(&acp_log)?
+            .lines()
+            .skip(acp_log_len_before_reboot)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .leak()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            new_lines
+                .iter()
+                .any(|l| l.contains("\"session/load\"") && l.contains("\"acp-proj-2\"")),
+            "expected reboot to send session/load for acp-proj-2, got: {new_lines:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_acp_completions_actions_modes_permission_plan_edit_and_queue() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    for i in 0..9 {
+        fs::write(
+            root.join(format!("src/file_{i}.rs")),
+            format!("pub fn f{i}() -> usize {{ {i} }}\n"),
+        )?;
+        let skill_dir = root.join(format!(".agents/skills/skill-{i}"));
+        fs::create_dir_all(&skill_dir)?;
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: skill-{i}\ndescription: Skill number {i}\n---\nDo {i}\n"),
+        )?;
+    }
+    init_git_repo(&root)?;
+
+    let pi_log = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+    let acp_log = fixture.path().join("mock_acp_full_log.jsonl");
+    let mock_acp = write_mock_acp_full_script(fixture.path(), &acp_log, &root)?;
+
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\nargs = [\"acp\"]\n",
+        mock_pi.to_string_lossy(),
+        mock_acp.to_string_lossy(),
+    );
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, &config_toml)?;
+    let config = ConfigFile::load(Some(config_path));
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    let handle = app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::app_coordinator::AppCoordinator::init(store, config, cx);
+        crate::workspace::app_coordinator::AppCoordinator::open_repository_window(
+            Some(Location {
+                root: root.clone(),
+                file: None,
+            }),
+            None,
+            false,
+            false,
+            cx,
+        )
+    })?;
+    let workspace = handle.update(&mut app, |root, _, cx| {
+        root.downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap()
+    })?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.simulate_resize(size(px(1100.), px(720.)));
+    frame(visual);
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi idle", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.active_handle.is_some()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+        })
+    })?;
+
+    // Switch to ACP profile.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.select_agent_profile("acp".into(), window, cx);
+        });
+    });
+    wait(
+        visual,
+        "acp ready with modes, config options, files, commands, and skills",
+        |visual| {
+            visual.debug_bounds("agent-mode-picker").is_some()
+                && visual
+                    .debug_bounds("agent-config-opt:approval_policy")
+                    .is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                        && ws.agent_panel.repo_files_cache.len() > 8
+                        && ws.agent_panel.available_commands.len() > 8
+                        && ws.agent_panel.local_skills.len() > 8
+                })
+        },
+    )?;
+
+    // 1. Verify @, /, $ completions with >8 candidates stay compact (<= 164px) and accept items.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+    });
+    visual.simulate_input("@");
+    wait(visual, "@ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    let at_popup = visual.debug_bounds("agent-at-completion-popup").unwrap();
+    assert!(
+        at_popup.size.height <= px(164.),
+        "@ completion popup height must stay compact (<=164px), got {:?}",
+        at_popup.size.height
+    );
+    visual.simulate_keystrokes("escape");
+    wait(visual, "@ completion dismissed", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        });
+    });
+    visual.simulate_input("/");
+    wait(visual, "/ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    let slash_popup = visual.debug_bounds("agent-at-completion-popup").unwrap();
+    assert!(
+        slash_popup.size.height <= px(164.),
+        "/ completion popup height must stay compact (<=164px), got {:?}",
+        slash_popup.size.height
+    );
+    visual.simulate_keystrokes("down tab");
+    wait(visual, "/ command inserted", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .starts_with('/')
+            })
+    })?;
+
+    visual.simulate_input("$skill");
+    wait(visual, "$ skill completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    let skill_popup = visual.debug_bounds("agent-at-completion-popup").unwrap();
+    assert!(
+        skill_popup.size.height <= px(164.),
+        "$ completion popup height must stay compact (<=164px), got {:?}",
+        skill_popup.size.height
+    );
+    visual.simulate_keystrokes("down tab");
+    wait(visual, "$ skill inserted", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .contains("$skill-")
+            })
+    })?;
+
+    // 2. Verify native mode picker and extra configOptions picker.
+    let mode_btn = visual.debug_bounds("agent-mode-picker").unwrap();
+    visual.simulate_click(mode_btn.center(), Modifiers::none());
+    wait(visual, "mode menu open", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down down enter");
+    wait(visual, "mode switched to ask", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.current_mode_id.as_deref() == Some("ask")
+        })
+    })?;
+
+    let opt_btn = visual
+        .debug_bounds("agent-config-opt:approval_policy")
+        .unwrap();
+    visual.simulate_click(opt_btn.center(), Modifiers::none());
+    wait(visual, "approval_policy menu open", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down down enter");
+    wait(visual, "approval_policy updated to auto", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .config_options
+                .iter()
+                .any(|o| o.id == "approval_policy" && o.current_value == "auto")
+        })
+    })?;
+
+    // 3. Send prompt -> plan strip + rich Permission card (detail + clickable location + buttons).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("with-permission", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(
+        visual,
+        "plan strip and rich permission card rendered",
+        |visual| {
+            visual.debug_bounds("agent-plan-strip").is_some()
+                && visual.debug_bounds("agent-plan-entries").is_some()
+                && visual.debug_bounds("agent-permission-detail").is_some()
+                && visual.debug_bounds("agent-permission-loc:0").is_some()
+                && visual.debug_bounds("agent-interaction-option:0").is_some()
+                && visual.debug_bounds("agent-interaction-option:1").is_some()
+        },
+    )?;
+
+    // Toggle plan strip collapsed and expanded again.
+    let plan_toggle = visual.debug_bounds("agent-plan-toggle").unwrap();
+    visual.simulate_click(plan_toggle.center(), Modifiers::none());
+    wait(visual, "plan collapsed", |visual| {
+        visual.debug_bounds("agent-plan-entries").is_none()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.plan_collapsed)
+    })?;
+    let plan_toggle = visual.debug_bounds("agent-plan-toggle").unwrap();
+    visual.simulate_click(plan_toggle.center(), Modifiers::none());
+    wait(visual, "plan expanded", |visual| {
+        visual.debug_bounds("agent-plan-entries").is_some()
+            && visual.update(|_, cx| !workspace.read(cx).agent_panel.plan_collapsed)
+    })?;
+
+    // Click permission location chip -> opens src/lib.rs; then approve permission -> settles.
+    let loc_chip = visual.debug_bounds("agent-permission-loc:0").unwrap();
+    visual.simulate_click(loc_chip.center(), Modifiers::none());
+    wait(visual, "permission location opened src/lib.rs", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .files
+                .contains_key(Path::new("src/lib.rs"))
+        })
+    })?;
+    let allow_btn = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    visual.simulate_click(allow_btn.center(), Modifiers::none());
+    wait(visual, "acp permission turn settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active()
+                && ws.agent_panel.pending_interaction.is_none()
+                && ws.agent_panel.transcript.len() == 2
+        })
+    })?;
+
+    // 4. Session actions menu: Copy session ID, Copy deep link, Fork session, and handle_open_urls.
+    let actions_btn = visual.debug_bounds("agent-session-actions").unwrap();
+    visual.simulate_click(actions_btn.center(), Modifiers::none());
+    wait(visual, "session actions open for copy id", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down down down enter");
+    frame(visual);
+    let copied_id = visual
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert_eq!(copied_id, "acp-panel-1");
+
+    let actions_btn = visual.debug_bounds("agent-session-actions").unwrap();
+    visual.simulate_click(actions_btn.center(), Modifiers::none());
+    wait(visual, "session actions open for copy deeplink", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down down down down enter");
+    frame(visual);
+    let copied_deeplink = visual
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert!(
+        copied_deeplink.starts_with("stroll://agent?")
+            && copied_deeplink.contains("profile=acp")
+            && copied_deeplink.contains("session=acp-panel-1"),
+        "unexpected copied deeplink: {copied_deeplink}"
+    );
+
+    let actions_btn = visual.debug_bounds("agent-session-actions").unwrap();
+    visual.simulate_click(actions_btn.center(), Modifiers::none());
+    wait(visual, "session actions open for fork", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down down enter");
+    wait(visual, "session forked", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("acp-panel-1-fork-1")
+        })
+    })?;
+
+    // Switch to pi profile, then open copied deeplink via AppCoordinator::handle_open_urls.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.select_agent_profile("pi".into(), window, cx);
+        });
+    });
+    wait(visual, "switched to pi profile", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.active_agent_profile().id == "pi"
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+        })
+    })?;
+    app.update(|cx| {
+        crate::workspace::app_coordinator::AppCoordinator::handle_open_urls(
+            vec![copied_deeplink],
+            cx,
+        );
+    });
+    wait(
+        visual,
+        "deeplink restored acp profile and acp-panel-1",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.active_agent_profile().id == "acp"
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                    && ws.agent_panel.transcript.len() == 2
+            })
+        },
+    )?;
+
+    // Let copy confirmation toasts auto-dismiss before interacting with bottom-right composer controls.
+    visual.executor().advance_clock(Duration::from_secs(6));
+    frame(visual);
+
+    // 5. ACP message-level Edit (cursorId for turn 1, session/new for turn 0) & Cancel restore.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("second turn", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "second turn settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && ws.agent_panel.transcript.len() == 4
+        }) && visual.debug_bounds("agent-user-edit:2").is_some()
+            && visual.debug_bounds("agent-user-edit:0").is_some()
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("unsent draft", window, cx);
+            });
+        });
+    });
+    frame(visual);
+
+    // Edit turn 1 -> forks via cursorId, then cancel restores acp-panel-1 & draft.
+    let edit_turn_1 = visual.debug_bounds("agent-user-edit:2").unwrap();
+    visual.simulate_click(edit_turn_1.center(), Modifiers::none());
+    wait(visual, "turn 1 edit mode open via cursorId", |visual| {
+        visual.debug_bounds("agent-edit-mode-banner").is_some()
+            && visual.debug_bounds("agent-edit-cancel-button").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "second turn"
+                    && ws.agent_panel.transcript.len() == 2
+            })
+    })?;
+    let cancel_btn = visual.debug_bounds("agent-edit-cancel-button").unwrap();
+    visual.simulate_click(cancel_btn.center(), Modifiers::none());
+    wait(
+        visual,
+        "turn 1 edit cancelled and conversation restored",
+        |visual| {
+            visual.debug_bounds("agent-edit-mode-banner").is_none()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                        && ws.agent_panel.transcript.len() == 4
+                        && ws.agent_panel.composer_input.read(cx).value().as_str() == "unsent draft"
+                })
+        },
+    )?;
+
+    // Edit turn 0 -> forks via session/new, then cancel restores acp-panel-1.
+    let edit_turn_0 = visual.debug_bounds("agent-user-edit:0").unwrap();
+    visual.simulate_click(edit_turn_0.center(), Modifiers::none());
+    wait(visual, "turn 0 edit mode open via session/new", |visual| {
+        visual.debug_bounds("agent-edit-mode-banner").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "with-permission"
+                    && ws.agent_panel.transcript.is_empty()
+            })
+    })?;
+    let cancel_btn = visual.debug_bounds("agent-edit-cancel-button").unwrap();
+    visual.simulate_click(cancel_btn.center(), Modifiers::none());
+    wait(
+        visual,
+        "turn 0 edit cancelled and conversation restored",
+        |visual| {
+            visual.debug_bounds("agent-edit-mode-banner").is_none()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                        && ws.agent_panel.transcript.len() == 4
+                })
+        },
+    )?;
+
+    // 6. Streaming prompt queues via agent-queue-button and auto-sends on settle.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("stream-slow", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(
+        visual,
+        "stream-slow active with permission prompt",
+        |visual| {
+            visual.debug_bounds("agent-interaction-option:0").is_some()
+                && visual.update(|_, cx| workspace.read(cx).agent_panel.is_streaming_or_active())
+        },
+    )?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("queued follow up", window, cx);
+            });
+        });
+    });
+    wait(visual, "agent-queue-button visible", |visual| {
+        visual.debug_bounds("agent-queue-button").is_some()
+    })?;
+    let queue_btn = visual.debug_bounds("agent-queue-button").unwrap();
+    visual.simulate_click(queue_btn.center(), Modifiers::none());
+    wait(visual, "prompt queued locally", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.local_queued_prompts == ["queued follow up"]
+                && ws.agent_panel.composer_input.read(cx).value().is_empty()
+        })
+    })?;
+
+    // Approve pending permission -> stream-slow finishes -> queued prompt auto-sends & finishes.
+    let allow_btn = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    visual.simulate_click(allow_btn.center(), Modifiers::none());
+    wait(visual, "queued prompt auto-sent and settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active()
+                && ws.agent_panel.local_queued_prompts.is_empty()
+                && ws.agent_panel.transcript.iter().any(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Assistant { blocks, .. }
+                        if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text == "Reply to: queued follow up"))
+                    )
+                })
+        })
+    })?;
+
+    let log_text = fs::read_to_string(&acp_log)?;
+    assert!(log_text.contains("\"session/set_mode\""));
+    assert!(log_text.contains("\"session/set_config_option\""));
+    assert!(log_text.contains("\"session/fork\""));
+    assert!(log_text.contains("\"cursorId\""));
 
     Ok(())
 }

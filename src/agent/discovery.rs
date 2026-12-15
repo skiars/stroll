@@ -18,15 +18,28 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
 const TITLE_SNIPPET_CHARS: usize = 80;
 
-/// Probes configured agent profiles by resolving their executables and running `--version`.
+/// Probes configured agent profiles concurrently by resolving their executables and running
+/// `--version`, preserving the input slice order.
 pub(crate) fn probe_profiles(
     profiles: &[AgentProfile],
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Vec<AgentProbeResult> {
-    profiles
-        .iter()
-        .map(|profile| probe_profile(profile, env))
-        .collect()
+    if profiles.len() <= 1 {
+        return profiles
+            .iter()
+            .map(|profile| probe_profile(profile, env))
+            .collect();
+    }
+    thread::scope(|scope| {
+        let handles: Vec<_> = profiles
+            .iter()
+            .map(|profile| scope.spawn(move || probe_profile(profile, env)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("probe_profile thread panicked"))
+            .collect()
+    })
 }
 
 fn probe_profile(
@@ -555,5 +568,176 @@ pub(crate) fn delete_pi_session_file(
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Scans repo-local and user-home skill directories for `<skill>/SKILL.md` files.
+///
+/// Repo-local skills take precedence over user-home skills when names collide.
+#[cfg(feature = "desktop")]
+#[allow(dead_code)]
+pub(crate) fn scan_local_skills(repo_root: &Path) -> Vec<super::protocol::AgentCommandInfo> {
+    scan_local_skills_with_home(repo_root, dirs::home_dir().as_deref())
+}
+
+#[cfg(feature = "desktop")]
+#[allow(dead_code)]
+pub(crate) fn scan_local_skills_with_home(
+    repo_root: &Path,
+    home_dir: Option<&Path>,
+) -> Vec<super::protocol::AgentCommandInfo> {
+    let mut roots = vec![
+        repo_root.join(".agents").join("skills"),
+        repo_root.join(".codex").join("skills"),
+    ];
+    if let Some(home) = home_dir {
+        roots.push(home.join(".agents").join("skills"));
+        roots.push(home.join(".codex").join("skills"));
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut skills = Vec::new();
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        subdirs.sort();
+
+        for subdir in subdirs {
+            let skill_md = subdir.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&skill_md) else {
+                continue;
+            };
+            let fallback_name = subdir
+                .file_name()
+                .and_then(OsStr::to_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("skill");
+            let (parsed_name, description) = parse_skill_frontmatter(&content);
+            let name = parsed_name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| fallback_name.to_owned());
+            if !seen_names.insert(name.clone()) {
+                continue;
+            }
+            skills.push(super::protocol::AgentCommandInfo {
+                name,
+                description: description.unwrap_or_default(),
+                input_hint: None,
+                is_skill: true,
+            });
+        }
+    }
+
+    skills
+}
+
+#[cfg(feature = "desktop")]
+fn parse_skill_frontmatter(content: &str) -> (Option<String>, Option<String>) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return (None, None);
+    };
+    if first.trim() != "---" {
+        return (None, None);
+    }
+
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut active_multiline_key: Option<&str> = None;
+    let mut multiline_buf = String::new();
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+
+        if let Some(key) = active_multiline_key {
+            if raw_line.starts_with(' ') || raw_line.starts_with('\t') || trimmed.is_empty() {
+                if !trimmed.is_empty() {
+                    if !multiline_buf.is_empty() {
+                        multiline_buf.push(' ');
+                    }
+                    multiline_buf.push_str(trimmed);
+                }
+                continue;
+            }
+            let val = multiline_buf.trim().to_owned();
+            if !val.is_empty() {
+                match key {
+                    "name" => name = Some(val),
+                    "description" => description = Some(val),
+                    _ => {}
+                }
+            }
+            multiline_buf.clear();
+            active_multiline_key = None;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = rest.trim();
+        if val == "|" || val == ">" || val == "|-" || val == ">-" || val.is_empty() {
+            if matches!(key, "name" | "description") {
+                active_multiline_key = Some(key);
+                multiline_buf.clear();
+            }
+            continue;
+        }
+        let cleaned = strip_yaml_quotes(val);
+        if cleaned.is_empty() {
+            continue;
+        }
+        match key {
+            "name" => name = Some(cleaned),
+            "description" => description = Some(cleaned),
+            _ => {}
+        }
+    }
+
+    if let Some(key) = active_multiline_key {
+        let val = multiline_buf.trim().to_owned();
+        if !val.is_empty() {
+            match key {
+                "name" => name = Some(val),
+                "description" => description = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    (name, description)
+}
+
+#[cfg(feature = "desktop")]
+fn strip_yaml_quotes(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }

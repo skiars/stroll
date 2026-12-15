@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use super::{
     AgentEndpoint, AgentLaunch,
     protocol::{
-        AgentCapabilities, AgentCommand, AgentDriver, AgentEvent, AgentModelInfo, AgentRunState,
-        AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode, ExtensionStatus,
-        ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse, NotifyLevel,
-        ToolCallStatus, TranscriptItem, WidgetPlacement,
+        AgentCapabilities, AgentCommand, AgentCommandInfo, AgentDriver, AgentEvent, AgentModelInfo,
+        AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode,
+        ExtensionStatus, ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse,
+        NotifyLevel, ToolCallStatus, TranscriptItem, WidgetPlacement,
     },
     transport::{Transport, TransportEvent},
 };
@@ -49,6 +49,7 @@ enum PendingKind {
     SetThinkingLevel { level: String },
     ForkMessages,
     Fork,
+    Commands,
     Generic { command: &'static str },
 }
 
@@ -87,6 +88,9 @@ impl PiDriver {
             supports_compaction: true,
             supports_bash: true,
             supports_fork: true,
+            supports_session_fork: false,
+            supports_session_rename: true,
+            supports_modes: false,
         }
     }
 
@@ -510,7 +514,12 @@ impl PiSession {
                     json!({ "type": "get_session_stats" }),
                 );
             }
-            AgentCommand::ListSessions | AgentCommand::Shutdown => {}
+            AgentCommand::ListSessions
+            | AgentCommand::ListSessionsMore { .. }
+            | AgentCommand::SetMode { .. }
+            | AgentCommand::SetConfigOption { .. }
+            | AgentCommand::ForkSession
+            | AgentCommand::Shutdown => {}
         }
     }
 
@@ -939,6 +948,12 @@ impl PiSession {
                     self.emit(AgentEvent::Error(format!("{command}: {error}")));
                 }
             }
+            PendingKind::Commands => {
+                if success && let Some(data) = data {
+                    let commands = parse_commands_response(data);
+                    self.emit(AgentEvent::AvailableCommandsUpdated(commands));
+                }
+            }
         }
     }
 
@@ -968,6 +983,7 @@ impl PiSession {
             PendingKind::ForkMessages,
             json!({ "type": "get_fork_messages" }),
         );
+        self.send_rpc(PendingKind::Commands, json!({ "type": "get_commands" }));
     }
 
     fn handle_message_start(&mut self, record: &Value) {
@@ -1663,6 +1679,36 @@ fn apply_tool_result_to_items(items: &mut [TranscriptItem], message: &Value) {
             }
         }
     }
+}
+
+fn parse_commands_response(data: &Value) -> Vec<AgentCommandInfo> {
+    let Some(commands) = data.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    commands
+        .iter()
+        .filter_map(|item| {
+            let raw_name = item.get("name").and_then(Value::as_str)?.trim();
+            let name = raw_name.strip_prefix('/').unwrap_or(raw_name).trim();
+            if name.is_empty() {
+                return None;
+            }
+            let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+            let is_skill = source == "skill" || name.starts_with("skill:");
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            Some(AgentCommandInfo {
+                name: name.to_owned(),
+                description,
+                input_hint: None,
+                is_skill,
+            })
+        })
+        .collect()
 }
 
 fn parse_models_response(data: &Value) -> Vec<AgentModelInfo> {

@@ -26,46 +26,215 @@ use crate::{
     },
 };
 
-use super::{AtCompletionState, ContextAttachment};
+use super::{CompletionTrigger, ComposerCompletionState, ContextAttachment};
 
-const MAX_AT_COMPLETIONS: usize = 10;
-const MAX_FILE_MENU_ITEMS: usize = 30;
+const MAX_COMPLETIONS: usize = 10;
+const MAX_FILE_MENU_ITEMS: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinSlashCommand {
+    New,
+    Fork,
+}
+
+#[derive(Clone)]
+enum CompletionCandidate {
+    File(String),
+    Command {
+        name: String,
+        description: String,
+        input_hint: Option<String>,
+        builtin: Option<BuiltinSlashCommand>,
+    },
+    Skill {
+        name: String,
+        description: String,
+    },
+}
+
+fn fuzzy_match_score(candidate: &str, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(3);
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    let query_lower = query.to_ascii_lowercase();
+    if cand_lower.starts_with(&query_lower) {
+        return Some(3);
+    }
+    if cand_lower.contains(&query_lower) {
+        return Some(2);
+    }
+    let mut q_chars = query_lower.chars().peekable();
+    for ch in cand_lower.chars() {
+        if q_chars.peek() == Some(&ch) {
+            q_chars.next();
+        }
+    }
+    q_chars.peek().is_none().then_some(1)
+}
 
 impl Workspace {
-    pub(super) fn update_at_completion(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_composer_completion(&mut self, cx: &mut Context<Self>) {
         let state = self.agent_panel.composer_input.read(cx);
         let text = state.value().to_string();
         let cursor = state.cursor().min(text.len());
         let before = &text[..cursor];
 
-        let Some(at_pos) = before.rfind('@') else {
-            self.agent_panel.at_completion = None;
+        let token_start = before
+            .char_indices()
+            .rfind(|(_, ch)| ch.is_whitespace())
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+        let token = &before[token_start..];
+
+        let (trigger, query) = if let Some(q) = token.strip_prefix('@') {
+            (CompletionTrigger::File, q)
+        } else if let Some(q) = token.strip_prefix('/') {
+            (CompletionTrigger::Command, q)
+        } else if let Some(q) = token.strip_prefix('$') {
+            (CompletionTrigger::Skill, q)
+        } else {
+            self.agent_panel.completion = None;
             return;
         };
-        if at_pos > 0 {
-            let prev = before[..at_pos].chars().next_back();
-            if prev.is_some_and(|ch| !ch.is_whitespace()) {
-                self.agent_panel.at_completion = None;
-                return;
-            }
-        }
-        let query = &before[at_pos + 1..];
-        if query.chars().any(char::is_whitespace) {
-            self.agent_panel.at_completion = None;
-            return;
-        }
 
         let selected_index = self
             .agent_panel
-            .at_completion
+            .completion
             .as_ref()
-            .filter(|prev| prev.replace_range.start == at_pos)
+            .filter(|prev| prev.trigger == trigger && prev.replace_range.start == token_start)
             .map_or(0, |prev| prev.selected_index);
-        self.agent_panel.at_completion = Some(AtCompletionState {
-            replace_range: at_pos..cursor,
+        self.agent_panel.completion = Some(ComposerCompletionState {
+            trigger,
+            replace_range: token_start..cursor,
             query: query.to_owned(),
             selected_index,
         });
+    }
+
+    fn collect_completion_candidates(
+        &self,
+        state: &ComposerCompletionState,
+    ) -> Vec<CompletionCandidate> {
+        match state.trigger {
+            CompletionTrigger::File => self
+                .collect_agent_repo_files(&state.query, MAX_COMPLETIONS)
+                .into_iter()
+                .map(CompletionCandidate::File)
+                .collect(),
+            CompletionTrigger::Command => {
+                let mut seen = BTreeSet::new();
+                let mut scored: Vec<(u8, CompletionCandidate)> = Vec::new();
+
+                let mut push_cmd =
+                    |name: String,
+                     description: String,
+                     input_hint: Option<String>,
+                     builtin: Option<BuiltinSlashCommand>| {
+                        let clean = name.trim().trim_start_matches('/').to_owned();
+                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                            return;
+                        }
+                        if let Some(score) = fuzzy_match_score(&clean, &state.query) {
+                            scored.push((
+                                score,
+                                CompletionCandidate::Command {
+                                    name: clean,
+                                    description,
+                                    input_hint,
+                                    builtin,
+                                },
+                            ));
+                        }
+                    };
+
+                for cmd in &self.agent_panel.available_commands {
+                    if cmd.is_skill && !cmd.name.starts_with('/') {
+                        continue;
+                    }
+                    let clean = cmd.name.trim().trim_start_matches('/');
+                    let builtin = match clean {
+                        "new" => Some(BuiltinSlashCommand::New),
+                        "fork" if self.agent_panel.capabilities.supports_session_fork => {
+                            Some(BuiltinSlashCommand::Fork)
+                        }
+                        _ => None,
+                    };
+                    push_cmd(
+                        clean.to_owned(),
+                        cmd.description.clone(),
+                        cmd.input_hint.clone(),
+                        builtin,
+                    );
+                }
+
+                push_cmd(
+                    "new".into(),
+                    t!("agent.new_session_desc").into_owned(),
+                    None,
+                    Some(BuiltinSlashCommand::New),
+                );
+                if self.agent_panel.capabilities.supports_session_fork {
+                    push_cmd(
+                        "fork".into(),
+                        t!("agent.fork_session_desc").into_owned(),
+                        None,
+                        Some(BuiltinSlashCommand::Fork),
+                    );
+                }
+
+                scored.sort_by(|(sa, ca), (sb, cb)| {
+                    let na = match ca {
+                        CompletionCandidate::Command { name, .. } => name.as_str(),
+                        _ => "",
+                    };
+                    let nb = match cb {
+                        CompletionCandidate::Command { name, .. } => name.as_str(),
+                        _ => "",
+                    };
+                    sb.cmp(sa).then_with(|| na.cmp(nb))
+                });
+                scored.truncate(MAX_COMPLETIONS);
+                scored.into_iter().map(|(_, c)| c).collect()
+            }
+            CompletionTrigger::Skill => {
+                let mut seen = BTreeSet::new();
+                let mut scored: Vec<(u8, CompletionCandidate)> = Vec::new();
+                let all_skills = self
+                    .agent_panel
+                    .available_commands
+                    .iter()
+                    .filter(|c| c.is_skill)
+                    .chain(self.agent_panel.local_skills.iter());
+                for skill in all_skills {
+                    let clean = skill.name.trim().trim_start_matches('$').to_owned();
+                    if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    if let Some(score) = fuzzy_match_score(&clean, &state.query) {
+                        scored.push((
+                            score,
+                            CompletionCandidate::Skill {
+                                name: clean,
+                                description: skill.description.clone(),
+                            },
+                        ));
+                    }
+                }
+                scored.sort_by(|(sa, ca), (sb, cb)| {
+                    let na = match ca {
+                        CompletionCandidate::Skill { name, .. } => name.as_str(),
+                        _ => "",
+                    };
+                    let nb = match cb {
+                        CompletionCandidate::Skill { name, .. } => name.as_str(),
+                        _ => "",
+                    };
+                    sb.cmp(sa).then_with(|| na.cmp(nb))
+                });
+                scored.truncate(MAX_COMPLETIONS);
+                scored.into_iter().map(|(_, c)| c).collect()
+            }
+        }
     }
 
     pub(super) fn collect_agent_repo_files(&self, query: &str, limit: usize) -> Vec<String> {
@@ -113,40 +282,38 @@ impl Workspace {
         matches
     }
 
-    fn accept_selected_at_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self
+    fn accept_selected_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidates = self
             .agent_panel
-            .at_completion
+            .completion
             .as_ref()
-            .map(|s| self.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
+            .map(|s| self.collect_completion_candidates(s))
             .unwrap_or_default();
-        if let Some(state) = &self.agent_panel.at_completion {
-            let idx = state.selected_index.min(count.len().saturating_sub(1));
-            if let Some(chosen) = count.get(idx).cloned() {
-                self.accept_at_completion(&chosen, window, cx);
+        if let Some(state) = &self.agent_panel.completion {
+            let idx = state.selected_index.min(candidates.len().saturating_sub(1));
+            if let Some(chosen) = candidates.get(idx).cloned() {
+                self.accept_completion_candidate(chosen, window, cx);
                 return;
             }
         }
-        self.agent_panel.at_completion = None;
+        self.agent_panel.completion = None;
         cx.notify();
     }
 
-    fn move_at_completion_selection(
+    fn move_completion_selection(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(state) = &self.agent_panel.at_completion else {
+        let Some(state) = &self.agent_panel.completion else {
             return false;
         };
-        let count = self
-            .collect_agent_repo_files(&state.query, MAX_AT_COMPLETIONS)
-            .len();
+        let count = self.collect_completion_candidates(state).len();
         window.prevent_default();
         cx.stop_propagation();
         if count > 0
-            && let Some(state) = &mut self.agent_panel.at_completion
+            && let Some(state) = &mut self.agent_panel.completion
         {
             let next = if forward {
                 (state.selected_index + 1) % count
@@ -156,20 +323,48 @@ impl Workspace {
                 state.selected_index - 1
             };
             state.selected_index = next;
-            self.agent_panel.at_completion_scroll.scroll_to_item(next);
+            self.agent_panel.completion_scroll.scroll_to_item(next);
             cx.notify();
         }
         true
     }
 
-    fn accept_at_completion(&mut self, chosen: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.agent_panel.at_completion.take() else {
+    fn accept_completion_candidate(
+        &mut self,
+        chosen: CompletionCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.agent_panel.completion.take() else {
             return;
         };
         let current = self.agent_panel.composer_input.read(cx).value().to_string();
         let start = state.replace_range.start.min(current.len());
         let end = state.replace_range.end.min(current.len());
-        let insertion = format!("@{chosen} ");
+
+        if let CompletionCandidate::Command {
+            builtin: Some(builtin),
+            ..
+        } = chosen
+        {
+            let next = format!("{}{}", &current[..start], &current[end..]);
+            let trimmed = next.trim().to_owned();
+            self.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value(trimmed, window, cx);
+            });
+            match builtin {
+                BuiltinSlashCommand::New => self.start_new_agent_session(window, cx),
+                BuiltinSlashCommand::Fork => self.fork_current_agent_session(window, cx),
+            }
+            cx.notify();
+            return;
+        }
+
+        let insertion = match chosen {
+            CompletionCandidate::File(path) => format!("@{path} "),
+            CompletionCandidate::Command { name, .. } => format!("/{name} "),
+            CompletionCandidate::Skill { name, .. } => format!("${name} "),
+        };
         let next = format!("{}{insertion}{}", &current[..start], &current[end..]);
         let caret = start + insertion.len();
         self.agent_panel.composer_input.update(cx, |input, cx| {
@@ -188,18 +383,18 @@ impl Workspace {
     ) -> AnyElement {
         let streaming = self.agent_panel.is_streaming_or_active();
         let has_selection = self.active_editor_has_selection(cx);
-        let at_candidates = self
+        let completion_candidates = self
             .agent_panel
-            .at_completion
+            .completion
             .as_ref()
-            .map(|state| self.collect_agent_repo_files(&state.query, MAX_AT_COMPLETIONS))
+            .map(|state| self.collect_completion_candidates(state))
             .unwrap_or_default();
-        let at_selected = self
+        let completion_selected = self
             .agent_panel
-            .at_completion
+            .completion
             .as_ref()
             .map_or(0, |state| state.selected_index)
-            .min(at_candidates.len().saturating_sub(1));
+            .min(completion_candidates.len().saturating_sub(1));
 
         let current_model_label = self
             .agent_panel
@@ -214,17 +409,44 @@ impl Workspace {
             .thinking_level
             .clone()
             .unwrap_or_else(|| t!("agent.thinking_level").into_owned());
+        let current_mode_label = self
+            .agent_panel
+            .current_mode_id
+            .as_deref()
+            .and_then(|id| self.agent_panel.modes.iter().find(|m| m.id == id))
+            .or_else(|| self.agent_panel.modes.first())
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| t!("agent.mode").into_owned());
 
+        let can_select_mode = !self.agent_panel.modes.is_empty();
         let can_select_model = self.agent_panel.capabilities.supports_model_selection
             && !self.agent_panel.models.is_empty();
         let can_select_thinking = self.agent_panel.capabilities.supports_thinking_level
             && !self.agent_panel.thinking_levels.is_empty();
+        let visible_config_options: Vec<_> = self
+            .agent_panel
+            .config_options
+            .iter()
+            .filter(|opt| !opt.options.is_empty())
+            .cloned()
+            .collect();
+        let has_acp_pickers = can_select_mode || !visible_config_options.is_empty();
         let workspace = cx.weak_entity();
         let has_queue = !self.agent_panel.steering_queue.is_empty()
-            || !self.agent_panel.follow_up_queue.is_empty();
+            || !self.agent_panel.follow_up_queue.is_empty()
+            || !self.agent_panel.local_queued_prompts.is_empty();
 
-        let at_popup = self.agent_panel.at_completion.as_ref().map(|_| {
-            let candidates = at_candidates.clone();
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
+
+        let completion_popup = self.agent_panel.completion.as_ref().map(|state| {
+            let candidates = completion_candidates.clone();
+            let empty_msg = match state.trigger {
+                CompletionTrigger::File => t!("agent.no_files_matching"),
+                CompletionTrigger::Command => t!("agent.no_commands_matching"),
+                CompletionTrigger::Skill => t!("agent.no_skills_matching"),
+            };
             v_flex()
                 .id("agent-at-completion-popup")
                 .debug_selector(|| "agent-at-completion-popup".into())
@@ -233,9 +455,9 @@ impl Workspace {
                 .left(px(8.))
                 .right(px(8.))
                 .mb(px(4.))
-                .max_h(px(180.))
+                .max_h(px(156.))
                 .overflow_y_scroll()
-                .track_scroll(&self.agent_panel.at_completion_scroll)
+                .track_scroll(&self.agent_panel.completion_scroll)
                 .p_1()
                 .gap_0p5()
                 .popover_style(cx)
@@ -246,12 +468,31 @@ impl Workspace {
                             .py_1()
                             .text_xs()
                             .text_color(colors.muted)
-                            .child(t!("agent.no_files_matching")),
+                            .child(empty_msg),
                     )
                 })
-                .children(candidates.into_iter().enumerate().map(|(idx, path)| {
-                    let selected = idx == at_selected;
-                    let chosen = path.clone();
+                .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
+                    let selected = idx == completion_selected;
+                    let chosen = candidate.clone();
+                    let (row_icon, primary, hint, desc) = match candidate {
+                        CompletionCandidate::File(path) => {
+                            (IconName::FileText, path, None, String::new())
+                        }
+                        CompletionCandidate::Command {
+                            name,
+                            description,
+                            input_hint,
+                            ..
+                        } => (
+                            IconName::Terminal,
+                            format!("/{name}"),
+                            input_hint,
+                            description,
+                        ),
+                        CompletionCandidate::Skill { name, description } => {
+                            (IconName::Sparkles, format!("${name}"), None, description)
+                        }
+                    };
                     h_flex()
                         .id(SharedString::from(format!("agent-at-item:{idx}")))
                         .debug_selector(move || format!("agent-at-item:{idx}"))
@@ -265,18 +506,37 @@ impl Workspace {
                         .hover(|s| s.bg(colors.hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.accept_at_completion(&chosen, window, cx);
+                            this.accept_completion_candidate(chosen.clone(), window, cx);
                         }))
-                        .child(icon(IconName::FileText, colors.muted, 12.))
+                        .child(icon(row_icon, colors.muted, 12.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .flex_shrink_0()
                                 .text_xs()
+                                .font_medium()
                                 .text_color(colors.ink)
-                                .child(path),
+                                .child(primary),
                         )
+                        .when_some(hint, |row, h| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(h),
+                            )
+                        })
+                        .when(!desc.trim().is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(desc),
+                            )
+                        })
                 }))
                 .into_any_element()
         });
@@ -293,9 +553,6 @@ impl Workspace {
             && self.agent_panel.capabilities.supports_compaction
             && !self.agent_panel.transcript.is_empty();
         let is_editing = self.agent_panel.pending_edit.is_some();
-        let body_size = cx.theme().font_size;
-        let meta_size = (body_size - px(1.)).max(px(11.));
-        let micro_size = (body_size - px(1.5)).max(px(10.5));
         let usage_info = self.agent_panel.usage.as_ref().and_then(|u| {
             let total = if u.total_tokens > 0 {
                 u.total_tokens
@@ -385,26 +642,26 @@ impl Workspace {
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
 
-                if this.agent_panel.at_completion.is_some() {
+                if this.agent_panel.completion.is_some() {
                     match key {
                         "down" if !mods.modified() => {
-                            this.move_at_completion_selection(true, window, cx);
+                            this.move_completion_selection(true, window, cx);
                             return;
                         }
                         "up" if !mods.modified() => {
-                            this.move_at_completion_selection(false, window, cx);
+                            this.move_completion_selection(false, window, cx);
                             return;
                         }
                         "tab" | "enter" if !mods.modified() => {
                             window.prevent_default();
                             cx.stop_propagation();
-                            this.accept_selected_at_completion(window, cx);
+                            this.accept_selected_completion(window, cx);
                             return;
                         }
                         "escape" if !mods.modified() => {
                             window.prevent_default();
                             cx.stop_propagation();
-                            this.agent_panel.at_completion = None;
+                            this.agent_panel.completion = None;
                             cx.notify();
                             return;
                         }
@@ -437,30 +694,30 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                this.move_at_completion_selection(true, window, cx);
+                this.move_completion_selection(true, window, cx);
             }))
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                this.move_at_completion_selection(false, window, cx);
+                this.move_completion_selection(false, window, cx);
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.agent_panel.at_completion.is_some() {
+                if this.agent_panel.completion.is_some() {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.accept_selected_at_completion(window, cx);
+                    this.accept_selected_completion(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
-                if !action.secondary && !action.shift && this.agent_panel.at_completion.is_some() {
+                if !action.secondary && !action.shift && this.agent_panel.completion.is_some() {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.accept_selected_at_completion(window, cx);
+                    this.accept_selected_completion(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.agent_panel.at_completion.is_some() {
+                if this.agent_panel.completion.is_some() {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.agent_panel.at_completion = None;
+                    this.agent_panel.completion = None;
                     cx.notify();
                 } else if this.agent_panel.is_streaming_or_active() {
                     window.prevent_default();
@@ -472,7 +729,7 @@ impl Workspace {
                     this.cancel_pending_message_edit(window, cx);
                 }
             }))
-            .when_some(at_popup, |composer, popup| composer.child(popup))
+            .when_some(completion_popup, |composer, popup| composer.child(popup))
             .when(is_editing, |composer| {
                 composer.child(
                     h_flex()
@@ -552,7 +809,55 @@ impl Workspace {
                                     .truncate()
                                     .child(t!("agent.queued_follow_up", text = item))
                             },
-                        )),
+                        ))
+                        .children(
+                            self.agent_panel
+                                .local_queued_prompts
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, item)| {
+                                    h_flex()
+                                        .id(SharedString::from(format!(
+                                            "agent-local-queue-pill:{idx}"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("agent-local-queue-pill:{idx}")
+                                        })
+                                        .pl_1p5()
+                                        .pr_0p5()
+                                        .py(px(1.))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .bg(colors.soft)
+                                        .child(
+                                            div()
+                                                .max_w(px(200.))
+                                                .truncate()
+                                                .text_size(micro_size)
+                                                .text_color(colors.muted)
+                                                .child(t!("agent.queued_follow_up", text = item)),
+                                        )
+                                        .child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-local-queue-remove:{idx}"
+                                                )),
+                                                IconName::X,
+                                                t!("common.close"),
+                                            )
+                                            .size(px(14.))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.agent_panel.local_queued_prompts.len() {
+                                                    this.agent_panel
+                                                        .local_queued_prompts
+                                                        .remove(idx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                }),
+                        ),
                 )
             })
             .when(!self.agent_panel.attachments.is_empty(), |composer| {
@@ -649,6 +954,7 @@ impl Workspace {
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .when(has_acp_pickers, |row| row.flex_wrap())
                             .gap(px(2.))
                             .items_center()
                             .child({
@@ -664,6 +970,7 @@ impl Workspace {
                                 .dropdown_menu_with_anchor(
                                     Anchor::BottomLeft,
                                     move |mut menu, _, cx| {
+                                        menu = menu.max_h(px(200.));
                                         let repo_files = workspace
                                             .read_with(cx, |this, _| {
                                                 this.collect_agent_repo_files("", MAX_FILE_MENU_ITEMS)
@@ -718,6 +1025,62 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.attach_active_selection_to_agent(false, window, cx);
                                     })),
+                                )
+                            })
+                            .when(can_select_mode, |row| {
+                                let workspace = workspace.clone();
+                                row.child(
+                                    quiet_button("agent-mode-picker")
+                                        .debug_selector(|| "agent-mode-picker".into())
+                                        .h(px(22.))
+                                        .px_1p5()
+                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .max_w(px(110.))
+                                        .label_size(meta_size)
+                                        .label_tooltip_on_overflow()
+                                        .label(current_mode_label)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomLeft,
+                                            move |mut menu, _, cx| {
+                                                menu = menu.max_h(px(220.));
+                                                let Some((modes, handle, current_id)) = workspace
+                                                    .read_with(cx, |this, _| {
+                                                        (
+                                                            this.agent_panel.modes.clone(),
+                                                            this.agent_panel.active_handle.clone(),
+                                                            this.agent_panel
+                                                                .current_mode_id
+                                                                .clone(),
+                                                        )
+                                                    })
+                                                    .ok()
+                                                else {
+                                                    return menu;
+                                                };
+                                                for mode in &modes {
+                                                    let handle = handle.clone();
+                                                    let mode_id = mode.id.clone();
+                                                    let checked =
+                                                        current_id.as_deref() == Some(mode.id.as_str());
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(mode.name.clone())
+                                                            .checked(checked)
+                                                            .on_click(move |_, _, _| {
+                                                                if let Some(h) = &handle {
+                                                                    _ = h.driver.send(
+                                                                        AgentCommand::SetMode {
+                                                                            mode_id: mode_id
+                                                                                .clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
                                 )
                             })
                             .when(can_select_model, |row| {
@@ -801,6 +1164,7 @@ impl Workspace {
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
                                             move |mut menu, _, cx| {
+                                                menu = menu.max_h(px(220.));
                                                 let Some((levels, handle, current_level)) =
                                                     workspace
                                                         .read_with(cx, |this, _| {
@@ -844,7 +1208,87 @@ impl Workspace {
                                             },
                                         ),
                                 )
-                            }),
+                            })
+                            .children(visible_config_options.into_iter().map(|opt| {
+                                let workspace = workspace.clone();
+                                let opt_id = opt.id.clone();
+                                let debug_id = opt.id.clone();
+                                let current_label = opt
+                                    .options
+                                    .iter()
+                                    .find(|c| c.value == opt.current_value)
+                                    .map(|c| c.name.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        if opt.current_value.trim().is_empty() {
+                                            opt.name.clone()
+                                        } else {
+                                            opt.current_value.clone()
+                                        }
+                                    });
+                                quiet_button(SharedString::from(format!(
+                                    "agent-config-opt:{}",
+                                    opt.id
+                                )))
+                                .debug_selector(move || format!("agent-config-opt:{debug_id}"))
+                                .h(px(22.))
+                                .px_1p5()
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .max_w(px(120.))
+                                .label_size(meta_size)
+                                .label_tooltip_on_overflow()
+                                .tooltip(opt.name.clone())
+                                .label(current_label)
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    move |mut menu, _, cx| {
+                                        menu = menu.max_h(px(220.));
+                                        let Some((choices, current_val, handle)) = workspace
+                                            .read_with(cx, |this, _| {
+                                                let current = this
+                                                    .agent_panel
+                                                    .config_options
+                                                    .iter()
+                                                    .find(|o| o.id == opt_id);
+                                                (
+                                                    current
+                                                        .map(|o| o.options.clone())
+                                                        .unwrap_or_default(),
+                                                    current
+                                                        .map(|o| o.current_value.clone())
+                                                        .unwrap_or_default(),
+                                                    this.agent_panel.active_handle.clone(),
+                                                )
+                                            })
+                                            .ok()
+                                        else {
+                                            return menu;
+                                        };
+                                        for choice in choices {
+                                            let handle = handle.clone();
+                                            let config_id = opt_id.clone();
+                                            let value = choice.value.clone();
+                                            let checked = current_val == choice.value;
+                                            menu = menu.item(
+                                                PopupMenuItem::new(choice.name)
+                                                    .checked(checked)
+                                                    .on_click(move |_, _, _| {
+                                                        if let Some(h) = &handle {
+                                                            _ = h.driver.send(
+                                                                AgentCommand::SetConfigOption {
+                                                                    config_id: config_id.clone(),
+                                                                    value: value.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    },
+                                )
+                            })),
                     )
                     .child(
                         h_flex()
@@ -855,24 +1299,31 @@ impl Workspace {
                                 r.child(render_context_usage_ring(info, colors))
                             })
                             .when(streaming, |row| {
-                                row.when(can_send && self.agent_panel.capabilities.supports_follow_up, |r| {
-                                    r.child(
-                                        action_button("agent-followup-button")
-                                            .debug_selector(|| "agent-followup-button".into())
-                                            .secondary()
-                                            .xsmall()
-                                            .h(px(22.))
-                                            .label(t!("agent.follow_up"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    DeliveryMode::FollowUp,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .when(can_send, |r| {
+                                let supports_steering =
+                                    self.agent_panel.capabilities.supports_steering;
+                                row.when(
+                                    can_send
+                                        && supports_steering
+                                        && self.agent_panel.capabilities.supports_follow_up,
+                                    |r| {
+                                        r.child(
+                                            action_button("agent-followup-button")
+                                                .debug_selector(|| "agent-followup-button".into())
+                                                .secondary()
+                                                .xsmall()
+                                                .h(px(22.))
+                                                .label(t!("agent.follow_up"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_agent_prompt(
+                                                        DeliveryMode::FollowUp,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    },
+                                )
+                                .when(can_send && supports_steering, |r| {
                                     r.child(
                                         action_button("agent-steer-button")
                                             .debug_selector(|| "agent-steer-button".into())
@@ -883,6 +1334,23 @@ impl Workspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.send_agent_prompt(
                                                     DeliveryMode::Steer,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(can_send && !supports_steering, |r| {
+                                    r.child(
+                                        action_button("agent-queue-button")
+                                            .debug_selector(|| "agent-queue-button".into())
+                                            .secondary()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .label(t!("agent.queue"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_agent_prompt(
+                                                    DeliveryMode::FollowUp,
                                                     window,
                                                     cx,
                                                 );

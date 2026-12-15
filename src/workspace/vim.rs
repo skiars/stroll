@@ -1712,7 +1712,7 @@ impl Workspace {
         if self.agent_panel_focused(window, cx) {
             if self.agent_panel_composing(cx)
                 || self.agent_panel.session_picker_open
-                || self.agent_panel.at_completion.is_some()
+                || self.agent_panel.completion.is_some()
             {
                 return false;
             }
@@ -1827,7 +1827,7 @@ impl Workspace {
         if self.agent_panel_focused(window, cx) {
             if self.agent_panel_composing(cx)
                 || self.agent_panel.session_picker_open
-                || self.agent_panel.at_completion.is_some()
+                || self.agent_panel.completion.is_some()
             {
                 return false;
             }
