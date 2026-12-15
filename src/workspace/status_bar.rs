@@ -601,7 +601,7 @@ impl Workspace {
 
     fn status_agent_button(
         &self,
-        status_size: f32,
+        _status_size: f32,
         cx: &Context<Self>,
         colors: Palette,
     ) -> Option<impl IntoElement> {
@@ -617,43 +617,45 @@ impl Workspace {
             cx,
         );
         Some(
-            status_button("status-agent")
-                .debug_selector(|| "status-agent".into())
-                .label_size(px(status_size))
-                .toggled(open)
-                .icon(Icon::new(IconName::Bot).size(px(12.)).text_color(if open {
-                    colors.accent
-                } else {
-                    colors.muted
-                }))
+            div()
+                .id("status-agent-wrap")
+                .relative()
+                .flex_shrink_0()
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(baseline_aligned(
-                            cx,
-                            status_size,
-                            status_size,
-                            t!("agent.title"),
-                        ))
-                        .when(running || attention, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(|| "status-agent-indicator".into())
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(if attention {
-                                        colors.warning
-                                    } else {
-                                        colors.accent
-                                    }),
-                            )
-                        }),
+                    quiet_button("status-agent")
+                        .debug_selector(|| "status-agent".into())
+                        .with_size(STATUS_BUTTON_HEIGHT)
+                        .size(STATUS_BUTTON_HEIGHT)
+                        .p_0()
+                        .icon_size(px(14.))
+                        .icon(Icon::new(IconName::Bot).text_color(if open {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        }))
+                        .toggled(open)
+                        .accessibility_label(tooltip.clone())
+                        .tooltip(tooltip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_agent_panel(window, cx);
+                        })),
                 )
-                .tooltip(tooltip)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_agent_panel(window, cx);
-                })),
+                .when(running || attention, |wrap| {
+                    wrap.child(
+                        div()
+                            .debug_selector(|| "status-agent-indicator".into())
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(if attention {
+                                colors.warning
+                            } else {
+                                colors.accent
+                            }),
+                    )
+                }),
         )
     }
 

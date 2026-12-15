@@ -5,7 +5,7 @@ use gpui_component::{
     Disableable as _, Icon, Sizable as _,
     button::ButtonVariants as _,
     h_flex,
-    input::{Enter as InputEnter, Escape as InputEscape, Textarea},
+    input::{Enter as InputEnter, Escape as InputEscape, IndentInline, MoveDown, MoveUp, Textarea},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
@@ -70,6 +70,9 @@ impl Workspace {
                 }
             }
         }
+        for path in &self.agent_panel.repo_files_cache {
+            unique.insert(path.clone());
+        }
         for path in self.files.keys() {
             unique.insert(self.agent_display_path(path));
         }
@@ -101,6 +104,55 @@ impl Workspace {
         matches
     }
 
+    fn accept_selected_at_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self
+            .agent_panel
+            .at_completion
+            .as_ref()
+            .map(|s| self.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
+            .unwrap_or_default();
+        if let Some(state) = &self.agent_panel.at_completion {
+            let idx = state.selected_index.min(count.len().saturating_sub(1));
+            if let Some(chosen) = count.get(idx).cloned() {
+                self.accept_at_completion(&chosen, window, cx);
+                return;
+            }
+        }
+        self.agent_panel.at_completion = None;
+        cx.notify();
+    }
+
+    fn move_at_completion_selection(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(state) = &self.agent_panel.at_completion else {
+            return false;
+        };
+        let count = self
+            .collect_agent_repo_files(&state.query, MAX_AT_COMPLETIONS)
+            .len();
+        window.prevent_default();
+        cx.stop_propagation();
+        if count > 0
+            && let Some(state) = &mut self.agent_panel.at_completion
+        {
+            let next = if forward {
+                (state.selected_index + 1) % count
+            } else if state.selected_index == 0 {
+                count - 1
+            } else {
+                state.selected_index - 1
+            };
+            state.selected_index = next;
+            self.agent_panel.at_completion_scroll.scroll_to_item(next);
+            cx.notify();
+        }
+        true
+    }
+
     fn accept_at_completion(&mut self, chosen: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.agent_panel.at_completion.take() else {
             return;
@@ -127,7 +179,6 @@ impl Workspace {
     ) -> AnyElement {
         let streaming = self.agent_panel.is_streaming_or_active();
         let has_selection = self.active_editor_has_selection(cx);
-        let repo_files = self.collect_agent_repo_files("", MAX_FILE_MENU_ITEMS);
         let at_candidates = self
             .agent_panel
             .at_completion
@@ -155,15 +206,10 @@ impl Workspace {
             .clone()
             .unwrap_or_else(|| t!("agent.thinking_level").into_owned());
 
-        let models = self.agent_panel.models.clone();
-        let thinking_levels = self.agent_panel.thinking_levels.clone();
-        let can_select_model =
-            self.agent_panel.capabilities.supports_model_selection && !models.is_empty();
-        let can_select_thinking =
-            self.agent_panel.capabilities.supports_thinking_level && !thinking_levels.is_empty();
-        let active_handle = self.agent_panel.active_handle.clone();
-        let model_handle = active_handle.clone();
-        let thinking_handle = active_handle;
+        let can_select_model = self.agent_panel.capabilities.supports_model_selection
+            && !self.agent_panel.models.is_empty();
+        let can_select_thinking = self.agent_panel.capabilities.supports_thinking_level
+            && !self.agent_panel.thinking_levels.is_empty();
         let workspace = cx.weak_entity();
         let has_queue = !self.agent_panel.steering_queue.is_empty()
             || !self.agent_panel.follow_up_queue.is_empty();
@@ -173,16 +219,21 @@ impl Workspace {
             v_flex()
                 .id("agent-at-completion-popup")
                 .debug_selector(|| "agent-at-completion-popup".into())
-                .w_full()
+                .absolute()
+                .bottom_full()
+                .left(px(8.))
+                .right(px(8.))
+                .mb(px(4.))
                 .max_h(px(180.))
                 .overflow_y_scroll()
+                .track_scroll(&self.agent_panel.at_completion_scroll)
                 .p_1()
                 .gap_0p5()
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .bg(colors.elevated)
                 .border_1()
                 .border_color(colors.border)
-                .shadow_md()
+                .shadow_lg()
                 .when(candidates.is_empty(), |list| {
                     list.child(
                         div()
@@ -237,6 +288,7 @@ impl Workspace {
         v_flex()
             .id("agent-composer")
             .debug_selector(|| "agent-composer".into())
+            .relative()
             .flex_shrink_0()
             .w_full()
             .p_2()
@@ -249,51 +301,19 @@ impl Workspace {
                 let mods = event.keystroke.modifiers;
 
                 if this.agent_panel.at_completion.is_some() {
-                    let count = this
-                        .agent_panel
-                        .at_completion
-                        .as_ref()
-                        .map(|s| this.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
-                        .unwrap_or_default();
                     match key {
                         "down" if !mods.modified() => {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            if !count.is_empty()
-                                && let Some(state) = &mut this.agent_panel.at_completion
-                            {
-                                state.selected_index = (state.selected_index + 1) % count.len();
-                                cx.notify();
-                            }
+                            this.move_at_completion_selection(true, window, cx);
                             return;
                         }
                         "up" if !mods.modified() => {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            if !count.is_empty()
-                                && let Some(state) = &mut this.agent_panel.at_completion
-                            {
-                                state.selected_index = if state.selected_index == 0 {
-                                    count.len() - 1
-                                } else {
-                                    state.selected_index - 1
-                                };
-                                cx.notify();
-                            }
+                            this.move_at_completion_selection(false, window, cx);
                             return;
                         }
                         "tab" | "enter" if !mods.modified() => {
                             window.prevent_default();
                             cx.stop_propagation();
-                            if let Some(state) = &this.agent_panel.at_completion {
-                                let idx = state.selected_index.min(count.len().saturating_sub(1));
-                                if let Some(chosen) = count.get(idx).cloned() {
-                                    this.accept_at_completion(&chosen, window, cx);
-                                    return;
-                                }
-                            }
-                            this.agent_panel.at_completion = None;
-                            cx.notify();
+                            this.accept_selected_at_completion(window, cx);
                             return;
                         }
                         "escape" if !mods.modified() => {
@@ -327,25 +347,24 @@ impl Workspace {
                     }
                 }
             }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                this.move_at_completion_selection(true, window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                this.move_at_completion_selection(false, window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.agent_panel.at_completion.is_some() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.accept_selected_at_completion(window, cx);
+                }
+            }))
             .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
                 if !action.secondary && !action.shift && this.agent_panel.at_completion.is_some() {
                     window.prevent_default();
                     cx.stop_propagation();
-                    let count = this
-                        .agent_panel
-                        .at_completion
-                        .as_ref()
-                        .map(|s| this.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
-                        .unwrap_or_default();
-                    if let Some(state) = &this.agent_panel.at_completion {
-                        let idx = state.selected_index.min(count.len().saturating_sub(1));
-                        if let Some(chosen) = count.get(idx).cloned() {
-                            this.accept_at_completion(&chosen, window, cx);
-                            return;
-                        }
-                    }
-                    this.agent_panel.at_completion = None;
-                    cx.notify();
+                    this.accept_selected_at_completion(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
@@ -402,127 +421,81 @@ impl Workspace {
                         )),
                 )
             })
-            .child(
-                h_flex()
-                    .id("agent-attachment-strip")
-                    .debug_selector(|| "agent-attachment-strip".into())
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        quiet_button("agent-attach-file")
-                            .debug_selector(|| "agent-attach-file".into())
-                            .h(px(22.))
-                            .px_1p5()
-                            .label_size(px(11.))
-                            .icon(Icon::new(IconName::Plus).size(px(11.)))
-                            .label(t!("agent.attach_file"))
-                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                                if repo_files.is_empty() {
-                                    return menu.item(
-                                        PopupMenuItem::label(t!("agent.no_files_matching")),
-                                    );
-                                }
-                                for rel in &repo_files {
-                                    let ws = workspace.clone();
-                                    let path = rel.clone();
-                                    menu = menu.item(PopupMenuItem::new(rel.clone()).on_click(
-                                        move |_, window, cx| {
-                                            _ = ws.update(cx, |this, cx| {
-                                                let attachment = ContextAttachment::File {
-                                                    path: path.clone(),
-                                                };
-                                                if !this.agent_panel.attachments.contains(&attachment)
-                                                {
-                                                    this.agent_panel.attachments.push(attachment);
-                                                }
-                                                this.focus_agent_composer(window, cx);
-                                                cx.notify();
-                                            });
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    )
-                    .when(has_selection, |strip| {
-                        strip.child(
-                            quiet_button("agent-attach-selection")
-                                .debug_selector(|| "agent-attach-selection".into())
-                                .h(px(22.))
-                                .px_1p5()
-                                .label_size(px(11.))
-                                .icon(Icon::new(IconName::Code).size(px(11.)))
-                                .label(t!("agent.attach_selection"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.attach_active_selection_to_agent(false, window, cx);
-                                })),
-                        )
-                    })
-                    .children(
-                        self.agent_panel
-                            .attachments
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, att)| {
-                                let icon_name = match att {
-                                    ContextAttachment::File { .. } => IconName::FileText,
-                                    ContextAttachment::Selection { .. } => IconName::Code,
-                                    ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
-                                };
-                                let label = att.chip_label();
-                                let jump_path = att.path().to_owned();
-                                let jump_line = att.line();
-                                h_flex()
-                                    .id(SharedString::from(format!("agent-att-chip:{idx}")))
-                                    .debug_selector(move || format!("agent-att-chip:{idx}"))
-                                    .h(px(22.))
-                                    .pl_1p5()
-                                    .pr_1()
-                                    .gap_1()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .bg(colors.bg)
-                                    .border_1()
-                                    .border_color(colors.accent.opacity(0.45))
-                                    .child(
-                                        h_flex()
-                                            .id(SharedString::from(format!(
-                                                "agent-att-jump:{idx}"
-                                            )))
-                                            .gap_1()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_agent_repo_path(
-                                                    &jump_path, jump_line, window, cx,
-                                                );
-                                            }))
-                                            .child(icon(icon_name, colors.accent, 11.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(colors.ink)
-                                                    .child(label),
-                                            ),
-                                    )
-                                    .child(
-                                        compact_icon_button(
-                                            SharedString::from(format!("agent-att-remove:{idx}")),
-                                            IconName::X,
-                                            t!("common.close"),
+            .when(!self.agent_panel.attachments.is_empty(), |composer| {
+                composer.child(
+                    h_flex()
+                        .id("agent-attachment-strip")
+                        .debug_selector(|| "agent-attachment-strip".into())
+                        .flex_wrap()
+                        .gap_1()
+                        .items_center()
+                        .children(
+                            self.agent_panel
+                                .attachments
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, att)| {
+                                    let icon_name = match att {
+                                        ContextAttachment::File { .. } => IconName::FileText,
+                                        ContextAttachment::Selection { .. } => IconName::Code,
+                                        ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
+                                    };
+                                    let label = att.chip_label();
+                                    let jump_path = att.path().to_owned();
+                                    let jump_line = att.line();
+                                    h_flex()
+                                        .id(SharedString::from(format!("agent-att-chip:{idx}")))
+                                        .debug_selector(move || format!("agent-att-chip:{idx}"))
+                                        .h(px(22.))
+                                        .pl_1p5()
+                                        .pr_1()
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(colors.bg)
+                                        .border_1()
+                                        .border_color(colors.accent.opacity(0.45))
+                                        .child(
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "agent-att-jump:{idx}"
+                                                )))
+                                                .gap_1()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_agent_repo_path(
+                                                        &jump_path, jump_line, window, cx,
+                                                    );
+                                                }))
+                                                .child(icon(icon_name, colors.accent, 11.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(colors.ink)
+                                                        .child(label),
+                                                ),
                                         )
-                                        .size(px(16.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if idx < this.agent_panel.attachments.len() {
-                                                this.agent_panel.attachments.remove(idx);
-                                                cx.notify();
-                                            }
-                                        })),
-                                    )
-                            }),
-                    ),
-            )
+                                        .child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-att-remove:{idx}"
+                                                )),
+                                                IconName::X,
+                                                t!("common.close"),
+                                            )
+                                            .size(px(16.))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.agent_panel.attachments.len() {
+                                                    this.agent_panel.attachments.remove(idx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -552,15 +525,73 @@ impl Workspace {
                             .min_w_0()
                             .gap_1()
                             .items_center()
+                            .child({
+                                let workspace = workspace.clone();
+                                compact_icon_button(
+                                    "agent-attach-file",
+                                    IconName::Plus,
+                                    t!("agent.attach_file"),
+                                )
+                                .debug_selector(|| "agent-attach-file".into())
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    move |mut menu, _, cx| {
+                                        let repo_files = workspace
+                                            .read_with(cx, |this, _| {
+                                                this.collect_agent_repo_files("", MAX_FILE_MENU_ITEMS)
+                                            })
+                                            .unwrap_or_default();
+                                        if repo_files.is_empty() {
+                                            return menu.item(PopupMenuItem::label(t!(
+                                                "agent.no_files_matching"
+                                            )));
+                                        }
+                                        for rel in &repo_files {
+                                            let ws = workspace.clone();
+                                            let path = rel.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(rel.clone()).on_click(
+                                                    move |_, window, cx| {
+                                                        _ = ws.update(cx, |this, cx| {
+                                                            let attachment =
+                                                                ContextAttachment::File {
+                                                                    path: path.clone(),
+                                                                };
+                                                            if !this
+                                                                .agent_panel
+                                                                .attachments
+                                                                .contains(&attachment)
+                                                            {
+                                                                this.agent_panel
+                                                                    .attachments
+                                                                    .push(attachment);
+                                                            }
+                                                            this.focus_agent_composer(window, cx);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        menu
+                                    },
+                                )
+                            })
+                            .when(has_selection, |row| {
+                                row.child(
+                                    compact_icon_button(
+                                        "agent-attach-selection",
+                                        IconName::Code,
+                                        t!("agent.attach_selection"),
+                                    )
+                                    .debug_selector(|| "agent-attach-selection".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.attach_active_selection_to_agent(false, window, cx);
+                                    })),
+                                )
+                            })
                             .when(can_select_model, |row| {
-                                let models = models.clone();
-                                let handle = model_handle.clone();
-                                let current_id = self
-                                    .agent_panel
-                                    .snapshot
-                                    .model
-                                    .as_ref()
-                                    .map(|m| m.id.clone());
+                                let workspace = workspace.clone();
                                 row.child(
                                     quiet_button("agent-model-picker")
                                         .debug_selector(|| "agent-model-picker".into())
@@ -571,7 +602,23 @@ impl Workspace {
                                         .label(current_model_label)
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
-                                            move |mut menu, _, _| {
+                                            move |mut menu, _, cx| {
+                                                let Some((models, handle, current_id)) = workspace
+                                                    .read_with(cx, |this, _| {
+                                                        (
+                                                            this.agent_panel.models.clone(),
+                                                            this.agent_panel.active_handle.clone(),
+                                                            this.agent_panel
+                                                                .snapshot
+                                                                .model
+                                                                .as_ref()
+                                                                .map(|m| m.id.clone()),
+                                                        )
+                                                    })
+                                                    .ok()
+                                                else {
+                                                    return menu;
+                                                };
                                                 for model in &models {
                                                     let handle = handle.clone();
                                                     let provider = model.provider.clone();
@@ -605,10 +652,7 @@ impl Workspace {
                                 )
                             })
                             .when(can_select_thinking, |row| {
-                                let levels = thinking_levels.clone();
-                                let handle = thinking_handle.clone();
-                                let current_level =
-                                    self.agent_panel.snapshot.thinking_level.clone();
+                                let workspace = workspace.clone();
                                 row.child(
                                     quiet_button("agent-thinking-picker")
                                         .debug_selector(|| "agent-thinking-picker".into())
@@ -618,7 +662,27 @@ impl Workspace {
                                         .label(current_thinking)
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
-                                            move |mut menu, _, _| {
+                                            move |mut menu, _, cx| {
+                                                let Some((levels, handle, current_level)) =
+                                                    workspace
+                                                        .read_with(cx, |this, _| {
+                                                            (
+                                                                this.agent_panel
+                                                                    .thinking_levels
+                                                                    .clone(),
+                                                                this.agent_panel
+                                                                    .active_handle
+                                                                    .clone(),
+                                                                this.agent_panel
+                                                                    .snapshot
+                                                                    .thinking_level
+                                                                    .clone(),
+                                                            )
+                                                        })
+                                                        .ok()
+                                                else {
+                                                    return menu;
+                                                };
                                                 for level in &levels {
                                                     let handle = handle.clone();
                                                     let lvl = level.clone();

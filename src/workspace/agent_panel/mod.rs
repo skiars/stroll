@@ -1,13 +1,14 @@
 mod composer;
 mod sessions;
 mod thread;
+mod transcript_view;
 
 #[cfg(test)]
 mod tests;
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -38,6 +39,7 @@ use super::{
     FileOpen, Palette, SourcePosition, Workspace, WorkspaceView, file_name, flash_editor_range,
     pane_resize_handle, toast,
 };
+use transcript_view::{AgentTranscriptView, TRANSCRIPT_OVERDRAW};
 
 gpui::actions!(
     workspace,
@@ -201,17 +203,20 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) sessions_error: Option<String>,
     pub(crate) picker_worktree_count: usize,
     pub(crate) session_picker_open: bool,
+    pub(crate) session_picker_selected: usize,
+    pub(crate) session_picker_scroll: ScrollHandle,
     pub(crate) session_filter: Entity<InputState>,
 
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) attachments: Vec<ContextAttachment>,
     pub(crate) at_completion: Option<AtCompletionState>,
+    pub(crate) at_completion_scroll: ScrollHandle,
+    pub(crate) interaction_selected: usize,
 
-    pub(crate) expanded_thinking: HashSet<String>,
-    pub(crate) expanded_tools: HashSet<String>,
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
-    pub(crate) transcript_scroll: ScrollHandle,
-    pub(crate) stick_to_bottom: bool,
+    pub(crate) transcript_view: Entity<AgentTranscriptView>,
+    pub(crate) repo_files_cache: Vec<String>,
+    pub(crate) repo_files_project_key: Option<PathBuf>,
 
     pub(crate) width_drag: Option<f32>,
     pub(crate) lean_split_drag: Option<f32>,
@@ -220,6 +225,7 @@ pub(in crate::workspace) struct AgentPanelState {
     event_task: Task<()>,
     probe_task: Task<()>,
     sessions_task: Task<()>,
+    repo_files_task: Task<()>,
     _subscriptions: Vec<Subscription>,
     #[cfg(test)]
     pub(crate) test_sessions_env: Option<HashMap<std::ffi::OsString, std::ffi::OsString>>,
@@ -236,8 +242,9 @@ impl AgentPanelState {
                 .placeholder(t!("agent.composer_placeholder"))
         });
 
-        let filter_sub = cx.subscribe(&session_filter, |_, _, event: &InputEvent, cx| {
+        let filter_sub = cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.agent_panel.session_picker_selected = 0;
                 cx.notify();
             }
         });
@@ -262,6 +269,12 @@ impl AgentPanelState {
                 _ => {}
             },
         );
+
+        let transcript_list = ListState::new(0, ListAlignment::Top, TRANSCRIPT_OVERDRAW)
+            .with_width_independent_heights();
+        let workspace_weak = cx.weak_entity();
+        let transcript_view =
+            cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, cx));
 
         Self {
             hub: ProjectAgentHub::new(),
@@ -293,21 +306,25 @@ impl AgentPanelState {
             sessions_error: None,
             picker_worktree_count: 1,
             session_picker_open: false,
+            session_picker_selected: 0,
+            session_picker_scroll: ScrollHandle::new(),
             session_filter,
             composer_input,
             attachments: Vec::new(),
             at_completion: None,
-            expanded_thinking: HashSet::new(),
-            expanded_tools: HashSet::new(),
+            at_completion_scroll: ScrollHandle::new(),
+            interaction_selected: 0,
             tool_repo_paths: HashMap::new(),
-            transcript_scroll: ScrollHandle::new(),
-            stick_to_bottom: true,
+            transcript_view,
+            repo_files_cache: Vec::new(),
+            repo_files_project_key: None,
             width_drag: None,
             lean_split_drag: None,
             pending_flash: None,
             event_task: Task::ready(()),
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
+            repo_files_task: Task::ready(()),
             _subscriptions: vec![filter_sub, composer_sub],
             #[cfg(test)]
             test_sessions_env: None,
@@ -328,7 +345,7 @@ impl AgentPanelState {
         self.pending_interaction.is_some() || matches!(self.run_state, AgentRunState::Failed(_))
     }
 
-    fn reset_session_view_state(&mut self) {
+    fn reset_session_view_state(&mut self, cx: &mut Context<Workspace>) {
         self.run_state = AgentRunState::Idle;
         self.capabilities = AgentCapabilities::default();
         self.snapshot = AgentSessionSnapshot::default();
@@ -343,10 +360,17 @@ impl AgentPanelState {
         self.extension_widgets.clear();
         self.last_error = None;
         self.title_override = None;
-        self.expanded_thinking.clear();
-        self.expanded_tools.clear();
         self.tool_repo_paths.clear();
-        self.stick_to_bottom = true;
+        self.interaction_selected = 0;
+        self.transcript_view
+            .update(cx, |view, cx| view.reset_all(&[], None, cx));
+    }
+
+    pub(crate) fn request_scroll_to_bottom(&self, force: bool, cx: &mut Context<Workspace>) {
+        if force {
+            self.transcript_view
+                .update(cx, |view, cx| view.scroll_to_bottom(cx));
+        }
     }
 }
 
@@ -649,10 +673,13 @@ impl Workspace {
             self.agent_panel.event_task = Task::ready(());
             self.agent_panel.probe_task = Task::ready(());
             self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.active_handle = None;
-            self.agent_panel.reset_session_view_state();
+            self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.probes.clear();
             self.agent_panel.sessions.clear();
+            self.agent_panel.repo_files_cache.clear();
+            self.agent_panel.repo_files_project_key = None;
             self.agent_panel.probed_project_key = None;
             self.agent_panel.probed_remote = None;
             self.agent_panel.remote_unsupported = false;
@@ -668,12 +695,15 @@ impl Workspace {
             self.agent_panel.event_task = Task::ready(());
             self.agent_panel.probe_task = Task::ready(());
             self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.active_handle = None;
-            self.agent_panel.reset_session_view_state();
+            self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.probes.clear();
             self.agent_panel.probe_error = None;
             self.agent_panel.sessions.clear();
             self.agent_panel.sessions_error = None;
+            self.agent_panel.repo_files_cache.clear();
+            self.agent_panel.repo_files_project_key = None;
             self.agent_panel.probed_project_key = None;
             self.agent_panel.probed_remote = None;
         }
@@ -773,6 +803,45 @@ impl Workspace {
         if self.agent_panel.sessions.is_empty() && !self.agent_panel.sessions_loading {
             self.refresh_agent_sessions(window, cx);
         }
+
+        if self.agent_panel.repo_files_project_key.as_deref() != Some(repo.root.as_path()) {
+            self.refresh_agent_repo_files(window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn refresh_agent_repo_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        let root_key = repo.root.clone();
+        self.agent_panel.repo_files_project_key = Some(root_key.clone());
+        self.agent_panel.repo_files_task = cx.spawn_in(window, async move |workspace, cx| {
+            let paths = cx
+                .background_spawn(async move {
+                    let mut list = Vec::new();
+                    if let Ok(snapshot) = repo.complete_tree() {
+                        for entries in snapshot.children.values() {
+                            for entry in entries {
+                                if !entry.directory {
+                                    list.push(entry.path.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
+                    list
+                })
+                .await;
+            _ = workspace.update(cx, |this, cx| {
+                if this.repository.as_ref().is_some_and(|r| r.root == root_key) {
+                    this.agent_panel.repo_files_cache = paths;
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn active_profile_probe_available(&self) -> bool {
@@ -939,7 +1008,7 @@ impl Workspace {
             self.agent_panel.hub.remove(old.id);
         }
 
-        self.agent_panel.reset_session_view_state();
+        self.agent_panel.reset_session_view_state(cx);
         self.agent_panel.run_state = AgentRunState::Starting;
 
         match self
@@ -957,7 +1026,7 @@ impl Workspace {
             Err(error) => {
                 let message = error.to_string();
                 self.agent_panel.run_state = AgentRunState::Failed(message.clone());
-                self.agent_panel.last_error = Some(message);
+                self.set_agent_last_error(Some(message), cx);
                 cx.notify();
             }
         }
@@ -1011,12 +1080,12 @@ impl Workspace {
                 AgentRunState::Closed | AgentRunState::Failed(_)
             )
         {
-            self.agent_panel.reset_session_view_state();
+            self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = None;
             self.window_session.session_revision += 1;
             if let Err(error) = handle.driver.send(AgentCommand::NewSession) {
-                self.agent_panel.last_error = Some(error.to_string());
+                self.set_agent_last_error(Some(error.to_string()), cx);
                 self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
             } else {
                 self.refresh_agent_sessions(window, cx);
@@ -1042,7 +1111,7 @@ impl Workspace {
                 AgentRunState::Closed | AgentRunState::Failed(_)
             )
         {
-            self.agent_panel.reset_session_view_state();
+            self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = Some(session_path.clone());
             self.window_session.session_revision += 1;
@@ -1050,7 +1119,7 @@ impl Workspace {
                 .driver
                 .send(AgentCommand::SwitchSession { path: session_path })
             {
-                self.agent_panel.last_error = Some(error.to_string());
+                self.set_agent_last_error(Some(error.to_string()), cx);
                 self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
             }
             cx.notify();
@@ -1109,15 +1178,15 @@ impl Workspace {
             state.set_value("", window, cx);
         });
         self.agent_panel.at_completion = None;
-        self.agent_panel.stick_to_bottom = true;
-        self.agent_panel.last_error = None;
+        self.agent_panel.request_scroll_to_bottom(true, cx);
+        self.set_agent_last_error(None, cx);
 
         if let Err(error) = handle.driver.send(AgentCommand::Prompt {
             text: message_text,
             delivery,
             images: Vec::new(),
         }) {
-            self.agent_panel.last_error = Some(error.to_string());
+            self.set_agent_last_error(Some(error.to_string()), cx);
         }
         cx.notify();
     }
@@ -1143,7 +1212,7 @@ impl Workspace {
             return;
         };
         if let Err(error) = handle.driver.send(AgentCommand::Abort) {
-            self.agent_panel.last_error = Some(error.to_string());
+            self.set_agent_last_error(Some(error.to_string()), cx);
             cx.notify();
         }
         let _ = window;
@@ -1164,10 +1233,22 @@ impl Workspace {
             .driver
             .send(AgentCommand::RespondInteraction(response))
         {
-            self.agent_panel.last_error = Some(error.to_string());
+            self.set_agent_last_error(Some(error.to_string()), cx);
         }
         self.focus_agent_composer(window, cx);
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn set_agent_last_error(
+        &mut self,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.last_error = error;
+        let error_ref = self.agent_panel.last_error.as_deref();
+        self.agent_panel
+            .transcript_view
+            .update(cx, |view, cx| view.set_last_error(error_ref, cx));
     }
 
     pub(in crate::workspace) fn open_agent_repo_path(
@@ -1238,12 +1319,13 @@ impl Workspace {
         true
     }
 
-    fn apply_agent_event(
+    pub(in crate::workspace) fn apply_agent_event(
         &mut self,
         event: AgentEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut notify_workspace = true;
         match event {
             AgentEvent::Ready {
                 state,
@@ -1267,6 +1349,9 @@ impl Workspace {
                 self.agent_panel.thinking_levels = thinking_levels;
                 self.agent_panel.transcript = messages;
                 self.agent_panel.last_error = None;
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.reset_all(&self.agent_panel.transcript, None, cx);
+                });
                 self.sync_composer_placeholder(window, cx);
             }
             AgentEvent::RunStateChanged(run_state) => {
@@ -1279,54 +1364,79 @@ impl Workspace {
             }
             AgentEvent::TranscriptReplaced(items) => {
                 self.agent_panel.transcript = items;
+                let err = self.agent_panel.last_error.as_deref();
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.reset_all(&self.agent_panel.transcript, err, cx);
+                });
             }
             AgentEvent::MessageStarted { item } => {
+                let was_empty = self.agent_panel.transcript.is_empty();
                 let id = transcript_item_id(&item).to_owned();
-                if let Some(existing) = self
+                let item_idx = if let Some(idx) = self
                     .agent_panel
                     .transcript
-                    .iter_mut()
-                    .find(|entry| transcript_item_id(entry) == id)
+                    .iter()
+                    .rposition(|entry| transcript_item_id(entry) == id)
                 {
-                    *existing = item;
+                    self.agent_panel.transcript[idx] = item;
+                    idx
                 } else {
                     self.agent_panel.transcript.push(item);
-                }
+                    self.agent_panel.transcript.len() - 1
+                };
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                });
+                notify_workspace = was_empty;
             }
             AgentEvent::MessageUpdated {
                 id,
                 mut blocks,
                 usage,
             } => {
-                if let Some(TranscriptItem::Assistant {
-                    blocks: existing_blocks,
-                    usage: existing_usage,
-                    ..
-                }) = self
+                if let Some(item_idx) = self
                     .agent_panel
                     .transcript
-                    .iter_mut()
-                    .find(|entry| transcript_item_id(entry) == id)
+                    .iter()
+                    .rposition(|entry| transcript_item_id(entry) == id)
                 {
-                    merge_tool_call_progress(existing_blocks, &mut blocks);
-                    *existing_blocks = blocks;
-                    if usage.is_some() {
-                        *existing_usage = usage;
+                    if let TranscriptItem::Assistant {
+                        blocks: existing_blocks,
+                        usage: existing_usage,
+                        ..
+                    } = &mut self.agent_panel.transcript[item_idx]
+                    {
+                        merge_tool_call_progress(existing_blocks, &mut blocks);
+                        *existing_blocks = blocks;
+                        if usage.is_some() {
+                            *existing_usage = usage;
+                        }
                     }
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                    });
                 }
+                notify_workspace = false;
             }
             AgentEvent::MessageEnded { item } => {
+                let was_empty = self.agent_panel.transcript.is_empty();
                 let id = transcript_item_id(&item).to_owned();
-                if let Some(existing) = self
+                let item_idx = if let Some(idx) = self
                     .agent_panel
                     .transcript
-                    .iter_mut()
-                    .find(|entry| transcript_item_id(entry) == id)
+                    .iter()
+                    .rposition(|entry| transcript_item_id(entry) == id)
                 {
-                    *existing = item;
+                    self.agent_panel.transcript[idx] = item;
+                    idx
                 } else {
                     self.agent_panel.transcript.push(item);
-                }
+                    self.agent_panel.transcript.len() - 1
+                };
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                });
+                notify_workspace = was_empty;
             }
             AgentEvent::ToolExecutionStarted {
                 tool_call_id,
@@ -1337,7 +1447,7 @@ impl Workspace {
                 self.agent_panel
                     .tool_repo_paths
                     .insert(tool_call_id.clone(), repo_paths.clone());
-                self.update_tool_call(&tool_call_id, |call| {
+                if let Some(item_idx) = self.update_tool_call(&tool_call_id, |call| {
                     if let AssistantBlock::ToolCall {
                         arguments,
                         status,
@@ -1351,14 +1461,24 @@ impl Workspace {
                             *existing_paths = repo_paths.clone();
                         }
                     }
-                });
+                }) {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_tool_call(
+                            item_idx,
+                            &self.agent_panel.transcript[item_idx],
+                            &tool_call_id,
+                            cx,
+                        );
+                    });
+                }
+                notify_workspace = false;
             }
             AgentEvent::ToolExecutionUpdated {
                 tool_call_id,
                 tool_name: _,
                 partial_output,
             } => {
-                self.update_tool_call(&tool_call_id, |call| {
+                if let Some(item_idx) = self.update_tool_call(&tool_call_id, |call| {
                     if let AssistantBlock::ToolCall {
                         status,
                         partial_output: existing_partial,
@@ -1368,7 +1488,17 @@ impl Workspace {
                         *status = ToolCallStatus::Running;
                         *existing_partial = partial_output.clone();
                     }
-                });
+                }) {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_tool_call(
+                            item_idx,
+                            &self.agent_panel.transcript[item_idx],
+                            &tool_call_id,
+                            cx,
+                        );
+                    });
+                }
+                notify_workspace = false;
             }
             AgentEvent::ToolExecutionEnded {
                 tool_call_id,
@@ -1377,7 +1507,7 @@ impl Workspace {
                 is_error,
                 duration_ms,
             } => {
-                self.update_tool_call(&tool_call_id, |call| {
+                if let Some(item_idx) = self.update_tool_call(&tool_call_id, |call| {
                     if let AssistantBlock::ToolCall {
                         status,
                         output: existing_output,
@@ -1395,7 +1525,17 @@ impl Workspace {
                         *existing_err = is_error;
                         *existing_dur = duration_ms;
                     }
-                });
+                }) {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_tool_call(
+                            item_idx,
+                            &self.agent_panel.transcript[item_idx],
+                            &tool_call_id,
+                            cx,
+                        );
+                    });
+                }
+                notify_workspace = false;
                 if !is_error {
                     let lower = tool_name.to_ascii_lowercase();
                     if matches!(lower.as_str(), "edit" | "write" | "bash") {
@@ -1472,7 +1612,9 @@ impl Workspace {
             AgentEvent::ThinkingLevelChanged { level } => {
                 self.agent_panel.snapshot.thinking_level = Some(level);
             }
-            AgentEvent::UsageUpdated(_) => {}
+            AgentEvent::UsageUpdated(_) => {
+                notify_workspace = false;
+            }
             AgentEvent::CompactionStarted { .. } => {
                 self.agent_panel.snapshot.is_compacting = true;
                 self.agent_panel.run_state = AgentRunState::Compacting;
@@ -1480,7 +1622,7 @@ impl Workspace {
             AgentEvent::CompactionEnded { error_message, .. } => {
                 self.agent_panel.snapshot.is_compacting = false;
                 if let Some(err) = error_message {
-                    self.agent_panel.last_error = Some(err);
+                    self.set_agent_last_error(Some(err), cx);
                 }
             }
             AgentEvent::AutoRetryStarted {
@@ -1502,7 +1644,7 @@ impl Workspace {
                 ..
             } => {
                 if !success && let Some(err) = final_error {
-                    self.agent_panel.last_error = Some(err);
+                    self.set_agent_last_error(Some(err), cx);
                 }
             }
             AgentEvent::AgentSettled { .. } => {
@@ -1512,6 +1654,7 @@ impl Workspace {
                 self.refresh_agent_sessions(window, cx);
             }
             AgentEvent::InteractionRequested(req) => {
+                self.agent_panel.interaction_selected = 0;
                 let needs_input = matches!(
                     req,
                     InteractionRequest::Input { .. } | InteractionRequest::Editor { .. }
@@ -1573,7 +1716,8 @@ impl Workspace {
                 self.focus_agent_composer(window, cx);
             }
             AgentEvent::Error(message) => {
-                self.agent_panel.last_error = Some(message);
+                self.set_agent_last_error(Some(message), cx);
+                self.agent_panel.request_scroll_to_bottom(false, cx);
             }
             AgentEvent::Exited { stderr_tail } => {
                 self.agent_panel.snapshot.is_streaming = false;
@@ -1584,27 +1728,34 @@ impl Workspace {
                     self.agent_panel.run_state = AgentRunState::Closed;
                 }
                 if !stderr_tail.trim().is_empty() && self.agent_panel.last_error.is_none() {
-                    self.agent_panel.last_error = Some(stderr_tail);
+                    self.set_agent_last_error(Some(stderr_tail), cx);
                 }
                 self.sync_composer_placeholder(window, cx);
             }
         }
-        cx.notify();
+        if notify_workspace {
+            cx.notify();
+        }
     }
 
-    fn update_tool_call(&mut self, tool_call_id: &str, mut f: impl FnMut(&mut AssistantBlock)) {
-        for item in self.agent_panel.transcript.iter_mut().rev() {
+    fn update_tool_call(
+        &mut self,
+        tool_call_id: &str,
+        mut f: impl FnMut(&mut AssistantBlock),
+    ) -> Option<usize> {
+        for (idx, item) in self.agent_panel.transcript.iter_mut().enumerate().rev() {
             if let TranscriptItem::Assistant { blocks, .. } = item {
                 for block in blocks.iter_mut() {
                     if let AssistantBlock::ToolCall { id, .. } = block
                         && id == tool_call_id
                     {
                         f(block);
-                        return;
+                        return Some(idx);
                     }
                 }
             }
         }
+        None
     }
 
     fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

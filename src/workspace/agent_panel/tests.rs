@@ -1,9 +1,11 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,14 +13,15 @@ use std::{
 use anyhow::{Result, ensure};
 use gpui::{
     AnyWindowHandle, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, TestDispatcher, VisualTestContext,
-    px, size,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
+    TestDispatcher, VisualTestContext, point, px, size,
 };
 use gpui_component::Root;
 
 use super::ToggleAgentPanel;
+use super::transcript_view::{MAX_INLINE_OUTPUT_BYTES, MAX_TEXT_VIEW_CACHE};
 use crate::{
-    agent::protocol::{AgentRunState, AssistantBlock, ToolCallStatus, TranscriptItem},
+    agent::protocol::{AgentEvent, AgentRunState, AssistantBlock, ToolCallStatus, TranscriptItem},
     config::ConfigFile,
     repository::{Location, Store},
     session::{RightInspectorLayout, RightInspectorTab},
@@ -303,6 +306,22 @@ for raw in sys.stdin:
             }})
             continue
 
+        if "code-block" in msg:
+            asst_code = {{
+                "role": "assistant",
+                "content": [{{
+                    "type": "text",
+                    "text": "Here is an example:\n\n```rust\npub fn long_example_function_with_wide_signature(alpha: usize, beta: usize) -> usize {{\n    alpha + beta\n}}\n```",
+                }}],
+                "timestamp": turn_counter * 10 + 1,
+            }}
+            messages.append(asst_code)
+            emit({{"type": "message_start", "message": asst_code}})
+            emit({{"type": "message_end", "message": asst_code}})
+            emit({{"type": "agent_end", "messages": [user_msg, asst_code]}})
+            emit({{"type": "agent_settled", "aborted": False}})
+            continue
+
         tool_id = f"tc-{{turn_counter}}"
         asst_start = {{"role": "assistant", "content": [], "timestamp": turn_counter * 10 + 1}}
         emit({{"type": "message_start", "message": asst_start}})
@@ -551,7 +570,7 @@ fn agent_panel_toggle_focus_send_stream_and_tool_path_navigation() -> Result<()>
         mock_pi.to_string_lossy()
     );
 
-    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("README.md"))?;
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
     let mut visual = VisualTestContext::from_window(handle, &app);
     let visual = &mut visual;
 
@@ -671,7 +690,7 @@ fn agent_panel_streaming_steer_followup_and_escape_abort_restores_queue() -> Res
         mock_pi.to_string_lossy()
     );
 
-    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("README.md"))?;
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
     let mut visual = VisualTestContext::from_window(handle, &app);
     let visual = &mut visual;
 
@@ -774,7 +793,7 @@ fn agent_panel_inline_extension_ui_confirm_and_select() -> Result<()> {
         mock_pi.to_string_lossy()
     );
 
-    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("README.md"))?;
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
     let mut visual = VisualTestContext::from_window(handle, &app);
     let visual = &mut visual;
 
@@ -926,7 +945,10 @@ fn agent_panel_project_session_picker_aggregates_worktrees_and_switches() -> Res
         })
     })?;
 
-    // Open session picker
+    // Open session picker and verify it floats without shifting empty-state body bounds
+    let body_before = visual
+        .debug_bounds("agent-empty-state")
+        .expect("empty state bounds before picker");
     let trigger = visual
         .debug_bounds("agent-session-picker-trigger")
         .expect("session picker trigger rendered");
@@ -937,23 +959,69 @@ fn agent_panel_project_session_picker_aggregates_worktrees_and_switches() -> Res
             .is_some()
             && visual.debug_bounds("agent-session-row:sess-main").is_some()
     })?;
+    let body_during = visual
+        .debug_bounds("agent-empty-state")
+        .expect("empty state bounds while picker open");
+    assert_eq!(
+        body_before, body_during,
+        "floating session picker must not steal vertical space from agent body"
+    );
 
-    // Click linked worktree session -> switches transcript
-    let linked_row = visual
-        .debug_bounds("agent-session-row:sess-linked")
-        .unwrap();
-    visual.simulate_click(linked_row.center(), Modifiers::none());
+    // Keyboard down -> up -> enter switches to first session (linked worktree session)
+    visual.simulate_keystrokes("down");
+    wait(visual, "picker moved selection down", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == 1)
+    })?;
+    visual.simulate_keystrokes("up");
+    wait(visual, "picker moved selection up", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == 0)
+    })?;
+    visual.simulate_keystrokes("enter");
 
     wait(visual, "transcript updated to switched session", |visual| {
         visual.update(|_, cx| {
-            workspace
-                .read(cx)
-                .agent_panel
-                .transcript
-                .iter()
-                .any(|item| matches!(item, TranscriptItem::User { text, .. } if text == "Switched to linked session"))
+            !workspace.read(cx).agent_panel.session_picker_open
+                && workspace
+                    .read(cx)
+                    .agent_panel
+                    .transcript
+                    .iter()
+                    .any(|item| matches!(item, TranscriptItem::User { text, .. } if text == "Switched to linked session"))
         })
     })?;
+
+    // Re-open picker and verify Escape & backdrop click close it
+    let trigger = visual.debug_bounds("agent-session-picker-trigger").unwrap();
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "session picker reopened", |visual| {
+        visual
+            .debug_bounds("agent-session-picker-backdrop")
+            .is_some()
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait(visual, "session picker closed on escape", |visual| {
+        visual.debug_bounds("agent-session-picker").is_none()
+    })?;
+
+    let trigger = visual.debug_bounds("agent-session-picker-trigger").unwrap();
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "session picker reopened for backdrop", |visual| {
+        visual
+            .debug_bounds("agent-session-picker-backdrop")
+            .is_some()
+    })?;
+    let backdrop = visual
+        .debug_bounds("agent-session-picker-backdrop")
+        .unwrap();
+    visual.simulate_click(
+        point(backdrop.center().x, backdrop.bottom() - px(10.)),
+        Modifiers::none(),
+    );
+    wait(
+        visual,
+        "session picker closed on backdrop click",
+        |visual| visual.debug_bounds("agent-session-picker").is_none(),
+    )?;
 
     Ok(())
 }
@@ -1409,6 +1477,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
     let root = fixture.path().join("repo");
     fs::create_dir_all(root.join("src"))?;
     fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
     fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
     init_git_repo(&root)?;
 
@@ -1434,15 +1503,60 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
         })
     })?;
 
-    // Type `@lib` -> completion popup opens
-    visual.simulate_input("check @lib");
+    // Wait until background repo file indexing populates `src/alpha.rs`
+    wait(visual, "repo files indexed for @ completion", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .repo_files_cache
+                .iter()
+                .any(|p| p == "src/alpha.rs")
+        })
+    })?;
+
+    let empty_before = visual
+        .debug_bounds("agent-empty-state")
+        .expect("empty state bounds before @");
+
+    // Type `@` -> multiple candidates appear and float above composer without shifting body
+    visual.simulate_input("check @");
     wait(visual, "at completion popup open", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_some()
     })?;
+    let empty_during = visual
+        .debug_bounds("agent-empty-state")
+        .expect("empty state bounds while @ open");
+    assert_eq!(
+        empty_before, empty_during,
+        "@ completion popup must float without shifting agent body"
+    );
 
-    // Press Enter -> inserts `@src/lib.rs ` WITHOUT sending
-    visual.simulate_keystrokes("enter");
-    wait(visual, "at completion accepted", |visual| {
+    // Arrow Down / Up cycles selected index, Tab accepts highlighted file
+    visual.simulate_keystrokes("down");
+    wait(visual, "at completion moved down", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .at_completion
+                .as_ref()
+                .is_some_and(|s| s.selected_index == 1)
+        })
+    })?;
+    visual.simulate_keystrokes("up");
+    wait(visual, "at completion moved up", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .at_completion
+                .as_ref()
+                .is_some_and(|s| s.selected_index == 0)
+        })
+    })?;
+    visual.simulate_keystrokes("tab");
+    wait(visual, "at completion accepted via tab", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_none()
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
@@ -1450,6 +1564,37 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
                     && ws.agent_panel.transcript.is_empty()
             })
     })?;
+
+    // Type `@` then Escape -> dismisses popup without inserting or sending
+    visual.simulate_input("@");
+    wait(visual, "popup reopened for escape", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait(visual, "popup dismissed on escape", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.transcript.is_empty())
+    })?;
+
+    // Type `alp` and accept `@src/alpha.rs ` with Enter -> inserts without sending
+    visual.simulate_input("alp");
+    wait(visual, "second at completion open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait(
+        visual,
+        "second at completion accepted via enter",
+        |visual| {
+            visual.debug_bounds("agent-at-completion-popup").is_none()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.composer_input.read(cx).value().as_str()
+                        == "check @src/lib.rs @src/alpha.rs "
+                        && ws.agent_panel.transcript.is_empty()
+                })
+        },
+    )?;
 
     // Type suffix and press Enter once -> sends immediately
     visual.simulate_input("now");
@@ -1502,6 +1647,27 @@ fn agent_panel_attach_selection_focuses_composer_and_scroll_sticks_to_bottom() -
         })
     })?;
 
+    // Verify empty attachment strip is hidden, `+ File` sits on the bottom row with Send,
+    // and status-agent is square/icon-only matching status-editor-wrap.
+    frame(visual);
+    assert!(
+        visual.debug_bounds("agent-attachment-strip").is_none(),
+        "empty attachment strip should be hidden"
+    );
+    let attach_bounds = visual.debug_bounds("agent-attach-file").unwrap();
+    let send_bounds = visual.debug_bounds("agent-send-button").unwrap();
+    assert!(
+        (attach_bounds.center().y - send_bounds.center().y).abs() < px(4.),
+        "attach-file ({attach_bounds:?}) should share the bottom row with send ({send_bounds:?})"
+    );
+    let status_agent = visual.debug_bounds("status-agent").unwrap();
+    let status_wrap = visual.debug_bounds("status-editor-wrap").unwrap();
+    assert!(
+        (status_agent.size.width - status_agent.size.height).abs() <= px(1.)
+            && (status_agent.size.height - status_wrap.size.height).abs() <= px(1.),
+        "status-agent ({status_agent:?}) should be square icon-only matching status-editor-wrap ({status_wrap:?})"
+    );
+
     // Focus left editor and select text -> `+ Selection` button appears
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
@@ -1536,9 +1702,14 @@ fn agent_panel_attach_selection_focuses_composer_and_scroll_sticks_to_bottom() -
         },
     )?;
 
-    // Send multiple turns so transcript overflows and verify auto-scroll sticks to bottom
+    // Send multiple turns (including a code-block turn) so transcript overflows and sticks to bottom
     for turn in 1..=6 {
-        visual.simulate_input(&format!("turn {turn}"));
+        let prompt = if turn == 6 {
+            format!("code-block turn {turn}")
+        } else {
+            format!("turn {turn}")
+        };
+        visual.simulate_input(&prompt);
         frame(visual);
         visual.simulate_keystrokes("enter");
         wait(visual, "turn settled", |visual| {
@@ -1551,17 +1722,582 @@ fn agent_panel_attach_selection_focuses_composer_and_scroll_sticks_to_bottom() -
     }
 
     frame(visual);
-    visual.update(|_, cx| {
-        let scroll = &workspace.read(cx).agent_panel.transcript_scroll;
-        let max_y = scroll.max_offset().y;
-        let offset_y = scroll.offset().y;
+    let (max_y, bottom_offset_y) = visual.update(|_, cx| {
+        let tv = &workspace.read(cx).agent_panel.transcript_view;
+        let list = tv.read(cx).list_state();
+        let max_y = list.max_offset_for_scrollbar().y;
+        let offset_y = list.scroll_px_offset_for_scrollbar().y;
         assert!(
             max_y > px(0.),
             "expected overflowing transcript, max_y={max_y:?}"
         );
         assert!(
+            list.is_following_tail(),
+            "expected transcript list to start in Tail follow mode"
+        );
+        assert!(
             (offset_y + max_y).abs() <= px(2.),
             "expected transcript scrolled to bottom: offset_y={offset_y:?}, max_y={max_y:?}"
+        );
+        (max_y, offset_y)
+    });
+
+    // Wheel scroll UP over the transcript (targeting the lower area where the code block sits)
+    let transcript_bounds = visual
+        .debug_bounds("agent-transcript")
+        .expect("agent-transcript bounds");
+    let scroll_point = point(
+        transcript_bounds.center().x,
+        transcript_bounds.bottom() - px(48.),
+    );
+    visual.simulate_mouse_move(scroll_point, None, Modifiers::none());
+    frame(visual);
+    for _ in 0..4 {
+        visual.simulate_event(ScrollEvent {
+            position: scroll_point,
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..ScrollEvent::default()
+        });
+        frame(visual);
+    }
+    for _ in 0..16 {
+        frame(visual);
+    }
+
+    let scrolled_up_y = visual.update(|_, cx| {
+        let tv = &workspace.read(cx).agent_panel.transcript_view;
+        let list = tv.read(cx).list_state();
+        let offset_y = list.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            !list.is_following_tail(),
+            "upward wheel scroll must pause Tail follow mode"
+        );
+        assert!(
+            offset_y > bottom_offset_y + px(20.),
+            "expected upward scroll to move offset toward 0: before={bottom_offset_y:?}, after={offset_y:?}, max={max_y:?}"
+        );
+        offset_y
+    });
+
+    // Subsequent redraws must NOT snap back to bottom
+    for _ in 0..3 {
+        frame(visual);
+    }
+    visual.update(|_, cx| {
+        let offset_y = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar()
+            .y;
+        assert!(
+            (offset_y - scrolled_up_y).abs() <= px(1.),
+            "scroll offset must remain stable across redraws: expected={scrolled_up_y:?}, got={offset_y:?}"
+        );
+    });
+
+    // Simulating a scrollbar drag to near top and receiving a stream update must NOT snap back
+    visual.update(|_, cx| {
+        let view = workspace.read(cx).agent_panel.transcript_view.clone();
+        view.read(cx)
+            .list_state()
+            .set_offset_from_scrollbar(point(px(0.), px(-10.)));
+        view.update(cx, |_, cx| cx.notify());
+    });
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "mock-asst-6".into(),
+                    blocks: vec![AssistantBlock::Text {
+                        text: "Updated code-block turn 6\n\nExtra streamed line.".into(),
+                    }],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = &workspace.read(cx).agent_panel.transcript_view;
+        let list = tv.read(cx).list_state();
+        let offset_y = list.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            !list.is_following_tail(),
+            "stream update while dragged near top must keep Tail follow paused"
+        );
+        assert!(
+            (offset_y - px(-10.)).abs() <= px(1.),
+            "scrollbar drag offset must be preserved: got={offset_y:?}"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_super_long_session_virtualized_scroll_and_isolation() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Super Long Session\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn demo() -> i32 { 7 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let toggle_key = if cfg!(target_os = "macos") {
+        "cmd-shift-a"
+    } else {
+        "ctrl-shift-a"
+    };
+    visual.simulate_keystrokes(toggle_key);
+    wait(visual, "agent panel ready for long transcript", |visual| {
+        visual.debug_bounds("agent-panel").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.active_handle.is_some()
+                    && ws.agent_panel.snapshot.session_id.is_some()
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && !ws.agent_panel.probing
+                    && !ws.agent_panel.sessions_loading
+            })
+    })?;
+    // Drain initial startup tasks before measuring Workspace notification isolation
+    for _ in 0..10 {
+        frame(visual);
+    }
+
+    // Build a 500-turn transcript (1,500+ flattened rows) including:
+    // - @path chips in user turns
+    // - a 12 KB multi-paragraph markdown reply split into prefix-stable chunks
+    // - thinking blocks & collapsed tool calls
+    // - a final bottom tool call with a 64 KB output payload
+    let big_markdown = "Long markdown paragraph discussing virtualized transcript rendering and markdown block splitting across chunk boundaries.\n\n".repeat(110);
+    assert!(big_markdown.len() > 12_000);
+    let huge_output = "tool output line 0123456789abcdef\n".repeat(2_000);
+    assert!(huge_output.len() > 64_000);
+
+    let mut items = Vec::with_capacity(1000);
+    for turn in 0..500 {
+        let user_text = if turn % 10 == 0 {
+            format!("Please inspect @src/lib.rs for turn {turn}")
+        } else {
+            format!("Turn {turn} prompt")
+        };
+        items.push(TranscriptItem::User {
+            id: format!("u-{turn}"),
+            text: user_text,
+            timestamp_ms: Some(turn as u64),
+        });
+
+        let mut blocks = vec![
+            AssistantBlock::Thinking {
+                thinking: format!("Thought process for turn {turn}"),
+                redacted: false,
+            },
+            AssistantBlock::ToolCall {
+                id: if turn == 499 {
+                    "call-big-tail".to_owned()
+                } else {
+                    format!("call-{turn}")
+                },
+                name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": format!("cargo test --turn {turn}") }),
+                arguments_raw: String::new(),
+                status: ToolCallStatus::Completed,
+                partial_output: None,
+                output: Some(if turn == 499 {
+                    huge_output.clone()
+                } else {
+                    format!("ok {turn}")
+                }),
+                is_error: false,
+                duration_ms: Some(12),
+                repo_paths: vec!["src/lib.rs".to_owned()],
+            },
+            AssistantBlock::Text {
+                text: if turn % 25 == 0 {
+                    big_markdown.clone()
+                } else if turn == 499 {
+                    "Final reply tail-line 0".to_owned()
+                } else {
+                    format!("Reply for turn {turn} with `inline_code`.")
+                },
+            },
+        ];
+        if turn == 499 {
+            // Keep tool call visible right near the bottom above one short final paragraph
+            blocks.swap(1, 2);
+        }
+
+        items.push(TranscriptItem::Assistant {
+            id: format!("a-{turn}"),
+            blocks,
+            model: Some("test-model".to_owned()),
+            provider: Some("test".to_owned()),
+            usage: None,
+            stop_reason: Some("stop".to_owned()),
+            error_message: None,
+            streaming: false,
+            timestamp_ms: Some(turn as u64 + 1),
+        });
+    }
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(AgentEvent::TranscriptReplaced(items), window, cx);
+        });
+    });
+    for _ in 0..4 {
+        frame(visual);
+    }
+
+    let (row_count, _initial_bottom_offset_y, transcript_view) = visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let tv = ws.agent_panel.transcript_view.clone();
+        let tv_read = tv.read(cx);
+        let rows = tv_read.row_count();
+        let rendered = tv_read.last_frame_rendered_rows.get();
+        let cached_tv = tv_read.cached_text_view_count();
+        assert!(
+            rows >= 1500,
+            "expected >= 1500 flattened transcript rows for 500 turns, got {rows}"
+        );
+        assert!(
+            rendered <= 32,
+            "expected virtualized row rendering (<= 32 visible rows), got {rendered}"
+        );
+        assert!(
+            cached_tv <= MAX_TEXT_VIEW_CACHE,
+            "TextView cache exceeded LRU cap: {cached_tv} > {MAX_TEXT_VIEW_CACHE}"
+        );
+        let max_y = tv_read.list_state().max_offset_for_scrollbar().y;
+        assert!(
+            max_y > px(10_000.),
+            "expected height hints across 2080 rows to give large scroll extent, got {max_y:?}"
+        );
+        assert!(
+            tv_read.list_state().is_following_tail(),
+            "expected list to follow tail after TranscriptReplaced"
+        );
+        (
+            rows,
+            tv_read.list_state().scroll_px_offset_for_scrollbar().y,
+            tv,
+        )
+    });
+
+    let workspace_notify_count = Rc::new(Cell::new(0usize));
+    let _workspace_obs = visual.update(|_, cx| {
+        let count = workspace_notify_count.clone();
+        cx.observe(&workspace, move |_, _| {
+            count.set(count.get() + 1);
+        })
+    });
+
+    // Click visible tail tool call with 64 KB output to expand, check bounded display & zero Workspace notifications
+    let tool_card_bounds = visual
+        .debug_bounds("agent-tool-card:call-big-tail")
+        .expect("tail tool call card should be visible");
+    let ws_before_expand = workspace_notify_count.get();
+    visual.simulate_click(
+        point(
+            tool_card_bounds.center().x,
+            tool_card_bounds.top() + px(14.),
+        ),
+        Modifiers::none(),
+    );
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace_notify_count.get(),
+            ws_before_expand,
+            "toggling tool call must NOT notify Workspace"
+        );
+        let tv = transcript_view.read(cx);
+        assert!(tv.is_tool_expanded("call-big-tail"));
+        let entry = tv
+            .expanded_tool_cache_entry("call-big-tail")
+            .expect("expanded tool details should be lazily populated on expand");
+        let output_len = entry.output.as_ref().map_or(0, |s| s.len());
+        assert!(
+            output_len > 0 && output_len <= MAX_INLINE_OUTPUT_BYTES + 256,
+            "expanded tool output must be truncated safely: len={output_len}"
+        );
+    });
+
+    // Collapse it again after scrolling its header into the viewport
+    let transcript_viewport = visual
+        .debug_bounds("agent-transcript")
+        .expect("agent-transcript bounds");
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let tv = ws.agent_panel.transcript_view.clone();
+        let row_idx = tv
+            .read(cx)
+            .row_index_of_tool("call-big-tail")
+            .expect("call-big-tail row exists");
+        tv.read(cx).list_state().scroll_to(gpui::ListOffset {
+            item_ix: row_idx,
+            offset_in_item: px(0.),
+        });
+        tv.update(cx, |_, cx| cx.notify());
+    });
+    frame(visual);
+    let ws_before_collapse = workspace_notify_count.get();
+    let tool_card_bounds = visual
+        .debug_bounds("agent-tool-card:call-big-tail")
+        .expect("expanded tool card should be visible");
+    assert!(
+        tool_card_bounds.top() >= transcript_viewport.top(),
+        "expected tool header inside transcript viewport: card={tool_card_bounds:?}, viewport={transcript_viewport:?}"
+    );
+    visual.simulate_click(
+        point(
+            tool_card_bounds.center().x,
+            tool_card_bounds.top() + px(14.),
+        ),
+        Modifiers::none(),
+    );
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace_notify_count.get(),
+            ws_before_collapse,
+            "collapsing tool call must NOT notify Workspace"
+        );
+        let tv = transcript_view.read(cx);
+        assert!(!tv.is_tool_expanded("call-big-tail"));
+        assert!(tv.expanded_tool_cache_entry("call-big-tail").is_none());
+    });
+
+    // Return to tail before testing upward wheel scroll
+    visual.update(|_, cx| {
+        transcript_view.update(cx, |v, cx| v.scroll_to_bottom(cx));
+    });
+    frame(visual);
+    let bottom_offset_y = visual.update(|_, cx| {
+        transcript_view
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        bottom_offset_y < px(-10_000.),
+        "expected tail scroll offset to reflect full transcript height, got {bottom_offset_y:?}"
+    );
+
+    // Scroll UP 20 wheel events over transcript: zero Workspace notifications + bounded virtualized rows
+    let transcript_bounds = visual
+        .debug_bounds("agent-transcript")
+        .expect("agent-transcript bounds");
+    let scroll_point = transcript_bounds.center();
+    visual.simulate_mouse_move(scroll_point, None, Modifiers::none());
+    frame(visual);
+
+    let ws_before_scroll = workspace_notify_count.get();
+    for _ in 0..20 {
+        visual.simulate_event(ScrollEvent {
+            position: scroll_point,
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..ScrollEvent::default()
+        });
+        frame(visual);
+    }
+    for _ in 0..16 {
+        frame(visual);
+    }
+
+    let scrolled_up_y = visual.update(|_, cx| {
+        assert_eq!(
+            workspace_notify_count.get(),
+            ws_before_scroll,
+            "scrolling agent transcript must NOT notify Workspace (row_count={row_count})"
+        );
+        let tv = transcript_view.read(cx);
+        let list = tv.list_state();
+        let offset_y = list.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            !list.is_following_tail(),
+            "scrolling up must pause Tail following"
+        );
+        assert!(
+            offset_y > bottom_offset_y + px(80.),
+            "expected significant upward scroll: before={bottom_offset_y:?}, after={offset_y:?}"
+        );
+        let rendered = tv.last_frame_rendered_rows.get();
+        assert!(
+            rendered <= 32,
+            "virtualized scroll rendered too many rows: {rendered}"
+        );
+        assert!(
+            tv.cached_text_view_count() <= MAX_TEXT_VIEW_CACHE,
+            "LRU cache exceeded cap during scroll: {}",
+            tv.cached_text_view_count()
+        );
+        offset_y
+    });
+
+    // Stream tail update while scrolled up: zero Workspace notifications & scroll position preserved
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a-499".to_owned(),
+                    blocks: vec![
+                        AssistantBlock::Thinking {
+                            thinking: "Thought process for turn 499".to_owned(),
+                            redacted: false,
+                        },
+                        AssistantBlock::Text {
+                            text: "Final reply tail-line 0\n\nStreamed tail-line 1".to_owned(),
+                        },
+                        AssistantBlock::ToolCall {
+                            id: "call-big-tail".to_owned(),
+                            name: "bash".to_owned(),
+                            arguments: serde_json::json!({ "command": "cargo test --turn 499" }),
+                            arguments_raw: String::new(),
+                            status: ToolCallStatus::Completed,
+                            partial_output: None,
+                            output: Some(huge_output.clone()),
+                            is_error: false,
+                            duration_ms: Some(12),
+                            repo_paths: vec!["src/lib.rs".to_owned()],
+                        },
+                    ],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace_notify_count.get(),
+            ws_before_scroll,
+            "streaming MessageUpdated must NOT notify Workspace"
+        );
+        let list = transcript_view.read(cx).list_state();
+        assert!(!list.is_following_tail());
+        let offset_y = list.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            (offset_y - scrolled_up_y).abs() <= px(1.),
+            "scrolled-up offset must hold during streaming: expected={scrolled_up_y:?}, got={offset_y:?}"
+        );
+    });
+
+    // Return to bottom and verify tail following resumes on next stream delta
+    visual.update(|_, cx| {
+        transcript_view.update(cx, |v, cx| v.scroll_to_bottom(cx));
+    });
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a-499".to_owned(),
+                    blocks: vec![
+                        AssistantBlock::Thinking {
+                            thinking: "Thought process for turn 499".to_owned(),
+                            redacted: false,
+                        },
+                        AssistantBlock::Text {
+                            text: "Final reply tail-line 0\n\nStreamed tail-line 1\n\nTail-line 2"
+                                .to_owned(),
+                        },
+                        AssistantBlock::ToolCall {
+                            id: "call-big-tail".to_owned(),
+                            name: "bash".to_owned(),
+                            arguments: serde_json::json!({ "command": "cargo test --turn 499" }),
+                            arguments_raw: String::new(),
+                            status: ToolCallStatus::Completed,
+                            partial_output: None,
+                            output: Some(huge_output.clone()),
+                            is_error: false,
+                            duration_ms: Some(12),
+                            repo_paths: vec!["src/lib.rs".to_owned()],
+                        },
+                    ],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = &workspace.read(cx).agent_panel.transcript_view;
+        let list = tv.read(cx).list_state();
+        assert!(
+            list.is_following_tail(),
+            "expected Tail following to remain active at bottom"
+        );
+    });
+
+    // Move pointer out of transcript and let scrollbar fade/idle animations finish before
+    // verifying that typing in composer does NOT re-render the cached AgentTranscriptView.
+    let composer_bounds = visual
+        .debug_bounds("agent-composer")
+        .expect("agent-composer bounds");
+    visual.simulate_mouse_move(composer_bounds.center(), None, Modifiers::none());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.focus_agent_composer(window, cx));
+    });
+    let fade_deadline = Instant::now() + Duration::from_secs(3);
+    let mut stable_frames = 0usize;
+    let mut prev_renders = visual.update(|_, cx| transcript_view.read(cx).render_count.get());
+    while stable_frames < 2 && Instant::now() < fade_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        frame(visual);
+        let cur = visual.update(|_, cx| transcript_view.read(cx).render_count.get());
+        if cur == prev_renders {
+            stable_frames += 1;
+        } else {
+            stable_frames = 0;
+            prev_renders = cur;
+        }
+    }
+    assert!(
+        stable_frames >= 2,
+        "AgentTranscriptView did not reach idle cached state before composer test"
+    );
+
+    // Empty -> non-empty composer flips send button state; once active, further typing
+    // in composer must NOT re-render the cached AgentTranscriptView.
+    visual.simulate_input("hello");
+    frame(visual);
+    frame(visual);
+    let tv_renders_before_typing =
+        visual.update(|_, cx| transcript_view.read(cx).render_count.get());
+    let bounds_before_typing = visual.debug_bounds("agent-transcript");
+    visual.simulate_input(" world");
+    frame(visual);
+    frame(visual);
+    let bounds_after_typing = visual.debug_bounds("agent-transcript");
+    visual.update(|_, cx| {
+        let tv_renders_after = transcript_view.read(cx).render_count.get();
+        assert_eq!(
+            tv_renders_after, tv_renders_before_typing,
+            "typing in composer must NOT re-render cached AgentTranscriptView (bounds {bounds_before_typing:?} -> {bounds_after_typing:?})"
         );
     });
 
