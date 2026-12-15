@@ -6,7 +6,7 @@ mod server;
 
 #[cfg(feature = "desktop")]
 pub(crate) use client::{PendingCall, SshSession, helper_command};
-pub use server::{serve, serve_lsp, serve_lsp_setup};
+pub use server::{serve, serve_agent, serve_lsp, serve_lsp_setup};
 
 use std::{
     io::{Read, Write},
@@ -77,6 +77,7 @@ pub(crate) const CONFLICT_EDITOR_VERSION: u32 = 54;
 pub(crate) const GIT_PUSH_AND_BRANCH_TOOLS_VERSION: u32 = 55;
 pub(crate) const GIT_TAGS_AND_STASH_VERSION: u32 = 56;
 pub(crate) const GIT_REFLOG_AND_HISTORY_TOOLS_VERSION: u32 = 57;
+pub(crate) const AGENT_VERSION: u32 = 58;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[cfg(feature = "desktop")]
@@ -437,6 +438,8 @@ pub(crate) enum Request {
         patch: String,
         three_way: bool,
     },
+    ProbeAgents(Vec<crate::agent::AgentProfile>),
+    ListAgentSessions(Vec<(PathBuf, Option<String>, bool)>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -456,9 +459,15 @@ struct Call {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Reply {
+struct WireReply {
     id: u64,
     result: Result<Value, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Reply {
+    AgentProbes(Vec<crate::agent::AgentProbeResult>),
+    AgentSessions(Vec<crate::agent::AgentSessionSummary>),
 }
 
 fn read_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<Option<T>> {
@@ -590,6 +599,47 @@ impl SshSession {
             "Remote language tool setup failed ({status})"
         );
         Ok(installed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn probe_agents(
+        &self,
+        profiles: &[crate::agent::AgentProfile],
+    ) -> Result<Vec<crate::agent::AgentProbeResult>> {
+        self.ensure_agent_supported()?;
+        match self.call(Request::ProbeAgents(profiles.to_vec()))? {
+            Reply::AgentProbes(probes) => Ok(probes),
+            _ => anyhow::bail!("Unexpected remote reply for ProbeAgents"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_agent_sessions(
+        &self,
+        worktree_roots: &[(PathBuf, Option<String>, bool)],
+    ) -> Result<Vec<crate::agent::AgentSessionSummary>> {
+        self.ensure_agent_supported()?;
+        match self.call(Request::ListAgentSessions(worktree_roots.to_vec()))? {
+            Reply::AgentSessions(sessions) => Ok(sessions),
+            _ => anyhow::bail!("Unexpected remote reply for ListAgentSessions"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn agent_command(
+        &self,
+        launch: &crate::agent::AgentLaunch,
+    ) -> Result<std::process::Command> {
+        self.ensure_agent_supported()?;
+        let encoded =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(launch)?);
+        #[cfg(test)]
+        if let Some(helper) = self.test_helper_program() {
+            let mut command = std::process::Command::new(helper);
+            command.arg("--agent").arg(encoded);
+            return Ok(command);
+        }
+        Ok(helper_command(self.target(), &format!("--agent {encoded}")))
     }
 }
 

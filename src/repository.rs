@@ -19,7 +19,9 @@ mod worktree_state;
 #[cfg(feature = "desktop")]
 pub(crate) use edit_history::{DraftRelocation, SavedEditHistory};
 
-pub(crate) use selection::{DirectoryEntry, DirectoryListing, directory_name, repository_root};
+pub(crate) use selection::{
+    DirectoryEntry, DirectoryListing, common_dir, directory_name, repository_root,
+};
 #[cfg(feature = "desktop")]
 pub(crate) use selection::{RecentRepository, project_name, ssh_project_name};
 #[cfg(feature = "desktop")]

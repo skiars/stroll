@@ -504,6 +504,7 @@ impl Workspace {
                         cx.notify();
                     }
                     if let Some(error) = error {
+                        this.agent_panel.remote_disconnected = true;
                         this.lsp.language_servers.retain(|key, _| !key.is_remote());
                         let paths = this
                             .files
@@ -556,7 +557,9 @@ impl Workspace {
         if !self.session.worktree_lsp_trusted {
             *repo.worktree_lsp.write().unwrap() = Arc::default();
         }
+        let previous_common_dir = self.repository.as_ref().map(|r| r.common_dir.clone());
         self.repository = Some(Arc::new(repo));
+        self.on_agent_repository_changed(previous_common_dir.as_deref(), window, cx);
         self.refresh_worktrees(cx);
         self.git = None;
         self.git_edit.clear();
@@ -712,6 +715,14 @@ impl Workspace {
             session.editor_svg_split = self.session.editor_svg_split;
             session.lean_infoview_open = self.session.lean_infoview_open;
             session.lean_infoview_split = self.session.lean_infoview_split;
+            session.agent_open = self.session.agent_open;
+            session.agent_width = self.session.agent_width;
+            session.agent_expanded = self.session.agent_expanded;
+            session.agent_lean_layout = self.session.agent_lean_layout;
+            session.agent_lean_split = self.session.agent_lean_split;
+            session.agent_lean_active_tab = self.session.agent_lean_active_tab;
+            session.agent_session_path = self.session.agent_session_path.clone();
+            session.agent_profile = self.session.agent_profile.clone();
         }
         session.source_history.normalize();
         self.source_caret = None;
@@ -809,7 +820,9 @@ impl Workspace {
             *repo.worktree_lsp.write().unwrap() = Arc::default();
         }
         self.terminal_view_changed();
+        let previous_common_dir = self.repository.as_ref().map(|r| r.common_dir.clone());
         self.repository = Some(Arc::new(repo));
+        self.on_agent_repository_changed(previous_common_dir.as_deref(), window, cx);
         self.refresh_conflict_session(window, cx);
         self.refresh_worktrees(cx);
         self.restore_terminals(window, cx);

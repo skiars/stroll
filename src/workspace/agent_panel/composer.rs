@@ -1,0 +1,719 @@
+use std::collections::BTreeSet;
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    Disableable as _, Icon, Sizable as _,
+    button::ButtonVariants as _,
+    h_flex,
+    input::{Enter as InputEnter, Escape as InputEscape, Textarea},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
+};
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
+
+use crate::{
+    agent::protocol::{AgentCommand, DeliveryMode},
+    workspace::{Palette, Workspace, action_button, compact_icon_button, icon, quiet_button},
+};
+
+use super::{AtCompletionState, ContextAttachment};
+
+const MAX_AT_COMPLETIONS: usize = 10;
+const MAX_FILE_MENU_ITEMS: usize = 30;
+
+impl Workspace {
+    pub(super) fn update_at_completion(&mut self, cx: &mut Context<Self>) {
+        let state = self.agent_panel.composer_input.read(cx);
+        let text = state.value().to_string();
+        let cursor = state.cursor().min(text.len());
+        let before = &text[..cursor];
+
+        let Some(at_pos) = before.rfind('@') else {
+            self.agent_panel.at_completion = None;
+            return;
+        };
+        if at_pos > 0 {
+            let prev = before[..at_pos].chars().next_back();
+            if prev.is_some_and(|ch| !ch.is_whitespace()) {
+                self.agent_panel.at_completion = None;
+                return;
+            }
+        }
+        let query = &before[at_pos + 1..];
+        if query.chars().any(char::is_whitespace) {
+            self.agent_panel.at_completion = None;
+            return;
+        }
+
+        let selected_index = self
+            .agent_panel
+            .at_completion
+            .as_ref()
+            .filter(|prev| prev.replace_range.start == at_pos)
+            .map_or(0, |prev| prev.selected_index);
+        self.agent_panel.at_completion = Some(AtCompletionState {
+            replace_range: at_pos..cursor,
+            query: query.to_owned(),
+            selected_index,
+        });
+    }
+
+    pub(super) fn collect_agent_repo_files(&self, query: &str, limit: usize) -> Vec<String> {
+        let mut unique = BTreeSet::new();
+        if let Some(repo) = &self.repository {
+            for entries in repo.children.values() {
+                for entry in entries {
+                    if !entry.directory {
+                        unique.insert(entry.path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        for path in self.files.keys() {
+            unique.insert(self.agent_display_path(path));
+        }
+
+        let active_path = self.active_file().map(|f| self.agent_display_path(&f.path));
+        let query_lower = query.trim().to_ascii_lowercase();
+        let mut matches: Vec<String> = unique
+            .into_iter()
+            .filter(|path| {
+                query_lower.is_empty() || path.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+
+        matches.sort_by(|a, b| {
+            let a_active = active_path.as_deref() == Some(a.as_str());
+            let b_active = active_path.as_deref() == Some(b.as_str());
+            b_active.cmp(&a_active).then_with(|| {
+                let a_prefix =
+                    !query_lower.is_empty() && a.to_ascii_lowercase().starts_with(&query_lower);
+                let b_prefix =
+                    !query_lower.is_empty() && b.to_ascii_lowercase().starts_with(&query_lower);
+                b_prefix
+                    .cmp(&a_prefix)
+                    .then_with(|| a.len().cmp(&b.len()))
+                    .then_with(|| a.cmp(b))
+            })
+        });
+        matches.truncate(limit);
+        matches
+    }
+
+    fn accept_at_completion(&mut self, chosen: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.agent_panel.at_completion.take() else {
+            return;
+        };
+        let current = self.agent_panel.composer_input.read(cx).value().to_string();
+        let start = state.replace_range.start.min(current.len());
+        let end = state.replace_range.end.min(current.len());
+        let insertion = format!("@{chosen} ");
+        let next = format!("{}{insertion}{}", &current[..start], &current[end..]);
+        let caret = start + insertion.len();
+        self.agent_panel.composer_input.update(cx, |input, cx| {
+            input.set_value(next, window, cx);
+            input.set_selected_range(caret..caret, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_agent_composer(
+        &self,
+        _window: &Window,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> AnyElement {
+        let streaming = self.agent_panel.is_streaming_or_active();
+        let has_selection = self.active_editor_has_selection(cx);
+        let repo_files = self.collect_agent_repo_files("", MAX_FILE_MENU_ITEMS);
+        let at_candidates = self
+            .agent_panel
+            .at_completion
+            .as_ref()
+            .map(|state| self.collect_agent_repo_files(&state.query, MAX_AT_COMPLETIONS))
+            .unwrap_or_default();
+        let at_selected = self
+            .agent_panel
+            .at_completion
+            .as_ref()
+            .map_or(0, |state| state.selected_index)
+            .min(at_candidates.len().saturating_sub(1));
+
+        let current_model_label = self
+            .agent_panel
+            .snapshot
+            .model
+            .as_ref()
+            .map(|m| m.name.clone().unwrap_or_else(|| m.id.clone()))
+            .unwrap_or_else(|| t!("agent.model").into_owned());
+        let current_thinking = self
+            .agent_panel
+            .snapshot
+            .thinking_level
+            .clone()
+            .unwrap_or_else(|| t!("agent.thinking_level").into_owned());
+
+        let models = self.agent_panel.models.clone();
+        let thinking_levels = self.agent_panel.thinking_levels.clone();
+        let can_select_model =
+            self.agent_panel.capabilities.supports_model_selection && !models.is_empty();
+        let can_select_thinking =
+            self.agent_panel.capabilities.supports_thinking_level && !thinking_levels.is_empty();
+        let active_handle = self.agent_panel.active_handle.clone();
+        let model_handle = active_handle.clone();
+        let thinking_handle = active_handle;
+        let workspace = cx.weak_entity();
+        let has_queue = !self.agent_panel.steering_queue.is_empty()
+            || !self.agent_panel.follow_up_queue.is_empty();
+
+        let at_popup = self.agent_panel.at_completion.as_ref().map(|_| {
+            let candidates = at_candidates.clone();
+            v_flex()
+                .id("agent-at-completion-popup")
+                .debug_selector(|| "agent-at-completion-popup".into())
+                .w_full()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .p_1()
+                .gap_0p5()
+                .rounded(px(6.))
+                .bg(colors.elevated)
+                .border_1()
+                .border_color(colors.border)
+                .shadow_md()
+                .when(candidates.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(t!("agent.no_files_matching")),
+                    )
+                })
+                .children(candidates.into_iter().enumerate().map(|(idx, path)| {
+                    let selected = idx == at_selected;
+                    let chosen = path.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("agent-at-item:{idx}")))
+                        .debug_selector(move || format!("agent-at-item:{idx}"))
+                        .px_2()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(selected, |row| row.bg(colors.hover))
+                        .hover(|s| s.bg(colors.hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.accept_at_completion(&chosen, window, cx);
+                        }))
+                        .child(icon(IconName::FileText, colors.muted, 12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(colors.ink)
+                                .child(path),
+                        )
+                }))
+                .into_any_element()
+        });
+
+        let has_prompt_text = !self
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        let can_send = has_prompt_text || !self.agent_panel.attachments.is_empty();
+
+        v_flex()
+            .id("agent-composer")
+            .debug_selector(|| "agent-composer".into())
+            .flex_shrink_0()
+            .w_full()
+            .p_2()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(colors.border)
+            .bg(colors.soft.opacity(0.35))
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let mods = event.keystroke.modifiers;
+
+                if this.agent_panel.at_completion.is_some() {
+                    let count = this
+                        .agent_panel
+                        .at_completion
+                        .as_ref()
+                        .map(|s| this.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
+                        .unwrap_or_default();
+                    match key {
+                        "down" if !mods.modified() => {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if !count.is_empty()
+                                && let Some(state) = &mut this.agent_panel.at_completion
+                            {
+                                state.selected_index = (state.selected_index + 1) % count.len();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        "up" if !mods.modified() => {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if !count.is_empty()
+                                && let Some(state) = &mut this.agent_panel.at_completion
+                            {
+                                state.selected_index = if state.selected_index == 0 {
+                                    count.len() - 1
+                                } else {
+                                    state.selected_index - 1
+                                };
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        "tab" | "enter" if !mods.modified() => {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if let Some(state) = &this.agent_panel.at_completion {
+                                let idx = state.selected_index.min(count.len().saturating_sub(1));
+                                if let Some(chosen) = count.get(idx).cloned() {
+                                    this.accept_at_completion(&chosen, window, cx);
+                                    return;
+                                }
+                            }
+                            this.agent_panel.at_completion = None;
+                            cx.notify();
+                            return;
+                        }
+                        "escape" if !mods.modified() => {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.agent_panel.at_completion = None;
+                            cx.notify();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if key == "enter" && mods.alt && !mods.shift && !mods.control && !mods.platform {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let delivery = if this.agent_panel.is_streaming_or_active() {
+                        DeliveryMode::FollowUp
+                    } else {
+                        DeliveryMode::Normal
+                    };
+                    this.send_agent_prompt(delivery, window, cx);
+                } else if key == "escape" && !mods.modified() {
+                    if this.agent_panel.pending_interaction.is_some() {
+                        return;
+                    }
+                    if this.agent_panel.is_streaming_or_active() {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.abort_agent_run(window, cx);
+                    }
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
+                if !action.secondary && !action.shift && this.agent_panel.at_completion.is_some() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let count = this
+                        .agent_panel
+                        .at_completion
+                        .as_ref()
+                        .map(|s| this.collect_agent_repo_files(&s.query, MAX_AT_COMPLETIONS))
+                        .unwrap_or_default();
+                    if let Some(state) = &this.agent_panel.at_completion {
+                        let idx = state.selected_index.min(count.len().saturating_sub(1));
+                        if let Some(chosen) = count.get(idx).cloned() {
+                            this.accept_at_completion(&chosen, window, cx);
+                            return;
+                        }
+                    }
+                    this.agent_panel.at_completion = None;
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if this.agent_panel.at_completion.is_some() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.agent_panel.at_completion = None;
+                    cx.notify();
+                } else if this.agent_panel.is_streaming_or_active() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.abort_agent_run(window, cx);
+                }
+            }))
+            .when_some(at_popup, |composer, popup| composer.child(popup))
+            .when(has_queue, |composer| {
+                composer.child(
+                    h_flex()
+                        .id("agent-queue-pills")
+                        .debug_selector(|| "agent-queue-pills".into())
+                        .flex_wrap()
+                        .gap_1()
+                        .children(self.agent_panel.steering_queue.iter().enumerate().map(
+                            |(idx, item)| {
+                                div()
+                                    .id(SharedString::from(format!("agent-steer-pill:{idx}")))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(colors.accent.opacity(0.14))
+                                    .text_size(px(10.5))
+                                    .text_color(colors.accent)
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .child(t!("agent.queued_steer", text = item))
+                            },
+                        ))
+                        .children(self.agent_panel.follow_up_queue.iter().enumerate().map(
+                            |(idx, item)| {
+                                div()
+                                    .id(SharedString::from(format!("agent-followup-pill:{idx}")))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(colors.soft)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .text_size(px(10.5))
+                                    .text_color(colors.muted)
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .child(t!("agent.queued_follow_up", text = item))
+                            },
+                        )),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("agent-attachment-strip")
+                    .debug_selector(|| "agent-attachment-strip".into())
+                    .flex_wrap()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        quiet_button("agent-attach-file")
+                            .debug_selector(|| "agent-attach-file".into())
+                            .h(px(22.))
+                            .px_1p5()
+                            .label_size(px(11.))
+                            .icon(Icon::new(IconName::Plus).size(px(11.)))
+                            .label(t!("agent.attach_file"))
+                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                                if repo_files.is_empty() {
+                                    return menu.item(
+                                        PopupMenuItem::label(t!("agent.no_files_matching")),
+                                    );
+                                }
+                                for rel in &repo_files {
+                                    let ws = workspace.clone();
+                                    let path = rel.clone();
+                                    menu = menu.item(PopupMenuItem::new(rel.clone()).on_click(
+                                        move |_, window, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                let attachment = ContextAttachment::File {
+                                                    path: path.clone(),
+                                                };
+                                                if !this.agent_panel.attachments.contains(&attachment)
+                                                {
+                                                    this.agent_panel.attachments.push(attachment);
+                                                }
+                                                this.focus_agent_composer(window, cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    )
+                    .when(has_selection, |strip| {
+                        strip.child(
+                            quiet_button("agent-attach-selection")
+                                .debug_selector(|| "agent-attach-selection".into())
+                                .h(px(22.))
+                                .px_1p5()
+                                .label_size(px(11.))
+                                .icon(Icon::new(IconName::Code).size(px(11.)))
+                                .label(t!("agent.attach_selection"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.attach_active_selection_to_agent(false, window, cx);
+                                })),
+                        )
+                    })
+                    .children(
+                        self.agent_panel
+                            .attachments
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, att)| {
+                                let icon_name = match att {
+                                    ContextAttachment::File { .. } => IconName::FileText,
+                                    ContextAttachment::Selection { .. } => IconName::Code,
+                                    ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
+                                };
+                                let label = att.chip_label();
+                                let jump_path = att.path().to_owned();
+                                let jump_line = att.line();
+                                h_flex()
+                                    .id(SharedString::from(format!("agent-att-chip:{idx}")))
+                                    .debug_selector(move || format!("agent-att-chip:{idx}"))
+                                    .h(px(22.))
+                                    .pl_1p5()
+                                    .pr_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .bg(colors.bg)
+                                    .border_1()
+                                    .border_color(colors.accent.opacity(0.45))
+                                    .child(
+                                        h_flex()
+                                            .id(SharedString::from(format!(
+                                                "agent-att-jump:{idx}"
+                                            )))
+                                            .gap_1()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_agent_repo_path(
+                                                    &jump_path, jump_line, window, cx,
+                                                );
+                                            }))
+                                            .child(icon(icon_name, colors.accent, 11.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(colors.ink)
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .child(
+                                        compact_icon_button(
+                                            SharedString::from(format!("agent-att-remove:{idx}")),
+                                            IconName::X,
+                                            t!("common.close"),
+                                        )
+                                        .size(px(16.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if idx < this.agent_panel.attachments.len() {
+                                                this.agent_panel.attachments.remove(idx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(colors.bg)
+                    .border_1()
+                    .border_color(colors.border)
+                    .px_1()
+                    .py_1()
+                    .child(
+                        Textarea::new(&self.agent_panel.composer_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .small()
+                            .aria_label(t!("agent.title")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .items_center()
+                            .when(can_select_model, |row| {
+                                let models = models.clone();
+                                let handle = model_handle.clone();
+                                let current_id = self
+                                    .agent_panel
+                                    .snapshot
+                                    .model
+                                    .as_ref()
+                                    .map(|m| m.id.clone());
+                                row.child(
+                                    quiet_button("agent-model-picker")
+                                        .debug_selector(|| "agent-model-picker".into())
+                                        .h(px(22.))
+                                        .px_1p5()
+                                        .max_w(px(150.))
+                                        .label_size(px(11.))
+                                        .label(current_model_label)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomLeft,
+                                            move |mut menu, _, _| {
+                                                for model in &models {
+                                                    let handle = handle.clone();
+                                                    let provider = model.provider.clone();
+                                                    let model_id = model.id.clone();
+                                                    let title = model
+                                                        .name
+                                                        .clone()
+                                                        .unwrap_or_else(|| model.id.clone());
+                                                    let checked =
+                                                        current_id.as_deref() == Some(model.id.as_str());
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(title)
+                                                            .checked(checked)
+                                                            .on_click(move |_, _, _| {
+                                                                if let Some(h) = &handle {
+                                                                    _ = h.driver.send(
+                                                                        AgentCommand::SetModel {
+                                                                            provider: provider
+                                                                                .clone(),
+                                                                            model_id: model_id
+                                                                                .clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                )
+                            })
+                            .when(can_select_thinking, |row| {
+                                let levels = thinking_levels.clone();
+                                let handle = thinking_handle.clone();
+                                let current_level =
+                                    self.agent_panel.snapshot.thinking_level.clone();
+                                row.child(
+                                    quiet_button("agent-thinking-picker")
+                                        .debug_selector(|| "agent-thinking-picker".into())
+                                        .h(px(22.))
+                                        .px_1p5()
+                                        .label_size(px(11.))
+                                        .label(current_thinking)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomLeft,
+                                            move |mut menu, _, _| {
+                                                for level in &levels {
+                                                    let handle = handle.clone();
+                                                    let lvl = level.clone();
+                                                    let checked =
+                                                        current_level.as_deref() == Some(level.as_str());
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(level.clone())
+                                                            .checked(checked)
+                                                            .on_click(move |_, _, _| {
+                                                                if let Some(h) = &handle {
+                                                                    _ = h.driver.send(
+                                                                        AgentCommand::SetThinkingLevel {
+                                                                            level: lvl.clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .when(streaming, |row| {
+                                row.child(
+                                    action_button("agent-stop-button")
+                                        .debug_selector(|| "agent-stop-button".into())
+                                        .danger()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Square).size(px(10.)))
+                                        .label(t!("agent.abort"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.abort_agent_run(window, cx);
+                                        })),
+                                )
+                                .when(self.agent_panel.capabilities.supports_follow_up, |r| {
+                                    r.child(
+                                        action_button("agent-followup-button")
+                                            .debug_selector(|| "agent-followup-button".into())
+                                            .secondary()
+                                            .xsmall()
+                                            .disabled(!can_send)
+                                            .label(t!("agent.follow_up"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_agent_prompt(
+                                                    DeliveryMode::FollowUp,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    action_button("agent-steer-button")
+                                        .debug_selector(|| "agent-steer-button".into())
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(!can_send)
+                                        .label(t!("agent.steer"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_agent_prompt(
+                                                DeliveryMode::Steer,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(!streaming, |row| {
+                                row.child(
+                                    action_button("agent-send-button")
+                                        .debug_selector(|| "agent-send-button".into())
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(!can_send)
+                                        .icon(Icon::new(IconName::Send).size(px(11.)))
+                                        .label(t!("agent.send"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_agent_prompt(
+                                                DeliveryMode::Normal,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}

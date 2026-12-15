@@ -17,7 +17,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{Call, GIT_EDIT_VERSION, Reply, Request, SshTarget, VERSION, read_frame, write_frame};
+use super::{
+    Call, GIT_EDIT_VERSION, Request, SshTarget, VERSION, WireReply, read_frame, write_frame,
+};
 
 type Response = Result<Value, String>;
 type Pending = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Response>>>>;
@@ -111,6 +113,11 @@ struct Connection {
     tags_and_stash: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
     reflog_and_history_tools: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
+    #[allow(dead_code)]
+    agent: std::sync::OnceLock<bool>,
+    #[cfg(all(test, feature = "desktop"))]
+    test_helper_program: Option<std::path::PathBuf>,
     repository_events: crate::git::watch::RepoEvents,
     #[cfg(feature = "desktop")]
     repository_watch: AtomicBool,
@@ -217,7 +224,25 @@ impl SshSession {
 
     #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn connect_test_helper(target: SshTarget, helper: Command) -> Result<Self> {
-        Ok(Self(Connection::open_with_helper(target, helper)?))
+        Ok(Self(Connection::open_with_helper(target, helper, None)?))
+    }
+
+    #[cfg(all(test, feature = "desktop"))]
+    pub(crate) fn connect_test_helper_program(
+        target: SshTarget,
+        helper_program: &std::path::Path,
+    ) -> Result<Self> {
+        let helper = Command::new(helper_program);
+        Ok(Self(Connection::open_with_helper(
+            target,
+            helper,
+            Some(helper_program.to_path_buf()),
+        )?))
+    }
+
+    #[cfg(all(test, feature = "desktop"))]
+    pub(super) fn test_helper_program(&self) -> Option<&std::path::Path> {
+        self.0.test_helper_program.as_deref()
     }
 
     pub fn target(&self) -> &SshTarget {
@@ -491,6 +516,27 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    #[allow(dead_code)]
+    pub(crate) fn supports_agent(&self) -> bool {
+        *self.0.agent.get_or_init(|| {
+            let version = super::AGENT_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    #[allow(dead_code)]
+    pub(crate) fn ensure_agent_supported(&self) -> Result<()> {
+        ensure!(
+            self.supports_agent(),
+            "Remote agent support requires updating stroll-remote on {} (protocol version {})",
+            self.target().host,
+            super::AGENT_VERSION
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn remote_language_packs(
         &self,
     ) -> Result<Option<Vec<crate::language::packs::RemoteLanguagePack>>> {
@@ -559,10 +605,19 @@ impl SshSession {
 impl Connection {
     fn open(target: SshTarget) -> Result<Arc<Self>> {
         let helper = helper_command(&target, "");
-        Self::open_with_helper(target, helper)
+        Self::open_with_helper(
+            target,
+            helper,
+            #[cfg(all(test, feature = "desktop"))]
+            None,
+        )
     }
 
-    fn open_with_helper(target: SshTarget, mut helper: Command) -> Result<Arc<Self>> {
+    fn open_with_helper(
+        target: SshTarget,
+        mut helper: Command,
+        #[cfg(all(test, feature = "desktop"))] test_helper_program: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>> {
         let mut child = helper
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -625,6 +680,10 @@ impl Connection {
             tags_and_stash: Default::default(),
             #[cfg(feature = "desktop")]
             reflog_and_history_tools: Default::default(),
+            #[cfg(feature = "desktop")]
+            agent: Default::default(),
+            #[cfg(all(test, feature = "desktop"))]
+            test_helper_program,
             repository_events: Default::default(),
             #[cfg(feature = "desktop")]
             repository_watch: AtomicBool::new(false),
@@ -668,7 +727,7 @@ impl Connection {
         let events = connection.repository_events.clone();
         thread::spawn(move || {
             let error = loop {
-                match read_frame::<Reply>(&mut input) {
+                match read_frame::<WireReply>(&mut input) {
                     Ok(Some(reply)) if reply.id == 0 => {
                         match reply
                             .result

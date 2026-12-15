@@ -1396,7 +1396,19 @@ impl Workspace {
             )
     }
 
-    fn render_lean_infoview_panel(
+    pub(super) fn live_lean_goal_for_agent(&self) -> Option<(PathBuf, u32, String)> {
+        let live = self.lean_infoview.live.as_ref()?;
+        let snapshot = live.snapshot.as_ref()?;
+        let text = snapshot_copy_text(snapshot);
+        let state_text = if text.trim().is_empty() {
+            t!("lean_infoview.goals_accomplished").into_owned()
+        } else {
+            text
+        };
+        Some((live.path.clone(), live.line + 1, state_text))
+    }
+
+    pub(super) fn render_lean_infoview_panel(
         &self,
         active_path: &Path,
         _window: &Window,
@@ -1547,15 +1559,35 @@ impl Workspace {
                     .gap(px(2.))
                     .items_center()
                     .when(has_live_snapshot, |actions| {
-                        let label =
+                        let pin_label =
                             shortcuts::hint(t!("lean_infoview.pin").as_ref(), "lean.pin_goal", cx);
-                        actions.child(
-                            compact_icon_button("lean-infoview-pin", IconName::Pin, label)
-                                .debug_selector(|| "lean-infoview-pin".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pin_current_lean_goal(cx);
-                                })),
-                        )
+                        actions
+                            .child(
+                                compact_icon_button(
+                                    "lean-infoview-send-to-agent",
+                                    IconName::Sparkles,
+                                    t!("lean_infoview.send_to_agent"),
+                                )
+                                .debug_selector(|| "lean-infoview-send-to-agent".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if let Some((path, line, text)) =
+                                            this.live_lean_goal_for_agent()
+                                        {
+                                            this.send_lean_goal_to_agent(
+                                                path, line, text, window, cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                compact_icon_button("lean-infoview-pin", IconName::Pin, pin_label)
+                                    .debug_selector(|| "lean-infoview-pin".into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pin_current_lean_goal(cx);
+                                    })),
+                            )
                     })
                     .child({
                         let paused = self.lean_infoview.paused;
@@ -1683,8 +1715,9 @@ impl Workspace {
             .min_h_0()
             .h_full()
             .bg(colors.bg)
-            .border_l_1()
-            .border_color(colors.border)
+            .when(!self.agent_panel_open(), |panel| {
+                panel.border_l_1().border_color(colors.border)
+            })
             .overflow_hidden()
             .child(header)
             .when_some(inspector_card, |panel, card| {
@@ -2058,8 +2091,34 @@ impl Workspace {
                                     .flex_shrink_0()
                                     .gap(px(2.))
                                     .when(!copy_text.is_empty(), |row| {
-                                        let copy_text = copy_text.clone();
+                                        let copy_text_clip = copy_text.clone();
+                                        let agent_text = copy_text.clone();
+                                        let agent_path = pin.path.clone();
+                                        let agent_line = pin.line + 1;
                                         row.child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "lean-pin-send-to-agent:{pin_id}"
+                                                )),
+                                                IconName::Sparkles,
+                                                t!("lean_infoview.send_to_agent"),
+                                            )
+                                            .debug_selector(move || {
+                                                format!("lean-pin-send-to-agent:{pin_id}")
+                                            })
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.send_lean_goal_to_agent(
+                                                        agent_path.clone(),
+                                                        agent_line,
+                                                        agent_text.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
                                             compact_icon_button(
                                                 SharedString::from(format!(
                                                     "lean-pin-copy:{pin_id}"
@@ -2071,7 +2130,7 @@ impl Workspace {
                                                 move |_, window, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
-                                                            copy_text.clone(),
+                                                            copy_text_clip.clone(),
                                                         ),
                                                     );
                                                     toast::info(window, cx, t!("messages.copied"));

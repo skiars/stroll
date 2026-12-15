@@ -13,8 +13,8 @@ use super::{
     FormatDocument, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath, NextTab,
     OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal,
     PreviousRepositoryPath, PreviousTab, QuitApp, RestartLeanFile, SaveFile, SaveFileAs,
-    SelectLanguage, SwitchWorkspaceView, ToggleLeanInfoView, ToggleSettings, ToggleTerminal,
-    ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    SelectLanguage, SwitchWorkspaceView, ToggleAgentPanel, ToggleLeanInfoView, ToggleSettings,
+    ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -259,6 +259,12 @@ fn rules() -> Vec<Rule> {
         "workspace.open_repository",
         "secondary-o",
         OpenRepository,
+        Some(OUTSIDE_TERMINAL)
+    );
+    bind!(
+        "workspace.toggle_agent",
+        "secondary-shift-a",
+        ToggleAgentPanel,
         Some(OUTSIDE_TERMINAL)
     );
     bind!(

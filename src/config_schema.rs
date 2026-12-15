@@ -117,6 +117,40 @@ pub fn config_toml_schema() -> Value {
                         "description": "Custom launch command line for this language server."
                     }
                 }
+            },
+            "agentProfile": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Optional profile identifier (defaults to the table key)."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Display label for this agent profile."
+                    },
+                    "protocol": {
+                        "type": "string",
+                        "enum": ["pi_rpc", "acp"],
+                        "default": "pi_rpc",
+                        "description": "Agent communication protocol."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Executable name on PATH or absolute path to the agent binary."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional command-line arguments passed to the agent."
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Extra environment variables for the agent process."
+                    }
+                }
             }
         },
         "properties": {
@@ -398,6 +432,22 @@ pub fn config_toml_schema() -> Value {
                     "credential": {
                         "type": "string",
                         "default": ""
+                    }
+                }
+            },
+            "agent": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "default": {
+                        "type": "string",
+                        "default": "pi",
+                        "description": "Default agent profile identifier."
+                    },
+                    "profiles": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/agentProfile" },
+                        "description": "Configured coding agent profiles."
                     }
                 }
             },
@@ -708,6 +758,14 @@ mod tests {
         assert!(lang_def.get("detect_indentation").is_some());
         assert!(lang_def.get("hard_tabs").is_some());
         assert!(schema["properties"]["ai"]["properties"]["auto_translate"].is_object());
+        assert_eq!(
+            schema["properties"]["agent"]["properties"]["default"]["default"],
+            "pi"
+        );
+        assert_eq!(
+            schema["$defs"]["agentProfile"]["properties"]["protocol"]["enum"],
+            json!(["pi_rpc", "acp"])
+        );
         assert!(schema["properties"]["translation"]["properties"]["editor"].is_object());
         assert!(schema["properties"]["notifications"]["properties"]["do_not_disturb"].is_object());
     }

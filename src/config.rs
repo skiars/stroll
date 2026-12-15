@@ -41,6 +41,7 @@ pub(crate) struct Config {
     pub terminal: Terminal,
     pub lsp: Lsp,
     pub ai: crate::ai::Settings,
+    pub agent: crate::agent::AgentSettings,
     pub translation: Translation,
     pub notifications: Notifications,
 }
@@ -588,6 +589,39 @@ impl Config {
             ensure!(
                 command.is_empty() || parse_command_line(command).is_some(),
                 t!("config.invalid_lsp_command", key = key)
+            );
+        }
+        ensure!(
+            !self.agent.default.trim().is_empty() && !self.agent.default.contains(char::is_control),
+            "agent.default must not be empty or contain control characters"
+        );
+        for (key, profile) in &self.agent.profiles {
+            ensure!(
+                !key.trim().is_empty() && !key.contains(char::is_control),
+                "agent.profiles keys must not be empty or contain control characters"
+            );
+            ensure!(
+                !profile.id.contains(char::is_control)
+                    && !profile.label.contains(char::is_control)
+                    && !profile.command.contains(char::is_control),
+                "agent.profiles.{key} contains control characters"
+            );
+            ensure!(
+                key == "pi" || !profile.command.trim().is_empty(),
+                "agent.profiles.{key}.command must not be empty"
+            );
+            ensure!(
+                profile.args.iter().all(|arg| !arg.contains('\0')),
+                "agent.profiles.{key}.args must not contain NUL bytes"
+            );
+            ensure!(
+                profile.env.iter().all(|(env_key, env_value)| {
+                    !env_key.is_empty()
+                        && !env_key.contains(['=', '\0'])
+                        && !env_key.contains(char::is_control)
+                        && !env_value.contains('\0')
+                }),
+                "agent.profiles.{key}.env contains an invalid environment entry"
             );
         }
         Ok(())
@@ -1315,5 +1349,48 @@ mod tests {
         assert!(!editor.effective_detect_indentation("markdown"));
         assert!(editor.effective_detect_indentation("rust"));
         assert!(editor.effective_detect_indentation("unknown"));
+    }
+
+    #[test]
+    fn agent_settings_round_trip_and_validate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"version = 1
+
+[agent]
+default = "custom-pi"
+
+[agent.profiles.custom-pi]
+label = "Custom Pi"
+protocol = "pi_rpc"
+command = "/usr/local/bin/pi"
+args = ["--mode", "rpc", "--provider", "anthropic"]
+
+[agent.profiles.custom-pi.env]
+PI_LOG = "1"
+"#,
+        )?;
+
+        let file = ConfigFile::load(Some(path.clone()));
+        assert!(file.load_error.is_none(), "{:?}", file.load_error);
+        let config = file.current();
+        assert_eq!(config.agent.default, "custom-pi");
+        let custom = config.agent.profile("custom-pi").unwrap();
+        assert_eq!(custom.label, "Custom Pi");
+        assert_eq!(custom.protocol, crate::agent::AgentProtocol::PiRpc);
+        assert_eq!(custom.command, "/usr/local/bin/pi");
+        assert_eq!(custom.env.get("PI_LOG").map(String::as_str), Some("1"));
+
+        // Invalid configurations fail validation cleanly.
+        for invalid in [
+            "[agent]\ndefault = \"\"\n",
+            "[agent.profiles.empty_cmd]\nprotocol = \"acp\"\ncommand = \"\"\n",
+            "[agent.profiles.bad_env]\ncommand = \"pi\"\n[agent.profiles.bad_env.env]\n\"A=B\" = \"1\"\n",
+        ] {
+            assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        Ok(())
     }
 }

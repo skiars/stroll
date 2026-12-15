@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
-use super::{Bytes, Call, Reply, Request, TerminalEvent, VERSION, read_frame, write_frame};
+use super::{Bytes, Call, Request, TerminalEvent, VERSION, WireReply, read_frame, write_frame};
 use crate::{
     git,
     language::{
@@ -45,7 +45,7 @@ struct Server {
     locator_probe: Arc<ProbeCache>,
     locator: Mutex<ActiveSearch>,
     watch: Mutex<Option<git::watch::RepoWatcher>>,
-    watch_replies: Option<mpsc::SyncSender<Reply>>,
+    watch_replies: Option<mpsc::SyncSender<WireReply>>,
     review_commit: Mutex<Option<Arc<git::Changes>>>,
     terminals: Mutex<HashMap<u64, Terminal>>,
     next_terminal: AtomicU64,
@@ -313,6 +313,7 @@ impl Server {
                             | super::GIT_PUSH_AND_BRANCH_TOOLS_VERSION
                             | super::GIT_TAGS_AND_STASH_VERSION
                             | super::GIT_REFLOG_AND_HISTORY_TOOLS_VERSION
+                            | super::AGENT_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -371,7 +372,7 @@ impl Server {
                             changes.classify_ignored_paths(&root);
                             if !changes.is_empty()
                                 && replies
-                                    .send(Reply {
+                                    .send(WireReply {
                                         id: 0,
                                         result: value(changes).map_err(|error| error.to_string()),
                                     })
@@ -380,7 +381,7 @@ impl Server {
                                 return;
                             }
                         }
-                        _ = replies.send(Reply {
+                        _ = replies.send(WireReply {
                             id: 0,
                             result: Err("Repository watch ended".into()),
                         });
@@ -1222,6 +1223,34 @@ impl Server {
                         .lookup(server.bundle().unwrap(), environment.as_ref())?,
                 }))
             }
+            Request::ProbeAgents(profiles) => {
+                let environment = lsp_environment(&repo.root).ok().flatten();
+                let probes =
+                    crate::agent::discovery::probe_profiles(&profiles, environment.as_ref());
+                value(super::Reply::AgentProbes(probes))
+            }
+            Request::ListAgentSessions(worktree_roots) => {
+                let known_roots: std::collections::HashSet<PathBuf> = repo
+                    .worktrees()?
+                    .into_iter()
+                    .map(|worktree| worktree.root)
+                    .collect();
+                let mut validated = Vec::with_capacity(worktree_roots.len());
+                for (worktree_root, name, is_main) in worktree_roots {
+                    let canonical = worktree_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| worktree_root.clone());
+                    ensure!(
+                        canonical == repo.root || known_roots.contains(&canonical),
+                        "Invalid worktree directory for agent session discovery"
+                    );
+                    validated.push((canonical, name, is_main));
+                }
+                let environment = lsp_environment(&repo.root).ok().flatten();
+                let sessions =
+                    crate::agent::discovery::list_pi_sessions(&validated, environment.as_ref());
+                value(super::Reply::AgentSessions(sessions))
+            }
         }
     }
 
@@ -1286,7 +1315,7 @@ fn browse_path(path: &str, base: Option<&str>) -> Result<std::path::PathBuf> {
 
 pub fn serve() -> Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
-    let (results, replies) = mpsc::sync_channel::<Reply>(16);
+    let (results, replies) = mpsc::sync_channel::<WireReply>(16);
     let server = Arc::new(Server {
         watch_replies: Some(results.clone()),
         ..Default::default()
@@ -1330,7 +1359,7 @@ pub fn serve() -> Result<()> {
 
 fn serve_queue(
     server: &Arc<Server>,
-    results: &mpsc::SyncSender<Reply>,
+    results: &mpsc::SyncSender<WireReply>,
     queue: mpsc::Receiver<Call>,
     workers: usize,
 ) {
@@ -1346,7 +1375,7 @@ fn serve_queue(
                 let result = server
                     .request(request)
                     .map_err(|error| format!("{error:#}"));
-                if results.send(Reply { id, result }).is_err() {
+                if results.send(WireReply { id, result }).is_err() {
                     break;
                 }
             }
@@ -1578,6 +1607,105 @@ pub fn serve_lsp(options: &str) -> Result<()> {
         ensure!(
             command.status()?.success(),
             "The language server exited unsuccessfully"
+        );
+        Ok(())
+    }
+}
+
+fn decode_agent_launch(options: &str) -> Result<crate::agent::AgentLaunch> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(options)?)?)
+}
+
+fn validate_agent_launch(launch: &crate::agent::AgentLaunch) -> Result<PathBuf> {
+    let root = crate::repository::repository_root(&launch.repository)?;
+    let cwd = launch
+        .cwd
+        .canonicalize()
+        .context("Invalid agent working directory")?;
+    ensure!(
+        cwd == launch.cwd && cwd.is_dir(),
+        "Invalid agent working directory"
+    );
+
+    let inside_root = cwd.strip_prefix(&root).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
+    });
+    if !inside_root {
+        let cwd_root = crate::repository::repository_root(&cwd)?;
+        ensure!(
+            crate::repository::common_dir(&root)? == crate::repository::common_dir(&cwd_root)?,
+            "Agent working directory does not belong to the repository"
+        );
+    }
+
+    let command = launch.profile.command.trim();
+    ensure!(
+        !command.is_empty() && !command.contains(char::is_control),
+        "Invalid agent command"
+    );
+    ensure!(
+        launch.profile.args.iter().all(|arg| !arg.contains('\0')),
+        "Invalid agent arguments"
+    );
+    ensure!(
+        launch.profile.env.iter().all(|(key, value)| {
+            !key.is_empty()
+                && !key.contains(['=', '\0'])
+                && !key.contains(char::is_control)
+                && !value.contains('\0')
+        }),
+        "Invalid agent environment variables"
+    );
+    if let Some(session_path) = &launch.session_path {
+        ensure!(
+            !session_path.as_os_str().is_empty() && !session_path.to_string_lossy().contains('\0'),
+            "Invalid agent session path"
+        );
+    }
+
+    Ok(cwd)
+}
+
+pub fn serve_agent(options: &str) -> Result<()> {
+    let launch = decode_agent_launch(options)?;
+    let cwd = validate_agent_launch(&launch)?;
+    let environment = lsp_environment(&cwd)?;
+
+    let program = crate::agent::discovery::resolve_executable(
+        &launch.profile.command,
+        environment.as_ref(),
+        &launch.profile.env,
+    )
+    .unwrap_or_else(|| PathBuf::from(&launch.profile.command));
+
+    let mut command = std::process::Command::new(program);
+    command.args(crate::agent::launch_args(&launch));
+    command.current_dir(&cwd);
+    if let Some(environment) = &environment {
+        command.env_clear().envs(environment);
+    }
+    command.envs(&launch.profile.env);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let error = command.exec();
+        Err(error).with_context(|| {
+            format!(
+                "Could not start {} in the remote login shell environment",
+                command.get_program().to_string_lossy()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        ensure!(
+            command.status()?.success(),
+            "The agent process exited unsuccessfully"
         );
         Ok(())
     }

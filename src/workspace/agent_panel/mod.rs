@@ -1,0 +1,1950 @@
+mod composer;
+mod sessions;
+mod thread;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    InteractiveElementExt as _, StyledExt, h_flex,
+    input::{InputEvent, InputState, RopeExt as _, TextareaState},
+    v_flex,
+};
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
+
+use crate::{
+    agent::{
+        AgentEndpoint, AgentLaunch, AgentProbeResult, AgentProfile, AgentSessionHandle,
+        AgentSessionSummary, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentCommand, AgentEvent, AgentModelInfo, AgentRunState,
+            AgentSessionSnapshot, AssistantBlock, DeliveryMode, ExtensionWidget,
+            InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus, TranscriptItem,
+        },
+    },
+    session::{RightInspectorLayout, RightInspectorTab},
+};
+
+use super::{
+    FileOpen, Palette, SourcePosition, Workspace, WorkspaceView, file_name, flash_editor_range,
+    pane_resize_handle, toast,
+};
+
+gpui::actions!(
+    workspace,
+    [
+        ToggleAgentPanel,
+        NewAgentSession,
+        FocusAgentComposer,
+        SendSelectionToAgent,
+        SendLeanGoalToAgent
+    ]
+);
+
+pub(super) const DEFAULT_AGENT_WIDTH: f32 = 360.0;
+pub(super) const MIN_AGENT_WIDTH: f32 = 280.0;
+pub(super) const MAX_AGENT_VIEWPORT_FRACTION: f32 = 0.60;
+pub(super) const EDITOR_COMFORT_WIDTH: f32 = 420.0;
+pub(super) const EXPANDED_CONTENT_FRACTION: f32 = 0.55;
+
+pub(super) const DEFAULT_AGENT_LEAN_SPLIT: f32 = 0.42;
+pub(super) const MIN_AGENT_LEAN_SPLIT: f32 = 0.25;
+pub(super) const MAX_AGENT_LEAN_SPLIT: f32 = 0.75;
+
+const DIVIDER_HIT_PADDING: Pixels = px(5.);
+
+#[derive(Clone)]
+struct RightRailWidthDivider {
+    offset: Rc<Cell<Pixels>>,
+}
+
+impl Render for RightRailWidthDivider {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+#[derive(Clone)]
+struct StackedSplitDivider {
+    offset: Rc<Cell<Pixels>>,
+}
+
+impl Render for StackedSplitDivider {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Context attachment chip staged in the Agent composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContextAttachment {
+    File {
+        path: String,
+    },
+    Selection {
+        path: String,
+        start_line: u32,
+        end_line: u32,
+        text: String,
+    },
+    LeanGoal {
+        path: String,
+        line: u32,
+        state_text: String,
+    },
+}
+
+impl ContextAttachment {
+    pub(crate) fn chip_label(&self) -> String {
+        match self {
+            Self::File { path } => file_name(Path::new(path)).to_owned(),
+            Self::Selection {
+                path,
+                start_line,
+                end_line,
+                ..
+            } => {
+                let name = file_name(Path::new(path));
+                if start_line == end_line {
+                    format!("{name}:{start_line}")
+                } else {
+                    format!("{name}:{start_line}-{end_line}")
+                }
+            }
+            Self::LeanGoal { path, line, .. } => {
+                format!("{}:{line}", file_name(Path::new(path)))
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::File { path } | Self::Selection { path, .. } | Self::LeanGoal { path, .. } => {
+                path
+            }
+        }
+    }
+
+    pub(crate) fn line(&self) -> Option<u32> {
+        match self {
+            Self::File { .. } => None,
+            Self::Selection { start_line, .. } => Some(*start_line),
+            Self::LeanGoal { line, .. } => Some(*line),
+        }
+    }
+
+    fn format_for_prompt(&self) -> String {
+        match self {
+            Self::File { path } => format!("[Context File: {path}]"),
+            Self::Selection {
+                path,
+                start_line,
+                end_line,
+                text,
+            } => format!("[Context Selection: {path}:{start_line}-{end_line}]\n```\n{text}\n```"),
+            Self::LeanGoal {
+                path,
+                line,
+                state_text,
+            } => format!("[Context Lean Goal: {path}:{line}]\n```lean-goal\n{state_text}\n```"),
+        }
+    }
+}
+
+/// Active `@path` completion query inside the Agent composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AtCompletionState {
+    pub(crate) replace_range: std::ops::Range<usize>,
+    pub(crate) query: String,
+    pub(crate) selected_index: usize,
+}
+
+/// Workspace-owned state for the coding Agent UI and `ProjectAgentHub`.
+pub(in crate::workspace) struct AgentPanelState {
+    pub(crate) hub: ProjectAgentHub,
+    pub(crate) active_handle: Option<AgentSessionHandle>,
+    pub(crate) run_state: AgentRunState,
+    pub(crate) capabilities: AgentCapabilities,
+    pub(crate) snapshot: AgentSessionSnapshot,
+    pub(crate) models: Vec<AgentModelInfo>,
+    pub(crate) thinking_levels: Vec<String>,
+    pub(crate) transcript: Vec<TranscriptItem>,
+    pub(crate) steering_queue: Vec<String>,
+    pub(crate) follow_up_queue: Vec<String>,
+    pub(crate) pending_interaction: Option<InteractionRequest>,
+    pub(crate) interaction_input: Option<Entity<InputState>>,
+    pub(crate) interaction_focus: FocusHandle,
+    pub(crate) extension_statuses: BTreeMap<String, String>,
+    pub(crate) extension_widgets: BTreeMap<String, ExtensionWidget>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) title_override: Option<String>,
+
+    pub(crate) probes: Vec<AgentProbeResult>,
+    pub(crate) probe_error: Option<String>,
+    pub(crate) probing: bool,
+    pub(crate) remote_unsupported: bool,
+    pub(crate) remote_disconnected: bool,
+    pub(crate) probed_project_key: Option<PathBuf>,
+    pub(crate) probed_remote: Option<bool>,
+
+    pub(crate) sessions: Vec<AgentSessionSummary>,
+    pub(crate) sessions_loading: bool,
+    pub(crate) sessions_error: Option<String>,
+    pub(crate) picker_worktree_count: usize,
+    pub(crate) session_picker_open: bool,
+    pub(crate) session_filter: Entity<InputState>,
+
+    pub(crate) composer_input: Entity<TextareaState>,
+    pub(crate) attachments: Vec<ContextAttachment>,
+    pub(crate) at_completion: Option<AtCompletionState>,
+
+    pub(crate) expanded_thinking: HashSet<String>,
+    pub(crate) expanded_tools: HashSet<String>,
+    pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
+    pub(crate) transcript_scroll: ScrollHandle,
+    pub(crate) stick_to_bottom: bool,
+
+    pub(crate) width_drag: Option<f32>,
+    pub(crate) lean_split_drag: Option<f32>,
+    pub(crate) pending_flash: Option<(PathBuf, u32)>,
+
+    event_task: Task<()>,
+    probe_task: Task<()>,
+    sessions_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+    #[cfg(test)]
+    pub(crate) test_sessions_env: Option<HashMap<std::ffi::OsString, std::ffi::OsString>>,
+}
+
+impl AgentPanelState {
+    pub(in crate::workspace) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let session_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.search_sessions")));
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder(t!("agent.composer_placeholder"))
+        });
+
+        let filter_sub = cx.subscribe(&session_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let composer_sub = cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.update_at_completion(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if !*shift {
+                        let delivery = if this.agent_panel.is_streaming_or_active() {
+                            DeliveryMode::Steer
+                        } else {
+                            DeliveryMode::Normal
+                        };
+                        this.send_agent_prompt(delivery, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        Self {
+            hub: ProjectAgentHub::new(),
+            active_handle: None,
+            run_state: AgentRunState::Idle,
+            capabilities: AgentCapabilities::default(),
+            snapshot: AgentSessionSnapshot::default(),
+            models: Vec::new(),
+            thinking_levels: Vec::new(),
+            transcript: Vec::new(),
+            steering_queue: Vec::new(),
+            follow_up_queue: Vec::new(),
+            pending_interaction: None,
+            interaction_input: None,
+            interaction_focus: cx.focus_handle(),
+            extension_statuses: BTreeMap::new(),
+            extension_widgets: BTreeMap::new(),
+            last_error: None,
+            title_override: None,
+            probes: Vec::new(),
+            probe_error: None,
+            probing: false,
+            remote_unsupported: false,
+            remote_disconnected: false,
+            probed_project_key: None,
+            probed_remote: None,
+            sessions: Vec::new(),
+            sessions_loading: false,
+            sessions_error: None,
+            picker_worktree_count: 1,
+            session_picker_open: false,
+            session_filter,
+            composer_input,
+            attachments: Vec::new(),
+            at_completion: None,
+            expanded_thinking: HashSet::new(),
+            expanded_tools: HashSet::new(),
+            tool_repo_paths: HashMap::new(),
+            transcript_scroll: ScrollHandle::new(),
+            stick_to_bottom: true,
+            width_drag: None,
+            lean_split_drag: None,
+            pending_flash: None,
+            event_task: Task::ready(()),
+            probe_task: Task::ready(()),
+            sessions_task: Task::ready(()),
+            _subscriptions: vec![filter_sub, composer_sub],
+            #[cfg(test)]
+            test_sessions_env: None,
+        }
+    }
+
+    pub(crate) fn is_streaming_or_active(&self) -> bool {
+        self.snapshot.is_streaming
+            || matches!(
+                self.run_state,
+                AgentRunState::Streaming
+                    | AgentRunState::Compacting
+                    | AgentRunState::Retrying { .. }
+            )
+    }
+
+    pub(crate) fn needs_attention(&self) -> bool {
+        self.pending_interaction.is_some() || matches!(self.run_state, AgentRunState::Failed(_))
+    }
+
+    fn reset_session_view_state(&mut self) {
+        self.run_state = AgentRunState::Idle;
+        self.capabilities = AgentCapabilities::default();
+        self.snapshot = AgentSessionSnapshot::default();
+        self.models.clear();
+        self.thinking_levels.clear();
+        self.transcript.clear();
+        self.steering_queue.clear();
+        self.follow_up_queue.clear();
+        self.pending_interaction = None;
+        self.interaction_input = None;
+        self.extension_statuses.clear();
+        self.extension_widgets.clear();
+        self.last_error = None;
+        self.title_override = None;
+        self.expanded_thinking.clear();
+        self.expanded_tools.clear();
+        self.tool_repo_paths.clear();
+        self.stick_to_bottom = true;
+    }
+}
+
+pub(crate) fn clamp_agent_width(
+    desired: f32,
+    viewport_width: Pixels,
+    tree_width: Option<Pixels>,
+) -> f32 {
+    let viewport = f32::from(viewport_width).max(MIN_AGENT_WIDTH);
+    let content_width = (viewport - tree_width.map_or(0.0, f32::from)).max(MIN_AGENT_WIDTH);
+    let max_by_viewport = viewport * MAX_AGENT_VIEWPORT_FRACTION;
+    let max_by_comfort = (content_width - EDITOR_COMFORT_WIDTH).max(MIN_AGENT_WIDTH);
+    let max_width = max_by_viewport.min(max_by_comfort).max(MIN_AGENT_WIDTH);
+    desired.clamp(MIN_AGENT_WIDTH, max_width)
+}
+
+pub(crate) fn expanded_agent_width(viewport_width: Pixels, tree_width: Option<Pixels>) -> f32 {
+    let viewport = f32::from(viewport_width).max(MIN_AGENT_WIDTH);
+    let content_width = (viewport - tree_width.map_or(0.0, f32::from)).max(MIN_AGENT_WIDTH);
+    let max_width = (viewport * MAX_AGENT_VIEWPORT_FRACTION).max(MIN_AGENT_WIDTH);
+    (content_width * EXPANDED_CONTENT_FRACTION)
+        .max(DEFAULT_AGENT_WIDTH)
+        .min(max_width)
+}
+
+impl Workspace {
+    pub(in crate::workspace) fn agent_panel_open(&self) -> bool {
+        !self.standalone_state.standalone
+            && self.repository.is_some()
+            && self.session.agent_open == Some(true)
+    }
+
+    pub(in crate::workspace) fn agent_rail_width(&self, window: &Window) -> Pixels {
+        let viewport = window.viewport_size().width;
+        let tree_width = self.visible_file_tree_width(viewport);
+        if self.agent_panel.width_drag.is_none() && self.session.agent_expanded == Some(true) {
+            return px(expanded_agent_width(viewport, tree_width));
+        }
+        let desired = self
+            .agent_panel
+            .width_drag
+            .or(self.session.agent_width)
+            .unwrap_or(DEFAULT_AGENT_WIDTH);
+        px(clamp_agent_width(desired, viewport, tree_width))
+    }
+
+    pub(in crate::workspace) fn agent_lean_split_fraction(&self) -> f32 {
+        self.agent_panel
+            .lean_split_drag
+            .or(self.session.agent_lean_split)
+            .unwrap_or(DEFAULT_AGENT_LEAN_SPLIT)
+            .clamp(MIN_AGENT_LEAN_SPLIT, MAX_AGENT_LEAN_SPLIT)
+    }
+
+    pub(in crate::workspace) fn set_agent_rail_width(
+        &mut self,
+        desired: f32,
+        viewport_width: Pixels,
+        tree_width: Option<Pixels>,
+    ) {
+        let clamped = clamp_agent_width(desired, viewport_width, tree_width);
+        let value = ((clamped - DEFAULT_AGENT_WIDTH).abs() > 0.5).then_some(clamped);
+        if self.session.agent_width != value || self.session.agent_expanded.is_some() {
+            self.session.agent_width = value;
+            self.session.agent_expanded = None;
+            self.window_session.session_revision += 1;
+        }
+    }
+
+    pub(in crate::workspace) fn set_agent_lean_split_fraction(&mut self, fraction: f32) {
+        let clamped = fraction.clamp(MIN_AGENT_LEAN_SPLIT, MAX_AGENT_LEAN_SPLIT);
+        let value = ((clamped - DEFAULT_AGENT_LEAN_SPLIT).abs() > 0.0001).then_some(clamped);
+        if self.session.agent_lean_split != value {
+            self.session.agent_lean_split = value;
+            self.window_session.session_revision += 1;
+        }
+    }
+
+    pub(in crate::workspace) fn finish_agent_resize(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let mut changed = false;
+        if let Some(width) = self.agent_panel.width_drag.take() {
+            let viewport = window.viewport_size().width;
+            let tree_width = self.visible_file_tree_width(viewport);
+            self.set_agent_rail_width(width, viewport, tree_width);
+            changed = true;
+        }
+        if let Some(fraction) = self.agent_panel.lean_split_drag.take() {
+            self.set_agent_lean_split_fraction(fraction);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn active_agent_profile(&self) -> AgentProfile {
+        let settings = &self.config.current().agent;
+        self.session
+            .agent_profile
+            .as_deref()
+            .and_then(|id| settings.profile(id))
+            .unwrap_or_else(|| settings.default_profile())
+    }
+
+    pub(in crate::workspace) fn toggle_agent_panel_action(
+        &mut self,
+        _: &ToggleAgentPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_agent_panel(window, cx);
+    }
+
+    pub(in crate::workspace) fn toggle_agent_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_state.standalone || self.repository.is_none() {
+            return;
+        }
+        if self.view != WorkspaceView::Editor {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+        }
+        let opening = !self.agent_panel_open();
+        self.session.agent_open = Some(opening);
+        self.window_session.session_revision += 1;
+        if opening {
+            if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
+                self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
+            }
+            self.ensure_agent_started(window, cx);
+            self.focus_agent_composer(window, cx);
+        } else {
+            self.agent_panel.session_picker_open = false;
+            self.agent_panel.at_completion = None;
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn new_agent_session_action(
+        &mut self,
+        _: &NewAgentSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_agent_panel_and_focus(window, cx);
+        self.start_new_agent_session(window, cx);
+    }
+
+    pub(in crate::workspace) fn focus_agent_composer_action(
+        &mut self,
+        _: &FocusAgentComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_agent_panel_and_focus(window, cx);
+    }
+
+    pub(in crate::workspace) fn send_selection_to_agent_action(
+        &mut self,
+        _: &SendSelectionToAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_active_selection_to_agent(true, window, cx);
+    }
+
+    pub(in crate::workspace) fn send_lean_goal_to_agent_action(
+        &mut self,
+        _: &SendLeanGoalToAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, line, text)) = self.live_lean_goal_for_agent() else {
+            return;
+        };
+        self.send_lean_goal_to_agent(path, line, text, window, cx);
+    }
+
+    pub(in crate::workspace) fn open_agent_panel_and_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_state.standalone || self.repository.is_none() {
+            return;
+        }
+        if self.view != WorkspaceView::Editor {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+        }
+        if self.session.agent_open != Some(true) {
+            self.session.agent_open = Some(true);
+            self.window_session.session_revision += 1;
+        }
+        if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
+            self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
+        }
+        self.ensure_agent_started(window, cx);
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn focus_agent_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.agent_panel.composer_input.clone();
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+
+    pub(in crate::workspace) fn send_lean_goal_to_agent(
+        &mut self,
+        path: PathBuf,
+        line_1_based: u32,
+        state_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel_path = self.agent_display_path(&path);
+        let attachment = ContextAttachment::LeanGoal {
+            path: rel_path,
+            line: line_1_based,
+            state_text,
+        };
+        if !self.agent_panel.attachments.contains(&attachment) {
+            self.agent_panel.attachments.push(attachment);
+        }
+        self.open_agent_panel_and_focus(window, cx);
+    }
+
+    pub(in crate::workspace) fn attach_active_selection_to_agent(
+        &mut self,
+        open_and_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = self.agent_display_path(&file.path);
+        let editor = file.editor.read(cx);
+        let range = editor.selected_range();
+        if range.is_empty() {
+            return;
+        }
+        let text = editor.text();
+        let selected_text = text.slice(range.start..range.end).to_string();
+        let start_pos = text.offset_to_position(range.start);
+        let end_pos = text.offset_to_position(range.end);
+        let attachment = ContextAttachment::Selection {
+            path,
+            start_line: start_pos.line + 1,
+            end_line: end_pos.line + 1,
+            text: selected_text,
+        };
+        if !self.agent_panel.attachments.contains(&attachment) {
+            self.agent_panel.attachments.push(attachment);
+        }
+        if open_and_focus {
+            self.open_agent_panel_and_focus(window, cx);
+        } else {
+            self.focus_agent_composer(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn active_editor_has_selection(&self, cx: &App) -> bool {
+        self.active_file()
+            .is_some_and(|file| !file.editor.read(cx).selected_range().is_empty())
+    }
+
+    pub(in crate::workspace) fn agent_display_path(&self, path: &Path) -> String {
+        if let Some(repo) = &self.repository
+            && let Ok(rel) = path.strip_prefix(&repo.root)
+        {
+            return rel.to_string_lossy().into_owned();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    pub(in crate::workspace) fn on_agent_repository_changed(
+        &mut self,
+        previous_common_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            self.agent_panel.event_task = Task::ready(());
+            self.agent_panel.probe_task = Task::ready(());
+            self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.active_handle = None;
+            self.agent_panel.reset_session_view_state();
+            self.agent_panel.probes.clear();
+            self.agent_panel.sessions.clear();
+            self.agent_panel.probed_project_key = None;
+            self.agent_panel.probed_remote = None;
+            self.agent_panel.remote_unsupported = false;
+            self.agent_panel.remote_disconnected = false;
+            return;
+        };
+
+        let project_key = ProjectAgentHub::project_key(&repo);
+        let same_project = previous_common_dir == Some(project_key.as_path());
+        let is_remote = repo.ssh.is_some();
+
+        if !same_project || self.agent_panel.probed_remote != Some(is_remote) {
+            self.agent_panel.event_task = Task::ready(());
+            self.agent_panel.probe_task = Task::ready(());
+            self.agent_panel.sessions_task = Task::ready(());
+            self.agent_panel.active_handle = None;
+            self.agent_panel.reset_session_view_state();
+            self.agent_panel.probes.clear();
+            self.agent_panel.probe_error = None;
+            self.agent_panel.sessions.clear();
+            self.agent_panel.sessions_error = None;
+            self.agent_panel.probed_project_key = None;
+            self.agent_panel.probed_remote = None;
+        }
+
+        if let Some(ssh) = &repo.ssh {
+            self.agent_panel.remote_unsupported = !ssh.supports_agent();
+            self.agent_panel.remote_disconnected = ssh.failure().is_some();
+        } else {
+            self.agent_panel.remote_unsupported = false;
+            self.agent_panel.remote_disconnected = false;
+        }
+
+        if same_project {
+            // Reattach to existing hub session if it exists for this project.
+            if let Some(handle) = self
+                .agent_panel
+                .hub
+                .sessions_for_project(&project_key)
+                .into_iter()
+                .last()
+            {
+                let same_handle = self
+                    .agent_panel
+                    .active_handle
+                    .as_ref()
+                    .is_some_and(|current| current.id == handle.id);
+                if !same_handle {
+                    self.attach_agent_handle(handle, window, cx);
+                }
+            }
+        }
+
+        if self.agent_panel_open() {
+            self.ensure_agent_started(window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn on_agent_config_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.probed_project_key = None;
+        if self.agent_panel_open() {
+            self.refresh_agent_probes(window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn ensure_agent_started(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+
+        if let Some(ssh) = &repo.ssh {
+            self.agent_panel.remote_unsupported = !ssh.supports_agent();
+            self.agent_panel.remote_disconnected = ssh.failure().is_some();
+            if self.agent_panel.remote_unsupported || self.agent_panel.remote_disconnected {
+                self.agent_panel.probing = false;
+                cx.notify();
+                return;
+            }
+        } else {
+            self.agent_panel.remote_unsupported = false;
+            self.agent_panel.remote_disconnected = false;
+        }
+
+        let project_key = ProjectAgentHub::project_key(&repo);
+        let is_remote = repo.ssh.is_some();
+        let needs_probe = self.agent_panel.probed_project_key.as_deref()
+            != Some(project_key.as_path())
+            || self.agent_panel.probed_remote != Some(is_remote)
+            || self.agent_panel.probes.is_empty();
+
+        if self.agent_panel.active_handle.is_none()
+            && let Some(existing) = self
+                .agent_panel
+                .hub
+                .sessions_for_project(&project_key)
+                .into_iter()
+                .last()
+        {
+            self.attach_agent_handle(existing, window, cx);
+        }
+
+        if needs_probe && !self.agent_panel.probing {
+            self.refresh_agent_probes(window, cx);
+        } else if self.agent_panel.active_handle.is_none() && self.active_profile_probe_available()
+        {
+            let session_path = self.session.agent_session_path.clone();
+            self.spawn_agent_session(session_path, window, cx);
+        }
+
+        if self.agent_panel.sessions.is_empty() && !self.agent_panel.sessions_loading {
+            self.refresh_agent_sessions(window, cx);
+        }
+    }
+
+    fn active_profile_probe_available(&self) -> bool {
+        let active_id = self.active_agent_profile().id;
+        self.agent_panel
+            .probes
+            .iter()
+            .find(|probe| probe.profile_id == active_id)
+            .is_some_and(|probe| probe.available)
+    }
+
+    pub(in crate::workspace) fn refresh_agent_probes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        if let Some(ssh) = &repo.ssh {
+            self.agent_panel.remote_unsupported = !ssh.supports_agent();
+            self.agent_panel.remote_disconnected = ssh.failure().is_some();
+            if self.agent_panel.remote_unsupported || self.agent_panel.remote_disconnected {
+                self.agent_panel.probing = false;
+                cx.notify();
+                return;
+            }
+        }
+        let endpoint = AgentEndpoint::from_repository(&repo);
+        let profiles = self.config.current().agent.effective_profiles();
+        let project_key = ProjectAgentHub::project_key(&repo);
+        let is_remote = repo.ssh.is_some();
+
+        self.agent_panel.probing = true;
+        self.agent_panel.probe_error = None;
+        self.agent_panel.probe_task = cx.spawn_in(window, async move |workspace, cx| {
+            let result = cx
+                .background_spawn(async move { endpoint.probe_profiles(&profiles) })
+                .await;
+            _ = workspace.update_in(cx, |this, window, cx| {
+                this.agent_panel.probing = false;
+                this.agent_panel.probed_project_key = Some(project_key);
+                this.agent_panel.probed_remote = Some(is_remote);
+                match result {
+                    Ok(probes) => {
+                        this.agent_panel.probes = probes;
+                        this.agent_panel.probe_error = None;
+                        if this.agent_panel.active_handle.is_none()
+                            && this.agent_panel_open()
+                            && this.active_profile_probe_available()
+                        {
+                            let session_path = this.session.agent_session_path.clone();
+                            this.spawn_agent_session(session_path, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.agent_panel.probes.clear();
+                        this.agent_panel.probe_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(in crate::workspace) fn refresh_agent_sessions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        if let Some(ssh) = &repo.ssh
+            && (!ssh.supports_agent() || ssh.failure().is_some())
+        {
+            return;
+        }
+        let endpoint = AgentEndpoint::from_repository(&repo);
+        #[cfg(test)]
+        let test_sessions_env = self.agent_panel.test_sessions_env.clone();
+        self.agent_panel.sessions_loading = true;
+        self.agent_panel.sessions_error = None;
+        self.agent_panel.sessions_task = cx.spawn_in(window, async move |workspace, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let worktrees = repo.worktrees().unwrap_or_default();
+                    let worktree_count = worktrees.len().max(1);
+                    let roots: Vec<(PathBuf, Option<String>, bool)> = if worktrees.is_empty() {
+                        vec![(repo.root.clone(), Some(repo.branch.clone()), true)]
+                    } else {
+                        worktrees
+                            .into_iter()
+                            .map(|wt| {
+                                let label = wt
+                                    .occupied_branch()
+                                    .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_owned())
+                                    .or_else(|| {
+                                        wt.root
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                    });
+                                (wt.root, label, wt.main)
+                            })
+                            .collect()
+                    };
+                    #[cfg(test)]
+                    if let (AgentEndpoint::Local, Some(env)) = (&endpoint, &test_sessions_env) {
+                        let sessions = crate::agent::discovery::list_pi_sessions(&roots, Some(env));
+                        return Ok::<_, anyhow::Error>((sessions, worktree_count));
+                    }
+                    let sessions = endpoint.list_sessions(&roots)?;
+                    Ok::<_, anyhow::Error>((sessions, worktree_count))
+                })
+                .await;
+            _ = workspace.update(cx, |this, cx| {
+                this.agent_panel.sessions_loading = false;
+                match result {
+                    Ok((sessions, worktree_count)) => {
+                        this.agent_panel.sessions = sessions;
+                        this.agent_panel.picker_worktree_count = worktree_count;
+                        this.agent_panel.sessions_error = None;
+                    }
+                    Err(error) => {
+                        this.agent_panel.sessions_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(in crate::workspace) fn spawn_agent_session(
+        &mut self,
+        session_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        if let Some(ssh) = &repo.ssh {
+            self.agent_panel.remote_unsupported = !ssh.supports_agent();
+            self.agent_panel.remote_disconnected = ssh.failure().is_some();
+            if self.agent_panel.remote_unsupported || self.agent_panel.remote_disconnected {
+                cx.notify();
+                return;
+            }
+        }
+
+        let profile = self.active_agent_profile();
+        let endpoint = AgentEndpoint::from_repository(&repo);
+        let project_key = ProjectAgentHub::project_key(&repo);
+        let launch = AgentLaunch {
+            repository: repo.root.clone(),
+            cwd: repo.root.clone(),
+            profile,
+            session_path: session_path.clone(),
+        };
+
+        if let Some(old) = self.agent_panel.active_handle.take() {
+            self.agent_panel.event_task = Task::ready(());
+            _ = old.driver.send(AgentCommand::Shutdown);
+            self.agent_panel.hub.remove(old.id);
+        }
+
+        self.agent_panel.reset_session_view_state();
+        self.agent_panel.run_state = AgentRunState::Starting;
+
+        match self
+            .agent_panel
+            .hub
+            .start_session(project_key, endpoint, launch)
+        {
+            Ok(handle) => {
+                if self.session.agent_session_path != session_path {
+                    self.session.agent_session_path = session_path;
+                    self.window_session.session_revision += 1;
+                }
+                self.attach_agent_handle(handle, window, cx);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.agent_panel.run_state = AgentRunState::Failed(message.clone());
+                self.agent_panel.last_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn attach_agent_handle(
+        &mut self,
+        handle: AgentSessionHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.capabilities = handle.driver.capabilities();
+        let events = handle.driver.events();
+        let handle_id = handle.id;
+        self.agent_panel.active_handle = Some(handle.clone());
+        _ = handle.driver.send(AgentCommand::RefreshState);
+
+        self.agent_panel.event_task = cx.spawn_in(window, async move |workspace, cx| {
+            while let Ok(event) = events.recv().await {
+                let Ok(should_continue) = workspace.update_in(cx, |this, window, cx| {
+                    if this
+                        .agent_panel
+                        .active_handle
+                        .as_ref()
+                        .is_none_or(|active| active.id != handle_id)
+                    {
+                        return false;
+                    }
+                    this.apply_agent_event(event, window, cx);
+                    true
+                }) else {
+                    break;
+                };
+                if !should_continue {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(in crate::workspace) fn start_new_agent_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.session_picker_open = false;
+        if let Some(handle) = self.agent_panel.active_handle.clone()
+            && handle.driver.capabilities().supports_session_switching
+            && !matches!(
+                self.agent_panel.run_state,
+                AgentRunState::Closed | AgentRunState::Failed(_)
+            )
+        {
+            self.agent_panel.reset_session_view_state();
+            self.agent_panel.run_state = AgentRunState::Starting;
+            self.session.agent_session_path = None;
+            self.window_session.session_revision += 1;
+            if let Err(error) = handle.driver.send(AgentCommand::NewSession) {
+                self.agent_panel.last_error = Some(error.to_string());
+                self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
+            } else {
+                self.refresh_agent_sessions(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.spawn_agent_session(None, window, cx);
+        self.refresh_agent_sessions(window, cx);
+    }
+
+    pub(in crate::workspace) fn switch_agent_session(
+        &mut self,
+        session_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.session_picker_open = false;
+        if let Some(handle) = self.agent_panel.active_handle.clone()
+            && handle.driver.capabilities().supports_session_switching
+            && !matches!(
+                self.agent_panel.run_state,
+                AgentRunState::Closed | AgentRunState::Failed(_)
+            )
+        {
+            self.agent_panel.reset_session_view_state();
+            self.agent_panel.run_state = AgentRunState::Starting;
+            self.session.agent_session_path = Some(session_path.clone());
+            self.window_session.session_revision += 1;
+            if let Err(error) = handle
+                .driver
+                .send(AgentCommand::SwitchSession { path: session_path })
+            {
+                self.agent_panel.last_error = Some(error.to_string());
+                self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        self.spawn_agent_session(Some(session_path), window, cx);
+    }
+
+    pub(in crate::workspace) fn select_agent_profile(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.agent_profile.as_deref() == Some(profile_id.as_str()) {
+            return;
+        }
+        self.session.agent_profile = Some(profile_id);
+        self.window_session.session_revision += 1;
+        self.spawn_agent_session(self.session.agent_session_path.clone(), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn send_agent_prompt(
+        &mut self,
+        delivery: DeliveryMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_text = self.agent_panel.composer_input.read(cx).value().to_string();
+        let trimmed = raw_text.trim();
+        let attachments = std::mem::take(&mut self.agent_panel.attachments);
+        if trimmed.is_empty() && attachments.is_empty() {
+            return;
+        }
+
+        let mut parts = Vec::new();
+        for attachment in &attachments {
+            parts.push(attachment.format_for_prompt());
+        }
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+        let message_text = parts.join("\n\n");
+
+        if self.agent_panel.active_handle.is_none() {
+            self.ensure_agent_started(window, cx);
+        }
+        let Some(handle) = self.agent_panel.active_handle.clone() else {
+            // Restore attachments if we couldn't launch a session.
+            self.agent_panel.attachments = attachments;
+            return;
+        };
+
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.agent_panel.at_completion = None;
+        self.agent_panel.stick_to_bottom = true;
+        self.agent_panel.last_error = None;
+
+        if let Err(error) = handle.driver.send(AgentCommand::Prompt {
+            text: message_text,
+            delivery,
+            images: Vec::new(),
+        }) {
+            self.agent_panel.last_error = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn send_starter_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value(prompt, window, cx);
+        });
+        self.send_agent_prompt(DeliveryMode::Normal, window, cx);
+    }
+
+    pub(in crate::workspace) fn abort_agent_run(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+        if let Err(error) = handle.driver.send(AgentCommand::Abort) {
+            self.agent_panel.last_error = Some(error.to_string());
+            cx.notify();
+        }
+        let _ = window;
+    }
+
+    pub(in crate::workspace) fn respond_agent_interaction(
+        &mut self,
+        response: InteractionResponse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+        self.agent_panel.pending_interaction = None;
+        self.agent_panel.interaction_input = None;
+        if let Err(error) = handle
+            .driver
+            .send(AgentCommand::RespondInteraction(response))
+        {
+            self.agent_panel.last_error = Some(error.to_string());
+        }
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn open_agent_repo_path(
+        &mut self,
+        rel_path: &str,
+        line_1_based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = rel_path.trim().trim_start_matches("./");
+        if rel.is_empty() || rel == "." {
+            return;
+        }
+        let target = PathBuf::from(rel);
+        let position = line_1_based
+            .map(|line| SourcePosition::Lsp(lsp_types::Position::new(line.saturating_sub(1), 0)));
+        if let Some(line) = line_1_based {
+            self.agent_panel.pending_flash = Some((target.clone(), line));
+        }
+        self.request_file(
+            target.clone(),
+            FileOpen::Select {
+                preview: false,
+                position,
+            },
+            window,
+            cx,
+        );
+        if let Some(line) = line_1_based {
+            self.try_apply_agent_flash(&target, line, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn flush_pending_agent_flash(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, line)) = self.agent_panel.pending_flash.clone()
+            && self.try_apply_agent_flash(&path, line, cx)
+        {
+            self.agent_panel.pending_flash = None;
+        }
+    }
+
+    fn try_apply_agent_flash(
+        &mut self,
+        path: &Path,
+        line_1_based: u32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = self.files.get(path) else {
+            return false;
+        };
+        if file.restore_position.is_some() {
+            return false;
+        }
+        let row = line_1_based.saturating_sub(1);
+        file.editor.update(cx, |editor, cx| {
+            let text = editor.text();
+            let line_count = text.lines_len();
+            if line_count == 0 {
+                return;
+            }
+            let clamped = row.min(line_count.saturating_sub(1) as u32) as usize;
+            let start = text.line_start_offset(clamped);
+            let end = start + text.line_len(clamped);
+            if end > start {
+                flash_editor_range(editor, start..end, cx);
+            }
+        });
+        true
+    }
+
+    fn apply_agent_event(
+        &mut self,
+        event: AgentEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            AgentEvent::Ready {
+                state,
+                models,
+                thinking_levels,
+                messages,
+            } => {
+                self.agent_panel.run_state = if state.is_compacting {
+                    AgentRunState::Compacting
+                } else if state.is_streaming {
+                    AgentRunState::Streaming
+                } else {
+                    AgentRunState::Idle
+                };
+                if let Some(file) = &state.session_file {
+                    self.session.agent_session_path = Some(file.clone());
+                    self.window_session.session_revision += 1;
+                }
+                self.agent_panel.snapshot = state;
+                self.agent_panel.models = models;
+                self.agent_panel.thinking_levels = thinking_levels;
+                self.agent_panel.transcript = messages;
+                self.agent_panel.last_error = None;
+                self.sync_composer_placeholder(window, cx);
+            }
+            AgentEvent::RunStateChanged(run_state) => {
+                self.agent_panel.snapshot.is_streaming =
+                    matches!(run_state, AgentRunState::Streaming);
+                self.agent_panel.snapshot.is_compacting =
+                    matches!(run_state, AgentRunState::Compacting);
+                self.agent_panel.run_state = run_state;
+                self.sync_composer_placeholder(window, cx);
+            }
+            AgentEvent::TranscriptReplaced(items) => {
+                self.agent_panel.transcript = items;
+            }
+            AgentEvent::MessageStarted { item } => {
+                let id = transcript_item_id(&item).to_owned();
+                if let Some(existing) = self
+                    .agent_panel
+                    .transcript
+                    .iter_mut()
+                    .find(|entry| transcript_item_id(entry) == id)
+                {
+                    *existing = item;
+                } else {
+                    self.agent_panel.transcript.push(item);
+                }
+            }
+            AgentEvent::MessageUpdated {
+                id,
+                mut blocks,
+                usage,
+            } => {
+                if let Some(TranscriptItem::Assistant {
+                    blocks: existing_blocks,
+                    usage: existing_usage,
+                    ..
+                }) = self
+                    .agent_panel
+                    .transcript
+                    .iter_mut()
+                    .find(|entry| transcript_item_id(entry) == id)
+                {
+                    merge_tool_call_progress(existing_blocks, &mut blocks);
+                    *existing_blocks = blocks;
+                    if usage.is_some() {
+                        *existing_usage = usage;
+                    }
+                }
+            }
+            AgentEvent::MessageEnded { item } => {
+                let id = transcript_item_id(&item).to_owned();
+                if let Some(existing) = self
+                    .agent_panel
+                    .transcript
+                    .iter_mut()
+                    .find(|entry| transcript_item_id(entry) == id)
+                {
+                    *existing = item;
+                } else {
+                    self.agent_panel.transcript.push(item);
+                }
+            }
+            AgentEvent::ToolExecutionStarted {
+                tool_call_id,
+                tool_name: _,
+                args,
+                repo_paths,
+            } => {
+                self.agent_panel
+                    .tool_repo_paths
+                    .insert(tool_call_id.clone(), repo_paths.clone());
+                self.update_tool_call(&tool_call_id, |call| {
+                    if let AssistantBlock::ToolCall {
+                        arguments,
+                        status,
+                        repo_paths: existing_paths,
+                        ..
+                    } = call
+                    {
+                        *arguments = args.clone();
+                        *status = ToolCallStatus::Running;
+                        if !repo_paths.is_empty() {
+                            *existing_paths = repo_paths.clone();
+                        }
+                    }
+                });
+            }
+            AgentEvent::ToolExecutionUpdated {
+                tool_call_id,
+                tool_name: _,
+                partial_output,
+            } => {
+                self.update_tool_call(&tool_call_id, |call| {
+                    if let AssistantBlock::ToolCall {
+                        status,
+                        partial_output: existing_partial,
+                        ..
+                    } = call
+                    {
+                        *status = ToolCallStatus::Running;
+                        *existing_partial = partial_output.clone();
+                    }
+                });
+            }
+            AgentEvent::ToolExecutionEnded {
+                tool_call_id,
+                tool_name,
+                output,
+                is_error,
+                duration_ms,
+            } => {
+                self.update_tool_call(&tool_call_id, |call| {
+                    if let AssistantBlock::ToolCall {
+                        status,
+                        output: existing_output,
+                        is_error: existing_err,
+                        duration_ms: existing_dur,
+                        ..
+                    } = call
+                    {
+                        *status = if is_error {
+                            ToolCallStatus::Error
+                        } else {
+                            ToolCallStatus::Completed
+                        };
+                        *existing_output = output.clone();
+                        *existing_err = is_error;
+                        *existing_dur = duration_ms;
+                    }
+                });
+                if !is_error {
+                    let lower = tool_name.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "edit" | "write" | "bash") {
+                        let paths = self
+                            .agent_panel
+                            .tool_repo_paths
+                            .get(&tool_call_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if !paths.is_empty() {
+                            let sync_paths: Vec<PathBuf> = paths
+                                .into_iter()
+                                .map(|p| PathBuf::from(p.trim_start_matches("./")))
+                                .collect();
+                            self.sync_document_paths(sync_paths, window, cx);
+                        }
+                        if lower == "bash" || lower == "write" {
+                            self.rescan_workspace(window, cx);
+                        }
+                    }
+                }
+            }
+            AgentEvent::QueueUpdated {
+                steering,
+                follow_up,
+            } => {
+                self.agent_panel.steering_queue = steering;
+                self.agent_panel.follow_up_queue = follow_up;
+            }
+            AgentEvent::PromptHandled { message: _ } => {}
+            AgentEvent::QueueClearedRestored {
+                steering,
+                follow_up,
+            } => {
+                self.agent_panel.steering_queue.clear();
+                self.agent_panel.follow_up_queue.clear();
+                let mut combined = Vec::new();
+                combined.extend(steering);
+                combined.extend(follow_up);
+                if !combined.is_empty() {
+                    let restored = combined.join("\n");
+                    let current = self.agent_panel.composer_input.read(cx).value().to_string();
+                    let next = if current.trim().is_empty() {
+                        restored
+                    } else {
+                        format!("{restored}\n{current}")
+                    };
+                    self.agent_panel.composer_input.update(cx, |state, cx| {
+                        state.set_value(next, window, cx);
+                    });
+                }
+            }
+            AgentEvent::SessionInfoChanged {
+                name,
+                session_id,
+                session_file,
+            } => {
+                if name.is_some() {
+                    self.agent_panel.snapshot.session_name = name;
+                }
+                if session_id.is_some() {
+                    self.agent_panel.snapshot.session_id = session_id;
+                }
+                if let Some(file) = session_file {
+                    self.agent_panel.snapshot.session_file = Some(file.clone());
+                    self.session.agent_session_path = Some(file);
+                    self.window_session.session_revision += 1;
+                }
+                self.refresh_agent_sessions(window, cx);
+            }
+            AgentEvent::ModelChanged { model } => {
+                self.agent_panel.snapshot.model = model;
+            }
+            AgentEvent::ThinkingLevelChanged { level } => {
+                self.agent_panel.snapshot.thinking_level = Some(level);
+            }
+            AgentEvent::UsageUpdated(_) => {}
+            AgentEvent::CompactionStarted { .. } => {
+                self.agent_panel.snapshot.is_compacting = true;
+                self.agent_panel.run_state = AgentRunState::Compacting;
+            }
+            AgentEvent::CompactionEnded { error_message, .. } => {
+                self.agent_panel.snapshot.is_compacting = false;
+                if let Some(err) = error_message {
+                    self.agent_panel.last_error = Some(err);
+                }
+            }
+            AgentEvent::AutoRetryStarted {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error_message,
+            } => {
+                self.agent_panel.run_state = AgentRunState::Retrying {
+                    attempt,
+                    max_attempts,
+                    delay_ms,
+                    error_message,
+                };
+            }
+            AgentEvent::AutoRetryEnded {
+                success,
+                final_error,
+                ..
+            } => {
+                if !success && let Some(err) = final_error {
+                    self.agent_panel.last_error = Some(err);
+                }
+            }
+            AgentEvent::AgentSettled { .. } => {
+                self.agent_panel.snapshot.is_streaming = false;
+                self.agent_panel.run_state = AgentRunState::Idle;
+                self.sync_composer_placeholder(window, cx);
+                self.refresh_agent_sessions(window, cx);
+            }
+            AgentEvent::InteractionRequested(req) => {
+                let needs_input = matches!(
+                    req,
+                    InteractionRequest::Input { .. } | InteractionRequest::Editor { .. }
+                );
+                if needs_input {
+                    let placeholder = match &req {
+                        InteractionRequest::Input { placeholder, .. } => placeholder
+                            .clone()
+                            .unwrap_or_else(|| t!("agent.interaction_placeholder").into_owned()),
+                        _ => t!("agent.interaction_placeholder").into_owned(),
+                    };
+                    let prefill = match &req {
+                        InteractionRequest::Editor { prefill, .. } => {
+                            prefill.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder)
+                            .default_value(prefill)
+                    });
+                    input.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                    });
+                    self.agent_panel.interaction_input = Some(input);
+                } else {
+                    self.agent_panel.interaction_input = None;
+                    self.agent_panel.interaction_focus.focus(window, cx);
+                }
+                self.agent_panel.pending_interaction = Some(req);
+            }
+            AgentEvent::Notification { message, level } => match level {
+                NotifyLevel::Info => toast::info(window, cx, message),
+                NotifyLevel::Warning => toast::warning(window, cx, message),
+                NotifyLevel::Error => toast::error(window, cx, message),
+            },
+            AgentEvent::StatusUpdated(status) => {
+                if let Some(text) = status.text.filter(|t| !t.trim().is_empty()) {
+                    self.agent_panel.extension_statuses.insert(status.key, text);
+                } else {
+                    self.agent_panel.extension_statuses.remove(&status.key);
+                }
+            }
+            AgentEvent::WidgetUpdated { key, widget } => {
+                if let Some(widget) = widget {
+                    self.agent_panel.extension_widgets.insert(key, widget);
+                } else {
+                    self.agent_panel.extension_widgets.remove(&key);
+                }
+            }
+            AgentEvent::TitleChanged(title) => {
+                self.agent_panel.title_override = (!title.trim().is_empty()).then_some(title);
+            }
+            AgentEvent::EditorTextRequested(text) => {
+                self.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+                self.focus_agent_composer(window, cx);
+            }
+            AgentEvent::Error(message) => {
+                self.agent_panel.last_error = Some(message);
+            }
+            AgentEvent::Exited { stderr_tail } => {
+                self.agent_panel.snapshot.is_streaming = false;
+                if matches!(
+                    self.agent_panel.run_state,
+                    AgentRunState::Idle | AgentRunState::Starting | AgentRunState::Streaming
+                ) {
+                    self.agent_panel.run_state = AgentRunState::Closed;
+                }
+                if !stderr_tail.trim().is_empty() && self.agent_panel.last_error.is_none() {
+                    self.agent_panel.last_error = Some(stderr_tail);
+                }
+                self.sync_composer_placeholder(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_tool_call(&mut self, tool_call_id: &str, mut f: impl FnMut(&mut AssistantBlock)) {
+        for item in self.agent_panel.transcript.iter_mut().rev() {
+            if let TranscriptItem::Assistant { blocks, .. } = item {
+                for block in blocks.iter_mut() {
+                    if let AssistantBlock::ToolCall { id, .. } = block
+                        && id == tool_call_id
+                    {
+                        f(block);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if self.agent_panel.is_streaming_or_active() {
+            t!("agent.composer_streaming_placeholder")
+        } else {
+            t!("agent.composer_placeholder")
+        };
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    pub(in crate::workspace) fn render_right_inspector_rail(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> AnyElement {
+        let width = self.agent_rail_width(window);
+        let lean_path = self
+            .active_file()
+            .map(|file| file.path.clone())
+            .filter(|path| self.lean_infoview_visible(path, cx));
+
+        let inner = if let Some(lean_path) = lean_path {
+            let layout = self
+                .session
+                .agent_lean_layout
+                .unwrap_or(RightInspectorLayout::Stacked);
+            match layout {
+                RightInspectorLayout::Stacked => {
+                    let split = self.agent_lean_split_fraction();
+                    let lean_panel =
+                        self.render_lean_infoview_panel(&lean_path, window, cx, colors);
+                    let agent_panel = self.render_agent_panel(true, window, cx, colors);
+                    v_flex()
+                        .id("right-inspector-stacked")
+                        .debug_selector(|| "right-inspector-stacked".into())
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .on_drag_move(cx.listener(
+                            move |this, event: &DragMoveEvent<StackedSplitDivider>, _, cx| {
+                                let drag = event.drag(cx);
+                                let total_h = f32::from(event.bounds.size.height);
+                                if total_h > 0. {
+                                    let offset = event.event.position.y
+                                        - event.bounds.top()
+                                        - drag.offset.get();
+                                    let fraction = (f32::from(offset) / total_h)
+                                        .clamp(MIN_AGENT_LEAN_SPLIT, MAX_AGENT_LEAN_SPLIT);
+                                    this.agent_panel.lean_split_drag = Some(fraction);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .child(
+                            v_flex()
+                                .id("right-inspector-stacked-lean")
+                                .debug_selector(|| "right-inspector-stacked-lean".into())
+                                .h(relative(split))
+                                .flex_none()
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(lean_panel),
+                        )
+                        .child(
+                            v_flex()
+                                .id("right-inspector-stacked-agent")
+                                .debug_selector(|| "right-inspector-stacked-agent".into())
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(agent_panel),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "agent-lean-split-divider-anchor".into())
+                                .absolute()
+                                .top(relative(split))
+                                .left_0()
+                                .right_0()
+                                .h(px(1.))
+                                .child(
+                                    pane_resize_handle(
+                                        "agent-lean-split-divider",
+                                        Axis::Vertical,
+                                        true,
+                                    )
+                                    .with_hit_padding(DIVIDER_HIT_PADDING, DIVIDER_HIT_PADDING)
+                                    .on_drag_from_press(
+                                        StackedSplitDivider {
+                                            offset: Rc::default(),
+                                        },
+                                        |drag, position, _, cx| {
+                                            drag.offset.set(position.y - DIVIDER_HIT_PADDING);
+                                            cx.new(|_| drag.clone())
+                                        },
+                                    )
+                                    .on_double_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_agent_lean_split_fraction(
+                                                DEFAULT_AGENT_LEAN_SPLIT,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                RightInspectorLayout::Tabbed => {
+                    let active_tab = self
+                        .session
+                        .agent_lean_active_tab
+                        .unwrap_or(RightInspectorTab::Agent);
+                    let running = self.agent_panel.is_streaming_or_active();
+                    let attention = self.agent_panel.needs_attention();
+                    let tab_header = h_flex()
+                        .id("right-inspector-tabs")
+                        .debug_selector(|| "right-inspector-tabs".into())
+                        .h(px(30.))
+                        .px_2()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .bg(colors.soft.opacity(0.6))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    super::quiet_button("right-inspector-tab-infoview")
+                                        .debug_selector(|| "right-inspector-tab-infoview".into())
+                                        .h(px(22.))
+                                        .px_2()
+                                        .toggled(active_tab == RightInspectorTab::LeanInfoView)
+                                        .label(t!("agent.tab_infoview"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.session.agent_lean_active_tab =
+                                                Some(RightInspectorTab::LeanInfoView);
+                                            this.window_session.session_revision += 1;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    super::quiet_button("right-inspector-tab-agent")
+                                        .debug_selector(|| "right-inspector-tab-agent".into())
+                                        .h(px(22.))
+                                        .px_2()
+                                        .toggled(active_tab == RightInspectorTab::Agent)
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when(running || attention, |row| {
+                                                    row.child(div().size(px(6.)).rounded_full().bg(
+                                                        if attention {
+                                                            colors.warning
+                                                        } else {
+                                                            colors.accent
+                                                        },
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .child(t!("agent.tab_agent")),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.session.agent_lean_active_tab =
+                                                Some(RightInspectorTab::Agent);
+                                            this.window_session.session_revision += 1;
+                                            this.focus_agent_composer(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            super::compact_icon_button(
+                                "agent-lean-layout-toggle-tabbar",
+                                IconName::Rows2,
+                                t!("agent.switch_to_stacked"),
+                            )
+                            .debug_selector(|| "agent-lean-layout-toggle".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session.agent_lean_layout =
+                                    Some(RightInspectorLayout::Stacked);
+                                this.window_session.session_revision += 1;
+                                cx.notify();
+                            })),
+                        );
+                    let body = match active_tab {
+                        RightInspectorTab::LeanInfoView => {
+                            self.render_lean_infoview_panel(&lean_path, window, cx, colors)
+                        }
+                        RightInspectorTab::Agent => {
+                            self.render_agent_panel(true, window, cx, colors)
+                        }
+                    };
+                    v_flex()
+                        .id("right-inspector-tabbed")
+                        .debug_selector(|| "right-inspector-tabbed".into())
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(tab_header)
+                        .child(body)
+                        .into_any_element()
+                }
+            }
+        } else {
+            self.render_agent_panel(false, window, cx, colors)
+        };
+
+        let viewport_width = window.viewport_size().width;
+        let tree_width = self.visible_file_tree_width(viewport_width);
+
+        div()
+            .id("right-inspector-rail")
+            .debug_selector(|| "right-inspector-rail".into())
+            .relative()
+            .flex_none()
+            .w(width)
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .bg(colors.bg)
+            .border_l_1()
+            .border_color(colors.border)
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<RightRailWidthDivider>, _, cx| {
+                    let drag = event.drag(cx);
+                    let line_x = event.event.position.x - drag.offset.get();
+                    let next_width = f32::from(event.bounds.right() - line_x);
+                    let clamped = clamp_agent_width(next_width, viewport_width, tree_width);
+                    this.agent_panel.width_drag = Some(clamped);
+                    cx.notify();
+                },
+            ))
+            .child(inner)
+            .child(
+                div()
+                    .debug_selector(|| "agent-rail-width-divider-anchor".into())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.))
+                    .child(
+                        pane_resize_handle("agent-rail-width-divider", Axis::Horizontal, false)
+                            .with_hit_padding(DIVIDER_HIT_PADDING, DIVIDER_HIT_PADDING)
+                            .on_drag_from_press(
+                                RightRailWidthDivider {
+                                    offset: Rc::default(),
+                                },
+                                |drag, position, _, cx| {
+                                    drag.offset.set(position.x - DIVIDER_HIT_PADDING);
+                                    cx.new(|_| drag.clone())
+                                },
+                            )
+                            .on_double_click(cx.listener(|this, _, window, cx| {
+                                let viewport = window.viewport_size().width;
+                                let tree = this.visible_file_tree_width(viewport);
+                                this.set_agent_rail_width(DEFAULT_AGENT_WIDTH, viewport, tree);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn merge_tool_call_progress(existing: &[AssistantBlock], incoming: &mut [AssistantBlock]) {
+    for next in incoming.iter_mut() {
+        let AssistantBlock::ToolCall {
+            id,
+            status,
+            partial_output,
+            output,
+            is_error,
+            duration_ms,
+            repo_paths,
+            ..
+        } = next
+        else {
+            continue;
+        };
+        if let Some(AssistantBlock::ToolCall {
+            status: prev_status,
+            partial_output: prev_partial,
+            output: prev_output,
+            is_error: prev_err,
+            duration_ms: prev_dur,
+            repo_paths: prev_paths,
+            ..
+        }) = existing
+            .iter()
+            .find(|b| matches!(b, AssistantBlock::ToolCall { id: prev_id, .. } if prev_id == id))
+            && *status == ToolCallStatus::StreamingArgs
+            && *prev_status != ToolCallStatus::StreamingArgs
+        {
+            *status = *prev_status;
+            if partial_output.is_none() {
+                *partial_output = prev_partial.clone();
+            }
+            if output.is_none() {
+                *output = prev_output.clone();
+            }
+            *is_error = *prev_err;
+            if duration_ms.is_none() {
+                *duration_ms = *prev_dur;
+            }
+            if repo_paths.is_empty() {
+                *repo_paths = prev_paths.clone();
+            }
+        }
+    }
+}
+
+fn transcript_item_id(item: &TranscriptItem) -> &str {
+    match item {
+        TranscriptItem::User { id, .. }
+        | TranscriptItem::Assistant { id, .. }
+        | TranscriptItem::CompactionSummary { id, .. }
+        | TranscriptItem::BranchSummary { id, .. }
+        | TranscriptItem::BashExecution { id, .. }
+        | TranscriptItem::Custom { id, .. }
+        | TranscriptItem::SystemNotice { id, .. } => id,
+    }
+}

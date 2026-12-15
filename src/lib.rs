@@ -1,5 +1,6 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
+pub(crate) mod agent;
 mod ai;
 #[cfg(feature = "desktop")]
 pub mod config;

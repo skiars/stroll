@@ -28,6 +28,7 @@ use super::{
     associated_highlight, config_watch, shortcuts, source_highlighter_factory, ui_scale,
 };
 use crate::{
+    agent::{AgentProbeResult, AgentProfile, AgentProtocol, discovery::probe_profiles},
     config::{
         CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout, EDITOR_LINE_HEIGHT_RANGE,
         EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX,
@@ -191,6 +192,16 @@ pub(super) struct SettingsPage {
     shortcut_filter: Entity<InputState>,
     shortcut_recording: Option<shortcut_page::Recording>,
     shortcut_error: Option<String>,
+    agent_probing: bool,
+    agent_probes: Vec<AgentProbeResult>,
+    agent_probe_task: Task<()>,
+    agent_editing_id: Option<String>,
+    agent_profile_id: Entity<InputState>,
+    agent_profile_label: Entity<InputState>,
+    agent_profile_protocol: AgentProtocol,
+    agent_profile_command: Entity<InputState>,
+    agent_profile_args: Entity<InputState>,
+    agent_profile_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -809,6 +820,7 @@ impl Workspace {
         }
         let rainbow_brackets_changed =
             previous.editor.rainbow_brackets != config.editor.rainbow_brackets;
+        let agent_changed = previous.agent != config.agent;
         if previous.editor.selection_highlight != config.editor.selection_highlight {
             self.refresh_active_selection_highlight(window, cx);
         }
@@ -817,6 +829,9 @@ impl Workspace {
                 self.apply_appearance(window, cx);
             }
             cx.refresh_windows();
+        }
+        if agent_changed {
+            self.on_agent_config_changed(window, cx);
         }
         if wrap_or_indent_changed {
             let paths: Vec<std::path::PathBuf> = self.files.keys().cloned().collect();
@@ -953,7 +968,11 @@ impl SettingsPage {
         });
         subscriptions.push(base_changes);
         subscriptions.push(key_changes);
-        Self {
+        let agent_profile_id = cx.new(|cx| InputState::new(window, cx));
+        let agent_profile_label = cx.new(|cx| InputState::new(window, cx));
+        let agent_profile_command = cx.new(|cx| InputState::new(window, cx));
+        let agent_profile_args = cx.new(|cx| InputState::new(window, cx));
+        let mut page = Self {
             ai_base,
             ai_model,
             ai_key,
@@ -975,8 +994,20 @@ impl SettingsPage {
             shortcut_filter,
             shortcut_recording: None,
             shortcut_error: None,
+            agent_probing: false,
+            agent_probes: Vec::new(),
+            agent_probe_task: Task::ready(()),
+            agent_editing_id: None,
+            agent_profile_id,
+            agent_profile_label,
+            agent_profile_protocol: AgentProtocol::PiRpc,
+            agent_profile_command,
+            agent_profile_args,
+            agent_profile_error: None,
             _subscriptions: subscriptions,
-        }
+        };
+        page.probe_agent_profiles(window, cx);
+        page
     }
 
     fn handle_external_config(
@@ -1344,7 +1375,7 @@ impl SettingsPage {
         workspace: Option<&Workspace>,
         page: WeakEntity<Self>,
         cx: &App,
-    ) -> [SettingPage; 8] {
+    ) -> [SettingPage; 9] {
         let default = Config::default();
         let appearance = SettingGroup::new().items([
             setting_item(t!("settings.theme"), self.theme_picker()),
@@ -1758,7 +1789,7 @@ impl SettingsPage {
             self.shortcuts_page(page.clone(), cx),
             SettingPage::new(t!("ai.page")).group(
                 SettingGroup::new()
-                    .item(self.provider_settings(page))
+                    .item(self.provider_settings(page.clone()))
                     .item(setting_item(
                         t!("ai.translate_hover"),
                         self.switch(default.ai.auto_translate, |config| {
@@ -1766,7 +1797,560 @@ impl SettingsPage {
                         }),
                     )),
             ),
+            self.agent_page(page, cx),
         ]
+    }
+
+    fn probe_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profiles = self.draft.read(cx).agent.effective_profiles();
+        self.agent_probing = true;
+        self.agent_probe_task = cx.spawn_in(window, async move |this, cx| {
+            let results = blocking::unblock(move || probe_profiles(&profiles, None)).await;
+            _ = this.update(cx, |page, cx| {
+                page.agent_probing = false;
+                page.agent_probes = results;
+                cx.notify();
+            });
+        });
+    }
+
+    fn begin_edit_agent_profile(
+        &mut self,
+        profile: Option<AgentProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_profile_error = None;
+        if let Some(profile) = profile {
+            self.agent_editing_id = Some(profile.id.clone());
+            self.agent_profile_protocol = profile.protocol;
+            self.agent_profile_id
+                .update(cx, |s, cx| s.set_value(profile.id, window, cx));
+            self.agent_profile_label
+                .update(cx, |s, cx| s.set_value(profile.label, window, cx));
+            self.agent_profile_command
+                .update(cx, |s, cx| s.set_value(profile.command, window, cx));
+            let args = shlex::try_join(profile.args.iter().map(String::as_str))
+                .unwrap_or_else(|_| profile.args.join(" "));
+            self.agent_profile_args
+                .update(cx, |s, cx| s.set_value(args, window, cx));
+        } else {
+            self.agent_editing_id = Some(String::new());
+            self.agent_profile_protocol = AgentProtocol::PiRpc;
+            self.agent_profile_id
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.agent_profile_label
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.agent_profile_command
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.agent_profile_args
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn save_agent_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.agent_profile_id.read(cx).value().trim().to_owned();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            self.agent_profile_error = Some(t!("agent.profile_id_required").into_owned());
+            cx.notify();
+            return;
+        }
+        let command = self
+            .agent_profile_command
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if command.is_empty() || command.chars().any(char::is_control) {
+            self.agent_profile_error = Some(t!("agent.profile_command_required").into_owned());
+            cx.notify();
+            return;
+        }
+        let label = {
+            let raw = self.agent_profile_label.read(cx).value().trim().to_owned();
+            if raw.is_empty() { id.clone() } else { raw }
+        };
+        let args_raw = self.agent_profile_args.read(cx).value().to_string();
+        let args = shlex::split(&args_raw)
+            .unwrap_or_else(|| args_raw.split_whitespace().map(str::to_owned).collect());
+        let env = self
+            .draft
+            .read(cx)
+            .agent
+            .profiles
+            .get(&id)
+            .map(|existing| existing.env.clone())
+            .unwrap_or_default();
+        let profile = AgentProfile {
+            id: id.clone(),
+            label,
+            protocol: self.agent_profile_protocol,
+            command,
+            args,
+            env,
+        };
+        let previous_edit = self.agent_editing_id.take();
+        self.agent_profile_error = None;
+        self.draft.update(cx, |draft, cx| {
+            if let Some(prev_id) = previous_edit
+                && !prev_id.is_empty()
+                && prev_id != id
+                && prev_id != "pi"
+            {
+                draft.agent.profiles.remove(&prev_id);
+                if draft.agent.default == prev_id {
+                    draft.agent.default = id.clone();
+                }
+            }
+            draft.agent.profiles.insert(id, profile);
+            cx.notify();
+        });
+        self.probe_agent_profiles(window, cx);
+    }
+
+    fn remove_agent_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft.update(cx, |draft, cx| {
+            draft.agent.profiles.remove(id);
+            if draft.agent.default == id {
+                draft.agent.default = "pi".into();
+            }
+            cx.notify();
+        });
+        if self.agent_editing_id.as_deref() == Some(id) {
+            self.agent_editing_id = None;
+        }
+        self.probe_agent_profiles(window, cx);
+    }
+
+    fn agent_page(&self, page: WeakEntity<Self>, cx: &App) -> SettingPage {
+        let profiles = self.draft.read(cx).agent.effective_profiles();
+        let default_options: Vec<(SharedString, SharedString)> = profiles
+            .iter()
+            .map(|p| {
+                (
+                    SharedString::from(p.id.clone()),
+                    SharedString::from(p.label.clone()),
+                )
+            })
+            .collect();
+        let read_draft = self.draft.clone();
+        let write_draft = self.draft.clone();
+        let default_field = SettingField::dropdown(
+            default_options,
+            move |cx| SharedString::from(read_draft.read(cx).agent.default.clone()),
+            move |value, cx| {
+                write_draft.update(cx, |draft, cx| {
+                    draft.agent.default = value.to_string();
+                    cx.notify();
+                });
+            },
+        )
+        .default_value("pi");
+
+        let probing = self.agent_probing;
+        let probes = self.agent_probes.clone();
+        let probe_page = page.clone();
+        let probe_item = SettingItem::render(move |_, _, cx| {
+            let probe_page = probe_page.clone();
+            v_flex()
+                .debug_selector(|| "settings-agent-probes".into())
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_medium().child(t!("agent.probe_status")))
+                        .child(
+                            action_button("settings-agent-probe-refresh")
+                                .debug_selector(|| "settings-agent-probe-refresh".into())
+                                .secondary()
+                                .small()
+                                .loading(probing)
+                                .label(if probing {
+                                    t!("agent.probe_checking")
+                                } else {
+                                    t!("agent.probe_recheck")
+                                })
+                                .on_click(move |_, window, cx| {
+                                    _ = probe_page.update(cx, |page, cx| {
+                                        page.probe_agent_profiles(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .children(probes.iter().map(|probe| {
+                    let status_text = if probe.available {
+                        probe
+                            .version
+                            .as_deref()
+                            .map(|v| format!("{} · {v}", t!("agent.probe_available")))
+                            .unwrap_or_else(|| t!("agent.probe_available").into_owned())
+                    } else {
+                        probe
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| t!("agent.probe_unavailable").into_owned())
+                    };
+                    h_flex()
+                        .debug_selector({
+                            let id = probe.profile_id.clone();
+                            move || format!("settings-agent-probe:{id}")
+                        })
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.))
+                        .bg(cx.theme().secondary.opacity(0.4))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(super::icon(
+                                    if probe.available {
+                                        IconName::Check
+                                    } else {
+                                        IconName::TriangleAlert
+                                    },
+                                    if probe.available {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().warning
+                                    },
+                                    13.,
+                                ))
+                                .child(div().font_medium().child(probe.profile_id.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .text_size(DESCRIPTION_FONT_SIZE)
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(status_text),
+                        )
+                }))
+        })
+        .keywords([t!("agent.probe_status"), t!("agent.settings_page")]);
+
+        let configured_overrides: std::collections::HashSet<String> =
+            self.draft.read(cx).agent.profiles.keys().cloned().collect();
+        let editing_id = self.agent_editing_id.clone();
+        let id_input = self.agent_profile_id.clone();
+        let label_input = self.agent_profile_label.clone();
+        let command_input = self.agent_profile_command.clone();
+        let args_input = self.agent_profile_args.clone();
+        let protocol = self.agent_profile_protocol;
+        let profile_error = self.agent_profile_error.clone();
+        let profiles_page = page.clone();
+
+        let profiles_item = SettingItem::render(move |_, _, cx| {
+            let add_page = profiles_page.clone();
+            let proto_pi_page = profiles_page.clone();
+            let proto_acp_page = profiles_page.clone();
+            let save_page = profiles_page.clone();
+            let cancel_page = profiles_page.clone();
+            let is_editing_pi = editing_id.as_deref() == Some("pi");
+
+            v_flex()
+                .debug_selector(|| "settings-agent-profiles".into())
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_medium().child(t!("agent.profiles_heading")))
+                        .child(
+                            action_button("settings-agent-add-profile")
+                                .debug_selector(|| "settings-agent-add-profile".into())
+                                .secondary()
+                                .small()
+                                .icon(Icon::new(IconName::Plus).size(px(12.)))
+                                .label(t!("agent.add_profile"))
+                                .on_click(move |_, window, cx| {
+                                    _ = add_page.update(cx, |page, cx| {
+                                        page.begin_edit_agent_profile(None, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .children(profiles.iter().map(|profile| {
+                    let edit_page = profiles_page.clone();
+                    let remove_page = profiles_page.clone();
+                    let edit_profile = profile.clone();
+                    let remove_id = profile.id.clone();
+                    let is_overridden = configured_overrides.contains(&profile.id);
+                    let is_builtin_pi = profile.id == "pi";
+                    let proto_label = match profile.protocol {
+                        AgentProtocol::PiRpc => t!("agent.protocol_pi_rpc"),
+                        AgentProtocol::Acp => t!("agent.protocol_acp"),
+                    };
+                    let args_joined = shlex::try_join(profile.args.iter().map(String::as_str))
+                        .unwrap_or_else(|_| profile.args.join(" "));
+                    let cmd_summary = if args_joined.is_empty() {
+                        profile.command.clone()
+                    } else {
+                        format!("{} {args_joined}", profile.command)
+                    };
+
+                    h_flex()
+                        .debug_selector({
+                            let id = profile.id.clone();
+                            move || format!("settings-agent-profile:{id}")
+                        })
+                        .px_2p5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.))
+                        .bg(cx.theme().secondary.opacity(0.35))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(div().font_medium().child(profile.label.clone()))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(cx.theme().secondary)
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(proto_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(DESCRIPTION_FONT_SIZE)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(cmd_summary),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    action_button(SharedString::from(format!(
+                                        "settings-agent-edit:{}",
+                                        profile.id
+                                    )))
+                                    .debug_selector({
+                                        let id = profile.id.clone();
+                                        move || format!("settings-agent-edit:{id}")
+                                    })
+                                    .secondary()
+                                    .small()
+                                    .label(t!("agent.edit_profile"))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            _ = edit_page.update(cx, |page, cx| {
+                                                page.begin_edit_agent_profile(
+                                                    Some(edit_profile.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                                .when(!is_builtin_pi || is_overridden, |row| {
+                                    row.child(
+                                        action_button(SharedString::from(format!(
+                                            "settings-agent-remove:{}",
+                                            profile.id
+                                        )))
+                                        .secondary()
+                                        .small()
+                                        .label(if is_builtin_pi {
+                                            t!("agent.reset_profile")
+                                        } else {
+                                            t!("agent.remove_profile")
+                                        })
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                _ = remove_page.update(cx, |page, cx| {
+                                                    page.remove_agent_profile(
+                                                        &remove_id, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    )
+                                }),
+                        )
+                }))
+                .when(editing_id.is_some(), |col| {
+                    col.child(
+                        v_flex()
+                            .debug_selector(|| "settings-agent-profile-editor".into())
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(div().text_xs().child(t!("agent.profile_id")))
+                                            .child(
+                                                Input::new(&id_input)
+                                                    .small()
+                                                    .disabled(is_editing_pi)
+                                                    .aria_label(t!("agent.profile_id")),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(div().text_xs().child(t!("agent.profile_label")))
+                                            .child(
+                                                Input::new(&label_input)
+                                                    .small()
+                                                    .aria_label(t!("agent.profile_label")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(t!("agent.profile_protocol")))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                action_button("settings-agent-proto-pi")
+                                                    .secondary()
+                                                    .small()
+                                                    .toggled(protocol == AgentProtocol::PiRpc)
+                                                    .label(t!("agent.protocol_pi_rpc"))
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = proto_pi_page.update(cx, |page, cx| {
+                                                            page.agent_profile_protocol =
+                                                                AgentProtocol::PiRpc;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                action_button("settings-agent-proto-acp")
+                                                    .secondary()
+                                                    .small()
+                                                    .toggled(protocol == AgentProtocol::Acp)
+                                                    .label(t!("agent.protocol_acp"))
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = proto_acp_page.update(
+                                                            cx,
+                                                            |page, cx| {
+                                                                page.agent_profile_protocol =
+                                                                    AgentProtocol::Acp;
+                                                                cx.notify();
+                                                            },
+                                                        );
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(t!("agent.profile_command")))
+                                    .child(
+                                        Input::new(&command_input)
+                                            .small()
+                                            .aria_label(t!("agent.profile_command")),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child(t!("agent.profile_args")))
+                                    .child(
+                                        Input::new(&args_input)
+                                            .small()
+                                            .aria_label(t!("agent.profile_args")),
+                                    ),
+                            )
+                            .when_some(profile_error.clone(), |editor, error| {
+                                editor.child(
+                                    div()
+                                        .text_size(DESCRIPTION_FONT_SIZE)
+                                        .text_color(cx.theme().danger)
+                                        .child(error),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        action_button("settings-agent-profile-cancel")
+                                            .secondary()
+                                            .small()
+                                            .label(t!("common.cancel"))
+                                            .on_click(move |_, _, cx| {
+                                                _ = cancel_page.update(cx, |page, cx| {
+                                                    page.agent_editing_id = None;
+                                                    page.agent_profile_error = None;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        action_button("settings-agent-profile-save")
+                                            .debug_selector(|| "settings-agent-profile-save".into())
+                                            .primary()
+                                            .small()
+                                            .label(t!("agent.save_profile"))
+                                            .on_click(move |_, window, cx| {
+                                                _ = save_page.update(cx, |page, cx| {
+                                                    page.save_agent_profile(window, cx);
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
+        })
+        .keywords([
+            t!("agent.profiles_heading"),
+            t!("agent.profile_command"),
+            t!("agent.settings_page"),
+        ]);
+
+        SettingPage::new(t!("agent.settings_page"))
+            .description(t!("agent.settings_description"))
+            .group(
+                SettingGroup::new()
+                    .item(
+                        setting_item(t!("agent.default_profile"), default_field)
+                            .description(t!("agent.default_profile_description").into_owned()),
+                    )
+                    .item(probe_item),
+            )
+            .group(SettingGroup::new().item(profiles_item))
     }
 
     fn provider_settings(&self, page: WeakEntity<Self>) -> SettingItem {

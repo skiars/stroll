@@ -1,0 +1,406 @@
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Feature flags exposed by an active agent driver.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentCapabilities {
+    pub supports_steering: bool,
+    pub supports_follow_up: bool,
+    pub supports_model_selection: bool,
+    pub supports_thinking_level: bool,
+    pub supports_session_switching: bool,
+    pub supports_extension_ui: bool,
+    pub supports_compaction: bool,
+    pub supports_bash: bool,
+}
+
+/// High-level execution state of an agent session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AgentRunState {
+    #[default]
+    Starting,
+    Idle,
+    Streaming,
+    Compacting,
+    Retrying {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    Closed,
+    Failed(String),
+}
+
+/// Prompt delivery behavior while an agent run may already be active.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DeliveryMode {
+    #[default]
+    Normal,
+    Steer,
+    FollowUp,
+}
+
+/// Model metadata reported by the agent backend.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentModelInfo {
+    pub provider: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<bool>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+/// Token and cost usage summary for a message or session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentUsage {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_total: f64,
+}
+
+/// Current session state snapshot returned on handshake or state refresh.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentSessionSnapshot {
+    pub session_id: Option<String>,
+    pub session_file: Option<PathBuf>,
+    pub session_name: Option<String>,
+    pub model: Option<AgentModelInfo>,
+    pub thinking_level: Option<String>,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub auto_compaction_enabled: bool,
+    pub message_count: usize,
+    pub pending_message_count: usize,
+}
+
+/// Lifecycle state of an assistant tool call.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ToolCallStatus {
+    #[default]
+    StreamingArgs,
+    Running,
+    Completed,
+    Error,
+}
+
+/// Content block inside an assistant turn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AssistantBlock {
+    Text {
+        text: String,
+    },
+    Thinking {
+        thinking: String,
+        redacted: bool,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+        arguments_raw: String,
+        status: ToolCallStatus,
+        partial_output: Option<String>,
+        output: Option<String>,
+        is_error: bool,
+        duration_ms: Option<u64>,
+        repo_paths: Vec<String>,
+    },
+}
+
+/// Normalized conversation transcript item.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TranscriptItem {
+    User {
+        id: String,
+        text: String,
+        timestamp_ms: Option<u64>,
+    },
+    Assistant {
+        id: String,
+        blocks: Vec<AssistantBlock>,
+        model: Option<String>,
+        provider: Option<String>,
+        usage: Option<AgentUsage>,
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+        streaming: bool,
+        timestamp_ms: Option<u64>,
+    },
+    CompactionSummary {
+        id: String,
+        summary: String,
+        tokens_before: u64,
+        timestamp_ms: Option<u64>,
+    },
+    BranchSummary {
+        id: String,
+        summary: String,
+        timestamp_ms: Option<u64>,
+    },
+    BashExecution {
+        id: String,
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        cancelled: bool,
+        timestamp_ms: Option<u64>,
+    },
+    Custom {
+        id: String,
+        custom_type: String,
+        content: String,
+        timestamp_ms: Option<u64>,
+    },
+    SystemNotice {
+        id: String,
+        message: String,
+    },
+}
+
+/// Interactive dialog request initiated by an agent extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum InteractionRequest {
+    Select {
+        id: String,
+        title: String,
+        options: Vec<String>,
+        timeout_ms: Option<u64>,
+    },
+    Confirm {
+        id: String,
+        title: String,
+        message: String,
+        timeout_ms: Option<u64>,
+    },
+    Input {
+        id: String,
+        title: String,
+        placeholder: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+    Editor {
+        id: String,
+        title: String,
+        prefill: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// Client response to an `InteractionRequest`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum InteractionResponse {
+    Value { id: String, value: String },
+    Confirm { id: String, confirmed: bool },
+    Cancel { id: String },
+}
+
+/// Placement hint for extension widgets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WidgetPlacement {
+    #[default]
+    AboveEditor,
+    BelowEditor,
+}
+
+/// Multi-line text widget published by an extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExtensionWidget {
+    pub key: String,
+    pub lines: Vec<String>,
+    pub placement: WidgetPlacement,
+}
+
+/// Status bar entry published or cleared by an extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExtensionStatus {
+    pub key: String,
+    pub text: Option<String>,
+}
+
+/// Severity level for fire-and-forget extension notifications.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum NotifyLevel {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
+/// Base64-encoded image attachment for prompts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentImage {
+    pub data: String,
+    pub mime_type: String,
+}
+
+/// Commands accepted by an `AgentDriver`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AgentCommand {
+    Prompt {
+        text: String,
+        delivery: DeliveryMode,
+        images: Vec<AgentImage>,
+    },
+    Abort,
+    SwitchSession {
+        path: PathBuf,
+    },
+    NewSession,
+    SetModel {
+        provider: String,
+        model_id: String,
+    },
+    SetThinkingLevel {
+        level: String,
+    },
+    RespondInteraction(InteractionResponse),
+    Compact {
+        custom_instructions: Option<String>,
+    },
+    SetAutoCompaction {
+        enabled: bool,
+    },
+    SetAutoRetry {
+        enabled: bool,
+    },
+    AbortRetry,
+    SetSessionName {
+        name: String,
+    },
+    RefreshState,
+    Shutdown,
+}
+
+/// Normalized events emitted by an `AgentDriver`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AgentEvent {
+    Ready {
+        state: AgentSessionSnapshot,
+        models: Vec<AgentModelInfo>,
+        thinking_levels: Vec<String>,
+        messages: Vec<TranscriptItem>,
+    },
+    RunStateChanged(AgentRunState),
+    TranscriptReplaced(Vec<TranscriptItem>),
+    MessageStarted {
+        item: TranscriptItem,
+    },
+    MessageUpdated {
+        id: String,
+        blocks: Vec<AssistantBlock>,
+        usage: Option<AgentUsage>,
+    },
+    MessageEnded {
+        item: TranscriptItem,
+    },
+    ToolExecutionStarted {
+        tool_call_id: String,
+        tool_name: String,
+        args: Value,
+        repo_paths: Vec<String>,
+    },
+    ToolExecutionUpdated {
+        tool_call_id: String,
+        tool_name: String,
+        partial_output: Option<String>,
+    },
+    ToolExecutionEnded {
+        tool_call_id: String,
+        tool_name: String,
+        output: Option<String>,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    },
+    QueueUpdated {
+        steering: Vec<String>,
+        follow_up: Vec<String>,
+    },
+    PromptHandled {
+        message: String,
+    },
+    QueueClearedRestored {
+        steering: Vec<String>,
+        follow_up: Vec<String>,
+    },
+    SessionInfoChanged {
+        name: Option<String>,
+        session_id: Option<String>,
+        session_file: Option<PathBuf>,
+    },
+    ModelChanged {
+        model: Option<AgentModelInfo>,
+    },
+    ThinkingLevelChanged {
+        level: String,
+    },
+    UsageUpdated(AgentUsage),
+    CompactionStarted {
+        reason: String,
+    },
+    CompactionEnded {
+        reason: String,
+        summary: Option<String>,
+        aborted: bool,
+        will_retry: bool,
+        error_message: Option<String>,
+    },
+    AutoRetryStarted {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    AutoRetryEnded {
+        success: bool,
+        attempt: u32,
+        final_error: Option<String>,
+    },
+    AgentSettled {
+        aborted: bool,
+    },
+    InteractionRequested(InteractionRequest),
+    Notification {
+        message: String,
+        level: NotifyLevel,
+    },
+    StatusUpdated(ExtensionStatus),
+    WidgetUpdated {
+        key: String,
+        widget: Option<ExtensionWidget>,
+    },
+    TitleChanged(String),
+    EditorTextRequested(String),
+    Error(String),
+    Exited {
+        stderr_tail: String,
+    },
+}
+
+/// Backend-agnostic interface implemented by Pi RPC and ACP drivers.
+pub(crate) trait AgentDriver: Send + Sync {
+    fn capabilities(&self) -> AgentCapabilities;
+    fn send(&self, command: AgentCommand) -> Result<()>;
+    fn events(&self) -> async_channel::Receiver<AgentEvent>;
+}

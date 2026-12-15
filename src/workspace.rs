@@ -1,5 +1,6 @@
 use rust_i18n::t;
 
+mod agent_panel;
 pub mod app_coordinator;
 pub mod app_menu;
 mod audio_preview;
@@ -74,6 +75,10 @@ mod window_bounds;
 #[cfg(test)]
 mod worktree_recovery_tests;
 
+pub use agent_panel::{
+    FocusAgentComposer, NewAgentSession, SendLeanGoalToAgent, SendSelectionToAgent,
+    ToggleAgentPanel,
+};
 pub use app_menu::{
     ClearRecentItems, CloseWindow, CycleTheme, HideApp, MinimizeWindow, NewFile, NewWindow,
     OpenContainingRepository, OpenLocalFile, OpenLocalFileStandalone, QuitApp, SaveFileAs,
@@ -707,6 +712,7 @@ pub struct Workspace {
     pub(in crate::workspace) images: HashMap<PathBuf, image_tab::ImageTab>,
     pub(in crate::workspace) editor_previews: EditorPreviews,
     pub(in crate::workspace) lean_infoview: lean_infoview::LeanInfoViewState,
+    pub(in crate::workspace) agent_panel: agent_panel::AgentPanelState,
     pub(in crate::workspace) document_translation: document_translation::DocumentTranslation,
     pub(in crate::workspace) audio_preview: audio_preview::AudioPreview,
     pub(in crate::workspace) review_loads: HashMap<PathBuf, Vec<ReviewBufferCallback>>,
@@ -906,6 +912,7 @@ impl Workspace {
             images: HashMap::new(),
             editor_previews: EditorPreviews::default(),
             lean_infoview: lean_infoview::LeanInfoViewState::default(),
+            agent_panel: agent_panel::AgentPanelState::new(window, cx),
             document_translation: Default::default(),
             audio_preview: audio_preview::AudioPreview::default(),
             review_loads: HashMap::new(),
@@ -1584,7 +1591,11 @@ impl Workspace {
                 })
                 .child({
                     let body = self.editor_tab_body(path, source, cx, colors);
-                    let body = self.with_lean_infoview(path, body, window, cx, colors);
+                    let body = if self.agent_panel_open() {
+                        body
+                    } else {
+                        self.with_lean_infoview(path, body, window, cx, colors)
+                    };
                     if is_conflicted {
                         v_flex()
                             .flex_1()
@@ -1667,22 +1678,34 @@ impl Workspace {
                         }),
                 );
         }
-        self.terminal_column(
-            if maximized {
-                v_flex()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
-                    .child(main.invisible())
-                    .children(terminal)
-            } else {
-                main.children(terminal)
-            },
-            maximum,
-            cx,
-        )
+        if !maximized && self.agent_panel_open() {
+            let editor_col = self.terminal_column(main.children(terminal), maximum, cx);
+            h_flex()
+                .id("workspace-editor-with-inspector")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(editor_col)
+                .child(self.render_right_inspector_rail(window, cx, colors))
+        } else {
+            self.terminal_column(
+                if maximized {
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(main.invisible())
+                        .children(terminal)
+                } else {
+                    main.children(terminal)
+                },
+                maximum,
+                cx,
+            )
+        }
     }
 
     pub(in crate::workspace) fn workspace_body(
@@ -1816,16 +1839,30 @@ impl Workspace {
                         if standalone {
                             return menu;
                         }
+                        let terminal_view = view.clone();
                         menu.item(
                             PopupMenuItem::new(t!("workspace.toggle_terminal"))
                                 .icon(action_icon(IconName::Terminal))
                                 .action(Box::new(ToggleTerminal))
                                 .on_click(move |_, window, _| {
                                     // Let the menu restore its own focus before the terminal takes it.
-                                    let view = view.clone();
+                                    let view = terminal_view.clone();
                                     window.on_next_frame(move |window, cx| {
                                         _ = view.update(cx, |this, cx| {
                                             this.toggle_terminal_menu(window, cx)
+                                        });
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("shortcut.command.workspace.toggle_agent"))
+                                .icon(action_icon(IconName::Bot))
+                                .action(Box::new(ToggleAgentPanel))
+                                .on_click(move |_, window, _| {
+                                    let view = view.clone();
+                                    window.on_next_frame(move |window, cx| {
+                                        _ = view.update(cx, |this, cx| {
+                                            this.toggle_agent_panel(window, cx)
                                         });
                                     });
                                 }),
@@ -1887,7 +1924,10 @@ impl Render for Workspace {
         if !cx.has_active_drag() {
             self.editor_previews.split_drag = None;
             self.lean_infoview.split_drag = None;
+            self.agent_panel.width_drag = None;
+            self.agent_panel.lean_split_drag = None;
         }
+        self.flush_pending_agent_flash(cx);
         self.sync_editor_preview_menu();
         self.refresh_active_editor_preview(window, cx);
         self.sync_document_translation(window, cx);
@@ -2045,6 +2085,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_wrap))
             .on_action(cx.listener(Self::toggle_terminal_shortcut))
             .on_action(cx.listener(Self::toggle_terminal_maximized_shortcut))
+            .on_action(cx.listener(Self::toggle_agent_panel_action))
+            .on_action(cx.listener(Self::new_agent_session_action))
+            .on_action(cx.listener(Self::focus_agent_composer_action))
+            .on_action(cx.listener(Self::send_selection_to_agent_action))
+            .on_action(cx.listener(Self::send_lean_goal_to_agent_action))
             .on_action(cx.listener(Self::switch_view_shortcut))
             .on_action(cx.listener(Self::source_back))
             .on_action(cx.listener(Self::source_forward))
@@ -2063,12 +2108,14 @@ impl Render for Workspace {
             .capture_any_mouse_up(cx.listener(|this, event, window, cx| {
                 this.finish_editor_preview_resize(event, window, cx);
                 this.finish_lean_infoview_resize(event, window, cx);
+                this.finish_agent_resize(event, window, cx);
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
                     this.finish_editor_preview_resize(event, window, cx);
                     this.finish_lean_infoview_resize(event, window, cx);
+                    this.finish_agent_resize(event, window, cx);
                 }),
             )
             .when(self.view == WorkspaceView::Editor && !switching, |view| {

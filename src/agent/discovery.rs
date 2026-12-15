@@ -1,0 +1,493 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::Stdio,
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{AgentProbeResult, AgentProfile, AgentSessionSummary};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_OUTPUT_LIMIT: u64 = 64 * 1024;
+const TITLE_SNIPPET_CHARS: usize = 80;
+
+/// Probes configured agent profiles by resolving their executables and running `--version`.
+pub(crate) fn probe_profiles(
+    profiles: &[AgentProfile],
+    env: Option<&HashMap<OsString, OsString>>,
+) -> Vec<AgentProbeResult> {
+    profiles
+        .iter()
+        .map(|profile| probe_profile(profile, env))
+        .collect()
+}
+
+fn probe_profile(
+    profile: &AgentProfile,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> AgentProbeResult {
+    let command = profile.command.trim();
+    if command.is_empty() {
+        return AgentProbeResult {
+            profile_id: profile.id.clone(),
+            available: false,
+            executable_path: None,
+            version: None,
+            error: Some("Agent command is empty".into()),
+        };
+    }
+
+    let Some(executable) = resolve_executable(command, env, &profile.env) else {
+        return AgentProbeResult {
+            profile_id: profile.id.clone(),
+            available: false,
+            executable_path: None,
+            version: None,
+            error: Some(format!("Executable not found: {command}")),
+        };
+    };
+
+    match run_version_probe(&executable, env, &profile.env, PROBE_TIMEOUT) {
+        Ok(version) => AgentProbeResult {
+            profile_id: profile.id.clone(),
+            available: true,
+            executable_path: Some(executable),
+            version,
+            error: None,
+        },
+        Err(error) => AgentProbeResult {
+            profile_id: profile.id.clone(),
+            available: false,
+            executable_path: Some(executable),
+            version: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Resolves an agent executable from an explicit path or `PATH`.
+pub(crate) fn resolve_executable(
+    command: &str,
+    env: Option<&HashMap<OsString, OsString>>,
+    profile_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let candidate = Path::new(command);
+    let has_separator = command.contains(['/', '\\']) || candidate.components().count() > 1;
+    if has_separator {
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
+    }
+
+    let path_var = profile_env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| env_var("PATH", env))?;
+
+    for directory in std::env::split_paths(&path_var) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let joined = directory.join(command);
+        if is_executable_file(&joined) {
+            return Some(joined);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let pathext = profile_env
+                .get("PATHEXT")
+                .map(OsString::from)
+                .or_else(|| env_var("PATHEXT", env))
+                .unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"));
+            for ext in pathext.to_string_lossy().split(';') {
+                let ext = ext.trim();
+                if ext.is_empty() {
+                    continue;
+                }
+                let with_ext = directory.join(format!("{command}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn run_version_probe(
+    executable: &Path,
+    env: Option<&HashMap<OsString, OsString>>,
+    profile_env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let mut cmd = crate::process::background(executable);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env) = env {
+        cmd.env_clear().envs(env);
+    }
+    if !profile_env.is_empty() {
+        cmd.envs(profile_env);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Could not run {}: {error}", executable.display()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stdout_thread = thread::spawn(move || read_limited(stdout));
+    let stderr_thread = thread::spawn(move || read_limited(stderr));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    _ = child.kill();
+                    _ = child.wait();
+                    break Err(format!(
+                        "Timed out waiting for {} --version",
+                        executable.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(error) => {
+                _ = child.kill();
+                break Err(format!(
+                    "Failed waiting for {}: {error}",
+                    executable.display()
+                ));
+            }
+        }
+    };
+
+    let stdout_text = stdout_thread.join().unwrap_or_default();
+    let stderr_text = stderr_thread.join().unwrap_or_default();
+
+    let status = status?;
+    if !status.success() {
+        let detail = first_non_empty_line(&stderr_text)
+            .or_else(|| first_non_empty_line(&stdout_text))
+            .unwrap_or_else(|| format!("exited with {status}"));
+        return Err(detail);
+    }
+
+    Ok(first_non_empty_line(&stdout_text).or_else(|| first_non_empty_line(&stderr_text)))
+}
+
+fn read_limited(pipe: Option<impl Read>) -> String {
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn first_non_empty_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn env_var(name: &str, env: Option<&HashMap<OsString, OsString>>) -> Option<OsString> {
+    let value = match env {
+        Some(env) => env.get(OsStr::new(name)).cloned(),
+        None => std::env::var_os(name),
+    };
+    value.filter(|value| !value.is_empty())
+}
+
+/// Encodes a working directory path using Pi's `--<encoded>--` directory naming rule.
+///
+/// Pi removes the leading path separator and replaces `/`, `\`, and `:` with `-`.
+pub(crate) fn encode_pi_cwd(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(['/', '\\']).unwrap_or(&raw);
+    let encoded: String = trimmed
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' => '-',
+            _ => ch,
+        })
+        .collect();
+    format!("--{encoded}--")
+}
+
+/// Resolves Pi's sessions root directory (`PI_CODING_AGENT_SESSION_DIR`, then
+/// `PI_CODING_AGENT_DIR/sessions`, then `~/.pi/agent/sessions`).
+pub(crate) fn pi_sessions_root(env: Option<&HashMap<OsString, OsString>>) -> Option<PathBuf> {
+    if let Some(session_dir) = env_var("PI_CODING_AGENT_SESSION_DIR", env) {
+        return Some(PathBuf::from(session_dir));
+    }
+    if let Some(agent_dir) = env_var("PI_CODING_AGENT_DIR", env) {
+        return Some(PathBuf::from(agent_dir).join("sessions"));
+    }
+    let home = env_var("HOME", env)
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                env_var("USERPROFILE", env).map(PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .or_else(dirs::home_dir)?;
+    Some(home.join(".pi").join("agent").join("sessions"))
+}
+
+/// Discovers Pi sessions across all worktree roots of a repository and returns a single flat
+/// list sorted by `updated_at_ms` descending.
+pub(crate) fn list_pi_sessions(
+    worktree_roots: &[(PathBuf, Option<String>, bool)],
+    env: Option<&HashMap<OsString, OsString>>,
+) -> Vec<AgentSessionSummary> {
+    let Some(sessions_root) = pi_sessions_root(env) else {
+        return Vec::new();
+    };
+    if !sessions_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut summaries = Vec::new();
+
+    for (worktree_root, worktree_name, is_main_worktree) in worktree_roots {
+        let mut candidate_roots = vec![worktree_root.clone()];
+        if let Ok(canonical) = fs::canonicalize(worktree_root)
+            && canonical != *worktree_root
+        {
+            candidate_roots.push(canonical);
+        }
+
+        for candidate in candidate_roots {
+            let dir = sessions_root.join(encode_pi_cwd(&candidate));
+            if !seen_dirs.insert(dir.clone()) || !dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(OsStr::to_str) != Some("jsonl") {
+                    continue;
+                }
+                let canonical_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !seen_files.insert(canonical_file) {
+                    continue;
+                }
+                if let Some(summary) =
+                    parse_pi_session_file(&path, worktree_root, worktree_name, *is_main_worktree)
+                {
+                    summaries.push(summary);
+                }
+            }
+        }
+    }
+
+    summaries.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    summaries
+}
+
+#[derive(Deserialize)]
+struct SessionHeader {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+}
+
+fn parse_pi_session_file(
+    path: &Path,
+    fallback_cwd: &Path,
+    worktree_name: &Option<String>,
+    is_main_worktree: bool,
+) -> Option<AgentSessionSummary> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let updated_at_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_millis() as u64);
+
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+
+    // Read the first non-empty line for SessionHeader using strict LF splitting.
+    let header: SessionHeader = loop {
+        line_buf.clear();
+        let bytes = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if bytes == 0 {
+            return None;
+        }
+        trim_crlf(&mut line_buf);
+        if line_buf.is_empty() {
+            continue;
+        }
+        let header: SessionHeader = serde_json::from_slice(&line_buf).ok()?;
+        if header.kind != "session" {
+            return None;
+        }
+        break header;
+    };
+
+    let id = header
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let cwd = header.cwd.unwrap_or_else(|| fallback_cwd.to_path_buf());
+
+    let mut session_name: Option<String> = None;
+    let mut first_user_prompt: Option<String> = None;
+    let mut message_count: usize = 0;
+
+    loop {
+        line_buf.clear();
+        let Ok(bytes) = reader.read_until(b'\n', &mut line_buf) else {
+            break;
+        };
+        if bytes == 0 {
+            break;
+        }
+        trim_crlf(&mut line_buf);
+        if line_buf.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line_buf) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("session_info") => {
+                session_name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            Some("message") => {
+                let Some(message) = entry.get("message") else {
+                    continue;
+                };
+                let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+                if role != "system" && !role.is_empty() {
+                    message_count += 1;
+                }
+                if first_user_prompt.is_none()
+                    && role == "user"
+                    && let Some(content) = message.get("content")
+                {
+                    first_user_prompt = extract_prompt_snippet(content);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let title = session_name
+        .or(first_user_prompt)
+        .unwrap_or_else(|| "Untitled session".into());
+
+    Some(AgentSessionSummary {
+        id,
+        path: path.to_path_buf(),
+        cwd,
+        title,
+        updated_at_ms,
+        message_count,
+        worktree_name: worktree_name.clone(),
+        is_main_worktree,
+    })
+}
+
+fn trim_crlf(buf: &mut Vec<u8>) {
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+}
+
+fn extract_prompt_snippet(content: &Value) -> Option<String> {
+    let raw = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let mut joined = String::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    if !joined.is_empty() && !text.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(text);
+                }
+            }
+            joined
+        }
+        _ => return None,
+    };
+
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let snippet: String = chars.by_ref().take(TITLE_SNIPPET_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{snippet}..."))
+    } else {
+        Some(snippet)
+    }
+}

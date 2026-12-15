@@ -172,6 +172,10 @@ impl Workspace {
                 },
             )
             .when_some(
+                self.status_agent_button(status_size, cx, colors),
+                |bar, button| bar.child(button),
+            )
+            .when_some(
                 self.status_lean_infoview_button(path, status_size, cx, colors),
                 |bar, button| bar.child(button),
             )
@@ -593,6 +597,64 @@ impl Workspace {
                     el.into_any_element()
                 }
             })
+    }
+
+    fn status_agent_button(
+        &self,
+        status_size: f32,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<impl IntoElement> {
+        if self.standalone_state.standalone || self.repository.is_none() {
+            return None;
+        }
+        let open = self.agent_panel_open();
+        let running = self.agent_panel.is_streaming_or_active();
+        let attention = self.agent_panel.needs_attention();
+        let tooltip = shortcuts::hint(
+            t!("shortcut.command.workspace.toggle_agent").as_ref(),
+            "workspace.toggle_agent",
+            cx,
+        );
+        Some(
+            status_button("status-agent")
+                .debug_selector(|| "status-agent".into())
+                .label_size(px(status_size))
+                .toggled(open)
+                .icon(Icon::new(IconName::Bot).size(px(12.)).text_color(if open {
+                    colors.accent
+                } else {
+                    colors.muted
+                }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            t!("agent.title"),
+                        ))
+                        .when(running || attention, |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "status-agent-indicator".into())
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if attention {
+                                        colors.warning
+                                    } else {
+                                        colors.accent
+                                    }),
+                            )
+                        }),
+                )
+                .tooltip(tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_agent_panel(window, cx);
+                })),
+        )
     }
 
     fn status_lean_infoview_button(

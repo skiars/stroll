@@ -42,6 +42,22 @@ pub(crate) enum LocatorLayoutChange {
     Split(Option<f32>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RightInspectorLayout {
+    #[default]
+    Stacked,
+    Tabbed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RightInspectorTab {
+    LeanInfoView,
+    #[default]
+    Agent,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorktreeSession {
@@ -60,6 +76,22 @@ pub(crate) struct WorktreeSession {
     pub lean_infoview_open: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lean_infoview_split: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_lean_layout: Option<RightInspectorLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_lean_split: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_lean_active_tab: Option<RightInspectorTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
     pub source_history: SourceHistory,
     pub document: Option<PathBuf>,
     pub documents: BTreeMap<PathBuf, DocumentPosition>,
@@ -358,7 +390,9 @@ pub(crate) struct StandaloneSession {
 
 #[cfg(test)]
 mod tests {
-    use super::WorktreeSession;
+    use std::path::PathBuf;
+
+    use super::{RightInspectorLayout, RightInspectorTab, WorktreeSession};
 
     #[test]
     fn worktree_session_lean_infoview_fields_are_optional_and_backward_compatible() {
@@ -379,5 +413,52 @@ mod tests {
         let restored: WorktreeSession = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.lean_infoview_open, Some(false));
         assert_eq!(restored.lean_infoview_split, Some(0.55));
+    }
+
+    #[test]
+    fn worktree_session_agent_fields_are_optional_and_backward_compatible() {
+        let legacy_json = r#"{
+            "view": "editor",
+            "lean_infoview_open": true,
+            "worktree_lsp_trusted": false
+        }"#;
+        let legacy: WorktreeSession = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.agent_open, None);
+        assert_eq!(legacy.agent_width, None);
+        assert_eq!(legacy.agent_expanded, None);
+        assert_eq!(legacy.agent_lean_layout, None);
+        assert_eq!(legacy.agent_lean_split, None);
+        assert_eq!(legacy.agent_lean_active_tab, None);
+        assert_eq!(legacy.agent_session_path, None);
+        assert_eq!(legacy.agent_profile, None);
+
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        for key in [
+            "agent_open",
+            "agent_width",
+            "agent_expanded",
+            "agent_lean_layout",
+            "agent_lean_split",
+            "agent_lean_active_tab",
+            "agent_session_path",
+            "agent_profile",
+        ] {
+            assert!(!serialized.contains(key), "unexpected key {key}");
+        }
+
+        let session = WorktreeSession {
+            agent_open: Some(true),
+            agent_width: Some(410.0),
+            agent_expanded: Some(true),
+            agent_lean_layout: Some(RightInspectorLayout::Tabbed),
+            agent_lean_split: Some(0.45),
+            agent_lean_active_tab: Some(RightInspectorTab::LeanInfoView),
+            agent_session_path: Some(PathBuf::from("/tmp/session.jsonl")),
+            agent_profile: Some("pi".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: WorktreeSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, session);
     }
 }

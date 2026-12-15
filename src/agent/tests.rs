@@ -1,0 +1,1406 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use super::{AgentProfile, AgentProtocol, AgentSettings, discovery};
+
+#[test]
+fn effective_profiles_includes_builtin_pi_and_applies_overrides() {
+    let defaults = AgentSettings::default();
+    assert_eq!(defaults.default, "pi");
+    let profiles = defaults.effective_profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0], AgentProfile::builtin_pi());
+
+    let mut custom = AgentSettings::default();
+    custom.profiles.insert(
+        "pi".into(),
+        AgentProfile {
+            command: "/opt/bin/pi".into(),
+            ..Default::default()
+        },
+    );
+    custom.profiles.insert(
+        "codex-acp".into(),
+        AgentProfile {
+            protocol: AgentProtocol::Acp,
+            command: "codex-acp".into(),
+            args: vec!["--stdio".into()],
+            ..Default::default()
+        },
+    );
+    let profiles = custom.effective_profiles();
+    assert_eq!(profiles.len(), 2);
+
+    let codex = custom.profile("codex-acp").unwrap();
+    assert_eq!(codex.id, "codex-acp");
+    assert_eq!(codex.label, "codex-acp");
+    assert_eq!(codex.protocol, AgentProtocol::Acp);
+
+    let pi = custom.profile("pi").unwrap();
+    assert_eq!(pi.id, "pi");
+    assert_eq!(pi.command, "/opt/bin/pi");
+    assert_eq!(
+        super::launch_args(&super::AgentLaunch {
+            repository: PathBuf::from("/repo"),
+            cwd: PathBuf::from("/repo"),
+            profile: pi,
+            session_path: Some(PathBuf::from("/tmp/sess.jsonl")),
+        }),
+        vec!["--mode", "rpc", "--session", "/tmp/sess.jsonl"]
+    );
+}
+
+#[test]
+fn encode_pi_cwd_matches_pi_session_directory_rule() {
+    assert_eq!(
+        discovery::encode_pi_cwd(Path::new("/home/gwl/Documents/code/repo-reader")),
+        "--home-gwl-Documents-code-repo-reader--"
+    );
+    assert_eq!(
+        discovery::encode_pi_cwd(Path::new(r"C:\Users\dev\repo")),
+        "--C--Users-dev-repo--"
+    );
+    assert_eq!(discovery::encode_pi_cwd(Path::new("/")), "----");
+}
+
+#[test]
+fn pi_sessions_root_respects_env_precedence() {
+    let mut env = HashMap::new();
+    env.insert(OsString::from("HOME"), OsString::from("/tmp/home"));
+    assert_eq!(
+        discovery::pi_sessions_root(Some(&env)),
+        Some(PathBuf::from("/tmp/home/.pi/agent/sessions"))
+    );
+
+    env.insert(
+        OsString::from("PI_CODING_AGENT_DIR"),
+        OsString::from("/tmp/agent-dir"),
+    );
+    assert_eq!(
+        discovery::pi_sessions_root(Some(&env)),
+        Some(PathBuf::from("/tmp/agent-dir/sessions"))
+    );
+
+    env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        OsString::from("/tmp/custom-sessions"),
+    );
+    assert_eq!(
+        discovery::pi_sessions_root(Some(&env)),
+        Some(PathBuf::from("/tmp/custom-sessions"))
+    );
+}
+
+#[test]
+fn list_pi_sessions_aggregates_and_sorts_across_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let main_wt = dir.path().join("repo");
+    let linked_wt = dir.path().join("repo-feature");
+    fs::create_dir_all(&main_wt).unwrap();
+    fs::create_dir_all(&linked_wt).unwrap();
+
+    let main_dir = sessions_root.join(discovery::encode_pi_cwd(&main_wt));
+    let linked_dir = sessions_root.join(discovery::encode_pi_cwd(&linked_wt));
+    fs::create_dir_all(&main_dir).unwrap();
+    fs::create_dir_all(&linked_dir).unwrap();
+
+    let older_path = main_dir.join("2026-01-01_older.jsonl");
+    fs::write(
+        &older_path,
+        format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-older\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":{}}}\n",
+                "{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{{\"role\":\"system\",\"content\":\"sys\",\"timestamp\":1}}}}\n",
+                "{{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{{\"role\":\"user\",\"content\":\"First user prompt with   extra   whitespace that should become the fallback title\",\"timestamp\":2}}}}\n",
+                "{{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"timestamp\":\"2026-01-01T00:00:03Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}],\"timestamp\":3}}}}\n",
+            ),
+            serde_json::to_string(&main_wt).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Ensure mtime ordering is distinct across filesystems with coarse mtime granularity.
+    thread::sleep(Duration::from_millis(25));
+
+    let newer_path = linked_dir.join("2026-01-02_newer.jsonl");
+    fs::write(
+        &newer_path,
+        format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-newer\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"cwd\":{}}}\n",
+                "{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-01-02T00:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":\"Initial prompt\",\"timestamp\":1}}}}\n",
+                "{{\"type\":\"session_info\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"2026-01-02T00:00:02Z\",\"name\":\"Refactor auth flow\"}}\n",
+            ),
+            serde_json::to_string(&linked_wt).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Non-session file should be ignored cleanly.
+    fs::write(linked_dir.join("broken.jsonl"), "not json\n").unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_root.as_os_str().to_os_string(),
+    );
+
+    let sessions = discovery::list_pi_sessions(
+        &[
+            (main_wt.clone(), Some("main".into()), true),
+            (linked_wt.clone(), Some("feature/auth".into()), false),
+        ],
+        Some(&env),
+    );
+
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].id, "sess-newer");
+    assert_eq!(sessions[0].title, "Refactor auth flow");
+    assert_eq!(sessions[0].message_count, 1);
+    assert_eq!(sessions[0].worktree_name.as_deref(), Some("feature/auth"));
+    assert!(!sessions[0].is_main_worktree);
+
+    assert_eq!(sessions[1].id, "sess-older");
+    assert_eq!(
+        sessions[1].title,
+        "First user prompt with extra whitespace that should become the fallback title"
+    );
+    assert_eq!(sessions[1].message_count, 2);
+    assert_eq!(sessions[1].worktree_name.as_deref(), Some("main"));
+    assert!(sessions[1].is_main_worktree);
+    assert!(sessions[0].updated_at_ms >= sessions[1].updated_at_ms);
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_profiles_finds_executables_and_reports_versions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_pi = bin_dir.join("fake-pi");
+    fs::write(&fake_pi, "#!/bin/sh\necho 'pi 1.10.0'\n").unwrap();
+    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let failing = bin_dir.join("failing-agent");
+    fs::write(&failing, "#!/bin/sh\necho 'bad flag' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(OsString::from("PATH"), bin_dir.as_os_str().to_os_string());
+
+    let profiles = vec![
+        AgentProfile {
+            id: "pi".into(),
+            label: "Pi".into(),
+            protocol: AgentProtocol::PiRpc,
+            command: "fake-pi".into(),
+            args: vec!["--mode".into(), "rpc".into()],
+            env: BTreeMap::new(),
+        },
+        AgentProfile {
+            id: "missing".into(),
+            label: "Missing".into(),
+            protocol: AgentProtocol::PiRpc,
+            command: "no-such-agent-binary".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        AgentProfile {
+            id: "broken".into(),
+            label: "Broken".into(),
+            protocol: AgentProtocol::Acp,
+            command: failing.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        AgentProfile {
+            id: "empty".into(),
+            label: "Empty".into(),
+            protocol: AgentProtocol::PiRpc,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+    ];
+
+    let results = discovery::probe_profiles(&profiles, Some(&env));
+    assert_eq!(results.len(), 4);
+
+    assert!(results[0].available);
+    assert_eq!(
+        results[0].executable_path.as_deref(),
+        Some(fake_pi.as_path())
+    );
+    assert_eq!(results[0].version.as_deref(), Some("pi 1.10.0"));
+    assert!(results[0].error.is_none());
+
+    assert!(!results[1].available);
+    assert!(results[1].executable_path.is_none());
+    assert!(results[1].error.is_some());
+
+    assert!(!results[2].available);
+    assert_eq!(
+        results[2].executable_path.as_deref(),
+        Some(failing.as_path())
+    );
+    assert!(results[2].error.as_deref().unwrap().contains("bad flag"));
+
+    assert!(!results[3].available);
+    assert!(results[3].error.is_some());
+}
+
+#[cfg(feature = "desktop")]
+mod desktop_tests {
+    use std::{
+        io::{BufReader, Cursor},
+        process::{Command, Stdio},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::agent::{
+        AgentEndpoint, AgentLaunch, ProjectAgentHub,
+        acp::{AcpDriver, AcpError, AcpInitializeParams, JsonRpcRequest},
+        pi::normalize_repo_path,
+        protocol::{
+            AgentCommand, AgentEvent, AgentRunState, AssistantBlock, DeliveryMode,
+            InteractionRequest, InteractionResponse, NotifyLevel, TranscriptItem, WidgetPlacement,
+        },
+        transport::read_lf_record,
+    };
+
+    #[test]
+    fn lf_framing_preserves_unicode_line_and_paragraph_separators() {
+        let payload = concat!(
+            "{\"text\":\"line1\u{2028}line2\u{2029}end\"}\r\n",
+            "{\"ok\":true}\n"
+        );
+        let mut reader = BufReader::new(Cursor::new(payload.as_bytes()));
+        let mut buf = Vec::new();
+
+        let first = read_lf_record(&mut reader, &mut buf).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["text"], "line1\u{2028}line2\u{2029}end");
+
+        let second = read_lf_record(&mut reader, &mut buf).unwrap().unwrap();
+        assert_eq!(second, "{\"ok\":true}");
+
+        assert!(read_lf_record(&mut reader, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn repo_path_normalization_handles_local_and_remote_roots() {
+        let local_root = Path::new("/home/dev/work/app");
+        assert_eq!(
+            normalize_repo_path("/home/dev/work/app/src/main.rs", local_root).as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            normalize_repo_path("/home/dev/work/app", local_root).as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            normalize_repo_path("./src/lib.rs", local_root).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(normalize_repo_path("/etc/passwd", local_root), None);
+        assert_eq!(normalize_repo_path("../outside", local_root), None);
+
+        let remote_root = Path::new("/srv/repos/project");
+        assert_eq!(
+            normalize_repo_path("/srv/repos/project/docs/guide.md", remote_root).as_deref(),
+            Some("docs/guide.md")
+        );
+    }
+
+    #[test]
+    fn acp_skeleton_returns_explicit_unsupported_error() {
+        let caps = AcpDriver::capabilities_spec();
+        assert!(!caps.supports_steering);
+        assert!(caps.supports_session_switching);
+
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(1),
+            method: "initialize".into(),
+            params: Some(serde_json::to_value(AcpInitializeParams::default()).unwrap()),
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: JsonRpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let launch = AgentLaunch {
+            repository: PathBuf::from("/tmp/repo"),
+            cwd: PathBuf::from("/tmp/repo"),
+            profile: AgentProfile {
+                id: "acp".into(),
+                label: "ACP".into(),
+                protocol: AgentProtocol::Acp,
+                command: "acp-agent".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            session_path: None,
+        };
+        let err = AcpDriver::start(AgentEndpoint::Local, launch)
+            .err()
+            .expect("ACP driver must return unsupported error");
+        assert_eq!(
+            err.downcast_ref::<AcpError>(),
+            Some(&AcpError::Unsupported(
+                "ACP driver is planned for a follow-up phase"
+            ))
+        );
+    }
+
+    fn write_mock_pi_script(dir: &Path, log_path: &Path) -> PathBuf {
+        let script_path = dir.join("mock_pi.py");
+        let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+if "--version" in sys.argv:
+    print("pi 1.10.0-mock")
+    sys.exit(0)
+
+if "--mode" not in sys.argv or "rpc" not in sys.argv:
+    print("Expected --mode rpc", file=sys.stderr)
+    sys.exit(2)
+
+log_path = os.environ.get("MOCK_PI_LOG")
+repo_root = os.environ.get("MOCK_PI_ROOT", os.getcwd())
+is_streaming = False
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    log(cmd)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+
+    if ctype == "get_state":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {
+                "model": {"provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Sonnet 4.5", "reasoning": True, "contextWindow": 200000},
+                "thinkingLevel": "medium",
+                "isStreaming": False,
+                "isCompacting": False,
+                "steeringMode": "one-at-a-time",
+                "followUpMode": "one-at-a-time",
+                "sessionFile": os.path.join(repo_root, "session.jsonl"),
+                "sessionId": "sess-mock-1",
+                "sessionName": "Mock Session",
+                "autoCompactionEnabled": True,
+                "messageCount": 0,
+                "pendingMessageCount": 0
+            }
+        })
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_available_models",
+            "success": True,
+            "data": {"models": [
+                {"provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Sonnet 4.5", "reasoning": True, "contextWindow": 200000},
+                {"provider": "openai", "id": "gpt-5", "name": "GPT-5", "reasoning": True, "contextWindow": 128000}
+            ]}
+        })
+    elif ctype == "get_available_thinking_levels":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_available_thinking_levels",
+            "success": True,
+            "data": {"levels": ["off", "low", "medium", "high"]}
+        })
+    elif ctype == "get_session_stats":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_session_stats",
+            "success": True,
+            "data": {"tokens": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "total": 15}, "cost": 0.01}
+        })
+    elif ctype == "prompt":
+        msg = cmd.get("message", "")
+        if msg == "/handled":
+            emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "handled"}})
+            continue
+        if cmd.get("streamingBehavior") in ("steer", "followUp"):
+            emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "queued"}})
+            emit({"type": "queue_update", "steering": [msg] if cmd.get("streamingBehavior") == "steer" else [], "followUp": [msg] if cmd.get("streamingBehavior") == "followUp" else []})
+            continue
+        is_streaming = True
+        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+        emit({"type": "agent_start"})
+        emit({"type": "message_start", "message": {"role": "user", "content": msg, "timestamp": 1000}})
+        emit({"type": "message_end", "message": {"role": "user", "content": msg, "timestamp": 1000}})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "anthropic", "model": "claude-sonnet-4-5", "stopReason": "pending", "timestamp": 1001}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 14, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 4, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 16, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "Plan "}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 17, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "Plan carefully"}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 6, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 18, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "text_start", "contentIndex": 1}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 7, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 19, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "Line1\u2028"}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 8, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 20, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "text_end", "contentIndex": 1, "content": "Line1\u2028Line2"}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 9, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 21, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 2, "id": "call-1", "toolName": "read"}})
+        target_path = os.path.join(repo_root, "src", "lib.rs")
+        emit({"type": "message_update", "usage": {"input": 12, "output": 10, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 22, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "toolcall_delta", "contentIndex": 2, "delta": "{\"path\":\""}})
+        emit({"type": "message_update", "usage": {"input": 12, "output": 11, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 23, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.001}}, "assistantMessageEvent": {"type": "toolcall_end", "contentIndex": 2, "toolCall": {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": target_path}}}})
+        emit({"type": "tool_execution_start", "toolCallId": "call-1", "toolName": "read", "args": {"path": target_path}})
+        emit({"type": "tool_execution_update", "toolCallId": "call-1", "toolName": "read", "args": {"path": target_path}, "partialResult": {"content": [{"type": "text", "text": "reading..."}]}})
+        emit({"type": "tool_execution_end", "toolCallId": "call-1", "toolName": "read", "result": {"content": [{"type": "text", "text": "pub mod agent;"}]}, "isError": False, "durationMs": 4})
+        emit({"type": "message_end", "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Plan carefully"},
+                {"type": "text", "text": "Line1\u2028Line2"},
+                {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": target_path}}
+            ],
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "stopReason": "stop",
+            "usage": {"input": 12, "output": 11, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 23, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.002}},
+            "timestamp": 1002
+        }})
+        if msg == "trigger-ui":
+            emit({"type": "extension_ui_request", "id": "ui-1", "method": "notify", "message": "Careful!", "notifyType": "warning"})
+            emit({"type": "extension_ui_request", "id": "ui-2", "method": "setStatus", "statusKey": "ext", "statusText": "Working"})
+            emit({"type": "extension_ui_request", "id": "ui-3", "method": "setWidget", "widgetKey": "w1", "widgetLines": ["Line A", "Line B"], "widgetPlacement": "belowEditor"})
+            emit({"type": "extension_ui_request", "id": "ui-4", "method": "setTitle", "title": "Pi - Custom"})
+            emit({"type": "extension_ui_request", "id": "ui-5", "method": "set_editor_text", "text": "prefilled"})
+            emit({"type": "extension_ui_request", "id": "ui-6", "method": "select", "title": "Choose", "options": ["Allow", "Deny"], "timeout": 5000})
+            emit({"type": "extension_ui_request", "id": "ui-7", "method": "confirm", "title": "Proceed", "message": "Sure?"})
+            emit({"type": "extension_ui_request", "id": "ui-8", "method": "input", "title": "Name", "placeholder": "enter"})
+            emit({"type": "extension_ui_request", "id": "ui-9", "method": "editor", "title": "Edit", "prefill": "abc"})
+            emit({"type": "session_info_changed", "name": "Renamed Session"})
+            emit({"type": "thinking_level_changed", "level": "high"})
+            emit({"type": "compaction_start", "reason": "threshold"})
+            emit({"type": "compaction_end", "reason": "threshold", "result": {"summary": "Compacted"}, "aborted": False, "willRetry": False})
+            emit({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 100, "errorMessage": "rate limit"})
+            emit({"type": "auto_retry_end", "success": True, "attempt": 2})
+        if msg != "stay-streaming":
+            is_streaming = False
+            emit({"type": "agent_end", "messages": [], "willRetry": False})
+            emit({"type": "agent_settled", "aborted": False})
+    elif ctype == "clear_queue":
+        emit({"id": cid, "type": "response", "command": "clear_queue", "success": True, "data": {"steering": ["steer 1"], "followUp": ["follow 1"]}})
+    elif ctype == "abort":
+        is_streaming = False
+        emit({"id": cid, "type": "response", "command": "abort", "success": True})
+        emit({"type": "agent_settled", "aborted": True})
+    elif ctype == "set_model":
+        emit({"id": cid, "type": "response", "command": "set_model", "success": True, "data": {"provider": cmd["provider"], "id": cmd["modelId"], "name": "GPT-5"}})
+    elif ctype == "set_thinking_level":
+        emit({"id": cid, "type": "response", "command": "set_thinking_level", "success": True})
+    elif ctype == "switch_session":
+        emit({"id": cid, "type": "response", "command": "switch_session", "success": True, "data": {"cancelled": False}})
+    elif ctype == "new_session":
+        emit({"id": cid, "type": "response", "command": "new_session", "success": True, "data": {"cancelled": False}})
+    elif ctype == "extension_ui_response":
+        pass
+"#;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&script_path, script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::write(&script_path, script).unwrap();
+        let _ = log_path;
+        script_path
+    }
+
+    fn recv_until<T>(
+        rx: &async_channel::Receiver<AgentEvent>,
+        timeout: Duration,
+        mut matcher: impl FnMut(&AgentEvent) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            match rx.recv_blocking() {
+                Ok(event) => {
+                    if let Some(found) = matcher(&event) {
+                        return found;
+                    }
+                    seen.push(event);
+                }
+                Err(error) => {
+                    panic!("Channel closed before expected event: {error}; seen={seen:?}")
+                }
+            }
+        }
+        panic!("Timed out waiting for agent event; seen={seen:?}");
+    }
+
+    #[test]
+    fn local_pi_e2e_streaming_extension_ui_queue_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-commands.jsonl");
+        let mock_pi = write_mock_pi_script(dir.path(), &log_path);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_PI_ROOT".into(), repo.to_string_lossy().into_owned());
+
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo.clone(),
+            profile: AgentProfile {
+                id: "pi".into(),
+                label: "Pi".into(),
+                protocol: AgentProtocol::PiRpc,
+                command: mock_pi.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+            session_path: None,
+        };
+
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        assert!(driver.capabilities().supports_steering);
+        assert!(driver.capabilities().supports_extension_ui);
+        let events = driver.events();
+
+        let (models, levels) = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state,
+                models,
+                thinking_levels,
+                ..
+            } => {
+                assert_eq!(state.session_id.as_deref(), Some("sess-mock-1"));
+                assert_eq!(state.session_name.as_deref(), Some("Mock Session"));
+                Some((models.clone(), thinking_levels.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(models.len(), 2);
+        assert_eq!(levels, vec!["off", "low", "medium", "high"]);
+
+        // 1. Handled extension command does not emit AgentSettled.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "/handled".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptHandled { message } if message == "/handled" => Some(()),
+            _ => None,
+        });
+
+        // 2. Full streaming reconstruction, tool path normalization, Extension UI, compaction & retry.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "trigger-ui".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_unicode_text_update = false;
+        let mut saw_tool_repo_path = false;
+        let mut saw_notify = false;
+        let mut saw_status = false;
+        let mut saw_widget = false;
+        let mut saw_title = false;
+        let mut saw_editor_text = false;
+        let mut saw_select = false;
+        let mut saw_confirm = false;
+        let mut saw_input = false;
+        let mut saw_editor = false;
+        let mut saw_compaction = false;
+        let mut saw_retry = false;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ev = events.recv_blocking().unwrap();
+            match ev {
+                AgentEvent::MessageUpdated { blocks, .. } => {
+                    for block in blocks {
+                        if let AssistantBlock::Text { text } = block
+                            && text == "Line1\u{2028}Line2"
+                        {
+                            saw_unicode_text_update = true;
+                        }
+                    }
+                }
+                AgentEvent::ToolExecutionStarted {
+                    tool_name,
+                    repo_paths,
+                    ..
+                } => {
+                    assert_eq!(tool_name, "read");
+                    assert_eq!(repo_paths, vec!["src/lib.rs"]);
+                    saw_tool_repo_path = true;
+                }
+                AgentEvent::Notification {
+                    message,
+                    level: NotifyLevel::Warning,
+                } if message == "Careful!" => saw_notify = true,
+                AgentEvent::StatusUpdated(status)
+                    if status.key == "ext" && status.text.as_deref() == Some("Working") =>
+                {
+                    saw_status = true;
+                }
+                AgentEvent::WidgetUpdated {
+                    key,
+                    widget: Some(w),
+                } if key == "w1"
+                    && w.lines == vec!["Line A", "Line B"]
+                    && w.placement == WidgetPlacement::BelowEditor =>
+                {
+                    saw_widget = true;
+                }
+                AgentEvent::TitleChanged(t) if t == "Pi - Custom" => saw_title = true,
+                AgentEvent::EditorTextRequested(t) if t == "prefilled" => saw_editor_text = true,
+                AgentEvent::InteractionRequested(InteractionRequest::Select { id, .. }) => {
+                    saw_select = true;
+                    driver
+                        .send(AgentCommand::RespondInteraction(
+                            InteractionResponse::Value {
+                                id,
+                                value: "Allow".into(),
+                            },
+                        ))
+                        .unwrap();
+                }
+                AgentEvent::InteractionRequested(InteractionRequest::Confirm { id, .. }) => {
+                    saw_confirm = true;
+                    driver
+                        .send(AgentCommand::RespondInteraction(
+                            InteractionResponse::Confirm {
+                                id,
+                                confirmed: true,
+                            },
+                        ))
+                        .unwrap();
+                }
+                AgentEvent::InteractionRequested(InteractionRequest::Input { id, .. }) => {
+                    saw_input = true;
+                    driver
+                        .send(AgentCommand::RespondInteraction(
+                            InteractionResponse::Cancel { id },
+                        ))
+                        .unwrap();
+                }
+                AgentEvent::InteractionRequested(InteractionRequest::Editor { id, .. }) => {
+                    saw_editor = true;
+                    driver
+                        .send(AgentCommand::RespondInteraction(
+                            InteractionResponse::Value {
+                                id,
+                                value: "edited".into(),
+                            },
+                        ))
+                        .unwrap();
+                }
+                AgentEvent::CompactionEnded {
+                    summary: Some(s), ..
+                } if s == "Compacted" => saw_compaction = true,
+                AgentEvent::AutoRetryEnded {
+                    success: true,
+                    attempt: 2,
+                    ..
+                } => saw_retry = true,
+                AgentEvent::AgentSettled { aborted: false } => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_unicode_text_update);
+        assert!(saw_tool_repo_path);
+        assert!(saw_notify);
+        assert!(saw_status);
+        assert!(saw_widget);
+        assert!(saw_title);
+        assert!(saw_editor_text);
+        assert!(saw_select && saw_confirm && saw_input && saw_editor);
+        assert!(saw_compaction);
+        assert!(saw_retry);
+
+        // 3. Streaming steer/followUp + clear_queue + abort restores queued text.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "stay-streaming".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::RunStateChanged(AgentRunState::Streaming) => Some(()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::Prompt {
+                text: "steer me".into(),
+                delivery: DeliveryMode::Steer,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::QueueUpdated { steering, .. } if *steering == ["steer me"] => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::Abort).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::QueueClearedRestored {
+                steering,
+                follow_up,
+            } => {
+                assert_eq!(steering.as_slice(), ["steer 1"]);
+                assert_eq!(follow_up.as_slice(), ["follow 1"]);
+                Some(())
+            }
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: true } => Some(()),
+            _ => None,
+        });
+
+        // 4. Model, thinking level, switch/new session.
+        driver
+            .send(AgentCommand::SetModel {
+                provider: "openai".into(),
+                model_id: "gpt-5".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ModelChanged { model: Some(m) } if m.id == "gpt-5" => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "high".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level } if level == "high" => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::NewSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::TranscriptReplaced(items) if items.is_empty() => Some(()),
+            _ => None,
+        });
+
+        // Orderly shutdown on drop.
+        drop(driver);
+        thread::sleep(Duration::from_millis(100));
+
+        let logged_records: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        assert!(logged_records.iter().any(|entry| {
+            entry["type"] == "extension_ui_response"
+                && entry["id"] == "ui-6"
+                && entry["value"] == "Allow"
+        }));
+        assert!(logged_records.iter().any(|entry| {
+            entry["type"] == "extension_ui_response"
+                && entry["id"] == "ui-7"
+                && entry["confirmed"] == true
+        }));
+        assert!(logged_records.iter().any(|entry| {
+            entry["type"] == "extension_ui_response"
+                && entry["id"] == "ui-8"
+                && entry["cancelled"] == true
+        }));
+        assert!(
+            logged_records.iter().any(|entry| {
+                entry["type"] == "prompt" && entry["streamingBehavior"] == "steer"
+            })
+        );
+    }
+
+    fn init_git_repo(root: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Stroll Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        fs::write(root.join("README.md"), "# Test\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+    }
+
+    fn find_stroll_remote_binary() -> Option<PathBuf> {
+        if let Some(path) = option_env!("CARGO_BIN_EXE_stroll-remote") {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let exe = std::env::current_exe().ok()?;
+        let target_profile_dir = exe.parent()?.parent()?;
+        let candidate = target_profile_dir.join(if cfg!(windows) {
+            "stroll-remote.exe"
+        } else {
+            "stroll-remote"
+        });
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        None
+    }
+
+    #[test]
+    fn remote_endpoint_fails_cleanly_when_helper_predates_agent_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut helper = Command::new("python3");
+        helper.arg("-c").arg(
+            r#"import json, struct, sys
+reader = sys.stdin.buffer
+writer = sys.stdout.buffer
+while True:
+    hdr = reader.read(4)
+    if not hdr:
+        break
+    (n,) = struct.unpack(">I", hdr)
+    call = json.loads(reader.read(n))
+    req = call["request"]
+    if isinstance(req, dict) and "Hello" in req:
+        ver = req["Hello"]
+        if ver >= 58:
+            reply = {"Err": "SSH workspace protocol version mismatch"}
+        else:
+            reply = {"Ok": ver}
+    else:
+        reply = {"Err": f"Unexpected request {req}"}
+    out = json.dumps({"id": call["id"], "result": reply}).encode()
+    writer.write(struct.pack(">I", len(out)) + out)
+    writer.flush()
+"#,
+        );
+        let ssh = crate::remote::SshSession::connect_test_helper(
+            crate::remote::SshTarget {
+                host: "old-host".into(),
+                port: None,
+                path: repo.clone(),
+            },
+            helper,
+        )
+        .unwrap();
+
+        let endpoint = AgentEndpoint::Remote(Arc::new(ssh));
+        let err = endpoint
+            .probe_profiles(&[AgentProfile::builtin_pi()])
+            .unwrap_err();
+        assert!(err.to_string().contains("protocol version 58"), "{err}");
+
+        let err = endpoint
+            .list_sessions(&[(repo.clone(), Some("main".into()), true)])
+            .unwrap_err();
+        assert!(err.to_string().contains("protocol version 58"), "{err}");
+
+        let err = endpoint
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile::builtin_pi(),
+                session_path: None,
+            })
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("protocol version 58"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_pi_e2e_through_stroll_remote_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(stroll_remote) = find_stroll_remote_binary() else {
+            // Ensure stroll-remote is built if test was invoked standalone without prebuilding it.
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--no-default-features",
+                    "--bin",
+                    "stroll-remote",
+                ])
+                .args(if cfg!(debug_assertions) {
+                    &[][..]
+                } else {
+                    &["--release"][..]
+                })
+                .status()
+                .unwrap();
+            assert!(status.success(), "building stroll-remote failed");
+            return remote_pi_e2e_through_stroll_remote_binary();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_repo = dir.path().join("remote-repo");
+        fs::create_dir_all(&raw_repo).unwrap();
+        init_git_repo(&raw_repo);
+        let repo = raw_repo.canonicalize().unwrap();
+
+        let log_path = dir.path().join("remote-pi.jsonl");
+        let mock_pi = write_mock_pi_script(dir.path(), &log_path);
+
+        // Provide a deterministic login shell script for `login_environment(&cwd)`.
+        let sessions_dir = dir.path().join("remote-sessions");
+        let encoded_dir = sessions_dir.join(discovery::encode_pi_cwd(&repo));
+        fs::create_dir_all(&encoded_dir).unwrap();
+        fs::write(
+            encoded_dir.join("sess-remote.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"remote-s1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"name\":\"Remote Session\"}}\n",
+                serde_json::to_string(&repo).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let login_shell = dir.path().join("login-sh");
+        let bin_dir = dir.path().join("remote-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let pi_in_path = bin_dir.join("pi");
+        fs::copy(&mock_pi, &pi_in_path).unwrap();
+        fs::set_permissions(&pi_in_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexport PI_CODING_AGENT_SESSION_DIR=\"{}\"\nprintf '\\0stroll-env\\0'\nexec env -0\n",
+                bin_dir.display(),
+                sessions_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Point SHELL to our deterministic login shell for `stroll-remote` child processes.
+        // We wrap `stroll-remote` via a tiny wrapper script so process-global env isn't mutated.
+        let wrapper = dir.path().join("stroll-remote-wrap");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport SHELL=\"{}\"\nexec \"{}\" \"$@\"\n",
+                login_shell.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = crate::remote::SshTarget {
+            host: "fixture".into(),
+            port: None,
+            path: repo.clone(),
+        };
+        let ssh = crate::remote::SshSession::connect_test_helper_program(target.clone(), &wrapper)
+            .unwrap();
+        let _info: crate::repository::RepositoryInfo = ssh
+            .call(crate::remote::Request::OpenWorkspace(repo.clone()))
+            .unwrap();
+
+        let endpoint = AgentEndpoint::Remote(Arc::new(ssh));
+        let probes = endpoint
+            .probe_profiles(&[AgentProfile::builtin_pi()])
+            .unwrap();
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].available, "{probes:?}");
+        assert_eq!(probes[0].version.as_deref(), Some("pi 1.10.0-mock"));
+
+        let sessions = endpoint
+            .list_sessions(&[(target.locator(&repo), Some("main".into()), true)])
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "remote-s1");
+        assert_eq!(sessions[0].title, "Remote Session");
+        assert!(sessions[0].is_main_worktree);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_PI_ROOT".into(), repo.to_string_lossy().into_owned());
+        let profile = AgentProfile {
+            id: "pi".into(),
+            label: "Pi".into(),
+            protocol: AgentProtocol::PiRpc,
+            command: "pi".into(),
+            args: vec!["--mode".into(), "rpc".into()],
+            env,
+        };
+        let launch = AgentLaunch {
+            repository: target.locator(&repo),
+            cwd: target.locator(&repo),
+            profile,
+            session_path: None,
+        };
+        let driver = endpoint.start_driver(launch).unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => {
+                assert_eq!(state.session_id.as_deref(), Some("sess-mock-1"));
+                Some(())
+            }
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "hello remote".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut normalized_path = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::ToolExecutionStarted { repo_paths, .. } => {
+                    assert_eq!(repo_paths, vec!["src/lib.rs"]);
+                    normalized_path = true;
+                }
+                AgentEvent::AgentSettled { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(normalized_path);
+        drop(driver);
+    }
+
+    #[test]
+    fn project_agent_hub_persists_sessions_across_worktree_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_wt = dir.path().join("repo");
+        let wt2 = dir.path().join("repo-wt2");
+        fs::create_dir_all(&main_wt).unwrap();
+        init_git_repo(&main_wt);
+        let status = Command::new("git")
+            .args(["worktree", "add", "-b", "feature", wt2.to_str().unwrap()])
+            .current_dir(&main_wt)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let repo_main = crate::repository::Repository::open(&main_wt).unwrap();
+        let repo_wt2 = crate::repository::Repository::open(&wt2).unwrap();
+        assert_eq!(
+            ProjectAgentHub::project_key(&repo_main),
+            ProjectAgentHub::project_key(&repo_wt2)
+        );
+
+        let log_path = dir.path().join("hub-pi.jsonl");
+        let mock_pi = write_mock_pi_script(dir.path(), &log_path);
+        let hub = ProjectAgentHub::new();
+        let handle = hub
+            .start_session(
+                ProjectAgentHub::project_key(&repo_main),
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo_main.root.clone(),
+                    cwd: repo_main.root.clone(),
+                    profile: AgentProfile {
+                        id: "pi".into(),
+                        label: "Pi".into(),
+                        protocol: AgentProtocol::PiRpc,
+                        command: mock_pi.to_string_lossy().into_owned(),
+                        args: vec!["--mode".into(), "rpc".into()],
+                        env: BTreeMap::new(),
+                    },
+                    session_path: None,
+                },
+            )
+            .unwrap();
+
+        // Simulate switching to the second worktree and back; session stays alive in the hub.
+        let sessions = hub.sessions_for_project(&ProjectAgentHub::project_key(&repo_wt2));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, handle.id);
+        recv_until(&sessions[0].driver.events(), Duration::from_secs(5), |ev| {
+            matches!(ev, AgentEvent::Ready { .. }).then_some(())
+        });
+
+        assert_eq!(hub.len(), 1);
+        assert!(hub.remove(handle.id).is_some());
+        assert_eq!(hub.len(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires local pi CLI and live LLM provider"]
+    fn real_pi_e2e_probe_prompt_tool_and_session_discovery() {
+        let probes = AgentEndpoint::Local
+            .probe_profiles(&[AgentProfile::builtin_pi()])
+            .unwrap();
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].available, "pi probe failed: {probes:?}");
+        eprintln!(
+            "Probed real pi: path={:?} version={:?}",
+            probes[0].executable_path, probes[0].version
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("stroll-copy");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+            .unwrap_or_else(|_| {
+                "# Stroll\n\nStroll is a desktop code and repository reader.\n".into()
+            });
+        fs::write(repo.join("README.md"), readme).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "readme"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        struct CleanupSessionDir(Option<PathBuf>);
+        impl Drop for CleanupSessionDir {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+        let encoded_dir = discovery::pi_sessions_root(None)
+            .map(|root| root.join(discovery::encode_pi_cwd(&repo)));
+        let _cleanup = CleanupSessionDir(encoded_dir);
+
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo.clone(),
+            profile: AgentProfile::builtin_pi(),
+            session_path: None,
+        };
+
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        let events = driver.events();
+
+        let (snapshot, models, levels) =
+            recv_until(&events, Duration::from_secs(20), |ev| match ev {
+                AgentEvent::Ready {
+                    state,
+                    models,
+                    thinking_levels,
+                    ..
+                } => Some((state.clone(), models.clone(), thinking_levels.clone())),
+                AgentEvent::Exited { stderr_tail } => {
+                    panic!("real pi exited before Ready: {stderr_tail}");
+                }
+                _ => None,
+            });
+        eprintln!(
+            "Real pi Ready: session_id={:?}, session_file={:?}, models={}, levels={:?}",
+            snapshot.session_id,
+            snapshot.session_file,
+            models.len(),
+            levels
+        );
+        assert!(!models.is_empty(), "expected non-empty models from real pi");
+        assert!(
+            !levels.is_empty(),
+            "expected non-empty thinking levels from real pi"
+        );
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Read README.md and reply with one short sentence stating what Stroll is."
+                    .into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_text = false;
+        let mut saw_read_start = false;
+        let mut saw_read_end = false;
+        let mut settled_aborted = None;
+        let mut last_text = String::new();
+        let deadline = Instant::now() + Duration::from_secs(90);
+
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(AgentEvent::MessageUpdated { blocks, .. }) => {
+                    for block in &blocks {
+                        if let AssistantBlock::Text { text } = block
+                            && !text.trim().is_empty()
+                        {
+                            saw_text = true;
+                            last_text = text.clone();
+                        }
+                    }
+                }
+                Ok(AgentEvent::MessageEnded {
+                    item:
+                        TranscriptItem::Assistant {
+                            blocks,
+                            error_message,
+                            stop_reason,
+                            ..
+                        },
+                }) => {
+                    if let Some(err) = error_message {
+                        eprintln!("Assistant message error (stop_reason={stop_reason:?}): {err}");
+                    }
+                    for block in &blocks {
+                        if let AssistantBlock::Text { text } = block
+                            && !text.trim().is_empty()
+                        {
+                            saw_text = true;
+                            last_text = text.clone();
+                        }
+                    }
+                }
+                Ok(AgentEvent::AutoRetryStarted {
+                    attempt,
+                    max_attempts,
+                    error_message,
+                    ..
+                }) => {
+                    eprintln!("AutoRetry {attempt}/{max_attempts}: {error_message}");
+                }
+                Ok(AgentEvent::AutoRetryEnded {
+                    success,
+                    attempt,
+                    final_error,
+                }) => {
+                    eprintln!(
+                        "AutoRetryEnded success={success} attempt={attempt} err={final_error:?}"
+                    );
+                }
+                Ok(AgentEvent::ToolExecutionStarted {
+                    tool_name,
+                    repo_paths,
+                    ..
+                }) => {
+                    eprintln!("Tool started: {tool_name} paths={repo_paths:?}");
+                    if tool_name.eq_ignore_ascii_case("read") {
+                        saw_read_start = true;
+                    }
+                }
+                Ok(AgentEvent::ToolExecutionEnded {
+                    tool_name,
+                    is_error,
+                    duration_ms,
+                    ..
+                }) => {
+                    eprintln!(
+                        "Tool ended: {tool_name} is_error={is_error} duration_ms={duration_ms:?}"
+                    );
+                    if tool_name.eq_ignore_ascii_case("read") {
+                        assert!(!is_error, "read tool failed");
+                        saw_read_end = true;
+                    }
+                }
+                Ok(AgentEvent::AgentSettled { aborted }) => {
+                    settled_aborted = Some(aborted);
+                    break;
+                }
+                Ok(AgentEvent::Error(err)) => {
+                    panic!("real pi emitted error: {err}");
+                }
+                Ok(AgentEvent::Exited { stderr_tail }) => {
+                    panic!("real pi exited mid-turn: {stderr_tail}");
+                }
+                Ok(_) => {}
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+
+        eprintln!("Real pi final text: {last_text:?}");
+        assert_eq!(
+            settled_aborted,
+            Some(false),
+            "expected Settled(aborted: false)"
+        );
+        assert!(saw_text, "expected assistant text from real pi");
+        assert!(saw_read_start, "expected read ToolExecutionStarted");
+        assert!(saw_read_end, "expected read ToolExecutionEnded");
+
+        if let Some(session_file) = snapshot.session_file.as_ref() {
+            assert!(
+                session_file.is_file(),
+                "expected session file on disk at {}",
+                session_file.display()
+            );
+        }
+
+        let discovered = AgentEndpoint::Local
+            .list_sessions(&[(repo.clone(), Some("main".into()), true)])
+            .unwrap();
+        eprintln!("Discovered real pi sessions: {discovered:?}");
+        assert!(
+            !discovered.is_empty(),
+            "expected AgentEndpoint::Local.list_sessions to discover the real .jsonl session"
+        );
+        assert!(discovered[0].path.is_file());
+        assert!(discovered[0].message_count >= 2);
+
+        _ = driver.send(AgentCommand::Shutdown);
+        drop(driver);
+    }
+}
