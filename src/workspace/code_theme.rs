@@ -817,11 +817,19 @@ fn syntax_style(
     }
     additional.insert(
         "title.markdown".into(),
-        json!({ "color": colors.function, "font_weight": 700 }),
+        json!({ "color": colors.function, "font_weight": 700, "font_style": "normal" }),
     );
     additional.insert(
         "punctuation.special.markdown_heading".into(),
-        json!({ "color": colors.function, "font_weight": 700 }),
+        json!({ "color": colors.function, "font_weight": 700, "font_style": "normal" }),
+    );
+    additional.insert(
+        "text.code.span.doc".into(),
+        json!({ "color": colors.literal, "font_style": "normal" }),
+    );
+    additional.insert(
+        "text.literal.doc".into(),
+        json!({ "color": colors.text, "font_style": "normal" }),
     );
     additional.insert(
         "lean.sorry".into(),
@@ -1655,6 +1663,65 @@ mod tests {
                         for capture in captures {
                             assert!(diff.0.syntax.style(capture).is_some());
                             assert!(diff.1.syntax.style(capture).is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doc_comment_styles_match_comments_and_keep_doc_code_upright() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let app = app_backgrounds(mode)
+                .iter()
+                .map(|background| hsla(background))
+                .collect::<Vec<_>>();
+            for theme in CodeTheme::ALL {
+                for contrast in CodeContrast::ALL {
+                    let mut highlight = highlight_theme(theme, contrast, mode, &app, false);
+                    apply_diff_contrast(
+                        std::sync::Arc::make_mut(&mut highlight),
+                        theme,
+                        contrast,
+                        mode,
+                        false,
+                    );
+                    assert_eq!(
+                        highlight.style("comment.doc"),
+                        highlight.style("comment"),
+                        "{theme:?} {mode:?} {contrast:?}: comment.doc must match comment"
+                    );
+                    for capture in [
+                        "text.code.span.doc",
+                        "text.literal.doc",
+                        "title.markdown",
+                        "punctuation.special.markdown_heading",
+                    ] {
+                        let style = highlight.style(capture).unwrap_or_else(|| {
+                            panic!("{theme:?} {mode:?} {contrast:?} missing {capture}")
+                        });
+                        assert!(style.color.is_some());
+                        assert_eq!(
+                            style.font_style,
+                            Some(gpui::FontStyle::Normal),
+                            "{theme:?} {mode:?} {contrast:?}: {capture} should be upright"
+                        );
+                    }
+                    for diff in [
+                        highlight.style.diff_added.as_ref().unwrap(),
+                        highlight.style.diff_removed.as_ref().unwrap(),
+                    ] {
+                        assert_eq!(
+                            diff.0.syntax.style("comment.doc"),
+                            diff.0.syntax.style("comment")
+                        );
+                        for capture in ["text.code.span.doc", "text.literal.doc"] {
+                            for side in [&diff.0.syntax, &diff.1.syntax] {
+                                let style = side.style(capture).unwrap();
+                                assert!(style.color.is_some());
+                                assert_eq!(style.font_style, Some(gpui::FontStyle::Normal));
+                            }
                         }
                     }
                 }

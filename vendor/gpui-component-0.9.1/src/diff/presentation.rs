@@ -413,11 +413,28 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
         | ".wgetrc" | ".inputrc" | ".screenrc" | ".nanorc" | ".dircolors" | "xresources"
         | ".xresources" | ".gitattributes" | ".gdbinit" | ".lldbinit" | ".ripgreprc"
         | "codeowners" => "conf",
-        ".gitignore" | ".dockerignore" | ".ignore" | ".rgignore" | ".fdignore" | ".npmignore"
-        | ".eslintignore" | ".prettierignore" | ".hgignore" | ".clang-format-ignore"
-        | ".agignore" | ".stylelintignore" | ".helmignore" | ".terraformignore"
-        | ".gcloudignore" | ".vercelignore" | ".cursorignore" | ".vscodeignore"
-        | ".bzrignore" | ".cvsignore" | ".p4ignore" | ".stignore" => "ignore",
+        ".gitignore"
+        | ".dockerignore"
+        | ".ignore"
+        | ".rgignore"
+        | ".fdignore"
+        | ".npmignore"
+        | ".eslintignore"
+        | ".prettierignore"
+        | ".hgignore"
+        | ".clang-format-ignore"
+        | ".agignore"
+        | ".stylelintignore"
+        | ".helmignore"
+        | ".terraformignore"
+        | ".gcloudignore"
+        | ".vercelignore"
+        | ".cursorignore"
+        | ".vscodeignore"
+        | ".bzrignore"
+        | ".cvsignore"
+        | ".p4ignore"
+        | ".stignore" => "ignore",
         "sconstruct" | "sconscript" | "wscript" | "build.bazel" | "workspace.bazel"
         | "module.bazel" | "tiltfile" => "python",
         _ if name.starts_with(".env.") => "dotenv",
@@ -439,6 +456,7 @@ pub(crate) fn detected_language(path: &str) -> SharedString {
             Some("env" | "properties" | "sysctl") => "dotenv",
             Some("conf" | "cnf") => "conf",
             Some("diff" | "patch") => "diff",
+            Some("lean") => "lean4",
             Some(
                 extension @ ("astro" | "c" | "cmake" | "cs" | "cpp" | "css" | "scss" | "ejs" | "ex"
                 | "erb" | "go" | "graphql" | "html" | "java" | "js" | "json" | "jsonc"

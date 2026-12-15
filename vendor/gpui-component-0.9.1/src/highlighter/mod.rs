@@ -3,11 +3,11 @@ pub use gpui_base::input::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,
     DiagnosticSummary, DiagnosticTag, RelatedInformation,
 };
+pub(crate) use language_name::language_name;
 pub use language_name::{
     emacs_local_variables_mode, is_bash_source, modeline_language, modeline_token,
     resolve_builtin_modeline, shebang_language,
 };
-pub(crate) use language_name::language_name;
 
 mod diagnostic_styles;
 pub(crate) use diagnostic_styles::*;
@@ -33,6 +33,8 @@ pub fn input_highlighter_factory() -> gpui_base::input::InputHighlighterFactory 
 // Native implementation with full tree-sitter support
 #[cfg(feature = "tree-sitter")]
 mod brackets;
+#[cfg(feature = "tree-sitter")]
+mod doc_comments;
 #[cfg(feature = "tree-sitter")]
 mod highlighter;
 #[cfg(feature = "tree-sitter")]

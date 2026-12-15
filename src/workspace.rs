@@ -115,6 +115,11 @@ pub(crate) use theme::{Palette, ui_code_font};
 use theme::{apply_theme_with_fonts, code_font_features};
 pub use window_bounds::{repository_window_bounds, standalone_window_bounds};
 
+#[doc(hidden)]
+pub fn initialize_builtin_languages(cx: &mut gpui::App) {
+    crate::language::resources::LanguageResources::initialize(cx);
+}
+
 use editor_preview::{EditorPreviews, PreviewKind};
 use file_details::{EditorLoad, FileInformation};
 use file_icons::file_type_icon;

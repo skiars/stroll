@@ -2198,6 +2198,50 @@ def fence_lean4 : Prop := sorry
         }
         assert!(highlights_keyword("lean4", source, "theorem"));
         assert!(highlights_keyword("markdown", md, "theorem"));
+
+        let doc_source = r#"-- plain `--` comment with `not_code` # NotHeading
+/- plain block with `not_code2` -/
+/-- # Section Title
+Uses `Nat.add_comm`, **bold**, [Lean](https://lean-lang.org), $\alpha + \beta$, and {lean}`1 + 1`.
+/- nested comment with `ignored_code` # IgnoredHeading -/
+```lean
+theorem doc_fence : Nat := by
+  sorry
+```
+-/
+/-! Module doc with `Nat.zero` -/
+"#;
+        let mut doc_syntax = SyntaxHighlighter::new("lean4");
+        assert!(doc_syntax.update(None, &Rope::from(doc_source), None));
+        for (needle, capture) in [
+            ("Section Title", "title.markdown"),
+            ("Nat.add_comm", "text.code.span.doc"),
+            ("bold", "emphasis.strong"),
+            ("Lean", "link_text"),
+            ("https://lean-lang.org", "link_uri"),
+            ("\\alpha + \\beta", "string.special"),
+            ("lean", "attribute"),
+            ("1 + 1", "text.code.span.doc"),
+            ("theorem", "keyword"),
+            ("sorry", "lean.sorry"),
+            ("Nat.zero", "text.code.span.doc"),
+        ] {
+            assert!(
+                has_capture(&doc_syntax, doc_source, needle, capture),
+                "missing {capture} for {needle} in lean4 doc comment"
+            );
+        }
+        for ignored in ["not_code", "not_code2", "ignored_code"] {
+            let start = doc_source.find(ignored).unwrap();
+            let range = start..start + ignored.len();
+            assert!(
+                doc_syntax
+                    .styles(&range, &Capture("text.code.span.doc"))
+                    .iter()
+                    .all(|(_, style)| style.color.is_none()),
+                "unexpected doc markup highlight on {ignored}"
+            );
+        }
         Ok(())
     }
 

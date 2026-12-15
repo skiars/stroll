@@ -1,4 +1,5 @@
 use super::brackets;
+use super::doc_comments;
 #[cfg(test)]
 use crate::highlighter::HighlightTheme;
 use crate::highlighter::{LanguageRegistry, RegisteredTokenizer, TokenizerState};
@@ -26,7 +27,7 @@ const MAX_INJECTION_LANGUAGE_BYTES: usize = 64;
 /// Parse attempts, not resulting layers: a failed parse still spends budget.
 /// Matches past it keep host highlighting but get no injected tokens.
 const MAX_NON_COMBINED_INJECTION_PARSES: usize = 512;
-const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
+pub(super) const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// A syntax highlighter that supports incremental parsing, multiline text,
 /// and caching of highlight results.
@@ -59,6 +60,8 @@ pub struct SyntaxHighlighter {
     visible_captures: RefCell<Option<(Range<usize>, Vec<HighlightItem>)>>,
     bracket_colorization: bool,
     brackets: Vec<brackets::BracketToken>,
+    allow_doc_comments: bool,
+    doc_comment_blocks: Vec<doc_comments::DocCommentBlock>,
 }
 
 /// A parsed injection layer.
@@ -500,6 +503,12 @@ impl SyntaxHighlighter {
         }
     }
 
+    pub(super) fn new_without_doc_comments(lang: &str) -> Self {
+        let mut highlighter = Self::new(lang);
+        highlighter.allow_doc_comments = false;
+        highlighter
+    }
+
     /// Build an inert highlighter that never parses and creates no styles,
     /// for languages without a grammar.
     fn build_inert(language: SharedString) -> Self {
@@ -521,6 +530,8 @@ impl SyntaxHighlighter {
             visible_captures: RefCell::default(),
             bracket_colorization: false,
             brackets: Vec::new(),
+            allow_doc_comments: false,
+            doc_comment_blocks: Vec::new(),
         }
     }
 
@@ -531,6 +542,8 @@ impl SyntaxHighlighter {
         if let Some(tokenizer) = LanguageRegistry::singleton().tokenizer(lang) {
             let mut highlighter = Self::build_inert(lang.to_owned().into());
             highlighter.external = Some(tokenizer);
+            highlighter.code_languages = LanguageRegistry::singleton().code_languages(lang);
+            highlighter.allow_doc_comments = true;
             return Ok(highlighter);
         }
         let Some(config) = LanguageRegistry::singleton().language(&lang) else {
@@ -571,6 +584,8 @@ impl SyntaxHighlighter {
             visible_captures: RefCell::default(),
             bracket_colorization: false,
             brackets: Vec::new(),
+            allow_doc_comments: true,
+            doc_comment_blocks: Vec::new(),
         })
     }
 
@@ -606,6 +621,38 @@ impl SyntaxHighlighter {
             return Some(Vec::new());
         }
         brackets::scan_brackets(&self.text, &mut excluded, cancelled)
+    }
+
+    fn compute_doc_comments(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<doc_comments::DocCommentBlock>> {
+        if !self.allow_doc_comments
+            || (!doc_comments::supports_doc_comments(&self.language)
+                && self.injection_layers.is_empty())
+        {
+            return Some(Vec::new());
+        }
+        if self.external.is_some() {
+            return doc_comments::compute_external_doc_comments(
+                &self.text,
+                &self.language,
+                &self.external_captures,
+                self.code_languages.as_ref(),
+                cancelled,
+            );
+        }
+        if let Some(tree) = &self.tree {
+            return doc_comments::compute_tree_doc_comments(
+                &self.text,
+                &self.language,
+                tree,
+                &self.injection_layers,
+                self.code_languages.as_ref(),
+                cancelled,
+            );
+        }
+        Some(Vec::new())
     }
 
     pub(crate) fn parse_background(
@@ -649,6 +696,7 @@ impl SyntaxHighlighter {
         self.text = text;
         self.tree = Some(tree);
         self.visible_captures.get_mut().take();
+        self.doc_comment_blocks = self.compute_doc_comments(&cancelled)?;
         self.brackets = self.compute_brackets(&cancelled)?;
         Some(())
     }
@@ -698,6 +746,7 @@ impl SyntaxHighlighter {
         }
         self.edit_injection_layers(edit.as_ref());
         brackets::edit_brackets(&mut self.brackets, edit.as_ref());
+        doc_comments::edit_doc_comments(&mut self.doc_comment_blocks, edit.as_ref());
         self.text = text.clone();
     }
 
@@ -837,6 +886,28 @@ impl SyntaxHighlighter {
         self.tree = Some(new_tree.clone());
         self.text = text.clone();
         self.parse_injection_layers(&new_tree);
+        if self.allow_doc_comments {
+            let timed_out = Cell::new(false);
+            let check_timeout = || {
+                if let Some(budget) = timeout
+                    && start.elapsed() > budget
+                {
+                    timed_out.set(true);
+                    return true;
+                }
+                false
+            };
+            if let Some(doc_blocks) = self.compute_doc_comments(&check_timeout)
+                && !timed_out.get()
+            {
+                self.doc_comment_blocks = doc_blocks;
+            } else {
+                for edit in edits {
+                    doc_comments::edit_doc_comments(&mut self.doc_comment_blocks, Some(edit));
+                }
+                return false;
+            }
+        }
         if self.bracket_colorization {
             let timed_out = Cell::new(false);
             let check_timeout = || {
@@ -1220,12 +1291,13 @@ impl SyntaxHighlighter {
         self.external_captures = captures;
         self.tokenizer_state = state;
         self.text = text.clone();
+        self.doc_comment_blocks = self.compute_doc_comments(cancelled)?;
         self.brackets = self.compute_brackets(cancelled)?;
         Some(())
     }
 
     /// Match the visible ranges of nodes in the Tree for highlighting.
-    fn match_styles(&self, range: Range<usize>) -> Vec<HighlightItem> {
+    pub(super) fn match_styles(&self, range: Range<usize>) -> Vec<HighlightItem> {
         if let Some(tokenizer) = &self.external {
             let captures = &self.external_captures;
             let visible = if matches!(tokenizer, RegisteredTokenizer::Incremental(_)) {
@@ -1235,13 +1307,15 @@ impl SyntaxHighlighter {
             } else {
                 captures.as_slice()
             };
-            return visible
+            let mut result: Vec<HighlightItem> = visible
                 .iter()
                 .filter(|capture| {
                     capture.range.end > range.start && capture.range.start < range.end
                 })
                 .cloned()
                 .collect();
+            doc_comments::extend_visible(&self.doc_comment_blocks, &range, &mut result);
+            return result;
         }
         let mut highlights = vec![];
         let mut injection_highlights = vec![];
@@ -1353,6 +1427,7 @@ impl SyntaxHighlighter {
                 })
                 .cloned(),
         );
+        doc_comments::extend_visible(&self.doc_comment_blocks, &range, &mut highlights);
 
         // DO NOT REMOVE THIS PRINT, it's useful for debugging
         // for item in highlights {
@@ -1373,6 +1448,7 @@ impl SyntaxHighlighter {
         self.text = Rope::new();
         self.injection_layers.clear();
         self.brackets.clear();
+        self.doc_comment_blocks.clear();
         let injections_query = self
             .injections_query
             .take_if(|_| self.language.as_ref() != "markdown");

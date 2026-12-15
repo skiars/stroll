@@ -428,7 +428,10 @@ fn theme_style(token: SemanticToken, legend: &SemanticTokensLegend) -> Option<u3
         "macro" | "procMacro" => "function.macro",
         "modifier" => "keyword.modifier",
         "selfKeyword" | "selfTypeKeyword" => "keyword.self",
-        "comment" if modifier("documentation") => "comment.doc",
+        // Doc comments keep the same base comment style from `SyntaxHighlighter` while preserving
+        // inner doc-comment markup highlights. Non-doc `comment` tokens (e.g. inactive `#if 0`)
+        // still map to `"comment"`.
+        "comment" if modifier("documentation") => return None,
         "character" | "char" => "string",
         "regexp" => "string.regex",
         "decorator" | "builtinAttribute" | "derive" | "deriveHelper" | "toolModule" => "attribute",
@@ -633,5 +636,44 @@ mod tests {
             "lean.sorry"
         );
         assert_eq!(sorry.token_type % SEMANTIC_VARIANTS, 0);
+    }
+
+    #[test]
+    fn skips_documentation_comment_semantic_tokens_and_keeps_plain_comments() {
+        let text = Rope::from("/// doc\n// inactive");
+        let legend = SemanticTokensLegend {
+            token_types: vec![SemanticTokenType::new("comment")],
+            token_modifiers: vec![SemanticTokenModifier::DOCUMENTATION],
+        };
+        let tokens = SemanticTokens {
+            result_id: None,
+            data: vec![
+                SemanticToken {
+                    delta_line: 0,
+                    delta_start: 0,
+                    length: 7,
+                    token_type: 0,
+                    token_modifiers_bitset: 1,
+                },
+                SemanticToken {
+                    delta_line: 1,
+                    delta_start: 0,
+                    length: 11,
+                    token_type: 0,
+                    token_modifiers_bitset: 0,
+                },
+            ],
+        };
+        let result = translate_tokens(&text, tokens, &legend);
+        assert_eq!(result.data.len(), 1);
+        let comment = result.data[0];
+        assert_eq!(
+            (comment.delta_line, comment.delta_start, comment.length),
+            (1, 0, 11)
+        );
+        assert_eq!(
+            SEMANTIC_ROLES[(comment.token_type / SEMANTIC_VARIANTS) as usize],
+            "comment"
+        );
     }
 }
