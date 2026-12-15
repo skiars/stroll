@@ -424,7 +424,29 @@ for raw in sys.stdin.buffer:
             }
         })
     elif ctype == "get_messages":
-        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+        if os.environ.get("MOCK_PI_WITH_HISTORY") == "1":
+            emit({
+                "id": cid,
+                "type": "response",
+                "command": "get_messages",
+                "success": True,
+                "data": {"messages": [
+                    {"role": "user", "content": "Inspect lib.rs", "timestamp": 100},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "toolCall", "id": "hist-call-1", "name": "read", "arguments": {"path": "src/lib.rs"}},
+                            {"type": "toolCall", "id": "hist-call-2", "name": "bash", "arguments": {"command": "false"}},
+                            {"type": "text", "text": "Done inspecting."}
+                        ],
+                        "timestamp": 101
+                    },
+                    {"role": "toolResult", "toolCallId": "hist-call-1", "content": [{"type": "text", "text": "pub mod agent;"}], "isError": False},
+                    {"role": "toolResult", "toolCallId": "hist-call-2", "content": "exit 1", "isError": True}
+                ]}
+            })
+        else:
+            emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
     elif ctype == "get_available_models":
         emit({
             "id": cid,
@@ -437,13 +459,27 @@ for raw in sys.stdin.buffer:
             ]}
         })
     elif ctype == "get_available_thinking_levels":
+        levels = ["off", "high"] if os.environ.get("MOCK_PI_MODEL_CHANGED") == "1" else ["off", "low", "medium", "high"]
         emit({
             "id": cid,
             "type": "response",
             "command": "get_available_thinking_levels",
             "success": True,
-            "data": {"levels": ["off", "low", "medium", "high"]}
+            "data": {"levels": levels}
         })
+    elif ctype == "get_fork_messages":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_fork_messages",
+            "success": True,
+            "data": {"messages": [{"entryId": "entry-u1", "text": "First prompt"}]}
+        })
+    elif ctype == "fork":
+        if cmd.get("entryId") == "entry-cancel":
+            emit({"id": cid, "type": "response", "command": "fork", "success": True, "data": {"cancelled": True}})
+        else:
+            emit({"id": cid, "type": "response", "command": "fork", "success": True, "data": {"text": "First prompt", "cancelled": False}})
     elif ctype == "get_session_stats":
         emit({
             "id": cid,
@@ -520,6 +556,7 @@ for raw in sys.stdin.buffer:
         emit({"id": cid, "type": "response", "command": "abort", "success": True})
         emit({"type": "agent_settled", "aborted": True})
     elif ctype == "set_model":
+        os.environ["MOCK_PI_MODEL_CHANGED"] = "1"
         emit({"id": cid, "type": "response", "command": "set_model", "success": True, "data": {"provider": cmd["provider"], "id": cmd["modelId"], "name": "GPT-5"}})
     elif ctype == "set_thinking_level":
         emit({"id": cid, "type": "response", "command": "set_thinking_level", "success": True})
@@ -809,6 +846,10 @@ for raw in sys.stdin.buffer:
             AgentEvent::ModelChanged { model: Some(m) } if m.id == "gpt-5" => Some(()),
             _ => None,
         });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelsUpdated(levels) if levels == &["off", "high"] => Some(()),
+            _ => None,
+        });
 
         driver
             .send(AgentCommand::SetThinkingLevel {
@@ -817,6 +858,24 @@ for raw in sys.stdin.buffer:
             .unwrap();
         recv_until(&events, Duration::from_secs(5), |ev| match ev {
             AgentEvent::ThinkingLevelChanged { level } if level == "high" => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "entry-u1".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "First prompt" => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs)
+                if msgs.len() == 1 && msgs[0].entry_id == "entry-u1" =>
+            {
+                Some(())
+            }
             _ => None,
         });
 
@@ -855,6 +914,71 @@ for raw in sys.stdin.buffer:
                 entry["type"] == "prompt" && entry["streamingBehavior"] == "steer"
             })
         );
+    }
+
+    #[test]
+    fn pi_get_messages_backfills_tool_results_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-history-commands.jsonl");
+        let mock_pi = write_mock_pi_script(dir.path(), &log_path);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_PI_ROOT".into(), repo.to_string_lossy().into_owned());
+        env.insert("MOCK_PI_WITH_HISTORY".into(), "1".into());
+
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo,
+            profile: AgentProfile {
+                id: "pi".into(),
+                label: "Pi".into(),
+                protocol: AgentProtocol::PiRpc,
+                command: mock_pi.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+            session_path: None,
+        };
+
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        assert!(driver.capabilities().supports_fork);
+        let events = driver.events();
+
+        let messages = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => Some(messages.clone()),
+            _ => None,
+        });
+
+        assert_eq!(messages.len(), 2);
+        let TranscriptItem::Assistant { blocks, .. } = &messages[1] else {
+            panic!("expected assistant item, got {:?}", messages[1]);
+        };
+        assert!(matches!(
+            &blocks[0],
+            AssistantBlock::ToolCall {
+                id,
+                status: crate::agent::protocol::ToolCallStatus::Completed,
+                output: Some(out),
+                is_error: false,
+                ..
+            } if id == "hist-call-1" && out == "pub mod agent;"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            AssistantBlock::ToolCall {
+                id,
+                status: crate::agent::protocol::ToolCallStatus::Error,
+                output: Some(out),
+                is_error: true,
+                ..
+            } if id == "hist-call-2" && out == "exit 1"
+        ));
     }
 
     fn init_git_repo(root: &Path) {

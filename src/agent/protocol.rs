@@ -17,6 +17,14 @@ pub(crate) struct AgentCapabilities {
     pub supports_extension_ui: bool,
     pub supports_compaction: bool,
     pub supports_bash: bool,
+    pub supports_fork: bool,
+}
+
+/// User message entry eligible as a fork/branch target in a session tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ForkMessage {
+    pub entry_id: String,
+    pub text: String,
 }
 
 /// High-level execution state of an agent session.
@@ -289,6 +297,9 @@ pub(crate) enum AgentCommand {
     SetSessionName {
         name: String,
     },
+    Fork {
+        entry_id: String,
+    },
     RefreshState,
     Shutdown,
 }
@@ -354,6 +365,12 @@ pub(crate) enum AgentEvent {
     },
     ThinkingLevelChanged {
         level: String,
+    },
+    ModelsUpdated(Vec<AgentModelInfo>),
+    ThinkingLevelsUpdated(Vec<String>),
+    ForkMessagesUpdated(Vec<ForkMessage>),
+    Forked {
+        restored_text: String,
     },
     UsageUpdated(AgentUsage),
     CompactionStarted {

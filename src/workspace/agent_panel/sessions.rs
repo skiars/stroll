@@ -9,8 +9,10 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::{AgentSessionSummary, ProjectAgentHub, protocol::AgentRunState},
-    workspace::{Palette, Workspace, compact_icon_button, icon, pane_scrollbar, quiet_button},
+    agent::AgentSessionSummary,
+    workspace::{
+        Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar, quiet_button,
+    },
 };
 
 impl Workspace {
@@ -50,15 +52,7 @@ impl Workspace {
         let active_session_id = self.agent_panel.snapshot.session_id.as_deref();
         let active_running = self.agent_panel.is_streaming_or_active();
         let active_attention = self.agent_panel.needs_attention();
-        let hub_cwds: Vec<_> = self
-            .repository
-            .as_ref()
-            .map(|repo| {
-                self.agent_panel
-                    .hub
-                    .sessions_for_project(&ProjectAgentHub::project_key(repo))
-            })
-            .unwrap_or_default();
+        let now_secs = git_time::unix_now();
 
         let filtered = self.filtered_agent_sessions(cx);
         let selected_idx = self
@@ -161,7 +155,7 @@ impl Workspace {
                         compact_icon_button(
                             "agent-session-picker-refresh",
                             IconName::RefreshCw,
-                            t!("common.retry"),
+                            t!("agent.refresh_sessions"),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.refresh_agent_sessions(window, cx);
@@ -239,8 +233,6 @@ impl Workspace {
                                 let is_current = active_session_file
                                     .is_some_and(|p| p == summary.path.as_path())
                                     || active_session_id.is_some_and(|id| id == summary.id);
-                                let is_live_in_hub = !is_current
-                                    && hub_cwds.iter().any(|h| h.worktree_root == summary.cwd);
                                 let path = summary.path.clone();
                                 let session_id = summary.id.clone();
                                 let title = summary.title.clone();
@@ -254,10 +246,22 @@ impl Workspace {
                                     };
                                     (summary.is_main_worktree, label)
                                 });
-                                let meta_text = if summary.message_count == 1 {
-                                    "1 msg".to_owned()
+                                let count_text = if summary.message_count == 1 {
+                                    t!("agent.session_messages_one", count = 1).into_owned()
                                 } else {
-                                    format!("{} msgs", summary.message_count)
+                                    t!(
+                                        "agent.session_messages_other",
+                                        count = summary.message_count
+                                    )
+                                    .into_owned()
+                                };
+                                let meta_text = if summary.updated_at_ms > 0 {
+                                    let updated_secs = (summary.updated_at_ms / 1000) as i64;
+                                    let age =
+                                        git_time::relative_age((now_secs - updated_secs).max(0));
+                                    format!("{age} · {count_text}")
+                                } else {
+                                    count_text
                                 };
 
                                 let is_selected = idx == selected_idx;
@@ -284,15 +288,13 @@ impl Workspace {
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_center()
-                                            .when(is_current || is_live_in_hub, |dot| {
-                                                let color = if is_current && active_attention {
+                                            .when(is_current, |dot| {
+                                                let color = if active_attention {
                                                     colors.warning
-                                                } else if is_current && active_running {
+                                                } else if active_running {
                                                     colors.accent
-                                                } else if is_current {
-                                                    cx.theme().success
                                                 } else {
-                                                    colors.muted
+                                                    cx.theme().success
                                                 };
                                                 dot.child(
                                                     div().size(px(6.)).rounded_full().bg(color),
@@ -368,26 +370,5 @@ impl Workspace {
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )
             .into_any_element()
-    }
-}
-
-pub(super) fn agent_status_label(state: &AgentRunState) -> String {
-    match state {
-        AgentRunState::Starting => t!("agent.status_starting").into_owned(),
-        AgentRunState::Idle => t!("agent.status_idle").into_owned(),
-        AgentRunState::Streaming => t!("agent.status_running").into_owned(),
-        AgentRunState::Compacting => t!("agent.status_compacting").into_owned(),
-        AgentRunState::Retrying {
-            attempt,
-            max_attempts,
-            ..
-        } => t!(
-            "agent.status_retrying",
-            attempt = attempt,
-            max = max_attempts
-        )
-        .into_owned(),
-        AgentRunState::Closed => t!("agent.status_idle").into_owned(),
-        AgentRunState::Failed(_) => t!("agent.status_error").into_owned(),
     }
 }

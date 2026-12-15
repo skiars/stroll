@@ -918,3 +918,71 @@ fn precise_wheel_replay_preserves_distance_and_yields_to_native_gestures() {
     finish_scroll(cx);
     assert_eq!(offset(cx), px(-103.));
 }
+
+#[gpui::test]
+fn smooth_wheel_scroll_up_breaks_list_tail_follow_during_streaming(cx: &mut TestAppContext) {
+    let tail_height = Rc::new(Cell::new(50usize));
+    let state = ListState::new(10, ListAlignment::Top, px(0.));
+
+    struct TailListView {
+        state: ListState,
+        tail_height: Rc<Cell<usize>>,
+    }
+    impl Render for TailListView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tail_height = self.tail_height.clone();
+            list(self.state.clone(), move |ix, _, _| {
+                let h = if ix == 9 { tail_height.get() } else { 50 };
+                div().h(px(h as f32)).w_full().into_any_element()
+            })
+            .w_full()
+            .h_full()
+        }
+    }
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        cx.set_smooth_scrolling(true);
+        TailListView {
+            state: state.clone(),
+            tail_height: tail_height.clone(),
+        }
+    });
+    cx.simulate_resize(gpui::size(px(160.), px(200.)));
+    state.set_follow_mode(gpui::FollowMode::Tail);
+    draw(cx);
+    assert!(state.is_following_tail());
+    let initial_y = state.scroll_px_offset_for_scrollbar().y;
+    assert!(
+        initial_y <= px(-100.),
+        "expected list to be scrolled to tail: {initial_y:?}"
+    );
+
+    // Wheel scroll up while smooth scrolling is enabled, then immediately
+    // simulate a streaming tail remeasure before any animation tick runs.
+    cx.simulate_event(ScrollEvent {
+        position: point(px(50.), px(100.)),
+        delta: ScrollDelta::Lines(point(0., 3.)),
+        ..Default::default()
+    });
+    assert!(!state.is_following_tail());
+
+    tail_height.set(140);
+    state.remeasure_items(9..10);
+    view.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    assert!(
+        !state.is_following_tail(),
+        "streaming relayout before smooth-scroll tick must not re-engage tail follow"
+    );
+
+    for _ in 0..20 {
+        advance_frame(cx, 16);
+    }
+
+    let final_y = state.scroll_px_offset_for_scrollbar().y;
+    assert!(!state.is_following_tail());
+    assert!(
+        final_y > initial_y + px(30.),
+        "expected smooth wheel scroll up to move offset upward during streaming: initial={initial_y:?}, final={final_y:?}"
+    );
+}

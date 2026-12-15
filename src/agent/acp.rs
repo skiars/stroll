@@ -136,6 +136,7 @@ impl AcpDriver {
             supports_extension_ui: false,
             supports_compaction: false,
             supports_bash: false,
+            supports_fork: false,
         }
     }
 

@@ -28,8 +28,9 @@ use crate::{
         AgentSessionSummary, ProjectAgentHub,
         protocol::{
             AgentCapabilities, AgentCommand, AgentEvent, AgentModelInfo, AgentRunState,
-            AgentSessionSnapshot, AssistantBlock, DeliveryMode, ExtensionWidget,
-            InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus, TranscriptItem,
+            AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode, ExtensionWidget,
+            ForkMessage, InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus,
+            TranscriptItem,
         },
     },
     session::{RightInspectorLayout, RightInspectorTab},
@@ -182,6 +183,8 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) transcript: Vec<TranscriptItem>,
     pub(crate) steering_queue: Vec<String>,
     pub(crate) follow_up_queue: Vec<String>,
+    pub(crate) usage: Option<AgentUsage>,
+    pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
     pub(crate) interaction_input: Option<Entity<InputState>>,
     pub(crate) interaction_focus: FocusHandle,
@@ -189,6 +192,8 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) extension_widgets: BTreeMap<String, ExtensionWidget>,
     pub(crate) last_error: Option<String>,
     pub(crate) title_override: Option<String>,
+    pub(crate) renaming_session: bool,
+    pub(crate) session_rename_input: Entity<InputState>,
 
     pub(crate) probes: Vec<AgentProbeResult>,
     pub(crate) probe_error: Option<String>,
@@ -235,6 +240,8 @@ impl AgentPanelState {
     pub(in crate::workspace) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let session_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.search_sessions")));
+        let session_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.rename_placeholder")));
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -248,6 +255,21 @@ impl AgentPanelState {
                 cx.notify();
             }
         });
+        let rename_sub = cx.subscribe_in(
+            &session_rename_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_rename_agent_session(window, cx);
+                }
+                InputEvent::Blur => {
+                    if this.agent_panel.renaming_session {
+                        this.cancel_rename_agent_session(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let composer_sub = cx.subscribe_in(
             &composer_input,
             window,
@@ -287,6 +309,8 @@ impl AgentPanelState {
             transcript: Vec::new(),
             steering_queue: Vec::new(),
             follow_up_queue: Vec::new(),
+            usage: None,
+            fork_messages: Vec::new(),
             pending_interaction: None,
             interaction_input: None,
             interaction_focus: cx.focus_handle(),
@@ -294,6 +318,8 @@ impl AgentPanelState {
             extension_widgets: BTreeMap::new(),
             last_error: None,
             title_override: None,
+            renaming_session: false,
+            session_rename_input,
             probes: Vec::new(),
             probe_error: None,
             probing: false,
@@ -325,7 +351,7 @@ impl AgentPanelState {
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
             repo_files_task: Task::ready(()),
-            _subscriptions: vec![filter_sub, composer_sub],
+            _subscriptions: vec![filter_sub, rename_sub, composer_sub],
             #[cfg(test)]
             test_sessions_env: None,
         }
@@ -354,16 +380,21 @@ impl AgentPanelState {
         self.transcript.clear();
         self.steering_queue.clear();
         self.follow_up_queue.clear();
+        self.usage = None;
+        self.fork_messages.clear();
         self.pending_interaction = None;
         self.interaction_input = None;
         self.extension_statuses.clear();
         self.extension_widgets.clear();
         self.last_error = None;
         self.title_override = None;
+        self.renaming_session = false;
         self.tool_repo_paths.clear();
         self.interaction_selected = 0;
-        self.transcript_view
-            .update(cx, |view, cx| view.reset_all(&[], None, cx));
+        self.transcript_view.update(cx, |view, cx| {
+            view.set_streaming(false, cx);
+            view.reset_all(&[], None, cx);
+        });
     }
 
     pub(crate) fn request_scroll_to_bottom(&self, force: bool, cx: &mut Context<Workspace>) {
@@ -1081,6 +1112,7 @@ impl Workspace {
             )
         {
             self.agent_panel.reset_session_view_state(cx);
+            self.agent_panel.capabilities = handle.driver.capabilities();
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = None;
             self.window_session.session_revision += 1;
@@ -1112,6 +1144,7 @@ impl Workspace {
             )
         {
             self.agent_panel.reset_session_view_state(cx);
+            self.agent_panel.capabilities = handle.driver.capabilities();
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = Some(session_path.clone());
             self.window_session.session_revision += 1;
@@ -1151,13 +1184,12 @@ impl Workspace {
     ) {
         let raw_text = self.agent_panel.composer_input.read(cx).value().to_string();
         let trimmed = raw_text.trim();
-        let attachments = std::mem::take(&mut self.agent_panel.attachments);
-        if trimmed.is_empty() && attachments.is_empty() {
+        if trimmed.is_empty() && self.agent_panel.attachments.is_empty() {
             return;
         }
 
         let mut parts = Vec::new();
-        for attachment in &attachments {
+        for attachment in &self.agent_panel.attachments {
             parts.push(attachment.format_for_prompt());
         }
         if !trimmed.is_empty() {
@@ -1169,17 +1201,8 @@ impl Workspace {
             self.ensure_agent_started(window, cx);
         }
         let Some(handle) = self.agent_panel.active_handle.clone() else {
-            // Restore attachments if we couldn't launch a session.
-            self.agent_panel.attachments = attachments;
             return;
         };
-
-        self.agent_panel.composer_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
-        self.agent_panel.at_completion = None;
-        self.agent_panel.request_scroll_to_bottom(true, cx);
-        self.set_agent_last_error(None, cx);
 
         if let Err(error) = handle.driver.send(AgentCommand::Prompt {
             text: message_text,
@@ -1187,8 +1210,174 @@ impl Workspace {
             images: Vec::new(),
         }) {
             self.set_agent_last_error(Some(error.to_string()), cx);
+            cx.notify();
+            return;
         }
+
+        self.agent_panel.attachments.clear();
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.agent_panel.at_completion = None;
+        self.agent_panel.request_scroll_to_bottom(true, cx);
+        self.set_agent_last_error(None, cx);
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn derived_session_title(&self) -> String {
+        self.agent_panel
+            .title_override
+            .clone()
+            .or_else(|| self.agent_panel.snapshot.session_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| first_user_prompt_title(&self.agent_panel.transcript))
+            .unwrap_or_else(|| t!("agent.title").into_owned())
+    }
+
+    pub(in crate::workspace) fn last_fork_entry_id(&self) -> Option<String> {
+        self.agent_panel
+            .fork_messages
+            .last()
+            .map(|msg| msg.entry_id.clone())
+    }
+
+    pub(in crate::workspace) fn fork_agent_from_entry(
+        &mut self,
+        entry_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_streaming_or_active() {
+            return;
+        }
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+        if let Err(error) = handle.driver.send(AgentCommand::Fork { entry_id }) {
+            self.set_agent_last_error(Some(error.to_string()), cx);
+            cx.notify();
+        } else {
+            let _ = window;
+        }
+    }
+
+    pub(in crate::workspace) fn restore_prompt_into_composer(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (attachments, body) = parse_prompt_with_attachments(text);
+        self.agent_panel.attachments = attachments;
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value(body, window, cx);
+        });
+        self.agent_panel.at_completion = None;
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn compact_agent_context(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_streaming_or_active() {
+            return;
+        }
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+        if let Err(error) = handle.driver.send(AgentCommand::Compact {
+            custom_instructions: None,
+        }) {
+            self.set_agent_last_error(Some(error.to_string()), cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn abort_agent_retry(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+        if let Err(error) = handle.driver.send(AgentCommand::AbortRetry) {
+            self.set_agent_last_error(Some(error.to_string()), cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn begin_rename_agent_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.active_handle.is_none() {
+            return;
+        }
+        let current = self
+            .agent_panel
+            .snapshot
+            .session_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.derived_session_title());
+        self.agent_panel.renaming_session = true;
+        self.agent_panel
+            .session_rename_input
+            .update(cx, |input, cx| {
+                input.set_value(current, window, cx);
+                input.focus(window, cx);
+            });
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn commit_rename_agent_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.agent_panel.renaming_session {
+            return;
+        }
+        self.agent_panel.renaming_session = false;
+        let name = self
+            .agent_panel
+            .session_rename_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if !name.is_empty()
+            && let Some(handle) = &self.agent_panel.active_handle
+        {
+            if let Err(error) = handle
+                .driver
+                .send(AgentCommand::SetSessionName { name: name.clone() })
+            {
+                self.set_agent_last_error(Some(error.to_string()), cx);
+            } else {
+                self.agent_panel.snapshot.session_name = Some(name);
+                self.refresh_agent_sessions(window, cx);
+            }
+        }
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn cancel_rename_agent_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.renaming_session {
+            self.agent_panel.renaming_session = false;
+            self.focus_agent_composer(window, cx);
+            cx.notify();
+        }
     }
 
     pub(in crate::workspace) fn send_starter_prompt(
@@ -1333,6 +1522,7 @@ impl Workspace {
                 thinking_levels,
                 messages,
             } => {
+                let is_streaming = state.is_streaming;
                 self.agent_panel.run_state = if state.is_compacting {
                     AgentRunState::Compacting
                 } else if state.is_streaming {
@@ -1349,24 +1539,43 @@ impl Workspace {
                 self.agent_panel.thinking_levels = thinking_levels;
                 self.agent_panel.transcript = messages;
                 self.agent_panel.last_error = None;
+                self.agent_panel.usage = None;
+                let can_fork = self.agent_panel.capabilities.supports_fork;
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.set_streaming(is_streaming, cx);
                     view.reset_all(&self.agent_panel.transcript, None, cx);
+                    view.sync_fork_state(
+                        &self.agent_panel.transcript,
+                        &self.agent_panel.fork_messages,
+                        can_fork,
+                        cx,
+                    );
                 });
                 self.sync_composer_placeholder(window, cx);
             }
             AgentEvent::RunStateChanged(run_state) => {
-                self.agent_panel.snapshot.is_streaming =
-                    matches!(run_state, AgentRunState::Streaming);
+                let is_streaming = matches!(run_state, AgentRunState::Streaming);
+                self.agent_panel.snapshot.is_streaming = is_streaming;
                 self.agent_panel.snapshot.is_compacting =
                     matches!(run_state, AgentRunState::Compacting);
                 self.agent_panel.run_state = run_state;
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.set_streaming(is_streaming, cx);
+                });
                 self.sync_composer_placeholder(window, cx);
             }
             AgentEvent::TranscriptReplaced(items) => {
                 self.agent_panel.transcript = items;
                 let err = self.agent_panel.last_error.as_deref();
+                let can_fork = self.agent_panel.capabilities.supports_fork;
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
                     view.reset_all(&self.agent_panel.transcript, err, cx);
+                    view.sync_fork_state(
+                        &self.agent_panel.transcript,
+                        &self.agent_panel.fork_messages,
+                        can_fork,
+                        cx,
+                    );
                 });
             }
             AgentEvent::MessageStarted { item } => {
@@ -1385,7 +1594,7 @@ impl Workspace {
                     self.agent_panel.transcript.len() - 1
                 };
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                    view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
                 });
                 notify_workspace = was_empty;
             }
@@ -1413,7 +1622,7 @@ impl Workspace {
                         }
                     }
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
-                        view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                        view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
                     });
                 }
                 notify_workspace = false;
@@ -1434,7 +1643,7 @@ impl Workspace {
                     self.agent_panel.transcript.len() - 1
                 };
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.sync_item_at(item_idx, &self.agent_panel.transcript[item_idx], cx);
+                    view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
                 });
                 notify_workspace = was_empty;
             }
@@ -1464,8 +1673,8 @@ impl Workspace {
                 }) {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
+                            &self.agent_panel.transcript,
                             item_idx,
-                            &self.agent_panel.transcript[item_idx],
                             &tool_call_id,
                             cx,
                         );
@@ -1491,8 +1700,8 @@ impl Workspace {
                 }) {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
+                            &self.agent_panel.transcript,
                             item_idx,
-                            &self.agent_panel.transcript[item_idx],
                             &tool_call_id,
                             cx,
                         );
@@ -1528,8 +1737,8 @@ impl Workspace {
                 }) {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
+                            &self.agent_panel.transcript,
                             item_idx,
-                            &self.agent_panel.transcript[item_idx],
                             &tool_call_id,
                             cx,
                         );
@@ -1612,8 +1821,29 @@ impl Workspace {
             AgentEvent::ThinkingLevelChanged { level } => {
                 self.agent_panel.snapshot.thinking_level = Some(level);
             }
-            AgentEvent::UsageUpdated(_) => {
-                notify_workspace = false;
+            AgentEvent::ModelsUpdated(models) => {
+                self.agent_panel.models = models;
+            }
+            AgentEvent::ThinkingLevelsUpdated(levels) => {
+                self.agent_panel.thinking_levels = levels;
+            }
+            AgentEvent::ForkMessagesUpdated(messages) => {
+                self.agent_panel.fork_messages = messages;
+                let can_fork = self.agent_panel.capabilities.supports_fork;
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.sync_fork_state(
+                        &self.agent_panel.transcript,
+                        &self.agent_panel.fork_messages,
+                        can_fork,
+                        cx,
+                    );
+                });
+            }
+            AgentEvent::Forked { restored_text } => {
+                self.restore_prompt_into_composer(&restored_text, window, cx);
+            }
+            AgentEvent::UsageUpdated(usage) => {
+                self.agent_panel.usage = Some(usage);
             }
             AgentEvent::CompactionStarted { .. } => {
                 self.agent_panel.snapshot.is_compacting = true;
@@ -1647,9 +1877,12 @@ impl Workspace {
                     self.set_agent_last_error(Some(err), cx);
                 }
             }
-            AgentEvent::AgentSettled { .. } => {
+            AgentEvent::AgentSettled { aborted } => {
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.on_turn_settled(&self.agent_panel.transcript, aborted, cx);
+                });
                 self.sync_composer_placeholder(window, cx);
                 self.refresh_agent_sessions(window, cx);
             }
@@ -2098,4 +2331,100 @@ fn transcript_item_id(item: &TranscriptItem) -> &str {
         | TranscriptItem::Custom { id, .. }
         | TranscriptItem::SystemNotice { id, .. } => id,
     }
+}
+
+fn first_user_prompt_title(transcript: &[TranscriptItem]) -> Option<String> {
+    let text = transcript.iter().find_map(|item| match item {
+        TranscriptItem::User { text, .. } => Some(text.as_str()),
+        _ => None,
+    })?;
+    let (_, body) = parse_prompt_with_attachments(text);
+    let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let snippet: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        Some(format!("{snippet}…"))
+    } else {
+        Some(snippet)
+    }
+}
+
+pub(super) fn parse_prompt_with_attachments(text: &str) -> (Vec<ContextAttachment>, String) {
+    let mut attachments = Vec::new();
+    let mut remaining = text;
+
+    loop {
+        let trimmed = remaining.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("[Context File: ")
+            && let Some(end) = rest.find(']')
+        {
+            let path = rest[..end].trim().to_owned();
+            attachments.push(ContextAttachment::File { path });
+            remaining = &rest[end + 1..];
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[Context Selection: ")
+            && let Some(end) = rest.find(']')
+        {
+            let spec = rest[..end].trim();
+            let after_hdr = rest[end + 1..].trim_start();
+            if let Some((content, after_fence)) = take_fenced_block(after_hdr) {
+                let (path, start_line, end_line) = parse_selection_lines(spec);
+                attachments.push(ContextAttachment::Selection {
+                    path,
+                    start_line,
+                    end_line,
+                    text: content,
+                });
+                remaining = after_fence;
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("[Context Lean Goal: ")
+            && let Some(end) = rest.find(']')
+        {
+            let spec = rest[..end].trim();
+            let after_hdr = rest[end + 1..].trim_start();
+            if let Some((content, after_fence)) = take_fenced_block(after_hdr) {
+                let (path, line) = transcript_view::split_path_and_line(spec);
+                attachments.push(ContextAttachment::LeanGoal {
+                    path: path.to_owned(),
+                    line: line.unwrap_or(1),
+                    state_text: content,
+                });
+                remaining = after_fence;
+                continue;
+            }
+        }
+        break;
+    }
+
+    (attachments, remaining.trim().to_owned())
+}
+
+fn parse_selection_lines(spec: &str) -> (String, u32, u32) {
+    if let Some((path, range)) = spec.rsplit_once(':')
+        && let Some((start, end)) = range.split_once('-')
+        && let (Ok(s), Ok(e)) = (start.parse::<u32>(), end.parse::<u32>())
+    {
+        return (path.to_owned(), s, e);
+    }
+    let (path, line) = transcript_view::split_path_and_line(spec);
+    let line = line.unwrap_or(1);
+    (path.to_owned(), line, line)
+}
+
+fn take_fenced_block(input: &str) -> Option<(String, &str)> {
+    let rest = input.strip_prefix("```")?;
+    let after_open = rest.find('\n').map(|idx| &rest[idx + 1..])?;
+    let close = after_open.find("\n```")?;
+    let content = after_open[..close].to_owned();
+    let after_close = &after_open[close + 4..];
+    Some((
+        content,
+        after_close.strip_prefix('\n').unwrap_or(after_close),
+    ))
 }

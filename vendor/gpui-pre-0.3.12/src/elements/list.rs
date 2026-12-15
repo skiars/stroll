@@ -1599,8 +1599,12 @@ impl StateInner {
 
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
-        // position has returned to the bottom.
-        if !provisional && self.follow_state.has_stopped_following() {
+        // position has returned to the bottom. Skip re-engaging while an
+        // upward smooth wheel animation is still queued or in flight.
+        if !provisional
+            && self.follow_state.has_stopped_following()
+            && !self.smooth_scroll.is_wheel_scrolling_up(window)
+        {
             let padding = self.last_padding.unwrap_or_default();
             let total_height = self.items.summary().height + padding.top + padding.bottom;
             let scroll_offset = self.scroll_top(&scroll_top);
@@ -2062,6 +2066,11 @@ impl Element for List {
                         window,
                     );
                     let target = point(px(0.), target.y.clamp(-max, px(0.)));
+                    if event.delta.content_delta().y > px(0.) && target.y > current.y {
+                        // Pause tail-following immediately so streaming relayouts
+                        // before the first animation tick cannot snap back to the end.
+                        list_state.pause_following_tail();
+                    }
                     let state = Rc::downgrade(&list_state.0);
                     let mut anchor = list_state.logical_scroll_top();
                     if smooth_scroll.animate(

@@ -235,6 +235,41 @@ for raw in sys.stdin:
             "success": True,
             "data": {{"levels": ["off", "low", "medium", "high"]}},
         }})
+    elif ctype == "get_fork_messages":
+        fork_msgs = []
+        for idx, m in enumerate(messages):
+            if m.get("role") == "user":
+                fork_msgs.append({{"entryId": f"entry-u{{idx}}", "text": m.get("content", "")}})
+        emit({{
+            "type": "response",
+            "command": "get_fork_messages",
+            "id": req_id,
+            "success": True,
+            "data": {{"messages": fork_msgs}},
+        }})
+    elif ctype == "fork":
+        entry_id = cmd.get("entryId", "")
+        restored = ""
+        if entry_id.startswith("entry-u"):
+            try:
+                cut = int(entry_id[len("entry-u"):])
+                if 0 <= cut < len(messages):
+                    restored = messages[cut].get("content", "")
+                    messages = messages[:cut]
+            except ValueError:
+                pass
+        session_id = f"{{session_id}}-fork"
+        emit({{
+            "type": "response",
+            "command": "fork",
+            "id": req_id,
+            "success": True,
+            "data": {{"text": restored, "cancelled": False}},
+        }})
+    elif ctype == "set_session_name":
+        session_name = cmd.get("name")
+        emit({{"type": "response", "command": "set_session_name", "id": req_id, "success": True}})
+        emit({{"type": "session_info_changed", "name": session_name}})
     elif ctype == "get_session_stats":
         emit({{
             "type": "response",
@@ -319,6 +354,37 @@ for raw in sys.stdin:
             emit({{"type": "message_start", "message": asst_code}})
             emit({{"type": "message_end", "message": asst_code}})
             emit({{"type": "agent_end", "messages": [user_msg, asst_code]}})
+            emit({{"type": "agent_settled", "aborted": False}})
+            continue
+
+        if "turn-steps" in msg:
+            tool_id = f"tc-steps-{{turn_counter}}"
+            asst_steps = {{
+                "role": "assistant",
+                "content": [
+                    {{"type": "thinking", "thinking": "- **First line** of reasoning\nSecond detail line"}},
+                    {{"type": "toolCall", "id": tool_id, "name": "read", "arguments": {{"path": os.path.join(DEFAULT_ROOT, "src/lib.rs"), "offset": 1}}}},
+                    {{"type": "text", "text": "Final conclusion answer."}},
+                ],
+                "timestamp": turn_counter * 10 + 2,
+            }}
+            messages.append(asst_steps)
+            emit({{"type": "message_start", "message": asst_steps}})
+            emit({{
+                "type": "tool_execution_start",
+                "toolCallId": tool_id,
+                "toolName": "read",
+                "args": {{"path": os.path.join(DEFAULT_ROOT, "src/lib.rs"), "offset": 1}},
+            }})
+            emit({{
+                "type": "tool_execution_end",
+                "toolCallId": tool_id,
+                "toolName": "read",
+                "result": {{"content": [{{"type": "text", "text": "pub fn answer() -> i32 {{ 42 }}"}}]}},
+                "isError": False,
+            }})
+            emit({{"type": "message_end", "message": asst_steps}})
+            emit({{"type": "agent_end", "messages": [user_msg, asst_steps]}})
             emit({{"type": "agent_settled", "aborted": False}})
             continue
 
@@ -2404,7 +2470,7 @@ fn real_pi_workspace_agent_panel_e2e() -> Result<()> {
             });
             !ws.agent_panel.is_streaming_or_active() && has_completed_tool && has_text
         });
-        if settled && visual.debug_bounds("agent-tool-path:README.md").is_some() {
+        if settled {
             break;
         }
         ensure!(
@@ -2413,6 +2479,17 @@ fn real_pi_workspace_agent_panel_e2e() -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+
+    if visual.debug_bounds("agent-tool-path:README.md").is_none()
+        && let Some(summary_bounds) = visual.debug_bounds("agent-turn-steps:msg-1")
+    {
+        visual.simulate_click(summary_bounds.center(), Modifiers::none());
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("agent-tool-path:README.md").is_some(),
+        "expected README.md tool path after expanding settled turn steps"
+    );
 
     visual.update(|_, cx| {
         let ws = workspace.read(cx);
@@ -2428,6 +2505,449 @@ fn real_pi_workspace_agent_panel_e2e() -> Result<()> {
             "expected real pi session to be discovered in AgentPanelState.sessions"
         );
     });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_auto_collapses_settled_turn_steps_and_expands_on_click() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("run turn-steps", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "turn-steps settled and collapsed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && ws.agent_panel.transcript.len() == 2
+        }) && visual.debug_bounds("agent-turn-steps:msg-1").is_some()
+    })?;
+
+    // Intermediate steps are collapsed; conclusion copy button is visible.
+    assert!(
+        visual.debug_bounds("agent-tool-path:src/lib.rs").is_none(),
+        "tool call should be auto-collapsed after turn settles"
+    );
+    assert!(
+        visual.debug_bounds("agent-asst-copy:1").is_some(),
+        "assistant conclusion copy button should be visible"
+    );
+
+    // Click the summary row to expand intermediate steps.
+    let summary_bounds = visual
+        .debug_bounds("agent-turn-steps:msg-1")
+        .expect("turn steps summary row");
+    visual.simulate_click(summary_bounds.center(), Modifiers::none());
+    frame(visual);
+
+    assert!(
+        visual.debug_bounds("agent-tool-path:src/lib.rs").is_some(),
+        "tool call should be visible after expanding summary"
+    );
+    assert!(
+        visual.debug_bounds("agent-thinking:1:0").is_some(),
+        "thinking block should be visible after expanding summary"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_fork_edit_resend_undo_and_send_failure_preserves_draft() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    // Clear session_name to verify derived_session_title falls back to first user prompt.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.snapshot.session_name = None;
+            this.agent_panel
+                .attachments
+                .push(super::ContextAttachment::File {
+                    path: "src/lib.rs".into(),
+                });
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("turn-steps explain answer", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "fork action buttons available", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && !ws.agent_panel.fork_messages.is_empty()
+        }) && visual.debug_bounds("agent-user-fork:0").is_some()
+            && visual.debug_bounds("agent-undo-button").is_some()
+    })?;
+
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).derived_session_title(),
+            "turn-steps explain answer"
+        );
+    });
+
+    // Click user fork button (no confirmation modal) -> restores attachment chip + prompt text.
+    let fork_bounds = visual
+        .debug_bounds("agent-user-fork:0")
+        .expect("user fork button");
+    visual.simulate_click(fork_bounds.center(), Modifiers::none());
+
+    wait(visual, "fork restores composer and clears turn", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.transcript.is_empty()
+                && ws.agent_panel.composer_input.read(cx).value().as_str()
+                    == "turn-steps explain answer"
+                && ws.agent_panel.attachments
+                    == vec![super::ContextAttachment::File {
+                        path: "src/lib.rs".into(),
+                    }]
+        })
+    })?;
+
+    // Simulate driver shutdown so send fails; draft and attachments must be preserved.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            if let Some(handle) = &this.agent_panel.active_handle {
+                _ = handle
+                    .driver
+                    .send(crate::agent::protocol::AgentCommand::Shutdown);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            this.send_agent_prompt(crate::agent::protocol::DeliveryMode::Normal, window, cx);
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.last_error.is_some());
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_str(),
+            "turn-steps explain answer"
+        );
+        assert_eq!(
+            ws.agent_panel.attachments,
+            vec![super::ContextAttachment::File {
+                path: "src/lib.rs".into(),
+            }]
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_streaming_smooth_wheel_scroll_and_scroll_to_bottom_button() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|_, cx| cx.set_smooth_scrolling(true));
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let mut items = Vec::new();
+    for i in 0..20 {
+        items.push(TranscriptItem::User {
+            id: format!("u-{i}"),
+            text: format!("Question {i}"),
+            timestamp_ms: Some(i as u64),
+        });
+        items.push(TranscriptItem::Assistant {
+            id: format!("a-{i}"),
+            blocks: vec![AssistantBlock::Text {
+                text: format!("Answer paragraph {i}\n\nMore explanation for turn {i}."),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: i == 19,
+            timestamp_ms: Some(i as u64 + 1),
+        });
+    }
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(AgentEvent::TranscriptReplaced(items), window, cx);
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let bottom_y = visual.update(|_, cx| {
+        let list = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state();
+        assert!(list.is_following_tail());
+        list.scroll_px_offset_for_scrollbar().y
+    });
+    assert!(visual.debug_bounds("agent-scroll-to-bottom").is_none());
+
+    let transcript_bounds = visual
+        .debug_bounds("agent-transcript")
+        .expect("agent-transcript bounds");
+    let scroll_point = transcript_bounds.center();
+    visual.simulate_mouse_move(scroll_point, None, Modifiers::none());
+    frame(visual);
+
+    // Wheel up with smooth scrolling enabled, then immediately fire a streaming MessageUpdated
+    // before smooth-scroll animation frames settle.
+    visual.simulate_event(ScrollEvent {
+        position: scroll_point,
+        delta: ScrollDelta::Lines(point(0., 4.)),
+        ..ScrollEvent::default()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a-19".into(),
+                    blocks: vec![AssistantBlock::Text {
+                        text: "Answer paragraph 19\n\nMore explanation.\n\nStreamed delta line!"
+                            .into(),
+                    }],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    for _ in 0..20 {
+        frame(visual);
+    }
+
+    visual.update(|_, cx| {
+        let list = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state();
+        assert!(
+            !list.is_following_tail(),
+            "smooth wheel up during streaming must break tail follow"
+        );
+        let current_y = list.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            current_y > bottom_y + px(30.),
+            "expected scroll offset to move up during streaming: bottom={bottom_y:?}, current={current_y:?}"
+        );
+    });
+
+    let btn_bounds = visual
+        .debug_bounds("agent-scroll-to-bottom")
+        .expect("scroll-to-bottom floating button should appear when scrolled up");
+    visual.simulate_click(btn_bounds.center(), Modifiers::none());
+    frame(visual);
+
+    visual.update(|_, cx| {
+        let list = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state();
+        assert!(list.is_following_tail());
+    });
+    assert!(visual.debug_bounds("agent-scroll-to-bottom").is_none());
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    // Usage pill appears when usage is reported.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 1200,
+                    output: 300,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 1500,
+                    cost_total: 0.012,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-usage-pill").is_some());
+
+    // Retrying banner + abort retry button.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::AutoRetryStarted {
+                    attempt: 1,
+                    max_attempts: 3,
+                    delay_ms: 500,
+                    error_message: "rate limited".into(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-status-banner").is_some());
+    let abort_retry_bounds = visual
+        .debug_bounds("agent-abort-retry")
+        .expect("abort retry button");
+    visual.simulate_click(abort_retry_bounds.center(), Modifiers::none());
+    frame(visual);
+
+    // Inline session rename in header.
+    let rename_btn = visual
+        .debug_bounds("agent-rename-session")
+        .expect("rename session button");
+    visual.simulate_click(rename_btn.center(), Modifiers::none());
+    frame(visual);
+    assert!(visual.debug_bounds("agent-session-rename-input").is_some());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel
+                .session_rename_input
+                .update(cx, |input, cx| {
+                    input.set_value("Renamed via Header", window, cx);
+                });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "session renamed", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_name
+                .as_deref()
+                == Some("Renamed via Header")
+        })
+    })?;
 
     Ok(())
 }

@@ -13,8 +13,8 @@ use super::{
     protocol::{
         AgentCapabilities, AgentCommand, AgentDriver, AgentEvent, AgentModelInfo, AgentRunState,
         AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode, ExtensionStatus,
-        ExtensionWidget, InteractionRequest, InteractionResponse, NotifyLevel, ToolCallStatus,
-        TranscriptItem, WidgetPlacement,
+        ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse, NotifyLevel,
+        ToolCallStatus, TranscriptItem, WidgetPlacement,
     },
     transport::{Transport, TransportEvent},
 };
@@ -47,6 +47,8 @@ enum PendingKind {
     NewSession,
     SetModel,
     SetThinkingLevel { level: String },
+    ForkMessages,
+    Fork,
     Generic { command: &'static str },
 }
 
@@ -84,6 +86,7 @@ impl PiDriver {
             supports_extension_ui: true,
             supports_compaction: true,
             supports_bash: true,
+            supports_fork: true,
         }
     }
 
@@ -471,6 +474,15 @@ impl PiSession {
                     }),
                 );
             }
+            AgentCommand::Fork { entry_id } => {
+                self.send_rpc(
+                    PendingKind::Fork,
+                    json!({
+                        "type": "fork",
+                        "entryId": entry_id,
+                    }),
+                );
+            }
             AgentCommand::RefreshState => {
                 self.send_rpc(PendingKind::RefreshState, json!({ "type": "get_state" }));
                 self.send_rpc(
@@ -488,6 +500,10 @@ impl PiSession {
                 self.send_rpc(
                     PendingKind::RefreshStats,
                     json!({ "type": "get_session_stats" }),
+                );
+                self.send_rpc(
+                    PendingKind::ForkMessages,
+                    json!({ "type": "get_fork_messages" }),
                 );
             }
             AgentCommand::Shutdown => {}
@@ -524,6 +540,10 @@ impl PiSession {
                     .unwrap_or(false);
                 self.emit(AgentEvent::AgentSettled { aborted });
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+                self.send_rpc(
+                    PendingKind::ForkMessages,
+                    json!({ "type": "get_fork_messages" }),
+                );
             }
             "message_start" => self.handle_message_start(&record),
             "message_update" => self.handle_message_update(&record),
@@ -780,11 +800,15 @@ impl PiSession {
             }
             PendingKind::RefreshModels => {
                 if success && let Some(data) = data {
-                    let _models = parse_models_response(data);
+                    let models = parse_models_response(data);
+                    self.emit(AgentEvent::ModelsUpdated(models));
                 }
             }
             PendingKind::RefreshThinkingLevels => {
-                let _ = (success, data);
+                if success && let Some(data) = data {
+                    let levels = string_array(data.get("levels"));
+                    self.emit(AgentEvent::ThinkingLevelsUpdated(levels));
+                }
             }
             PendingKind::RefreshStats => {
                 if success && let Some(usage) = data.and_then(parse_session_stats_usage) {
@@ -874,6 +898,30 @@ impl PiSession {
                 }
                 self.emit(AgentEvent::ThinkingLevelChanged { level });
             }
+            PendingKind::ForkMessages => {
+                if success && let Some(data) = data {
+                    let messages = parse_fork_messages_response(data);
+                    self.emit(AgentEvent::ForkMessagesUpdated(messages));
+                }
+            }
+            PendingKind::Fork => {
+                if !success {
+                    self.emit(AgentEvent::Error(error.to_owned()));
+                    return;
+                }
+                let cancelled = data
+                    .and_then(|d| d.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !cancelled {
+                    let restored_text = data
+                        .and_then(|d| d.get("text").and_then(Value::as_str).or_else(|| d.as_str()))
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.emit(AgentEvent::Forked { restored_text });
+                    self.handle_command(AgentCommand::RefreshState);
+                }
+            }
             PendingKind::Generic { command } => {
                 if !success {
                     self.emit(AgentEvent::Error(format!("{command}: {error}")));
@@ -904,6 +952,10 @@ impl PiSession {
         if let Some(usage) = usage {
             self.emit(AgentEvent::UsageUpdated(usage));
         }
+        self.send_rpc(
+            PendingKind::ForkMessages,
+            json!({ "type": "get_fork_messages" }),
+        );
     }
 
     fn handle_message_start(&mut self, record: &Value) {
@@ -1436,6 +1488,10 @@ impl PiSession {
         };
         let mut items = Vec::new();
         for message in messages {
+            if message.get("role").and_then(Value::as_str) == Some("toolResult") {
+                apply_tool_result_to_items(&mut items, message);
+                continue;
+            }
             let id = self.next_msg_id();
             if let Some(item) = parse_agent_message(message, &id, false, &self.repo_root) {
                 items.push(item);
@@ -1523,6 +1579,77 @@ fn parse_state_snapshot(data: &Value) -> AgentSessionSnapshot {
             .get("pendingMessageCount")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize,
+    }
+}
+
+fn parse_fork_messages_response(data: &Value) -> Vec<ForkMessage> {
+    let Some(entries) = data
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let entry_id = entry.get("entryId").and_then(Value::as_str)?.trim();
+            if entry_id.is_empty() {
+                return None;
+            }
+            let text = entry
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some(ForkMessage {
+                entry_id: entry_id.to_owned(),
+                text,
+            })
+        })
+        .collect()
+}
+
+fn apply_tool_result_to_items(items: &mut [TranscriptItem], message: &Value) {
+    let Some(tool_call_id) = message
+        .get("toolCallId")
+        .or_else(|| message.get("tool_call_id"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let output = extract_tool_result_text(message);
+    let is_error = message
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    for item in items.iter_mut().rev() {
+        let TranscriptItem::Assistant { blocks, .. } = item else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if let AssistantBlock::ToolCall {
+                id,
+                status,
+                output: existing_output,
+                is_error: existing_err,
+                ..
+            } = block
+                && id == tool_call_id
+            {
+                *status = if is_error {
+                    ToolCallStatus::Error
+                } else {
+                    ToolCallStatus::Completed
+                };
+                if output.is_some() {
+                    *existing_output = output;
+                }
+                *existing_err = is_error;
+                return;
+            }
+        }
     }
 }
 

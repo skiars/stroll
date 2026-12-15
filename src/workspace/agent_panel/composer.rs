@@ -284,6 +284,51 @@ impl Workspace {
             .trim()
             .is_empty();
         let can_send = has_prompt_text || !self.agent_panel.attachments.is_empty();
+        let can_compact = !streaming
+            && self.agent_panel.capabilities.supports_compaction
+            && !self.agent_panel.transcript.is_empty();
+        let last_fork_entry = (!streaming && self.agent_panel.capabilities.supports_fork)
+            .then(|| self.last_fork_entry_id())
+            .flatten();
+        let usage_pill = self.agent_panel.usage.as_ref().and_then(|u| {
+            let total = if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.input + u.output + u.cache_read + u.cache_write
+            };
+            if total == 0 {
+                return None;
+            }
+            let total_text = format_token_count(total);
+            let label = match self
+                .agent_panel
+                .snapshot
+                .model
+                .as_ref()
+                .and_then(|m| m.context_window)
+                .filter(|w| *w > 0)
+            {
+                Some(window) => format!("{total_text} / {}", format_token_count(window)),
+                None => total_text,
+            };
+            let detail = if u.cost_total > 0.0 {
+                format!(
+                    "in {} · out {} · cache {} · ${:.4}",
+                    format_token_count(u.input),
+                    format_token_count(u.output),
+                    format_token_count(u.cache_read),
+                    u.cost_total
+                )
+            } else {
+                format!(
+                    "in {} · out {} · cache {}",
+                    format_token_count(u.input),
+                    format_token_count(u.output),
+                    format_token_count(u.cache_read)
+                )
+            };
+            Some((label, detail))
+        });
 
         v_flex()
             .id("agent-composer")
@@ -759,7 +804,48 @@ impl Workspace {
                                 )
                             })
                             .when(!streaming, |row| {
-                                row.child(
+                                row.when_some(usage_pill, |r, (label, detail)| {
+                                    r.child(
+                                        quiet_button("agent-usage-pill")
+                                            .debug_selector(|| "agent-usage-pill".into())
+                                            .h(px(20.))
+                                            .px_1p5()
+                                            .label_size(px(10.5))
+                                            .label(label)
+                                            .tooltip(detail),
+                                    )
+                                })
+                                .when(can_compact, |r| {
+                                    r.child(
+                                        compact_icon_button(
+                                            "agent-compact-button",
+                                            IconName::Minimize2,
+                                            t!("agent.compact_context"),
+                                        )
+                                        .debug_selector(|| "agent-compact-button".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.compact_agent_context(window, cx);
+                                        })),
+                                    )
+                                })
+                                .when_some(last_fork_entry, |r, entry_id| {
+                                    r.child(
+                                        compact_icon_button(
+                                            "agent-undo-button",
+                                            IconName::RotateCcw,
+                                            t!("agent.undo_last_turn_tooltip"),
+                                        )
+                                        .debug_selector(|| "agent-undo-button".into())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.fork_agent_from_entry(
+                                                entry_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                })
+                                .child(
                                     action_button("agent-send-button")
                                         .debug_selector(|| "agent-send-button".into())
                                         .primary()
@@ -779,5 +865,15 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+}
+
+fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
     }
 }

@@ -9,15 +9,19 @@ use std::{
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_base::text::{TextView as BaseTextView, TextViewState, TextViewStyle};
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, Size, StyledExt, Theme, h_flex, spinner::Spinner, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, Size, StyledExt, Theme, h_flex,
+    spinner::Spinner, v_flex,
 };
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use serde_json::Value;
 
 use crate::{
-    agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem},
-    workspace::{Palette, Workspace, file_name, icon, pane_scrollbar, ui_code_font},
+    agent::protocol::{AssistantBlock, ForkMessage, ToolCallStatus, TranscriptItem},
+    workspace::{
+        Palette, Workspace, compact_icon_button, file_name, icon, pane_scrollbar, toast,
+        ui_code_font,
+    },
 };
 
 pub(super) const TRANSCRIPT_OVERDRAW: Pixels = px(240.);
@@ -59,6 +63,17 @@ pub(super) enum TranscriptRow {
         id: SharedString,
         chips: Arc<[ParsedUserChip]>,
         body: SharedString,
+        raw_text: SharedString,
+        fork_entry_id: Option<SharedString>,
+    },
+    TurnStepsSummary {
+        turn_key: SharedString,
+        selector_id: SharedString,
+        step_count: usize,
+        thinking_count: usize,
+        tool_count: usize,
+        error_count: usize,
+        expanded: bool,
     },
     AssistantTextChunk {
         item_idx: usize,
@@ -66,6 +81,7 @@ pub(super) enum TranscriptRow {
         chunk_idx: usize,
         cache_key: SharedString,
         text: SharedString,
+        streaming: bool,
         is_last_chunk_of_block: bool,
         is_last_in_turn: bool,
     },
@@ -152,6 +168,15 @@ struct StyleCacheKey {
     highlight_ptr: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnEntry {
+    turn_key: SharedString,
+    selector_id: SharedString,
+    item_range: Range<usize>,
+    row_range: Range<usize>,
+    collapsed: bool,
+}
+
 /// Isolated, virtualized transcript view rendered via `gpui::list(ListState)`.
 ///
 /// Never reads `Workspace` during `render()`, so scrolling, streaming tail
@@ -163,7 +188,12 @@ pub(in crate::workspace) struct AgentTranscriptView {
     list_state: ListState,
     rows: Vec<TranscriptRow>,
     item_row_ranges: Vec<Range<usize>>,
+    turns: Vec<TurnEntry>,
     has_error_banner: bool,
+    active_streaming: bool,
+    can_fork: bool,
+    fork_entry_ids: HashMap<usize, SharedString>,
+    expanded_turns: HashSet<SharedString>,
     expanded_thinking: HashSet<SharedString>,
     expanded_tools: HashSet<SharedString>,
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
@@ -196,7 +226,12 @@ impl AgentTranscriptView {
             list_state,
             rows: Vec::new(),
             item_row_ranges: Vec::new(),
+            turns: Vec::new(),
             has_error_banner: false,
+            active_streaming: false,
+            can_fork: false,
+            fork_entry_ids: HashMap::new(),
+            expanded_turns: HashSet::new(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             expanded_tool_cache: HashMap::new(),
@@ -212,6 +247,48 @@ impl AgentTranscriptView {
         }
     }
 
+    pub(in crate::workspace) fn set_streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
+        if self.active_streaming != streaming {
+            self.active_streaming = streaming;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn sync_fork_state(
+        &mut self,
+        items: &[TranscriptItem],
+        fork_messages: &[ForkMessage],
+        can_fork: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next_map = map_fork_entry_ids(items, fork_messages);
+        if self.can_fork == can_fork && self.fork_entry_ids == next_map {
+            return;
+        }
+        self.can_fork = can_fork;
+        self.fork_entry_ids = next_map;
+
+        let mut changed_rows = Vec::new();
+        for (row_idx, row) in self.rows.iter_mut().enumerate() {
+            if let TranscriptRow::User {
+                item_idx,
+                fork_entry_id,
+                ..
+            } = row
+            {
+                let next_entry = self.fork_entry_ids.get(item_idx).cloned();
+                if *fork_entry_id != next_entry {
+                    *fork_entry_id = next_entry;
+                    changed_rows.push(row_idx);
+                }
+            }
+        }
+        for row_idx in changed_rows {
+            self.list_state.remeasure_items(row_idx..row_idx + 1);
+        }
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn reset_all(
         &mut self,
         items: &[TranscriptItem],
@@ -220,18 +297,41 @@ impl AgentTranscriptView {
     ) {
         self.rows.clear();
         self.item_row_ranges.clear();
-        self.item_row_ranges.reserve(items.len());
+        self.item_row_ranges.resize(items.len(), 0..0);
+        self.turns.clear();
+        self.expanded_turns.clear();
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
         self.expanded_tool_cache.clear();
         self.text_view_cache.clear();
         self.has_error_banner = false;
 
-        for (item_idx, item) in items.iter().enumerate() {
-            let start = self.rows.len();
-            build_rows_for_item(item_idx, item, &mut self.rows);
-            let end = self.rows.len();
-            self.item_row_ranges.push(start..end);
+        let turn_ranges = partition_turns(items);
+        let turn_count = turn_ranges.len();
+        for (turn_idx, (turn_key, selector_id, item_range)) in turn_ranges.into_iter().enumerate() {
+            let is_last_turn = turn_idx + 1 == turn_count;
+            let built = build_turn_rows(
+                items,
+                item_range.clone(),
+                &turn_key,
+                &selector_id,
+                is_last_turn,
+                self.active_streaming,
+                &self.expanded_turns,
+                &self.fork_entry_ids,
+                self.rows.len(),
+                &mut self.item_row_ranges,
+            );
+            let row_start = self.rows.len();
+            self.rows.extend(built.rows);
+            let row_end = self.rows.len();
+            self.turns.push(TurnEntry {
+                turn_key,
+                selector_id,
+                item_range,
+                row_range: row_start..row_end,
+                collapsed: built.collapsed,
+            });
         }
 
         if let Some(error) = last_error {
@@ -253,53 +353,87 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
-    pub(in crate::workspace) fn sync_item_at(
+    pub(in crate::workspace) fn on_turn_settled(
         &mut self,
-        item_idx: usize,
-        item: &TranscriptItem,
+        items: &[TranscriptItem],
+        aborted: bool,
         cx: &mut Context<Self>,
     ) {
-        if item_idx > self.item_row_ranges.len() {
+        self.active_streaming = false;
+        if let Some(last_turn) = self.turns.last() {
+            let turn_idx = self.turns.len() - 1;
+            if aborted {
+                self.expanded_turns.insert(last_turn.turn_key.clone());
+            }
+            self.rebuild_turn(turn_idx, items, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn sync_item_at(
+        &mut self,
+        items: &[TranscriptItem],
+        item_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if item_idx > self.item_row_ranges.len() || item_idx >= items.len() {
             return;
         }
 
-        let mut new_rows = Vec::new();
-        build_rows_for_item(item_idx, item, &mut new_rows);
-
-        if !self.expanded_tools.is_empty()
-            && let TranscriptItem::Assistant { blocks, .. } = item
-        {
-            for block in blocks {
-                if let AssistantBlock::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    arguments_raw,
-                    partial_output,
-                    output,
-                    is_error,
-                    ..
-                } = block
-                {
-                    let key = SharedString::from(id.as_str());
-                    if self.expanded_tools.contains(&key) {
-                        self.expanded_tool_cache.insert(
-                            key,
-                            build_tool_expanded_content(
-                                name,
-                                arguments,
-                                arguments_raw,
-                                partial_output.as_deref(),
-                                output.as_deref(),
-                                *is_error,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+        let item = &items[item_idx];
+        self.refresh_expanded_tools_for_item(item);
 
         if item_idx == self.item_row_ranges.len() {
+            if matches!(item, TranscriptItem::User { .. }) || self.turns.is_empty() {
+                let (turn_key, selector_id) = turn_identity(item_idx, item);
+                let mut new_rows = Vec::new();
+                build_rows_for_item(
+                    item_idx,
+                    item,
+                    self.fork_entry_ids.get(&item_idx).cloned(),
+                    &mut new_rows,
+                );
+                let insert_at = self.content_row_end();
+                let new_len = new_rows.len();
+                let hints: Vec<Pixels> = new_rows
+                    .iter()
+                    .map(|row| self.estimate_current_row_height(row))
+                    .collect();
+                self.rows.splice(insert_at..insert_at, new_rows);
+                self.item_row_ranges.push(insert_at..insert_at + new_len);
+                self.turns.push(TurnEntry {
+                    turn_key,
+                    selector_id,
+                    item_range: item_idx..item_idx + 1,
+                    row_range: insert_at..insert_at + new_len,
+                    collapsed: false,
+                });
+                self.list_state
+                    .splice_with_height_hints(insert_at..insert_at, hints);
+                if insert_at > 0 && new_len > 0 && !self.has_error_banner {
+                    self.list_state.remeasure_items(insert_at - 1..insert_at);
+                }
+                cx.notify();
+                return;
+            }
+
+            let last_turn_idx = self.turns.len() - 1;
+            self.turns[last_turn_idx].item_range.end = item_idx + 1;
+            self.item_row_ranges.push(0..0);
+
+            if self.turns[last_turn_idx].collapsed {
+                self.rebuild_turn(last_turn_idx, items, cx);
+                return;
+            }
+
+            let mut new_rows = Vec::new();
+            build_rows_for_item(
+                item_idx,
+                item,
+                self.fork_entry_ids.get(&item_idx).cloned(),
+                &mut new_rows,
+            );
             let insert_at = self.content_row_end();
             let new_len = new_rows.len();
             let hints: Vec<Pixels> = new_rows
@@ -307,7 +441,8 @@ impl AgentTranscriptView {
                 .map(|row| self.estimate_current_row_height(row))
                 .collect();
             self.rows.splice(insert_at..insert_at, new_rows);
-            self.item_row_ranges.push(insert_at..insert_at + new_len);
+            self.item_row_ranges[item_idx] = insert_at..insert_at + new_len;
+            self.turns[last_turn_idx].row_range.end += new_len;
             self.list_state
                 .splice_with_height_hints(insert_at..insert_at, hints);
             if insert_at > 0 && new_len > 0 && !self.has_error_banner {
@@ -316,6 +451,27 @@ impl AgentTranscriptView {
             cx.notify();
             return;
         }
+
+        let Some(turn_idx) = self
+            .turns
+            .iter()
+            .position(|turn| turn.item_range.contains(&item_idx))
+        else {
+            return;
+        };
+
+        if self.turns[turn_idx].collapsed {
+            self.rebuild_turn(turn_idx, items, cx);
+            return;
+        }
+
+        let mut new_rows = Vec::new();
+        build_rows_for_item(
+            item_idx,
+            item,
+            self.fork_entry_ids.get(&item_idx).cloned(),
+            &mut new_rows,
+        );
 
         let old_range = self.item_row_ranges[item_idx].clone();
         let old_len = old_range.len();
@@ -367,6 +523,14 @@ impl AgentTranscriptView {
                 range.start = range.start.saturating_add_signed(delta);
                 range.end = range.end.saturating_add_signed(delta);
             }
+            self.turns[turn_idx].row_range.end = self.turns[turn_idx]
+                .row_range
+                .end
+                .saturating_add_signed(delta);
+            for turn in &mut self.turns[turn_idx + 1..] {
+                turn.row_range.start = turn.row_range.start.saturating_add_signed(delta);
+                turn.row_range.end = turn.row_range.end.saturating_add_signed(delta);
+            }
         }
 
         self.list_state
@@ -380,11 +544,14 @@ impl AgentTranscriptView {
 
     pub(in crate::workspace) fn sync_tool_call(
         &mut self,
+        items: &[TranscriptItem],
         item_idx: usize,
-        item: &TranscriptItem,
         call_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let Some(item) = items.get(item_idx) else {
+            return;
+        };
         let key = SharedString::from(call_id);
         if self.expanded_tools.contains(&key) {
             if let TranscriptItem::Assistant { blocks, .. } = item {
@@ -421,7 +588,120 @@ impl AgentTranscriptView {
                 cx.notify();
             }
         }
-        self.sync_item_at(item_idx, item, cx);
+        self.sync_item_at(items, item_idx, cx);
+    }
+
+    fn refresh_expanded_tools_for_item(&mut self, item: &TranscriptItem) {
+        if !self.expanded_tools.is_empty()
+            && let TranscriptItem::Assistant { blocks, .. } = item
+        {
+            for block in blocks {
+                if let AssistantBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    arguments_raw,
+                    partial_output,
+                    output,
+                    is_error,
+                    ..
+                } = block
+                {
+                    let key = SharedString::from(id.as_str());
+                    if self.expanded_tools.contains(&key) {
+                        self.expanded_tool_cache.insert(
+                            key,
+                            build_tool_expanded_content(
+                                name,
+                                arguments,
+                                arguments_raw,
+                                partial_output.as_deref(),
+                                output.as_deref(),
+                                *is_error,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn rebuild_turn(&mut self, turn_idx: usize, items: &[TranscriptItem], cx: &mut Context<Self>) {
+        let Some(turn) = self.turns.get(turn_idx).cloned() else {
+            return;
+        };
+        let is_last_turn = turn_idx + 1 == self.turns.len();
+        let old_range = turn.row_range.clone();
+        let built = build_turn_rows(
+            items,
+            turn.item_range.clone(),
+            &turn.turn_key,
+            &turn.selector_id,
+            is_last_turn,
+            self.active_streaming,
+            &self.expanded_turns,
+            &self.fork_entry_ids,
+            old_range.start,
+            &mut self.item_row_ranges,
+        );
+        for row in &built.rows {
+            self.sync_cached_text_for_row(row, cx);
+        }
+        let new_len = built.rows.len();
+        let old_len = old_range.len();
+        let hints: Vec<Pixels> = built
+            .rows
+            .iter()
+            .map(|row| self.estimate_current_row_height(row))
+            .collect();
+
+        self.rows.splice(old_range.clone(), built.rows);
+        self.turns[turn_idx].row_range = old_range.start..old_range.start + new_len;
+        self.turns[turn_idx].collapsed = built.collapsed;
+
+        let delta = new_len as isize - old_len as isize;
+        if delta != 0 {
+            let next_item_start = turn.item_range.end;
+            for range in &mut self.item_row_ranges[next_item_start..] {
+                range.start = range.start.saturating_add_signed(delta);
+                range.end = range.end.saturating_add_signed(delta);
+            }
+            for later_turn in &mut self.turns[turn_idx + 1..] {
+                later_turn.row_range.start =
+                    later_turn.row_range.start.saturating_add_signed(delta);
+                later_turn.row_range.end = later_turn.row_range.end.saturating_add_signed(delta);
+            }
+        }
+
+        self.list_state.splice_with_height_hints(old_range, hints);
+        cx.notify();
+    }
+
+    fn toggle_turn_steps(&mut self, turn_key: SharedString, cx: &mut Context<Self>) {
+        if !self.expanded_turns.remove(&turn_key) {
+            self.expanded_turns.insert(turn_key.clone());
+        }
+        let Some(turn_idx) = self.turns.iter().position(|turn| turn.turn_key == turn_key) else {
+            return;
+        };
+        let Ok(Some((item_range, turn_items))) = self.workspace.read_with(cx, |ws, _| {
+            let range = self.turns[turn_idx].item_range.clone();
+            ws.agent_panel
+                .transcript
+                .get(range.clone())
+                .map(|slice| (range, slice.to_vec()))
+        }) else {
+            return;
+        };
+        let mut padded_items = vec![
+            TranscriptItem::SystemNotice {
+                id: String::new(),
+                message: String::new(),
+            };
+            item_range.start
+        ];
+        padded_items.extend(turn_items);
+        self.rebuild_turn(turn_idx, &padded_items, cx);
     }
 
     pub(in crate::workspace) fn set_last_error(
@@ -733,6 +1013,7 @@ impl AgentTranscriptView {
                         px(8.)
                     }
                 }
+                TranscriptRow::TurnStepsSummary { .. } => px(8.),
                 _ => px(12.),
             }
         };
@@ -743,10 +1024,53 @@ impl AgentTranscriptView {
                 id,
                 chips,
                 body,
-            } => self.render_user_row(*item_idx, id, chips, body, cx, colors),
+                raw_text,
+                fork_entry_id,
+            } => self.render_user_row(
+                *item_idx,
+                id,
+                chips,
+                body,
+                raw_text,
+                fork_entry_id.as_ref(),
+                cx,
+                colors,
+            ),
+            TranscriptRow::TurnStepsSummary {
+                turn_key,
+                selector_id,
+                step_count,
+                thinking_count,
+                tool_count,
+                error_count,
+                expanded,
+            } => self.render_turn_steps_summary_row(
+                turn_key,
+                selector_id,
+                *step_count,
+                *thinking_count,
+                *tool_count,
+                *error_count,
+                *expanded,
+                cx,
+                colors,
+            ),
             TranscriptRow::AssistantTextChunk {
-                cache_key, text, ..
-            } => self.render_assistant_text_chunk(cache_key, text, cx, colors),
+                item_idx,
+                cache_key,
+                text,
+                streaming,
+                is_last_chunk_of_block,
+                is_last_in_turn,
+                ..
+            } => self.render_assistant_text_chunk(
+                *item_idx,
+                cache_key,
+                text,
+                !*streaming && *is_last_chunk_of_block && *is_last_in_turn,
+                cx,
+                colors,
+            ),
             TranscriptRow::AssistantThinking {
                 item_idx,
                 block_idx,
@@ -930,16 +1254,77 @@ impl AgentTranscriptView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_user_row(
         &self,
         item_idx: usize,
         id: &SharedString,
         chips: &Arc<[ParsedUserChip]>,
         body: &SharedString,
+        raw_text: &SharedString,
+        fork_entry_id: Option<&SharedString>,
         _cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
         let workspace = self.workspace.clone();
+        let copy_text = if body.trim().is_empty() {
+            raw_text.clone()
+        } else {
+            body.clone()
+        };
+        let can_show_fork = self.can_fork && fork_entry_id.is_some();
+        let fork_id_owned = fork_entry_id.cloned();
+        let fork_ws = workspace.clone();
+
+        let mut actions = Some(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .items_center()
+                .when(can_show_fork, |row| {
+                    let entry_id = fork_id_owned.clone().unwrap_or_default();
+                    let ws = fork_ws.clone();
+                    row.child(
+                        compact_icon_button(
+                            SharedString::from(format!("agent-user-fork:{item_idx}")),
+                            IconName::RotateCcw,
+                            t!("agent.edit_and_fork_tooltip"),
+                        )
+                        .debug_selector(move || format!("agent-user-fork:{item_idx}"))
+                        .size(px(18.))
+                        .disabled(self.active_streaming)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            _ = ws.update(cx, |this, cx| {
+                                this.fork_agent_from_entry(entry_id.to_string(), window, cx);
+                            });
+                        }),
+                    )
+                })
+                .when(!copy_text.trim().is_empty(), |row| {
+                    let text = copy_text.clone();
+                    row.child(
+                        compact_icon_button(
+                            SharedString::from(format!("agent-user-copy:{item_idx}")),
+                            IconName::Copy,
+                            t!("messages.copy"),
+                        )
+                        .debug_selector(move || format!("agent-user-copy:{item_idx}"))
+                        .size(px(18.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                            toast::info(window, cx, t!("messages.copied"));
+                        }),
+                    )
+                }),
+        );
+
+        let has_chips = !chips.is_empty();
+        let has_body = !body.trim().is_empty();
+
         v_flex()
             .id(SharedString::from(format!("agent-user:{id}:{item_idx}")))
             .debug_selector(move || format!("agent-user-msg:{item_idx}"))
@@ -951,71 +1336,183 @@ impl AgentTranscriptView {
             .bg(colors.soft)
             .border_1()
             .border_color(colors.border.opacity(0.6))
-            .when(!chips.is_empty(), |card| {
+            .when(has_chips, |card| {
                 card.child(
                     h_flex()
-                        .flex_wrap()
+                        .w_full()
                         .gap_1()
-                        .children(chips.iter().enumerate().map(|(cidx, chip)| {
-                            let path = chip.path.clone();
-                            let line = chip.line;
-                            let ws = workspace.clone();
-                            let icon_name = match chip.kind {
-                                UserChipKind::File => IconName::FileText,
-                                UserChipKind::Selection => IconName::Code,
-                                UserChipKind::LeanGoal => IconName::Sparkles,
-                            };
-                            h_flex()
-                                .id(SharedString::from(format!(
-                                    "agent-user-chip:{item_idx}:{cidx}"
-                                )))
-                                .debug_selector(move || {
-                                    format!("agent-user-chip:{item_idx}:{cidx}")
-                                })
-                                .gap_1()
-                                .px_1p5()
-                                .py(px(1.))
-                                .items_center()
-                                .rounded(px(4.))
-                                .bg(colors.bg)
-                                .border_1()
-                                .border_color(colors.border)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(colors.hover))
-                                .on_click(move |_, window, cx| {
-                                    _ = ws.update(cx, |this, cx| {
-                                        this.open_agent_repo_path(&path, line, window, cx);
-                                    });
-                                })
-                                .child(icon(icon_name, colors.accent, 11.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_medium()
-                                        .text_color(colors.ink)
-                                        .child(chip.label.clone()),
-                                )
-                        })),
+                        .items_start()
+                        .justify_between()
+                        .child(h_flex().flex_1().min_w_0().flex_wrap().gap_1().children(
+                            chips.iter().enumerate().map(|(cidx, chip)| {
+                                let path = chip.path.clone();
+                                let line = chip.line;
+                                let ws = workspace.clone();
+                                let icon_name = match chip.kind {
+                                    UserChipKind::File => IconName::FileText,
+                                    UserChipKind::Selection => IconName::Code,
+                                    UserChipKind::LeanGoal => IconName::Sparkles,
+                                };
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "agent-user-chip:{item_idx}:{cidx}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("agent-user-chip:{item_idx}:{cidx}")
+                                    })
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .bg(colors.bg)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.hover))
+                                    .on_click(move |_, window, cx| {
+                                        _ = ws.update(cx, |this, cx| {
+                                            this.open_agent_repo_path(&path, line, window, cx);
+                                        });
+                                    })
+                                    .child(icon(icon_name, colors.accent, 11.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_medium()
+                                            .text_color(colors.ink)
+                                            .child(chip.label.clone()),
+                                    )
+                            }),
+                        ))
+                        .when_some(actions.take(), |row, act| row.child(act)),
                 )
             })
-            .when(!body.trim().is_empty(), |card| {
+            .when(has_body && has_chips, |card| {
                 card.child(div().text_xs().text_color(colors.ink).child(body.clone()))
+            })
+            .when(has_body && !has_chips, |card| {
+                card.child(
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_start()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(colors.ink)
+                                .child(body.clone()),
+                        )
+                        .when_some(actions.take(), |row, act| row.child(act)),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_turn_steps_summary_row(
+        &self,
+        turn_key: &SharedString,
+        selector_id: &SharedString,
+        step_count: usize,
+        thinking_count: usize,
+        tool_count: usize,
+        error_count: usize,
+        expanded: bool,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> AnyElement {
+        let mut details = Vec::new();
+        if thinking_count > 0 {
+            details.push(t!("agent.turn_steps_thinking", count = thinking_count).into_owned());
+        }
+        if tool_count > 0 {
+            details.push(t!("agent.turn_steps_tools", count = tool_count).into_owned());
+        }
+        let base = t!("agent.turn_steps_summary", count = step_count).into_owned();
+        let summary_text = if details.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", details.join(" · "))
+        };
+        let toggle_key = turn_key.clone();
+        let sel_id = selector_id.clone();
+
+        h_flex()
+            .id(SharedString::from(format!("agent-turn-steps:{turn_key}")))
+            .debug_selector(move || format!("agent-turn-steps:{sel_id}"))
+            .w_full()
+            .h(px(26.))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .rounded(px(6.))
+            .bg(colors.soft.opacity(0.35))
+            .border_1()
+            .border_color(if error_count > 0 {
+                colors.danger.opacity(0.35)
+            } else {
+                colors.border.opacity(0.55)
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(colors.hover.opacity(0.55)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_turn_steps(toggle_key.clone(), cx);
+            }))
+            .child(icon(
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                colors.muted,
+                11.,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child(summary_text),
+            )
+            .when(error_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(colors.danger.opacity(0.12))
+                        .text_size(px(10.5))
+                        .text_color(colors.danger)
+                        .child(t!("agent.turn_steps_errors", count = error_count)),
+                )
             })
             .into_any_element()
     }
 
     fn render_assistant_text_chunk(
         &mut self,
+        item_idx: usize,
         cache_key: &SharedString,
         text: &SharedString,
+        show_copy: bool,
         cx: &mut Context<Self>,
         colors: Palette,
     ) -> AnyElement {
         let state = self.get_or_create_text_view(cache_key, text, cx);
         let md_style = self.markdown_style(colors, cx);
         let workspace = self.workspace.clone();
+        let copy_ws = workspace.clone();
+        let fallback_text = text.clone();
 
-        div()
+        v_flex()
             .min_w_0()
             .w_full()
             .child(
@@ -1035,6 +1532,36 @@ impl AgentTranscriptView {
                         }
                     }),
             )
+            .when(show_copy && !text.trim().is_empty(), |col| {
+                col.child(
+                    h_flex().w_full().justify_end().pt(px(2.)).child(
+                        compact_icon_button(
+                            SharedString::from(format!("agent-asst-copy:{item_idx}")),
+                            IconName::Copy,
+                            t!("agent.copy_response"),
+                        )
+                        .debug_selector(move || format!("agent-asst-copy:{item_idx}"))
+                        .size(px(18.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let full = copy_ws
+                                .read_with(cx, |this, _| {
+                                    this.agent_panel
+                                        .transcript
+                                        .get(item_idx)
+                                        .map(extract_assistant_conclusion_text)
+                                })
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| fallback_text.to_string());
+                            cx.write_to_clipboard(ClipboardItem::new_string(full));
+                            toast::info(window, cx, t!("messages.copied"));
+                        }),
+                    ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1050,15 +1577,35 @@ impl AgentTranscriptView {
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
-        let expanded = self.expanded_thinking.contains(key);
-        let label = if redacted {
+        let expanded = !redacted && self.expanded_thinking.contains(key);
+        let preview = if redacted {
+            None
+        } else {
+            thinking_preview(thinking)
+        };
+        let header_text = if redacted {
             t!("agent.thinking_redacted").into_owned()
+        } else if expanded {
+            t!("agent.thinking_label").into_owned()
+        } else if let Some(line) = preview {
+            line
         } else if streaming {
             t!("agent.thinking_streaming").into_owned()
         } else {
             t!("agent.thinking_label").into_owned()
         };
+
         let toggle_key = key.clone();
+        let copy_text = thinking.clone();
+        let lead_icon = if streaming && !redacted {
+            Spinner::new()
+                .with_size(Size::XSmall)
+                .color(colors.muted)
+                .into_any_element()
+        } else {
+            icon(IconName::Brain, colors.muted, 12.).into_any_element()
+        };
+
         v_flex()
             .id(SharedString::from(format!("agent-thinking:{key}")))
             .debug_selector(move || format!("agent-thinking:{item_idx}:{block_idx}"))
@@ -1074,22 +1621,54 @@ impl AgentTranscriptView {
                     .py_1()
                     .gap_1p5()
                     .items_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_thinking(toggle_key.clone(), cx);
-                    }))
-                    .child(icon(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        colors.muted,
-                        11.,
-                    ))
-                    .child(icon(IconName::Brain, colors.muted, 12.))
-                    .child(div().text_xs().text_color(colors.muted).child(label)),
+                    .when(!redacted, |hdr| {
+                        hdr.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_thinking(toggle_key.clone(), cx);
+                            }))
+                    })
+                    .when(!redacted, |hdr| {
+                        hdr.child(icon(
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            colors.muted,
+                            11.,
+                        ))
+                    })
+                    .child(lead_icon)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(header_text),
+                    )
+                    .when(expanded && !copy_text.is_empty(), |hdr| {
+                        hdr.child(
+                            compact_icon_button(
+                                SharedString::from(format!(
+                                    "agent-thinking-copy:{item_idx}:{block_idx}"
+                                )),
+                                IconName::Copy,
+                                t!("messages.copy"),
+                            )
+                            .size(px(18.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ));
+                                toast::info(window, cx, t!("messages.copied"));
+                            }),
+                        )
+                    }),
             )
             .when(expanded && !redacted && !thinking.is_empty(), |card| {
                 card.child(
@@ -1268,25 +1847,33 @@ impl AgentTranscriptView {
                         .when_some(detail.edit_diff, |body, (old_text, new_text)| {
                             body.child(
                                 v_flex()
-                                    .gap_1()
+                                    .gap(px(1.))
                                     .p_1p5()
                                     .rounded(px(4.))
                                     .bg(colors.bg)
                                     .font_family(code_font.clone())
                                     .text_size(px(11.))
                                     .when(!old_text.is_empty(), |d| {
-                                        d.child(
+                                        d.children(old_text.lines().map(|line| {
                                             div()
+                                                .w_full()
+                                                .px_1()
+                                                .rounded(px(2.))
+                                                .bg(colors.danger.opacity(0.08))
                                                 .text_color(colors.danger)
-                                                .child(format!("- {old_text}")),
-                                        )
+                                                .child(format!("- {line}"))
+                                        }))
                                     })
                                     .when(!new_text.is_empty(), |d| {
-                                        d.child(
+                                        d.children(new_text.lines().map(|line| {
                                             div()
+                                                .w_full()
+                                                .px_1()
+                                                .rounded(px(2.))
+                                                .bg(cx.theme().success.opacity(0.08))
                                                 .text_color(cx.theme().success)
-                                                .child(format!("+ {new_text}")),
-                                        )
+                                                .child(format!("+ {line}"))
+                                        }))
                                     }),
                             )
                         })
@@ -1314,23 +1901,63 @@ impl AgentTranscriptView {
                             )
                         })
                         .when_some(detail.output, |body, out| {
+                            let ws = workspace.clone();
+                            let copy_call_id = call_id.clone();
+                            let fallback_out = out.clone();
                             body.child(
                                 v_flex()
                                     .gap_0p5()
                                     .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_medium()
-                                            .text_color(if detail.is_error {
-                                                colors.danger
-                                            } else {
-                                                colors.muted
-                                            })
-                                            .child(if detail.is_error {
-                                                t!("agent.tool_error")
-                                            } else {
-                                                t!("agent.tool_output")
-                                            }),
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_medium()
+                                                    .text_color(if detail.is_error {
+                                                        colors.danger
+                                                    } else {
+                                                        colors.muted
+                                                    })
+                                                    .child(if detail.is_error {
+                                                        t!("agent.tool_error")
+                                                    } else {
+                                                        t!("agent.tool_output")
+                                                    }),
+                                            )
+                                            .child(
+                                                compact_icon_button(
+                                                    SharedString::from(format!(
+                                                        "agent-tool-copy:{call_id}"
+                                                    )),
+                                                    IconName::Copy,
+                                                    t!("messages.copy"),
+                                                )
+                                                .size(px(18.))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let full = ws
+                                                        .read_with(cx, |this, _| {
+                                                            find_full_tool_output(
+                                                                &this.agent_panel.transcript,
+                                                                copy_call_id.as_ref(),
+                                                            )
+                                                        })
+                                                        .ok()
+                                                        .flatten()
+                                                        .unwrap_or_else(|| {
+                                                            fallback_out.to_string()
+                                                        });
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(full),
+                                                    );
+                                                    toast::info(window, cx, t!("messages.copied"));
+                                                }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -1477,6 +2104,13 @@ impl Render for AgentTranscriptView {
         .absolute()
         .inset_0();
 
+        let colors = Palette::for_mode(cx.theme().mode);
+        let max_y = self.list_state.max_offset_for_scrollbar().y;
+        let offset_y = self.list_state.scroll_px_offset_for_scrollbar().y;
+        let show_scroll_to_bottom =
+            !self.list_state.is_following_tail() && max_y > px(8.) && (offset_y + max_y) > px(12.);
+        let streaming = self.active_streaming;
+
         v_flex()
             .id("agent-transcript-container")
             .debug_selector(|| "agent-transcript".into())
@@ -1488,7 +2122,447 @@ impl Render for AgentTranscriptView {
             .child(list_el)
             .child(width_observer)
             .child(pane_scrollbar(&self.list_state))
+            .when(show_scroll_to_bottom, |container| {
+                container.child(
+                    div().absolute().right(px(14.)).bottom(px(12.)).child(
+                        h_flex()
+                            .id("agent-scroll-to-bottom")
+                            .debug_selector(|| "agent-scroll-to-bottom".into())
+                            .h(px(28.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .bg(colors.elevated)
+                            .border_1()
+                            .border_color(colors.border)
+                            .shadow_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll_to_bottom(cx);
+                            }))
+                            .when(streaming, |btn| {
+                                btn.child(div().size(px(6.)).rounded_full().bg(colors.accent))
+                            })
+                            .child(icon(IconName::ArrowDown, colors.ink, 12.)),
+                    ),
+                )
+            })
     }
+}
+
+fn find_full_tool_output(transcript: &[TranscriptItem], call_id: &str) -> Option<String> {
+    for item in transcript.iter().rev() {
+        if let TranscriptItem::Assistant { blocks, .. } = item {
+            for block in blocks {
+                if let AssistantBlock::ToolCall {
+                    id,
+                    partial_output,
+                    output,
+                    ..
+                } = block
+                    && id == call_id
+                {
+                    return output
+                        .as_deref()
+                        .or(partial_output.as_deref())
+                        .map(ToOwned::to_owned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_assistant_conclusion_text(item: &TranscriptItem) -> String {
+    let TranscriptItem::Assistant { blocks, .. } = item else {
+        return String::new();
+    };
+    let start = trailing_conclusion_block_start(blocks).unwrap_or(0);
+    blocks[start..]
+        .iter()
+        .filter_map(|block| match block {
+            AssistantBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Extracts a concise single-line preview for a collapsed thinking block by taking its
+/// first non-empty line and stripping leading Markdown prefixes.
+pub(super) fn thinking_preview(thinking: &str) -> Option<String> {
+    let first_line = thinking
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut cleaned = first_line;
+    loop {
+        let next = cleaned.trim_start();
+        if let Some(rest) = next.strip_prefix('#') {
+            let after_hashes = rest.trim_start_matches('#');
+            if after_hashes.starts_with(char::is_whitespace) {
+                cleaned = after_hashes.trim_start();
+                continue;
+            }
+        }
+        if let Some(rest) = next.strip_prefix('>') {
+            cleaned = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = next
+            .strip_prefix("- ")
+            .or_else(|| next.strip_prefix("* "))
+            .or_else(|| next.strip_prefix("+ "))
+        {
+            cleaned = rest.trim_start();
+            continue;
+        }
+        let digits = next.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && let Some(rest) = next[digits..]
+                .strip_prefix(". ")
+                .or_else(|| next[digits..].strip_prefix(") "))
+        {
+            cleaned = rest.trim_start();
+            continue;
+        }
+        cleaned = next;
+        break;
+    }
+    let stripped = cleaned.replace("**", "").replace("__", "").replace('`', "");
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn map_fork_entry_ids(
+    items: &[TranscriptItem],
+    fork_messages: &[ForkMessage],
+) -> HashMap<usize, SharedString> {
+    let mut mapped = HashMap::new();
+    let user_items: Vec<(usize, &str)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| match item {
+            TranscriptItem::User { text, .. } => Some((idx, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut cursor = 0usize;
+    for fork_msg in fork_messages {
+        let target = fork_msg.text.trim();
+        if let Some(pos) = user_items[cursor..]
+            .iter()
+            .position(|(_, text)| *text == fork_msg.text || text.trim() == target)
+        {
+            let (item_idx, _) = user_items[cursor + pos];
+            mapped.insert(item_idx, SharedString::from(fork_msg.entry_id.as_str()));
+            cursor += pos + 1;
+        }
+    }
+    mapped
+}
+
+fn item_id_str(item: &TranscriptItem) -> &str {
+    match item {
+        TranscriptItem::User { id, .. }
+        | TranscriptItem::Assistant { id, .. }
+        | TranscriptItem::CompactionSummary { id, .. }
+        | TranscriptItem::BranchSummary { id, .. }
+        | TranscriptItem::BashExecution { id, .. }
+        | TranscriptItem::Custom { id, .. }
+        | TranscriptItem::SystemNotice { id, .. } => id,
+    }
+}
+
+fn turn_identity(start_idx: usize, item: &TranscriptItem) -> (SharedString, SharedString) {
+    let raw_id = item_id_str(item);
+    let selector_id = if raw_id.is_empty() {
+        SharedString::from(format!("turn-{start_idx}"))
+    } else {
+        SharedString::from(raw_id.to_owned())
+    };
+    let turn_key = SharedString::from(format!("{selector_id}:{start_idx}"));
+    (turn_key, selector_id)
+}
+
+fn partition_turns(items: &[TranscriptItem]) -> Vec<(SharedString, SharedString, Range<usize>)> {
+    let mut turns = Vec::new();
+    if items.is_empty() {
+        return turns;
+    }
+    let mut start = 0usize;
+    for (idx, item) in items.iter().enumerate().skip(1) {
+        if matches!(item, TranscriptItem::User { .. }) {
+            let (turn_key, selector_id) = turn_identity(start, &items[start]);
+            turns.push((turn_key, selector_id, start..idx));
+            start = idx;
+        }
+    }
+    let (turn_key, selector_id) = turn_identity(start, &items[start]);
+    turns.push((turn_key, selector_id, start..items.len()));
+    turns
+}
+
+fn trailing_conclusion_block_start(blocks: &[AssistantBlock]) -> Option<usize> {
+    let mut start = blocks.len();
+    while start > 0 {
+        if matches!(blocks[start - 1], AssistantBlock::Text { .. }) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == blocks.len() {
+        return None;
+    }
+    let has_non_empty = blocks[start..].iter().any(|block| match block {
+        AssistantBlock::Text { text } => !text.trim().is_empty(),
+        _ => false,
+    });
+    has_non_empty.then_some(start)
+}
+
+struct BuiltTurnRows {
+    rows: Vec<TranscriptRow>,
+    collapsed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_turn_rows(
+    items: &[TranscriptItem],
+    item_range: Range<usize>,
+    turn_key: &SharedString,
+    selector_id: &SharedString,
+    is_last_turn: bool,
+    active_streaming: bool,
+    expanded_turns: &HashSet<SharedString>,
+    fork_entry_ids: &HashMap<usize, SharedString>,
+    base_row_offset: usize,
+    item_row_ranges: &mut [Range<usize>],
+) -> BuiltTurnRows {
+    let slice = &items[item_range.clone()];
+    let has_streaming = (active_streaming && is_last_turn)
+        || slice.iter().any(|item| {
+            matches!(
+                item,
+                TranscriptItem::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        });
+    let has_error = slice.iter().any(|item| {
+        matches!(
+            item,
+            TranscriptItem::Assistant {
+                error_message: Some(_),
+                ..
+            }
+        )
+    });
+
+    let conclusion = if !has_streaming && !has_error {
+        slice
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| !matches!(item, TranscriptItem::SystemNotice { .. }))
+            .and_then(|(rel_idx, item)| match item {
+                TranscriptItem::Assistant { blocks, .. } => trailing_conclusion_block_start(blocks)
+                    .map(|block_start| (item_range.start + rel_idx, block_start)),
+                _ => None,
+            })
+    } else {
+        None
+    };
+
+    let mut step_count = 0usize;
+    let mut thinking_count = 0usize;
+    let mut tool_count = 0usize;
+    let mut error_count = 0usize;
+
+    if let Some((conclusion_item_idx, conclusion_block_start)) = conclusion {
+        for idx in item_range.clone() {
+            match &items[idx] {
+                TranscriptItem::Assistant { blocks, .. } => {
+                    let end_block = if idx == conclusion_item_idx {
+                        conclusion_block_start
+                    } else {
+                        blocks.len()
+                    };
+                    for block in &blocks[..end_block] {
+                        match block {
+                            AssistantBlock::Thinking { thinking, redacted } => {
+                                if *redacted || !thinking.trim().is_empty() {
+                                    thinking_count += 1;
+                                    step_count += 1;
+                                }
+                            }
+                            AssistantBlock::ToolCall { is_error, .. } => {
+                                tool_count += 1;
+                                step_count += 1;
+                                if *is_error {
+                                    error_count += 1;
+                                }
+                            }
+                            AssistantBlock::Text { text } => {
+                                if !text.trim().is_empty() {
+                                    step_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                TranscriptItem::BashExecution {
+                    exit_code,
+                    cancelled,
+                    ..
+                } => {
+                    tool_count += 1;
+                    step_count += 1;
+                    if *cancelled || exit_code.is_some_and(|c| c != 0) {
+                        error_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let collapsible = conclusion.is_some() && step_count > 0;
+    if !collapsible {
+        let mut rows = Vec::new();
+        for idx in item_range {
+            let start = base_row_offset + rows.len();
+            build_rows_for_item(
+                idx,
+                &items[idx],
+                fork_entry_ids.get(&idx).cloned(),
+                &mut rows,
+            );
+            let end = base_row_offset + rows.len();
+            item_row_ranges[idx] = start..end;
+        }
+        return BuiltTurnRows {
+            rows,
+            collapsed: false,
+        };
+    }
+
+    let (conclusion_item_idx, conclusion_block_start) = conclusion.unwrap();
+    let collapsed = !expanded_turns.contains(turn_key);
+    let mut rows = Vec::new();
+
+    // Emit user & non-step system/summary items outside the collapsed steps block.
+    for idx in item_range.clone() {
+        if matches!(
+            items[idx],
+            TranscriptItem::User { .. }
+                | TranscriptItem::CompactionSummary { .. }
+                | TranscriptItem::BranchSummary { .. }
+                | TranscriptItem::Custom { .. }
+                | TranscriptItem::SystemNotice { .. }
+        ) {
+            let start = base_row_offset + rows.len();
+            build_rows_for_item(
+                idx,
+                &items[idx],
+                fork_entry_ids.get(&idx).cloned(),
+                &mut rows,
+            );
+            let end = base_row_offset + rows.len();
+            item_row_ranges[idx] = start..end;
+        }
+    }
+
+    let summary_row_idx = base_row_offset + rows.len();
+    rows.push(TranscriptRow::TurnStepsSummary {
+        turn_key: turn_key.clone(),
+        selector_id: selector_id.clone(),
+        step_count,
+        thinking_count,
+        tool_count,
+        error_count,
+        expanded: !collapsed,
+    });
+
+    if collapsed {
+        for idx in item_range.clone() {
+            if matches!(
+                items[idx],
+                TranscriptItem::Assistant { .. } | TranscriptItem::BashExecution { .. }
+            ) {
+                item_row_ranges[idx] = summary_row_idx..summary_row_idx;
+            }
+        }
+    } else {
+        for idx in item_range.clone() {
+            match &items[idx] {
+                TranscriptItem::Assistant {
+                    id,
+                    blocks,
+                    streaming,
+                    ..
+                } => {
+                    let end_block = if idx == conclusion_item_idx {
+                        conclusion_block_start
+                    } else {
+                        blocks.len()
+                    };
+                    let start = base_row_offset + rows.len();
+                    build_assistant_blocks_range(
+                        idx,
+                        id,
+                        &blocks[..end_block],
+                        0,
+                        *streaming,
+                        false,
+                        &mut rows,
+                    );
+                    let end = base_row_offset + rows.len();
+                    item_row_ranges[idx] = start..end;
+                }
+                TranscriptItem::BashExecution { .. } => {
+                    let start = base_row_offset + rows.len();
+                    build_rows_for_item(idx, &items[idx], None, &mut rows);
+                    let end = base_row_offset + rows.len();
+                    item_row_ranges[idx] = start..end;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Emit the final conclusion text chunks at the end of the turn.
+    if let TranscriptItem::Assistant {
+        id,
+        blocks,
+        streaming,
+        ..
+    } = &items[conclusion_item_idx]
+    {
+        let start = base_row_offset + rows.len();
+        build_assistant_blocks_range(
+            conclusion_item_idx,
+            id,
+            &blocks[conclusion_block_start..],
+            conclusion_block_start,
+            *streaming,
+            true,
+            &mut rows,
+        );
+        let end = base_row_offset + rows.len();
+        if collapsed {
+            item_row_ranges[conclusion_item_idx] = start..end;
+        } else {
+            item_row_ranges[conclusion_item_idx].end = end;
+        }
+    }
+
+    BuiltTurnRows { rows, collapsed }
 }
 
 fn find_tool_call_in_transcript(
@@ -1563,12 +2637,107 @@ fn build_tool_expanded_content(
     }
 }
 
-pub(super) fn build_rows_for_item(
+fn build_assistant_blocks_range(
     item_idx: usize,
-    item: &TranscriptItem,
+    id: &str,
+    blocks: &[AssistantBlock],
+    block_offset: usize,
+    streaming: bool,
+    mark_last_in_turn: bool,
     out: &mut Vec<TranscriptRow>,
 ) {
     let start_idx = out.len();
+    for (rel_idx, block) in blocks.iter().enumerate() {
+        let block_idx = block_offset + rel_idx;
+        match block {
+            AssistantBlock::Text { text } => {
+                let chunks = split_large_markdown(text);
+                let chunk_count = chunks.len();
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+                    out.push(TranscriptRow::AssistantTextChunk {
+                        item_idx,
+                        block_idx,
+                        chunk_idx,
+                        cache_key: SharedString::from(format!(
+                            "agent-md:{id}:{block_idx}:{chunk_idx}"
+                        )),
+                        text: SharedString::from(chunk.to_owned()),
+                        streaming,
+                        is_last_chunk_of_block: chunk_idx + 1 == chunk_count,
+                        is_last_in_turn: false,
+                    });
+                }
+            }
+            AssistantBlock::Thinking { thinking, redacted } => {
+                if !*redacted && !streaming && thinking.trim().is_empty() {
+                    continue;
+                }
+                let bounded = if *redacted {
+                    SharedString::default()
+                } else {
+                    truncate_inline_display(
+                        thinking,
+                        MAX_INLINE_THINKING_BYTES,
+                        MAX_INLINE_THINKING_LINES,
+                    )
+                };
+                out.push(TranscriptRow::AssistantThinking {
+                    item_idx,
+                    block_idx,
+                    key: SharedString::from(format!("{id}:{block_idx}")),
+                    thinking: bounded,
+                    redacted: *redacted,
+                    streaming,
+                    is_last_in_turn: false,
+                });
+            }
+            AssistantBlock::ToolCall {
+                id: call_id,
+                name,
+                arguments,
+                status,
+                is_error,
+                duration_ms,
+                repo_paths,
+                ..
+            } => {
+                out.push(TranscriptRow::AssistantToolCall {
+                    call_id: SharedString::from(call_id.as_str()),
+                    display_name: SharedString::from(display_tool_name(name)),
+                    summary: tool_call_summary(name, arguments, repo_paths).map(SharedString::from),
+                    primary_path: repo_paths.first().cloned().map(SharedString::from),
+                    target_line: tool_target_line(arguments),
+                    status: *status,
+                    is_error: *is_error,
+                    duration_ms: *duration_ms,
+                    is_last_in_turn: false,
+                });
+            }
+        }
+    }
+
+    if mark_last_in_turn && out.len() > start_idx {
+        match out.last_mut() {
+            Some(TranscriptRow::AssistantTextChunk {
+                is_last_in_turn, ..
+            })
+            | Some(TranscriptRow::AssistantThinking {
+                is_last_in_turn, ..
+            })
+            | Some(TranscriptRow::AssistantToolCall {
+                is_last_in_turn, ..
+            }) => *is_last_in_turn = true,
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn build_rows_for_item(
+    item_idx: usize,
+    item: &TranscriptItem,
+    fork_entry_id: Option<SharedString>,
+    out: &mut Vec<TranscriptRow>,
+) {
     match item {
         TranscriptItem::User { id, text, .. } => {
             let parsed = parse_user_message(text);
@@ -1577,6 +2746,8 @@ pub(super) fn build_rows_for_item(
                 id: SharedString::from(id.as_str()),
                 chips: Arc::from(parsed.chips),
                 body: SharedString::from(parsed.body),
+                raw_text: SharedString::from(text.as_str()),
+                fork_entry_id,
             });
         }
         TranscriptItem::Assistant {
@@ -1586,89 +2757,21 @@ pub(super) fn build_rows_for_item(
             streaming,
             ..
         } => {
-            for (block_idx, block) in blocks.iter().enumerate() {
-                match block {
-                    AssistantBlock::Text { text } => {
-                        let chunks = split_large_markdown(text);
-                        let chunk_count = chunks.len();
-                        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-                            out.push(TranscriptRow::AssistantTextChunk {
-                                item_idx,
-                                block_idx,
-                                chunk_idx,
-                                cache_key: SharedString::from(format!(
-                                    "agent-md:{id}:{block_idx}:{chunk_idx}"
-                                )),
-                                text: SharedString::from(chunk.to_owned()),
-                                is_last_chunk_of_block: chunk_idx + 1 == chunk_count,
-                                is_last_in_turn: false,
-                            });
-                        }
-                    }
-                    AssistantBlock::Thinking { thinking, redacted } => {
-                        let bounded = if *redacted {
-                            SharedString::default()
-                        } else {
-                            truncate_inline_display(
-                                thinking,
-                                MAX_INLINE_THINKING_BYTES,
-                                MAX_INLINE_THINKING_LINES,
-                            )
-                        };
-                        out.push(TranscriptRow::AssistantThinking {
-                            item_idx,
-                            block_idx,
-                            key: SharedString::from(format!("{id}:{block_idx}")),
-                            thinking: bounded,
-                            redacted: *redacted,
-                            streaming: *streaming,
-                            is_last_in_turn: false,
-                        });
-                    }
-                    AssistantBlock::ToolCall {
-                        id: call_id,
-                        name,
-                        arguments,
-                        status,
-                        is_error,
-                        duration_ms,
-                        repo_paths,
-                        ..
-                    } => {
-                        out.push(TranscriptRow::AssistantToolCall {
-                            call_id: SharedString::from(call_id.as_str()),
-                            display_name: SharedString::from(display_tool_name(name)),
-                            summary: tool_call_summary(name, arguments, repo_paths)
-                                .map(SharedString::from),
-                            primary_path: repo_paths.first().cloned().map(SharedString::from),
-                            target_line: tool_target_line(arguments),
-                            status: *status,
-                            is_error: *is_error,
-                            duration_ms: *duration_ms,
-                            is_last_in_turn: false,
-                        });
-                    }
-                }
-            }
+            build_assistant_blocks_range(
+                item_idx,
+                id,
+                blocks,
+                0,
+                *streaming,
+                error_message.is_none(),
+                out,
+            );
             if let Some(message) = error_message {
                 out.push(TranscriptRow::AssistantError {
                     item_idx,
                     id: SharedString::from(id.as_str()),
                     message: SharedString::from(message.as_str()),
                 });
-            } else if out.len() > start_idx {
-                match out.last_mut() {
-                    Some(TranscriptRow::AssistantTextChunk {
-                        is_last_in_turn, ..
-                    })
-                    | Some(TranscriptRow::AssistantThinking {
-                        is_last_in_turn, ..
-                    })
-                    | Some(TranscriptRow::AssistantToolCall {
-                        is_last_in_turn, ..
-                    }) => *is_last_in_turn = true,
-                    _ => {}
-                }
             }
         }
         TranscriptItem::CompactionSummary {
@@ -1769,9 +2872,21 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
             let lines = estimate_wrapped_lines(body, 40).min(12) as f32;
             px(28. + chip_height + lines * 16.)
         }
-        TranscriptRow::AssistantTextChunk { text, .. } => {
+        TranscriptRow::TurnStepsSummary { .. } => px(34.),
+        TranscriptRow::AssistantTextChunk {
+            text,
+            streaming,
+            is_last_chunk_of_block,
+            is_last_in_turn,
+            ..
+        } => {
             let lines = estimate_wrapped_lines(text, 44).clamp(1, 32) as f32;
-            px(16. + lines * 18.)
+            let action_pad = if !*streaming && *is_last_chunk_of_block && *is_last_in_turn {
+                20.
+            } else {
+                0.
+            };
+            px(16. + action_pad + lines * 18.)
         }
         TranscriptRow::BashExecution { output, .. } => {
             if output.trim().is_empty() {
@@ -2241,5 +3356,22 @@ mod unit_tests {
         let by_bytes = truncate_inline_display(&utf8, 25, 100);
         assert!(by_bytes.contains("truncated"));
         assert!(by_bytes.len() < 100);
+    }
+
+    #[test]
+    fn thinking_preview_extracts_first_non_empty_line_and_strips_markdown() {
+        assert_eq!(super::thinking_preview("   \n\n  "), None);
+        assert_eq!(
+            super::thinking_preview("\n\n## **Checking** `src/lib.rs`\nSecond line"),
+            Some("Checking src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            super::thinking_preview("> - Inspecting   the   tree\nmore details"),
+            Some("Inspecting the tree".to_owned())
+        );
+        assert_eq!(
+            super::thinking_preview("1. First step `foo_bar`\n2. Second"),
+            Some("First step foo_bar".to_owned())
+        );
     }
 }

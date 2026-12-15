@@ -200,6 +200,18 @@ impl SmoothScroll {
         true
     }
 
+    /// Whether an active wheel scroll animation is currently moving upward
+    /// (toward smaller scroll offsets / larger negative scrollbar `y`).
+    pub(crate) fn is_wheel_scrolling_up(&self, window: &Window) -> bool {
+        window
+            .smooth_scroll
+            .active
+            .get(&(Rc::as_ptr(&self.0) as usize))
+            .is_some_and(|animation| {
+                animation.navigation.is_none() && animation.target.y > animation.last.y
+            })
+    }
+
     /// Adds a wheel delta to any pending movement in the same direction.
     /// Reversing direction starts at the currently visible offset.
     pub fn target(

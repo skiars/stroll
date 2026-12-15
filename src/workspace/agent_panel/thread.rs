@@ -5,6 +5,7 @@ use gpui_component::{
     h_flex,
     input::Input,
     menu::{DropdownMenu as _, PopupMenuItem},
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -17,8 +18,6 @@ use crate::{
         Palette, Workspace, action_button, compact_icon_button, icon, quiet_button, shortcuts,
     },
 };
-
-use super::sessions::agent_status_label;
 
 impl Workspace {
     pub(super) fn render_agent_panel(
@@ -33,6 +32,7 @@ impl Workspace {
         let composer = self.render_agent_composer(window, cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
+        let run_status_banner = self.render_agent_status_banner(cx, colors);
         let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
         let below_widgets = self.render_agent_widgets(WidgetPlacement::BelowEditor, cx, colors);
 
@@ -50,6 +50,7 @@ impl Workspace {
             .child(body)
             .when_some(status_strip, |panel, strip| panel.child(strip))
             .when_some(above_widgets, |panel, w| panel.child(w))
+            .when_some(run_status_banner, |panel, banner| panel.child(banner))
             .when_some(interaction, |panel, bar| panel.child(bar))
             .child(composer)
             .when_some(below_widgets, |panel, w| panel.child(w))
@@ -92,19 +93,15 @@ impl Workspace {
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
-        let session_title = self
-            .agent_panel
-            .title_override
-            .clone()
-            .or_else(|| self.agent_panel.snapshot.session_name.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| t!("agent.title").into_owned());
+        let session_title = self.derived_session_title();
         let running = self.agent_panel.is_streaming_or_active();
         let attention = self.agent_panel.needs_attention();
         let active_profile = self.active_agent_profile();
         let profiles = self.config.current().agent.effective_profiles();
         let workspace = cx.weak_entity();
         let expanded = self.session.agent_expanded == Some(true);
+        let renaming = self.agent_panel.renaming_session;
+        let has_handle = self.agent_panel.active_handle.is_some();
         let layout = self
             .session
             .agent_lean_layout
@@ -128,67 +125,109 @@ impl Workspace {
                     .min_w_0()
                     .gap_1()
                     .items_center()
-                    .child(
-                        quiet_button("agent-session-picker-trigger")
-                            .debug_selector(|| "agent-session-picker-trigger".into())
-                            .h(px(24.))
-                            .px_1p5()
-                            .min_w_0()
-                            .max_w_full()
-                            .toggled(self.agent_panel.session_picker_open)
-                            .tooltip(t!("agent.sessions"))
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .when(running || attention, |row| {
-                                        row.child(
-                                            div().flex_shrink_0().size(px(6.)).rounded_full().bg(
-                                                if attention {
-                                                    colors.warning
-                                                } else {
-                                                    colors.accent
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(colors.ink)
-                                            .child(session_title),
-                                    )
-                                    .child(icon(IconName::ChevronDown, colors.muted, 11.)),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.agent_panel.session_picker_open =
-                                    !this.agent_panel.session_picker_open;
-                                if this.agent_panel.session_picker_open {
-                                    this.agent_panel.session_picker_selected = 0;
-                                    this.agent_panel.at_completion = None;
-                                    this.refresh_agent_sessions(window, cx);
-                                    this.agent_panel.session_filter.update(cx, |state, cx| {
-                                        state.focus(window, cx);
-                                    });
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "agent-new-session",
-                            IconName::Plus,
-                            t!("agent.new_session"),
+                    .when(renaming, |left| {
+                        left.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "agent-session-rename-input".into())
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            cx.stop_propagation();
+                                            this.cancel_rename_agent_session(window, cx);
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    Input::new(&self.agent_panel.session_rename_input)
+                                        .small()
+                                        .w_full(),
+                                ),
                         )
-                        .debug_selector(|| "agent-new-session".into())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_new_agent_session(window, cx);
-                        })),
-                    ),
+                    })
+                    .when(!renaming, |left| {
+                        left.child(
+                            quiet_button("agent-session-picker-trigger")
+                                .debug_selector(|| "agent-session-picker-trigger".into())
+                                .h(px(24.))
+                                .px_1p5()
+                                .min_w_0()
+                                .max_w_full()
+                                .toggled(self.agent_panel.session_picker_open)
+                                .tooltip(t!("agent.sessions"))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when(running || attention, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .bg(if attention {
+                                                        colors.warning
+                                                    } else {
+                                                        colors.accent
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(colors.ink)
+                                                .child(session_title),
+                                        )
+                                        .child(icon(IconName::ChevronDown, colors.muted, 11.)),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.agent_panel.session_picker_open =
+                                        !this.agent_panel.session_picker_open;
+                                    if this.agent_panel.session_picker_open {
+                                        this.agent_panel.session_picker_selected = 0;
+                                        this.agent_panel.at_completion = None;
+                                        this.refresh_agent_sessions(window, cx);
+                                        this.agent_panel.session_filter.update(cx, |state, cx| {
+                                            state.focus(window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(has_handle, |left| {
+                            left.child(
+                                compact_icon_button(
+                                    "agent-rename-session",
+                                    IconName::Pencil,
+                                    t!("agent.rename_session"),
+                                )
+                                .debug_selector(|| "agent-rename-session".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.begin_rename_agent_session(window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            compact_icon_button(
+                                "agent-new-session",
+                                IconName::Plus,
+                                t!("agent.new_session"),
+                            )
+                            .debug_selector(|| "agent-new-session".into())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.start_new_agent_session(window, cx);
+                                },
+                            )),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -450,6 +489,149 @@ impl Workspace {
         )
     }
 
+    fn render_agent_status_banner(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        match &self.agent_panel.run_state {
+            AgentRunState::Compacting => Some(
+                h_flex()
+                    .id("agent-status-banner")
+                    .debug_selector(|| "agent-status-banner".into())
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .bg(colors.soft.opacity(0.5))
+                    .child(
+                        Spinner::new()
+                            .with_size(gpui_component::Size::XSmall)
+                            .color(colors.accent),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(t!("agent.status_compacting")),
+                    )
+                    .into_any_element(),
+            ),
+            AgentRunState::Retrying {
+                attempt,
+                max_attempts,
+                error_message,
+                ..
+            } => Some(
+                h_flex()
+                    .id("agent-status-banner")
+                    .debug_selector(|| "agent-status-banner".into())
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(colors.warning.opacity(0.45))
+                    .bg(colors.warning.opacity(0.08))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Spinner::new()
+                                    .with_size(gpui_component::Size::XSmall)
+                                    .color(colors.warning),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(colors.ink)
+                                    .child(t!(
+                                        "agent.status_retrying",
+                                        attempt = attempt,
+                                        max = max_attempts
+                                    )),
+                            )
+                            .when(!error_message.trim().is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .child(error_message.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        action_button("agent-abort-retry")
+                            .debug_selector(|| "agent-abort-retry".into())
+                            .secondary()
+                            .xsmall()
+                            .label(t!("agent.abort_retry"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.abort_agent_retry(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            AgentRunState::Closed if self.agent_panel.active_handle.is_some() => Some(
+                h_flex()
+                    .id("agent-status-banner")
+                    .debug_selector(|| "agent-status-banner".into())
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(colors.warning.opacity(0.4))
+                    .bg(colors.soft.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(icon(IconName::TriangleAlert, colors.warning, 13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .child(t!("agent.status_closed")),
+                            ),
+                    )
+                    .child(
+                        action_button("agent-restart-session")
+                            .debug_selector(|| "agent-restart-session".into())
+                            .secondary()
+                            .xsmall()
+                            .label(t!("agent.restart_session"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let path = this.session.agent_session_path.clone();
+                                this.spawn_agent_session(path, window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
+
     fn render_agent_empty_state(&self, cx: &Context<Self>, colors: Palette) -> AnyElement {
         let profile = self.active_agent_profile();
         let probe = self
@@ -461,7 +643,7 @@ impl Workspace {
         let status = if self.agent_panel.probing
             || matches!(self.agent_panel.run_state, AgentRunState::Starting)
         {
-            agent_status_label(&AgentRunState::Starting)
+            t!("agent.status_starting").into_owned()
         } else {
             version
                 .map(str::to_owned)
