@@ -166,6 +166,7 @@ turn_counter = 0
 
 def load_session_messages(path):
     loaded = []
+    loaded_name = None
     if path and os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
@@ -176,9 +177,13 @@ def load_session_messages(path):
                     entry = json.loads(line)
                 except Exception:
                     continue
+                if entry.get("type") == "session_info" and entry.get("name"):
+                    loaded_name = entry.get("name")
                 if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
                     loaded.append(entry["message"])
-    return loaded
+    return loaded, loaded_name
+
+fork_counter = 0
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -258,7 +263,18 @@ for raw in sys.stdin:
                     messages = messages[:cut]
             except ValueError:
                 pass
-        session_id = f"{{session_id}}-fork"
+        fork_counter += 1
+        session_id = f"{{session_id}}-fork-{{fork_counter}}"
+        if session_path:
+            fork_path = os.path.join(
+                os.path.dirname(session_path),
+                f"fork-{{fork_counter}}.jsonl",
+            )
+            with open(fork_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({{"type": "session", "id": session_id, "cwd": DEFAULT_ROOT, "timestamp": "2026-01-01T00:00:00Z"}}) + "\n")
+                for m in messages:
+                    f.write(json.dumps({{"type": "message", "message": m}}) + "\n")
+            session_path = fork_path
         emit({{
             "type": "response",
             "command": "fork",
@@ -455,8 +471,8 @@ for raw in sys.stdin:
         target = cmd.get("sessionPath")
         session_path = target
         session_id = os.path.basename(target) if target else "switched"
-        session_name = None
-        messages = load_session_messages(target)
+        messages, loaded_name = load_session_messages(target)
+        session_name = loaded_name
         emit({{
             "type": "response",
             "command": "switch_session",
@@ -1056,13 +1072,11 @@ fn agent_panel_project_session_picker_aggregates_worktrees_and_switches() -> Res
         })
     })?;
 
-    // Re-open picker and verify Escape & backdrop click close it
+    // Re-open picker and verify Escape & outside click close it
     let trigger = visual.debug_bounds("agent-session-picker-trigger").unwrap();
     visual.simulate_click(trigger.center(), Modifiers::none());
     wait(visual, "session picker reopened", |visual| {
-        visual
-            .debug_bounds("agent-session-picker-backdrop")
-            .is_some()
+        visual.debug_bounds("agent-session-picker").is_some()
     })?;
     visual.simulate_keystrokes("escape");
     wait(visual, "session picker closed on escape", |visual| {
@@ -1071,23 +1085,19 @@ fn agent_panel_project_session_picker_aggregates_worktrees_and_switches() -> Res
 
     let trigger = visual.debug_bounds("agent-session-picker-trigger").unwrap();
     visual.simulate_click(trigger.center(), Modifiers::none());
-    wait(visual, "session picker reopened for backdrop", |visual| {
-        visual
-            .debug_bounds("agent-session-picker-backdrop")
-            .is_some()
-    })?;
-    let backdrop = visual
-        .debug_bounds("agent-session-picker-backdrop")
-        .unwrap();
-    visual.simulate_click(
-        point(backdrop.center().x, backdrop.bottom() - px(10.)),
-        Modifiers::none(),
-    );
     wait(
         visual,
-        "session picker closed on backdrop click",
-        |visual| visual.debug_bounds("agent-session-picker").is_none(),
+        "session picker reopened for outside click",
+        |visual| visual.debug_bounds("agent-session-picker").is_some(),
     )?;
+    let panel = visual.debug_bounds("agent-panel").unwrap();
+    visual.simulate_click(
+        point(panel.center().x, panel.bottom() - px(8.)),
+        Modifiers::none(),
+    );
+    wait(visual, "session picker closed on outside click", |visual| {
+        visual.debug_bounds("agent-session-picker").is_none()
+    })?;
 
     Ok(())
 }
@@ -2634,13 +2644,35 @@ fn agent_panel_fork_edit_resend_undo_and_send_failure_preserves_draft() -> Resul
     frame(visual);
     visual.simulate_keystrokes("enter");
 
-    wait(visual, "fork action buttons available", |visual| {
+    wait(visual, "fork and edit action buttons available", |visual| {
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
             !ws.agent_panel.is_streaming_or_active() && !ws.agent_panel.fork_messages.is_empty()
         }) && visual.debug_bounds("agent-user-fork:0").is_some()
-            && visual.debug_bounds("agent-undo-button").is_some()
+            && visual.debug_bounds("agent-user-edit:0").is_some()
     })?;
+    assert!(
+        visual.debug_bounds("agent-undo-button").is_none(),
+        "composer undo button should be removed"
+    );
+
+    let msg_bounds = visual
+        .debug_bounds("agent-user-msg:0")
+        .expect("user message bubble");
+    let edit_bounds = visual
+        .debug_bounds("agent-user-edit:0")
+        .expect("user edit button");
+    let fork_bounds = visual
+        .debug_bounds("agent-user-fork:0")
+        .expect("user fork button");
+    assert!(
+        edit_bounds.top() >= msg_bounds.bottom(),
+        "edit button should sit below user bubble: msg={msg_bounds:?}, edit={edit_bounds:?}"
+    );
+    assert!(
+        fork_bounds.top() >= msg_bounds.bottom(),
+        "fork button should sit below user bubble: msg={msg_bounds:?}, fork={fork_bounds:?}"
+    );
 
     visual.update(|_, cx| {
         assert_eq!(
@@ -2650,9 +2682,6 @@ fn agent_panel_fork_edit_resend_undo_and_send_failure_preserves_draft() -> Resul
     });
 
     // Click user fork button (no confirmation modal) -> restores attachment chip + prompt text.
-    let fork_bounds = visual
-        .debug_bounds("agent-user-fork:0")
-        .expect("user fork button");
     visual.simulate_click(fork_bounds.center(), Modifiers::none());
 
     wait(visual, "fork restores composer and clears turn", |visual| {
@@ -2875,17 +2904,20 @@ fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
         })
     })?;
 
-    // Usage pill appears when usage is reported.
+    // Usage ring appears when usage is reported and opens details popover on hover.
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
             this.apply_agent_event(
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 1200,
                     output: 300,
-                    cache_read: 0,
-                    cache_write: 0,
-                    total_tokens: 1500,
+                    cache_read: 400,
+                    cache_write: 100,
+                    total_tokens: 2000,
                     cost_total: 0.012,
+                    context_tokens: Some(45_000),
+                    context_window: Some(200_000),
+                    context_percent: Some(22.5),
                 }),
                 window,
                 cx,
@@ -2893,7 +2925,18 @@ fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
         });
     });
     frame(visual);
-    assert!(visual.debug_bounds("agent-usage-pill").is_some());
+    let usage_ring = visual
+        .debug_bounds("agent-usage-pill")
+        .expect("usage ring rendered");
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(usage_ring.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(50));
+    wait(visual, "context usage popover visible on hover", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+    })?;
 
     // Retrying banner + abort retry button.
     visual.update(|window, cx| {
@@ -2948,6 +2991,627 @@ fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
                 == Some("Renamed via Header")
         })
     })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_only_edit_cancel_and_submit_replaces_session() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let sessions_dir = fixture.path().join("pi_sessions");
+    let encoded_dir = sessions_dir.join(crate::agent::discovery::encode_pi_cwd(&root));
+    fs::create_dir_all(&encoded_dir)?;
+    let orig_session = encoded_dir.join("2026-01-01T00-00-00_orig-edit.jsonl");
+    fs::write(
+        &orig_session,
+        concat!(
+            "{\"type\":\"session\",\"id\":\"orig-edit\",\"cwd\":\"/tmp\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+            "{\"type\":\"session_info\",\"name\":\"Original Task\",\"timestamp\":\"2026-01-01T00:00:01Z\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\",\"timestamp\":10}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"First reply\"}],\"timestamp\":11}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Second prompt\",\"timestamp\":12}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Second reply\"}],\"timestamp\":13}}\n",
+        ),
+    )?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| {
+            this.agent_panel.test_sessions_env = Some(test_env);
+        });
+    });
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_agent_session(orig_session.clone(), window, cx);
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("unsent draft", window, cx);
+            });
+        });
+    });
+    wait(visual, "switched to original session", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.snapshot.session_file.as_deref() == Some(orig_session.as_path())
+                && ws.agent_panel.fork_messages.len() == 2
+        }) && visual.debug_bounds("agent-user-edit:0").is_some()
+    })?;
+
+    // Click Edit on first user message -> enters pending edit mode, forks to temp file, keeps original.
+    let edit_btn = visual
+        .debug_bounds("agent-user-edit:0")
+        .expect("user edit button");
+    visual.simulate_click(edit_btn.center(), Modifiers::none());
+    wait(visual, "edit mode banner shown", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_edit.is_some()
+                && ws.agent_panel.composer_input.read(cx).value().as_str() == "First prompt"
+                && ws
+                    .agent_panel
+                    .snapshot
+                    .session_file
+                    .as_deref()
+                    .is_some_and(|p| p != orig_session.as_path())
+        }) && visual.debug_bounds("agent-edit-mode-banner").is_some()
+            && visual.debug_bounds("agent-edit-cancel-button").is_some()
+    })?;
+    let temp_fork_1 = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .snapshot
+            .session_file
+            .clone()
+            .unwrap()
+    });
+    assert!(orig_session.is_file(), "original must remain before submit");
+    assert!(temp_fork_1.is_file());
+
+    // Cancel edit -> switches back to original session, restores draft, deletes temp fork file.
+    let cancel_btn = visual
+        .debug_bounds("agent-edit-cancel-button")
+        .expect("cancel edit button");
+    visual.simulate_click(cancel_btn.center(), Modifiers::none());
+    wait(visual, "edit cancelled and original restored", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_edit.is_none()
+                && ws.agent_panel.snapshot.session_file.as_deref() == Some(orig_session.as_path())
+                && ws.agent_panel.composer_input.read(cx).value().as_str() == "unsent draft"
+                && ws.agent_panel.transcript.len() == 4
+        }) && visual.debug_bounds("agent-edit-mode-banner").is_none()
+            && !temp_fork_1.exists()
+    })?;
+    assert!(orig_session.is_file());
+
+    // Enter edit mode again, modify text, and submit -> original session file is deleted and name inherited.
+    let edit_btn = visual
+        .debug_bounds("agent-user-edit:0")
+        .expect("user edit button");
+    visual.simulate_click(edit_btn.center(), Modifiers::none());
+    wait(visual, "re-entered edit mode", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_edit.is_some()
+                && ws
+                    .agent_panel
+                    .snapshot
+                    .session_file
+                    .as_deref()
+                    .is_some_and(|p| p != orig_session.as_path())
+        })
+    })?;
+    let new_edited_session = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .snapshot
+            .session_file
+            .clone()
+            .unwrap()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("Edited first prompt", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(
+        visual,
+        "edited prompt committed and original deleted",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.pending_edit.is_none()
+                    && !ws.agent_panel.is_streaming_or_active()
+                    && ws.agent_panel.snapshot.session_name.as_deref() == Some("Original Task")
+            }) && !orig_session.exists()
+                && visual.debug_bounds("agent-edit-mode-banner").is_none()
+        },
+    )?;
+    assert!(new_edited_session.is_file());
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_narrow_width_prevents_header_and_composer_squeezing() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let viewport = window.viewport_size().width;
+            let tree = this.visible_file_tree_width(viewport);
+            this.set_agent_rail_width(super::MIN_AGENT_WIDTH, viewport, tree);
+            cx.notify();
+        });
+        window.dispatch_action(Box::new(ToggleAgentPanel), cx);
+    });
+    wait(visual, "narrow agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.snapshot.session_name =
+                Some("Extremely Long Session Title That Should Truncate Gracefully".into());
+            this.agent_panel.snapshot.model = Some(crate::agent::protocol::AgentModelInfo {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4-5-20260101".into(),
+                name: Some("Claude Sonnet 4.5 Extended Preview".into()),
+                reasoning: Some(true),
+                context_window: Some(200_000),
+            });
+            this.agent_panel.snapshot.thinking_level = Some("medium".into());
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 10_000,
+                    output: 2_500,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 12_500,
+                    cost_total: 0.05,
+                    context_tokens: Some(64_000),
+                    context_window: Some(200_000),
+                    context_percent: Some(32.0),
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let panel = visual
+        .debug_bounds("agent-panel")
+        .expect("agent-panel bounds");
+    let mut assert_non_overlapping = |selectors: &[&'static str], label: &str| {
+        let mut prev_right: Option<Pixels> = None;
+        for &selector in selectors {
+            let b = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{label}: missing {selector}"));
+            assert!(
+                b.left() >= panel.left() - px(1.) && b.right() <= panel.right() + px(1.),
+                "{label}: {selector} out of panel bounds: {b:?} vs {panel:?}"
+            );
+            if let Some(pr) = prev_right {
+                assert!(
+                    b.left() >= pr - px(0.5),
+                    "{label}: {selector} overlaps previous sibling: prev_right={pr:?}, left={:?}",
+                    b.left()
+                );
+            }
+            prev_right = Some(b.right());
+        }
+    };
+
+    assert_non_overlapping(
+        &[
+            "agent-session-picker-trigger",
+            "agent-rename-session",
+            "agent-new-session",
+            "agent-profile-badge",
+            "agent-expand-toggle",
+            "agent-close",
+        ],
+        "header",
+    );
+    assert_non_overlapping(
+        &[
+            "agent-attach-file",
+            "agent-model-picker",
+            "agent-thinking-picker",
+            "agent-usage-pill",
+            "agent-send-button",
+        ],
+        "composer",
+    );
+
+    for selector in [
+        "agent-attach-file",
+        "agent-model-picker",
+        "agent-thinking-picker",
+        "agent-usage-pill",
+        "agent-send-button",
+    ] {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        assert!(
+            (f32::from(bounds.size.height) - 22.0).abs() <= 0.5,
+            "composer control {selector} height should be 22px, got {:?}",
+            bounds.size.height
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_markdown_floating_code_copy_and_ui_font_size() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("code-block", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(
+        visual,
+        "floating code block copy button rendered",
+        |visual| {
+            visual.debug_bounds("agent-code-copy").is_some()
+                && visual.debug_bounds("agent-code-lang").is_some()
+        },
+    )?;
+
+    // Changing ui_font_size within valid range updates theme.font_size used by agent messages without errors.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut next = this.config.current().clone();
+            next.appearance.ui_font_size = 14.0;
+            this.commit_settings(next, window, cx).unwrap();
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(gpui_component::ActiveTheme::theme(cx).font_size, px(14.));
+    });
+    assert!(visual.debug_bounds("agent-code-copy").is_some());
+    assert!(visual.debug_bounds("agent-code-lang").is_some());
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_persists_state_across_reopen() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let state_dir = fixture.path().join("state");
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, &config_toml)?;
+
+    {
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let store = Arc::new(Store::new(state_dir.clone())?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Workspace::with_config(store.clone(), config, WorkspaceView::Editor, window, cx)
+            });
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1200.), px(720.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        frame(visual);
+
+        visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+        wait(visual, "agent panel open and idle", |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).agent_panel.active_handle.is_some()
+                    && matches!(
+                        workspace.read(cx).agent_panel.run_state,
+                        AgentRunState::Idle
+                    )
+            })
+        })?;
+
+        let saved_session = fixture.path().join("saved-session.jsonl");
+        fs::write(
+            &saved_session,
+            "{\"type\":\"session_info\",\"name\":\"Persisted Session\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello persisted\",\"timestamp\":1000}}\n",
+        )?;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.switch_agent_session(saved_session.clone(), window, cx);
+                let viewport = window.viewport_size().width;
+                let tree = this.visible_file_tree_width(viewport);
+                this.set_agent_rail_width(412.0, viewport, tree);
+                this.session.agent_lean_layout = Some(crate::session::RightInspectorLayout::Tabbed);
+                this.session.agent_lean_active_tab =
+                    Some(crate::session::RightInspectorTab::LeanInfoView);
+                this.window_session.session_revision += 1;
+                this.flush_session(cx).unwrap();
+
+                let fresh_store = Store::new(state_dir.clone()).unwrap();
+                let persisted = fresh_store
+                    .session(this.repository.as_ref().unwrap())
+                    .unwrap();
+                assert_eq!(persisted.agent_open, Some(true));
+                assert_eq!(persisted.agent_width, Some(412.0));
+                assert_eq!(
+                    persisted.agent_lean_layout,
+                    Some(crate::session::RightInspectorLayout::Tabbed)
+                );
+                assert_eq!(
+                    persisted.agent_lean_active_tab,
+                    Some(crate::session::RightInspectorTab::LeanInfoView)
+                );
+                assert_eq!(persisted.agent_session_path, Some(saved_session.clone()));
+            });
+        });
+    }
+
+    // Reopen a fresh Workspace against the same Store and confirm Agent panel restores open + width + session.
+    let saved_session = fixture.path().join("saved-session.jsonl");
+    let config = ConfigFile::load(Some(config_path));
+    let store = Arc::new(Store::new(state_dir)?);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1200.), px(720.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "restored agent panel visible", |visual| {
+        visual.debug_bounds("agent-panel").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel_open()
+                    && ws.session.agent_width == Some(412.0)
+                    && ws.session.agent_session_path == Some(saved_session.clone())
+                    && ws.agent_panel.active_handle.is_some()
+            })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_vim_shortcuts_and_focus_restoration() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Readme\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[keyboard]\nvim_mode = true\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    wait(visual, "active file focused in vim mode", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+
+    let toggle_key = if cfg!(target_os = "macos") {
+        "cmd-shift-a"
+    } else {
+        "ctrl-shift-a"
+    };
+
+    // Ctrl+Shift+A opens Agent panel even with Vim mode active and focuses composer.
+    visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "agent panel opened via shortcut in vim mode",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual.update(|window, cx| workspace.read(cx).agent_panel_focused(window, cx))
+        },
+    )?;
+
+    // Ctrl+H from Agent composer returns focus to editor.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "ctrl-h returned focus to editor", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+
+    // Ctrl+L from editor moves focus into Agent composer.
+    visual.simulate_keystrokes("ctrl-l");
+    wait(visual, "ctrl-l moved focus to agent composer", |visual| {
+        visual.update(|window, cx| workspace.read(cx).agent_panel_focused(window, cx))
+    })?;
+
+    // Switching to Docs view and pressing Ctrl+Shift+A brings back Editor while keeping Agent panel open.
+    visual.simulate_keystrokes("ctrl-1");
+    wait(visual, "switched to docs view", |visual| {
+        visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Docs)
+    })?;
+    visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "returned to editor keeping agent panel open",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Editor
+                    && ws.agent_panel_open()
+                    && ws.agent_panel_focused(window, cx)
+            })
+        },
+    )?;
+
+    // Pressing Ctrl+Shift+A again closes Agent panel and restores focus to editor.
+    visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "agent panel closed and focus restored to editor",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_none()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    !ws.agent_panel_open()
+                        && ws
+                            .active_file()
+                            .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+                })
+        },
+    )?;
 
     Ok(())
 }

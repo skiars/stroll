@@ -85,6 +85,12 @@ pub(crate) struct AgentUsage {
     pub total_tokens: u64,
     #[serde(default)]
     pub cost_total: f64,
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub context_percent: Option<f64>,
 }
 
 /// Current session state snapshot returned on handshake or state refresh.

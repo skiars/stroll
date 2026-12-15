@@ -15,7 +15,7 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    InteractiveElementExt as _, StyledExt, h_flex,
+    InteractiveElementExt as _, StyledExt, WindowExt as _, h_flex,
     input::{InputEvent, InputState, RopeExt as _, TextareaState},
     v_flex,
 };
@@ -171,6 +171,17 @@ pub(crate) struct AtCompletionState {
     pub(crate) selected_index: usize,
 }
 
+/// Deferred message edit state (forks immediately into composer, deletes old session only on submit).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingMessageEdit {
+    pub(crate) original_session_file: Option<PathBuf>,
+    pub(crate) original_session_name: Option<String>,
+    pub(crate) temp_fork_files: Vec<PathBuf>,
+    pub(crate) previous_draft: String,
+    pub(crate) previous_attachments: Vec<ContextAttachment>,
+    pub(crate) awaiting_fork: bool,
+}
+
 /// Workspace-owned state for the coding Agent UI and `ProjectAgentHub`.
 pub(in crate::workspace) struct AgentPanelState {
     pub(crate) hub: ProjectAgentHub,
@@ -214,6 +225,7 @@ pub(in crate::workspace) struct AgentPanelState {
 
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) attachments: Vec<ContextAttachment>,
+    pub(crate) pending_edit: Option<PendingMessageEdit>,
     pub(crate) at_completion: Option<AtCompletionState>,
     pub(crate) at_completion_scroll: ScrollHandle,
     pub(crate) interaction_selected: usize,
@@ -226,6 +238,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) width_drag: Option<f32>,
     pub(crate) lean_split_drag: Option<f32>,
     pub(crate) pending_flash: Option<(PathBuf, u32)>,
+    pub(crate) previous_focus: Option<FocusHandle>,
 
     event_task: Task<()>,
     probe_task: Task<()>,
@@ -337,6 +350,7 @@ impl AgentPanelState {
             session_filter,
             composer_input,
             attachments: Vec::new(),
+            pending_edit: None,
             at_completion: None,
             at_completion_scroll: ScrollHandle::new(),
             interaction_selected: 0,
@@ -347,6 +361,7 @@ impl AgentPanelState {
             width_drag: None,
             lean_split_drag: None,
             pending_flash: None,
+            previous_focus: None,
             event_task: Task::ready(()),
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
@@ -389,6 +404,7 @@ impl AgentPanelState {
         self.last_error = None;
         self.title_override = None;
         self.renaming_session = false;
+        self.pending_edit = None;
         self.tool_repo_paths.clear();
         self.interaction_selected = 0;
         self.transcript_view.update(cx, |view, cx| {
@@ -514,12 +530,79 @@ impl Workspace {
             .unwrap_or_else(|| settings.default_profile())
     }
 
+    pub(in crate::workspace) fn agent_panel_focused(&self, window: &Window, cx: &App) -> bool {
+        self.agent_panel_open()
+            && (self
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self
+                    .agent_panel
+                    .session_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self
+                    .agent_panel
+                    .session_rename_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self.agent_panel.interaction_focus.is_focused(window)
+                || self
+                    .agent_panel
+                    .interaction_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
+    }
+
+    pub(in crate::workspace) fn agent_panel_composing(&self, cx: &App) -> bool {
+        self.agent_panel.composer_input.read(cx).is_composing()
+            || self.agent_panel.session_filter.read(cx).is_composing()
+            || self
+                .agent_panel
+                .session_rename_input
+                .read(cx)
+                .is_composing()
+            || self
+                .agent_panel
+                .interaction_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).is_composing())
+    }
+
+    pub(in crate::workspace) fn focus_open_agent_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.agent_panel_open() {
+            return;
+        }
+        if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed)
+            && self.session.agent_lean_active_tab != Some(RightInspectorTab::Agent)
+        {
+            self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
+            self.window_session.session_revision += 1;
+        }
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn toggle_agent_panel_action(
         &mut self,
         _: &ToggleAgentPanel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.repository_overlay_open()
+            || self.tab_bar.confirming_close
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
         self.toggle_agent_panel(window, cx);
     }
 
@@ -531,21 +614,47 @@ impl Workspace {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
         }
-        if self.view != WorkspaceView::Editor {
+        let was_other_view = self.view != WorkspaceView::Editor;
+        if was_other_view {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
+        if was_other_view && self.agent_panel_open() {
+            if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
+                self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
+                self.window_session.session_revision += 1;
+            }
+            self.ensure_agent_started(window, cx);
+            self.focus_agent_composer(window, cx);
+            cx.notify();
+            return;
+        }
         let opening = !self.agent_panel_open();
-        self.session.agent_open = Some(opening);
-        self.window_session.session_revision += 1;
         if opening {
+            if let Some(prev) = window
+                .focused(cx)
+                .filter(|_| !self.agent_panel_focused(window, cx))
+            {
+                self.agent_panel.previous_focus = Some(prev);
+            }
+            self.session.agent_open = Some(true);
+            self.window_session.session_revision += 1;
             if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
                 self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
             }
             self.ensure_agent_started(window, cx);
             self.focus_agent_composer(window, cx);
         } else {
+            let should_restore_focus =
+                self.agent_panel_focused(window, cx) || window.focused(cx).is_none();
+            let previous = self.agent_panel.previous_focus.take();
+            self.session.agent_open = Some(false);
+            self.window_session.session_revision += 1;
             self.agent_panel.session_picker_open = false;
             self.agent_panel.at_completion = None;
+            self.agent_panel.renaming_session = false;
+            if should_restore_focus {
+                self.focus_workspace_content(previous, window, cx);
+            }
         }
         cx.notify();
     }
@@ -602,6 +711,12 @@ impl Workspace {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
         if self.session.agent_open != Some(true) {
+            if let Some(prev) = window
+                .focused(cx)
+                .filter(|_| !self.agent_panel_focused(window, cx))
+            {
+                self.agent_panel.previous_focus = Some(prev);
+            }
             self.session.agent_open = Some(true);
             self.window_session.session_revision += 1;
         }
@@ -715,8 +830,18 @@ impl Workspace {
             self.agent_panel.probed_remote = None;
             self.agent_panel.remote_unsupported = false;
             self.agent_panel.remote_disconnected = false;
+            let default_langs =
+                crate::language::resources::LanguageResources::installed().code_languages();
+            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                view.set_code_languages(default_langs, cx);
+            });
             return;
         };
+
+        let code_languages = repo.language_resources().code_languages();
+        self.agent_panel.transcript_view.update(cx, |view, cx| {
+            view.set_code_languages(code_languages, cx);
+        });
 
         let project_key = ProjectAgentHub::project_key(&repo);
         let same_project = previous_common_dir == Some(project_key.as_path());
@@ -827,7 +952,7 @@ impl Workspace {
             self.refresh_agent_probes(window, cx);
         } else if self.agent_panel.active_handle.is_none() && self.active_profile_probe_available()
         {
-            let session_path = self.session.agent_session_path.clone();
+            let session_path = self.restorable_agent_session_path(is_remote);
             self.spawn_agent_session(session_path, window, cx);
         }
 
@@ -873,6 +998,17 @@ impl Workspace {
                 }
             });
         });
+    }
+
+    fn restorable_agent_session_path(&mut self, is_remote: bool) -> Option<PathBuf> {
+        let path = self.session.agent_session_path.clone()?;
+        if is_remote || path.is_file() {
+            Some(path)
+        } else {
+            self.session.agent_session_path = None;
+            self.window_session.session_revision += 1;
+            None
+        }
     }
 
     fn active_profile_probe_available(&self) -> bool {
@@ -924,7 +1060,7 @@ impl Workspace {
                             && this.agent_panel_open()
                             && this.active_profile_probe_available()
                         {
-                            let session_path = this.session.agent_session_path.clone();
+                            let session_path = this.restorable_agent_session_path(is_remote);
                             this.spawn_agent_session(session_path, window, cx);
                         }
                     }
@@ -1104,6 +1240,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
+        self.discard_pending_edit_preserving_original(None, window, cx);
         if let Some(handle) = self.agent_panel.active_handle.clone()
             && handle.driver.capabilities().supports_session_switching
             && !matches!(
@@ -1122,11 +1259,31 @@ impl Workspace {
             } else {
                 self.refresh_agent_sessions(window, cx);
             }
+            self.focus_agent_composer(window, cx);
             cx.notify();
             return;
         }
         self.spawn_agent_session(None, window, cx);
         self.refresh_agent_sessions(window, cx);
+        self.focus_agent_composer(window, cx);
+    }
+
+    pub(in crate::workspace) fn set_agent_session_picker_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.session_picker_open = open;
+        if open {
+            self.agent_panel.session_picker_selected = 0;
+            self.agent_panel.at_completion = None;
+            self.refresh_agent_sessions(window, cx);
+            self.agent_panel.session_filter.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub(in crate::workspace) fn switch_agent_session(
@@ -1136,6 +1293,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
+        self.discard_pending_edit_preserving_original(Some(&session_path), window, cx);
         if let Some(handle) = self.agent_panel.active_handle.clone()
             && handle.driver.capabilities().supports_session_switching
             && !matches!(
@@ -1155,10 +1313,12 @@ impl Workspace {
                 self.set_agent_last_error(Some(error.to_string()), cx);
                 self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
             }
+            self.focus_agent_composer(window, cx);
             cx.notify();
             return;
         }
         self.spawn_agent_session(Some(session_path), window, cx);
+        self.focus_agent_composer(window, cx);
     }
 
     pub(in crate::workspace) fn select_agent_profile(
@@ -1170,6 +1330,7 @@ impl Workspace {
         if self.session.agent_profile.as_deref() == Some(profile_id.as_str()) {
             return;
         }
+        self.discard_pending_edit_preserving_original(None, window, cx);
         self.session.agent_profile = Some(profile_id);
         self.window_session.session_revision += 1;
         self.spawn_agent_session(self.session.agent_session_path.clone(), window, cx);
@@ -1221,6 +1382,29 @@ impl Workspace {
         self.agent_panel.at_completion = None;
         self.agent_panel.request_scroll_to_bottom(true, cx);
         self.set_agent_last_error(None, cx);
+
+        if let Some(mut edit) = self.agent_panel.pending_edit.take() {
+            let current_file = self.agent_panel.snapshot.session_file.clone();
+            if let Some(name) = edit.original_session_name.filter(|n| !n.trim().is_empty()) {
+                if handle
+                    .driver
+                    .send(AgentCommand::SetSessionName { name: name.clone() })
+                    .is_ok()
+                {
+                    self.agent_panel.snapshot.session_name = Some(name);
+                }
+            }
+            if let Some(orig) = edit.original_session_file.take() {
+                edit.temp_fork_files.push(orig);
+            }
+            let to_delete: Vec<PathBuf> = edit
+                .temp_fork_files
+                .into_iter()
+                .filter(|path| current_file.as_ref() != Some(path))
+                .collect();
+            self.delete_agent_session_files(to_delete, window, cx);
+        }
+
         cx.notify();
     }
 
@@ -1234,11 +1418,157 @@ impl Workspace {
             .unwrap_or_else(|| t!("agent.title").into_owned())
     }
 
-    pub(in crate::workspace) fn last_fork_entry_id(&self) -> Option<String> {
-        self.agent_panel
-            .fork_messages
-            .last()
-            .map(|msg| msg.entry_id.clone())
+    pub(in crate::workspace) fn edit_agent_from_entry(
+        &mut self,
+        entry_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_streaming_or_active() {
+            return;
+        }
+        let Some(handle) = &self.agent_panel.active_handle else {
+            return;
+        };
+
+        let is_new_edit = self.agent_panel.pending_edit.is_none();
+        if let Some(existing) = &mut self.agent_panel.pending_edit {
+            if let Some(current_file) = self.agent_panel.snapshot.session_file.clone()
+                && existing.original_session_file.as_ref() != Some(&current_file)
+                && !existing.temp_fork_files.contains(&current_file)
+            {
+                existing.temp_fork_files.push(current_file);
+            }
+            existing.awaiting_fork = true;
+        } else {
+            let original_session_file = self
+                .agent_panel
+                .snapshot
+                .session_file
+                .clone()
+                .or_else(|| self.session.agent_session_path.clone());
+            let original_session_name = self.agent_panel.snapshot.session_name.clone();
+            let previous_draft = self.agent_panel.composer_input.read(cx).value().to_string();
+            let previous_attachments = self.agent_panel.attachments.clone();
+            self.agent_panel.pending_edit = Some(PendingMessageEdit {
+                original_session_file,
+                original_session_name,
+                temp_fork_files: Vec::new(),
+                previous_draft,
+                previous_attachments,
+                awaiting_fork: true,
+            });
+        }
+
+        if let Err(error) = handle.driver.send(AgentCommand::Fork { entry_id }) {
+            if is_new_edit {
+                self.agent_panel.pending_edit = None;
+            } else if let Some(existing) = &mut self.agent_panel.pending_edit {
+                existing.awaiting_fork = false;
+            }
+            self.set_agent_last_error(Some(error.to_string()), cx);
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn cancel_pending_message_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut edit) = self.agent_panel.pending_edit.take() else {
+            return;
+        };
+        if let Some(current_file) = self.agent_panel.snapshot.session_file.clone()
+            && edit.original_session_file.as_ref() != Some(&current_file)
+            && !edit.temp_fork_files.contains(&current_file)
+        {
+            edit.temp_fork_files.push(current_file);
+        }
+
+        if let Some(orig_path) = edit.original_session_file.clone() {
+            let needs_switch = self.agent_panel.snapshot.session_file.as_ref() != Some(&orig_path);
+            if needs_switch {
+                self.switch_agent_session(orig_path.clone(), window, cx);
+            }
+            let to_delete: Vec<PathBuf> = edit
+                .temp_fork_files
+                .into_iter()
+                .filter(|path| *path != orig_path)
+                .collect();
+            self.delete_agent_session_files(to_delete, window, cx);
+        } else {
+            self.delete_agent_session_files(edit.temp_fork_files, window, cx);
+        }
+
+        self.agent_panel.attachments = edit.previous_attachments;
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value(edit.previous_draft, window, cx);
+        });
+        self.agent_panel.at_completion = None;
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    fn discard_pending_edit_preserving_original(
+        &mut self,
+        keep_path: Option<&PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut edit) = self.agent_panel.pending_edit.take() else {
+            return;
+        };
+        if let Some(current_file) = self.agent_panel.snapshot.session_file.clone()
+            && edit.original_session_file.as_ref() != Some(&current_file)
+            && !edit.temp_fork_files.contains(&current_file)
+        {
+            edit.temp_fork_files.push(current_file);
+        }
+        let to_delete: Vec<PathBuf> = edit
+            .temp_fork_files
+            .into_iter()
+            .filter(|path| {
+                edit.original_session_file.as_ref() != Some(path) && keep_path != Some(path)
+            })
+            .collect();
+        self.delete_agent_session_files(to_delete, window, cx);
+    }
+
+    fn delete_agent_session_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(repo) = self.repository.as_ref() else {
+            return;
+        };
+        let endpoint = AgentEndpoint::from_repository(repo);
+        #[cfg(test)]
+        let test_sessions_env = self.agent_panel.test_sessions_env.clone();
+
+        cx.spawn_in(window, async move |workspace, cx| {
+            cx.background_spawn(async move {
+                for path in paths {
+                    #[cfg(test)]
+                    if let (AgentEndpoint::Local, Some(env)) = (&endpoint, &test_sessions_env) {
+                        _ = crate::agent::discovery::delete_pi_session_file(&path, Some(env));
+                        continue;
+                    }
+                    _ = endpoint.delete_session(&path);
+                }
+            })
+            .await;
+            _ = workspace.update_in(cx, |this, window, cx| {
+                this.refresh_agent_sessions(window, cx);
+            });
+        })
+        .detach();
     }
 
     pub(in crate::workspace) fn fork_agent_from_entry(
@@ -1250,6 +1580,7 @@ impl Workspace {
         if self.agent_panel.is_streaming_or_active() {
             return;
         }
+        self.discard_pending_edit_preserving_original(None, window, cx);
         let Some(handle) = &self.agent_panel.active_handle else {
             return;
         };
@@ -1840,17 +2171,41 @@ impl Workspace {
                 });
             }
             AgentEvent::Forked { restored_text } => {
+                if let Some(edit) = &mut self.agent_panel.pending_edit {
+                    edit.awaiting_fork = false;
+                }
                 self.restore_prompt_into_composer(&restored_text, window, cx);
             }
             AgentEvent::UsageUpdated(usage) => {
-                self.agent_panel.usage = Some(usage);
+                let prev = self.agent_panel.usage.as_ref();
+                let merged = AgentUsage {
+                    context_tokens: usage
+                        .context_tokens
+                        .or_else(|| prev.and_then(|p| p.context_tokens)),
+                    context_window: usage
+                        .context_window
+                        .or_else(|| prev.and_then(|p| p.context_window)),
+                    context_percent: usage
+                        .context_percent
+                        .or_else(|| prev.and_then(|p| p.context_percent)),
+                    ..usage
+                };
+                self.agent_panel.usage = Some(merged);
             }
             AgentEvent::CompactionStarted { .. } => {
                 self.agent_panel.snapshot.is_compacting = true;
                 self.agent_panel.run_state = AgentRunState::Compacting;
             }
-            AgentEvent::CompactionEnded { error_message, .. } => {
+            AgentEvent::CompactionEnded {
+                aborted,
+                error_message,
+                ..
+            } => {
                 self.agent_panel.snapshot.is_compacting = false;
+                if !aborted && let Some(u) = &mut self.agent_panel.usage {
+                    u.context_tokens = None;
+                    u.context_percent = None;
+                }
                 if let Some(err) = error_message {
                     self.set_agent_last_error(Some(err), cx);
                 }
@@ -2115,15 +2470,15 @@ impl Workspace {
                     let tab_header = h_flex()
                         .id("right-inspector-tabs")
                         .debug_selector(|| "right-inspector-tabs".into())
-                        .h(px(30.))
-                        .px_2()
+                        .h(px(32.))
+                        .px_2p5()
                         .gap_1()
                         .flex_shrink_0()
                         .items_center()
                         .justify_between()
                         .border_b_1()
-                        .border_color(colors.border)
-                        .bg(colors.soft.opacity(0.6))
+                        .border_color(colors.border.opacity(0.45))
+                        .bg(colors.bg)
                         .child(
                             h_flex()
                                 .gap_1()

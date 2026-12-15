@@ -1,10 +1,11 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    Icon, Sizable as _, StyledExt,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt,
     button::ButtonVariants as _,
     h_flex,
-    input::Input,
+    input::{Escape as InputEscape, Input},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::{Popover, PopoverState},
     spinner::Spinner,
     v_flex,
 };
@@ -54,36 +55,6 @@ impl Workspace {
             .when_some(interaction, |panel, bar| panel.child(bar))
             .child(composer)
             .when_some(below_widgets, |panel, w| panel.child(w))
-            .when(self.agent_panel.session_picker_open, |panel| {
-                panel
-                    .child(
-                        div()
-                            .id("agent-session-picker-backdrop")
-                            .debug_selector(|| "agent-session-picker-backdrop".into())
-                            .absolute()
-                            .top(px(34.))
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.agent_panel.session_picker_open = false;
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("agent-session-picker-popover")
-                            .absolute()
-                            .top(px(38.))
-                            .left(px(8.))
-                            .right(px(8.))
-                            .child(self.render_agent_session_picker(window, cx, colors)),
-                    )
-            })
             .into_any_element()
     }
 
@@ -102,6 +73,8 @@ impl Workspace {
         let expanded = self.session.agent_expanded == Some(true);
         let renaming = self.agent_panel.renaming_session;
         let has_handle = self.agent_panel.active_handle.is_some();
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
         let layout = self
             .session
             .agent_lean_layout
@@ -110,20 +83,20 @@ impl Workspace {
         h_flex()
             .id("agent-header")
             .debug_selector(|| "agent-header".into())
-            .h(px(34.))
-            .px_2()
-            .gap_1()
+            .h(px(36.))
+            .px_2p5()
+            .gap_1p5()
             .flex_shrink_0()
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.soft.opacity(0.45))
+            .border_color(colors.border.opacity(0.45))
+            .bg(colors.bg)
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
+                    .gap(px(2.))
                     .items_center()
                     .when(renaming, |left| {
                         left.child(
@@ -131,6 +104,11 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .debug_selector(|| "agent-session-rename-input".into())
+                                .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.cancel_rename_agent_session(window, cx);
+                                }))
                                 .on_key_down(cx.listener(
                                     |this, event: &KeyDownEvent, window, cx| {
                                         if event.keystroke.key == "escape" {
@@ -147,57 +125,82 @@ impl Workspace {
                         )
                     })
                     .when(!renaming, |left| {
-                        left.child(
-                            quiet_button("agent-session-picker-trigger")
-                                .debug_selector(|| "agent-session-picker-trigger".into())
-                                .h(px(24.))
-                                .px_1p5()
-                                .min_w_0()
-                                .max_w_full()
-                                .toggled(self.agent_panel.session_picker_open)
-                                .tooltip(t!("agent.sessions"))
-                                .child(
-                                    h_flex()
-                                        .min_w_0()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .when(running || attention, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .size(px(6.))
-                                                    .rounded_full()
-                                                    .bg(if attention {
-                                                        colors.warning
-                                                    } else {
-                                                        colors.accent
-                                                    }),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(colors.ink)
-                                                .child(session_title),
+                        let picker_ws = workspace.clone();
+                        let trigger = quiet_button("agent-session-picker-trigger")
+                            .debug_selector(|| "agent-session-picker-trigger".into())
+                            .w_full()
+                            .h(px(24.))
+                            .px_1p5()
+                            .min_w_0()
+                            .justify_start()
+                            .toggled(self.agent_panel.session_picker_open)
+                            .tooltip(t!("agent.sessions"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(running || attention, |row| {
+                                        row.child(
+                                            div().flex_shrink_0().size(px(6.)).rounded_full().bg(
+                                                if attention {
+                                                    colors.warning
+                                                } else {
+                                                    colors.accent
+                                                },
+                                            ),
                                         )
-                                        .child(icon(IconName::ChevronDown, colors.muted, 11.)),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.agent_panel.session_picker_open =
-                                        !this.agent_panel.session_picker_open;
-                                    if this.agent_panel.session_picker_open {
-                                        this.agent_panel.session_picker_selected = 0;
-                                        this.agent_panel.at_completion = None;
-                                        this.refresh_agent_sessions(window, cx);
-                                        this.agent_panel.session_filter.update(cx, |state, cx| {
-                                            state.focus(window, cx);
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(meta_size)
+                                            .font_semibold()
+                                            .text_color(colors.ink)
+                                            .child(session_title),
+                                    )
+                                    .child(div().flex_shrink_0().child(icon(
+                                        IconName::ChevronDown,
+                                        colors.muted,
+                                        11.,
+                                    ))),
+                            );
+                        left.child(
+                            div().flex_1().min_w_0().overflow_hidden().child(
+                                Popover::new("agent-session-picker")
+                                    .dropdown_motion()
+                                    .scrollable(false)
+                                    .anchor(Anchor::TopLeft)
+                                    .offset(px(6.))
+                                    .p_0()
+                                    .open(self.agent_panel.session_picker_open)
+                                    .trigger_style(div().w_full().min_w_0().style().clone())
+                                    .track_focus(
+                                        &self.agent_panel.session_filter.read(cx).focus_handle(cx),
+                                    )
+                                    .on_open_change(cx.listener(|this, &open, window, cx| {
+                                        this.set_agent_session_picker_open(open, window, cx);
+                                    }))
+                                    .trigger(trigger)
+                                    .content(move |_: &mut PopoverState, window, cx| {
+                                        let popup = cx.weak_entity();
+                                        let picker_ws = picker_ws.clone();
+                                        picker_ws
+                                            .read_with(cx, |this, cx| {
+                                                this.render_agent_session_picker(
+                                                    picker_ws.clone(),
+                                                    popup,
+                                                    window,
+                                                    cx,
+                                                    colors,
+                                                )
+                                            })
+                                            .unwrap_or_else(|_| div().into_any_element())
+                                    }),
+                            ),
                         )
                         .when(has_handle, |left| {
                             left.child(
@@ -207,6 +210,8 @@ impl Workspace {
                                     t!("agent.rename_session"),
                                 )
                                 .debug_selector(|| "agent-rename-session".into())
+                                .size(px(22.))
+                                .flex_shrink_0()
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.begin_rename_agent_session(window, cx);
@@ -221,6 +226,8 @@ impl Workspace {
                                 t!("agent.new_session"),
                             )
                             .debug_selector(|| "agent-new-session".into())
+                            .size(px(22.))
+                            .flex_shrink_0()
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.start_new_agent_session(window, cx);
@@ -239,7 +246,10 @@ impl Workspace {
                             .debug_selector(|| "agent-profile-badge".into())
                             .h(px(22.))
                             .px_1p5()
-                            .label_size(px(11.))
+                            .min_w_0()
+                            .max_w(px(72.))
+                            .label_size(meta_size)
+                            .label_tooltip_on_overflow()
                             .label(active_profile.label.clone())
                             .tooltip(t!("agent.profile"))
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -274,6 +284,7 @@ impl Workspace {
                                     t!("agent.switch_to_tabbed"),
                                 )
                                 .debug_selector(|| "agent-lean-layout-toggle".into())
+                                .size(px(22.))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.session.agent_lean_layout =
@@ -302,6 +313,7 @@ impl Workspace {
                             },
                         )
                         .debug_selector(|| "agent-expand-toggle".into())
+                        .size(px(22.))
                         .toggled(expanded)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = !(this.session.agent_expanded == Some(true));
@@ -318,6 +330,7 @@ impl Workspace {
                         );
                         compact_icon_button("agent-close", IconName::X, label)
                             .debug_selector(|| "agent-close".into())
+                            .size(px(22.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_agent_panel(window, cx);
                             }))
@@ -415,6 +428,9 @@ impl Workspace {
             return None;
         };
 
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+
         Some(
             v_flex()
                 .id("agent-diagnostic-card")
@@ -422,10 +438,8 @@ impl Workspace {
                 .w_full()
                 .p_3()
                 .gap_2()
-                .rounded(px(8.))
+                .rounded(px(10.))
                 .bg(colors.soft.opacity(0.6))
-                .border_1()
-                .border_color(colors.border)
                 .child(
                     h_flex()
                         .gap_2()
@@ -433,13 +447,18 @@ impl Workspace {
                         .child(icon(IconName::TriangleAlert, colors.warning, 15.))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(body_size)
                                 .font_semibold()
                                 .text_color(colors.ink)
                                 .child(title),
                         ),
                 )
-                .child(div().text_xs().text_color(colors.muted).child(detail))
+                .child(
+                    div()
+                        .text_size(meta_size)
+                        .text_color(colors.muted)
+                        .child(detail),
+                )
                 .child(
                     h_flex()
                         .pt_1()
@@ -494,19 +513,21 @@ impl Workspace {
         cx: &Context<Self>,
         colors: Palette,
     ) -> Option<AnyElement> {
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         match &self.agent_panel.run_state {
             AgentRunState::Compacting => Some(
                 h_flex()
                     .id("agent-status-banner")
                     .debug_selector(|| "agent-status-banner".into())
+                    .mx_2()
+                    .mb_1p5()
                     .px_2p5()
-                    .py_1()
+                    .py_1p5()
                     .gap_2()
                     .flex_shrink_0()
                     .items_center()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .bg(colors.soft.opacity(0.5))
+                    .rounded(px(8.))
+                    .bg(colors.soft.opacity(0.55))
                     .child(
                         Spinner::new()
                             .with_size(gpui_component::Size::XSmall)
@@ -514,7 +535,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(meta_size)
                             .text_color(colors.muted)
                             .child(t!("agent.status_compacting")),
                     )
@@ -529,15 +550,16 @@ impl Workspace {
                 h_flex()
                     .id("agent-status-banner")
                     .debug_selector(|| "agent-status-banner".into())
+                    .mx_2()
+                    .mb_1p5()
                     .px_2p5()
-                    .py_1()
+                    .py_1p5()
                     .gap_2()
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .border_t_1()
-                    .border_color(colors.warning.opacity(0.45))
-                    .bg(colors.warning.opacity(0.08))
+                    .rounded(px(8.))
+                    .bg(colors.warning.opacity(0.10))
                     .child(
                         h_flex()
                             .flex_1()
@@ -552,7 +574,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(meta_size)
                                     .font_medium()
                                     .text_color(colors.ink)
                                     .child(t!(
@@ -567,7 +589,7 @@ impl Workspace {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .text_size(meta_size)
                                         .text_color(colors.muted)
                                         .child(error_message.clone()),
                                 )
@@ -589,15 +611,16 @@ impl Workspace {
                 h_flex()
                     .id("agent-status-banner")
                     .debug_selector(|| "agent-status-banner".into())
+                    .mx_2()
+                    .mb_1p5()
                     .px_2p5()
-                    .py_1()
+                    .py_1p5()
                     .gap_2()
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .border_t_1()
-                    .border_color(colors.warning.opacity(0.4))
-                    .bg(colors.soft.opacity(0.5))
+                    .rounded(px(8.))
+                    .bg(colors.soft.opacity(0.55))
                     .child(
                         h_flex()
                             .flex_1()
@@ -610,7 +633,7 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(meta_size)
                                     .text_color(colors.muted)
                                     .child(t!("agent.status_closed")),
                             ),
@@ -649,6 +672,9 @@ impl Workspace {
                 .map(str::to_owned)
                 .unwrap_or_else(|| profile.label.clone())
         };
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
 
         let starters = [
             ("agent-starter-explain", t!("agent.starter_explain")),
@@ -676,7 +702,7 @@ impl Workspace {
                             .child(icon(IconName::Bot, colors.accent, 18.))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(body_size + px(1.))
                                     .font_semibold()
                                     .text_color(colors.ink)
                                     .child(t!("agent.empty_title")),
@@ -684,13 +710,13 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(meta_size)
                             .text_color(colors.muted)
                             .child(t!("agent.empty_subtitle")),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(micro_size)
                             .text_color(colors.muted.opacity(0.85))
                             .child(format!("{} · {status}", profile.label)),
                     ),
@@ -704,11 +730,11 @@ impl Workspace {
                             .debug_selector(move || id.into())
                             .w_full()
                             .justify_start()
-                            .h(px(28.))
+                            .h(px(30.))
                             .px_2p5()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.soft.opacity(0.45))
+                            .rounded(px(8.))
+                            .bg(colors.soft.opacity(0.55))
+                            .label_size(meta_size)
                             .icon(
                                 Icon::new(IconName::Sparkles)
                                     .size(px(12.))
@@ -725,31 +751,33 @@ impl Workspace {
 
     fn render_agent_extension_statuses(
         &self,
-        _cx: &Context<Self>,
+        cx: &Context<Self>,
         colors: Palette,
     ) -> Option<AnyElement> {
         if self.agent_panel.extension_statuses.is_empty() {
             return None;
         }
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
         Some(
             h_flex()
                 .id("agent-extension-status-strip")
                 .debug_selector(|| "agent-extension-status-strip".into())
+                .mx_2()
+                .mb_1p5()
                 .px_2p5()
                 .py_1()
                 .gap_2()
                 .flex_wrap()
                 .flex_shrink_0()
-                .border_t_1()
-                .border_color(colors.border)
-                .bg(colors.soft.opacity(0.4))
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.45))
                 .children(
                     self.agent_panel
                         .extension_statuses
                         .iter()
                         .map(|(key, val)| {
                             div()
-                                .text_size(px(11.))
+                                .text_size(micro_size)
                                 .text_color(colors.muted)
                                 .child(format!("{key}: {val}"))
                         }),
@@ -761,7 +789,7 @@ impl Workspace {
     fn render_agent_widgets(
         &self,
         placement: WidgetPlacement,
-        _cx: &Context<Self>,
+        cx: &Context<Self>,
         colors: Palette,
     ) -> Option<AnyElement> {
         let widgets: Vec<_> = self
@@ -773,22 +801,24 @@ impl Workspace {
         if widgets.is_empty() {
             return None;
         }
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         Some(
             v_flex()
+                .mx_2()
+                .mb_1p5()
                 .px_2p5()
                 .py_1p5()
                 .gap_1()
                 .flex_shrink_0()
-                .border_t_1()
-                .border_color(colors.border)
-                .bg(colors.soft.opacity(0.3))
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.45))
                 .children(widgets.into_iter().map(|widget| {
-                    v_flex().gap_0p5().children(
-                        widget
-                            .lines
-                            .iter()
-                            .map(|line| div().text_xs().text_color(colors.ink).child(line.clone())),
-                    )
+                    v_flex().gap_0p5().children(widget.lines.iter().map(|line| {
+                        div()
+                            .text_size(meta_size)
+                            .text_color(colors.ink)
+                            .child(line.clone())
+                    }))
                 }))
                 .into_any_element(),
         )
@@ -842,11 +872,14 @@ impl Workspace {
                             );
                         }
                     }))
+                    .mx_2()
+                    .mb_1p5()
                     .p_2p5()
                     .gap_1p5()
-                    .border_t_1()
-                    .border_color(colors.accent.opacity(0.45))
-                    .bg(colors.soft)
+                    .rounded(px(10.))
+                    .bg(colors.soft.opacity(0.85))
+                    .border_1()
+                    .border_color(colors.accent.opacity(0.35))
                     .child(
                         div()
                             .text_xs()
@@ -965,11 +998,14 @@ impl Workspace {
                             _ => {}
                         }
                     }))
+                    .mx_2()
+                    .mb_1p5()
                     .p_2p5()
                     .gap_1p5()
-                    .border_t_1()
-                    .border_color(colors.accent.opacity(0.45))
-                    .bg(colors.soft)
+                    .rounded(px(10.))
+                    .bg(colors.soft.opacity(0.85))
+                    .border_1()
+                    .border_color(colors.accent.opacity(0.35))
                     .child(
                         h_flex()
                             .items_center()
@@ -1071,11 +1107,14 @@ impl Workspace {
                             );
                         }
                     }))
+                    .mx_2()
+                    .mb_1p5()
                     .p_2p5()
                     .gap_1p5()
-                    .border_t_1()
-                    .border_color(colors.accent.opacity(0.45))
-                    .bg(colors.soft)
+                    .rounded(px(10.))
+                    .bg(colors.soft.opacity(0.85))
+                    .border_1()
+                    .border_color(colors.accent.opacity(0.35))
                     .child(
                         div()
                             .text_xs()

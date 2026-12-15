@@ -236,6 +236,14 @@ impl AgentEndpoint {
         }
     }
 
+    pub(crate) fn delete_session(&self, path: &Path) -> Result<()> {
+        match self {
+            Self::Local => discovery::delete_pi_session_file(path, None),
+            // Remote SSH helper deletion is omitted to preserve stroll-remote wire compatibility.
+            Self::Remote(_) => Ok(()),
+        }
+    }
+
     pub(crate) fn start_driver(
         &self,
         launch: AgentLaunch,

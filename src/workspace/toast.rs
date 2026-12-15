@@ -386,7 +386,7 @@ impl Messages {
     }
 }
 
-pub(super) fn info(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn info(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     post(Message::new(NotificationType::Info, text), window, cx);
 }
 

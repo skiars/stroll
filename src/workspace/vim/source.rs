@@ -1095,7 +1095,13 @@ impl Source {
             && !stroke.is_modifier_key()
             // The Insert session records text and newlines in edit order.
             && (self.mode != Mode::Insert
-                || (stroke.modifiers.control && stroke.key == "o" && !self.insert_register_pending));
+                || (stroke.modifiers.control
+                    && !stroke.modifiers.shift
+                    && !stroke.modifiers.alt
+                    && !stroke.modifiers.platform
+                    && !stroke.modifiers.function
+                    && stroke.key == "o"
+                    && !self.insert_register_pending));
         let should_stop_macro = record_stroke
             && self.mode == Mode::Normal
             && self.accepts_leader()
@@ -1186,6 +1192,7 @@ impl Source {
         }
 
         let control = stroke.modifiers.control
+            && !stroke.modifiers.shift
             && !stroke.modifiers.alt
             && !stroke.modifiers.platform
             && !stroke.modifiers.function;
@@ -1549,6 +1556,7 @@ impl Source {
         }
 
         let control = stroke.modifiers.control
+            && !stroke.modifiers.shift
             && !stroke.modifiers.alt
             && !stroke.modifiers.platform
             && !stroke.modifiers.function;

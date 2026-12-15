@@ -535,7 +535,11 @@ impl Workspace {
             consume(window, cx);
             return;
         }
-        let control = key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
+        let control = key.modifiers.control
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && !key.modifiers.function;
         let special = !key.modifiers.modified()
             && matches!(
                 key.key.as_str(),
@@ -1645,9 +1649,18 @@ impl Workspace {
                     preview.update(cx, |preview, cx| preview.focus_content(window, cx));
                 } else if svg_preview {
                     self.image_ui.image_viewer_focus.focus(window, cx);
+                } else if self.agent_panel_open() {
+                    self.focus_open_agent_panel(window, cx);
                 } else {
                     return false;
                 }
+            }
+            "l" if in_content
+                && self.view == WorkspaceView::Editor
+                && !self.terminal_maximized()
+                && self.agent_panel_open() =>
+            {
+                self.focus_open_agent_panel(window, cx);
             }
             _ => return false,
         }
@@ -1696,6 +1709,34 @@ impl Workspace {
                 && self.move_terminal_divider(delta, window, cx);
         }
 
+        if self.agent_panel_focused(window, cx) {
+            if self.agent_panel_composing(cx)
+                || self.agent_panel.session_picker_open
+                || self.agent_panel.at_completion.is_some()
+            {
+                return false;
+            }
+            if key.key == "h" {
+                let preview = self.view == WorkspaceView::Editor
+                    && self.active_editor_preview_mode()
+                        == crate::session::EditorPreviewMode::Split;
+                if preview {
+                    if let Some(reader) = self.active_markdown_preview() {
+                        reader.update(cx, |reader, cx| reader.focus_content(window, cx));
+                        return true;
+                    }
+                    if self.tabs.active().is_some_and(|path| {
+                        self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
+                    }) {
+                        self.image_ui.image_viewer_focus.focus(window, cx);
+                        return true;
+                    }
+                }
+                self.focus_workspace_content(None, window, cx);
+                return true;
+            }
+            return false;
+        }
         let source = self.vim_source(window, cx);
         if source.is_some_and(|file| {
             let editor = file.editor.read(cx);
@@ -1782,6 +1823,34 @@ impl Workspace {
                 "k" => self.focus_above_terminal(window, cx),
                 _ => false,
             };
+        }
+        if self.agent_panel_focused(window, cx) {
+            if self.agent_panel_composing(cx)
+                || self.agent_panel.session_picker_open
+                || self.agent_panel.at_completion.is_some()
+            {
+                return false;
+            }
+            if key.key == "h" {
+                let preview = self.view == WorkspaceView::Editor
+                    && self.active_editor_preview_mode()
+                        == crate::session::EditorPreviewMode::Split;
+                if preview {
+                    if let Some(reader) = self.active_markdown_preview() {
+                        reader.update(cx, |reader, cx| reader.focus_content(window, cx));
+                        return true;
+                    }
+                    if self.tabs.active().is_some_and(|path| {
+                        self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
+                    }) {
+                        self.image_ui.image_viewer_focus.focus(window, cx);
+                        return true;
+                    }
+                }
+                self.focus_workspace_content(None, window, cx);
+                return true;
+            }
+            return false;
         }
         let source = self.vim_source(window, cx);
         if source.is_some_and(|file| {

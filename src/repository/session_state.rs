@@ -64,7 +64,15 @@ macro_rules! session_fields {
             editor_markdown_split,
             editor_svg_split,
             lean_infoview_open,
-            lean_infoview_split
+            lean_infoview_split,
+            agent_open,
+            agent_width,
+            agent_expanded,
+            agent_lean_layout,
+            agent_lean_split,
+            agent_lean_active_tab,
+            agent_session_path,
+            agent_profile
         )
     };
 }

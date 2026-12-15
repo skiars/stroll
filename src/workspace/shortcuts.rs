@@ -265,7 +265,7 @@ fn rules() -> Vec<Rule> {
         "workspace.toggle_agent",
         "secondary-shift-a",
         ToggleAgentPanel,
-        Some(OUTSIDE_TERMINAL)
+        Some(COMMAND_VIEWS)
     );
     bind!(
         "editor.find",

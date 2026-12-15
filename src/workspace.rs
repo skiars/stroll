@@ -63,7 +63,7 @@ mod status_bar;
 mod system_files;
 mod terminal;
 mod theme;
-mod toast;
+pub(crate) mod toast;
 mod tree_motion;
 mod tree_sticky_scroll;
 mod tree_transfer;

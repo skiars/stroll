@@ -3005,3 +3005,26 @@ fn only_authored_first_column_body_markers_become_tasks() {
     assert!(tasks[&source.find("[X]").unwrap()]);
     assert!(!tasks[&source.find("[ ]").unwrap()]);
 }
+
+#[gpui::test]
+fn markdown_code_block_renders_language_badge_and_copy_button(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+    });
+    let (_reader, visual) = cx.add_window_view(|window, cx| {
+        DocReader::new(
+            PathBuf::new(),
+            "code.md".into(),
+            PreparedDocument::new("```rust\nfn main() {}\n```\n".into()).unwrap(),
+            None,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    visual.simulate_resize(size(px(640.), px(420.)));
+    draw_scroll_test_frame(visual);
+    assert!(visual.debug_bounds("docs-code-lang").is_some());
+    assert!(visual.debug_bounds("docs-copy-code").is_some());
+}

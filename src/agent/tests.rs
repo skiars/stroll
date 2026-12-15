@@ -486,7 +486,11 @@ for raw in sys.stdin.buffer:
             "type": "response",
             "command": "get_session_stats",
             "success": True,
-            "data": {"tokens": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "total": 15}, "cost": 0.01}
+            "data": {
+                "tokens": {"input": 10, "output": 5, "cacheRead": 2, "cacheWrite": 1, "total": 18},
+                "cost": 0.01,
+                "contextUsage": {"tokens": 4200, "contextWindow": 200000, "percent": 2.1}
+            }
         })
     elif ctype == "prompt":
         msg = cmd.get("message", "")
@@ -1301,6 +1305,62 @@ while True:
         assert_eq!(hub.len(), 1);
         assert!(hub.remove(handle.id).is_some());
         assert_eq!(hub.len(), 0);
+    }
+
+    #[test]
+    fn pi_driver_parses_context_usage_and_deletes_only_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let repo_sessions = sessions_dir.join("--repo--");
+        fs::create_dir_all(&repo_sessions).unwrap();
+
+        let valid_session = repo_sessions.join("sess-1.jsonl");
+        fs::write(&valid_session, "{\"type\":\"session\",\"id\":\"s1\"}\n").unwrap();
+        let non_jsonl = repo_sessions.join("notes.txt");
+        fs::write(&non_jsonl, "keep").unwrap();
+        let outside = dir.path().join("outside.jsonl");
+        fs::write(&outside, "keep").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+            sessions_dir.as_os_str().to_os_string(),
+        );
+
+        discovery::delete_pi_session_file(&valid_session, Some(&env)).unwrap();
+        assert!(!valid_session.exists());
+        assert!(discovery::delete_pi_session_file(&non_jsonl, Some(&env)).is_err());
+        assert!(non_jsonl.exists());
+        assert!(discovery::delete_pi_session_file(&outside, Some(&env)).is_err());
+        assert!(outside.exists());
+
+        let log_path = dir.path().join("pi-log.jsonl");
+        let mock_pi = write_mock_pi_script(dir.path(), &log_path);
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: dir.path().to_path_buf(),
+                cwd: dir.path().to_path_buf(),
+                profile: AgentProfile {
+                    id: "pi".into(),
+                    label: "Pi".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: mock_pi.to_string_lossy().into_owned(),
+                    args: vec!["--mode".into(), "rpc".into()],
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        let usage = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::UsageUpdated(u) if u.context_tokens.is_some() => Some(u.clone()),
+            _ => None,
+        });
+        assert_eq!(usage.context_tokens, Some(4200));
+        assert_eq!(usage.context_window, Some(200_000));
+        assert_eq!(usage.context_percent, Some(2.1));
+        assert_eq!(usage.cache_read, 2);
+        assert_eq!(usage.cache_write, 1);
     }
 
     #[test]

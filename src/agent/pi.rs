@@ -505,6 +505,10 @@ impl PiSession {
                     PendingKind::ForkMessages,
                     json!({ "type": "get_fork_messages" }),
                 );
+                self.send_rpc(
+                    PendingKind::RefreshStats,
+                    json!({ "type": "get_session_stats" }),
+                );
             }
             AgentCommand::Shutdown => {}
         }
@@ -543,6 +547,10 @@ impl PiSession {
                 self.send_rpc(
                     PendingKind::ForkMessages,
                     json!({ "type": "get_fork_messages" }),
+                );
+                self.send_rpc(
+                    PendingKind::RefreshStats,
+                    json!({ "type": "get_session_stats" }),
                 );
             }
             "message_start" => self.handle_message_start(&record),
@@ -623,6 +631,10 @@ impl PiSession {
                         AgentRunState::Idle
                     };
                     self.emit(AgentEvent::RunStateChanged(next_state));
+                    self.send_rpc(
+                        PendingKind::RefreshStats,
+                        json!({ "type": "get_session_stats" }),
+                    );
                 }
             }
             "auto_retry_start" => {
@@ -1693,11 +1705,15 @@ fn parse_usage(value: &Value) -> Option<AgentUsage> {
             .and_then(|cost| cost.get("total"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
+        context_tokens: None,
+        context_window: None,
+        context_percent: None,
     })
 }
 
 fn parse_session_stats_usage(data: &Value) -> Option<AgentUsage> {
     let tokens = data.get("tokens")?;
+    let context_usage = data.get("contextUsage");
     Some(AgentUsage {
         input: tokens.get("input").and_then(Value::as_u64).unwrap_or(0),
         output: tokens.get("output").and_then(Value::as_u64).unwrap_or(0),
@@ -1708,6 +1724,15 @@ fn parse_session_stats_usage(data: &Value) -> Option<AgentUsage> {
             .unwrap_or(0),
         total_tokens: tokens.get("total").and_then(Value::as_u64).unwrap_or(0),
         cost_total: data.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        context_tokens: context_usage
+            .and_then(|cu| cu.get("tokens"))
+            .and_then(Value::as_u64),
+        context_window: context_usage
+            .and_then(|cu| cu.get("contextWindow"))
+            .and_then(Value::as_u64),
+        context_percent: context_usage
+            .and_then(|cu| cu.get("percent"))
+            .and_then(Value::as_f64),
     })
 }
 

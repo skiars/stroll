@@ -491,3 +491,37 @@ fn extract_prompt_snippet(content: &Value) -> Option<String> {
         Some(snippet)
     }
 }
+
+/// Safely deletes a persisted Pi `.jsonl` session file inside `pi_sessions_root(env)`.
+pub(crate) fn delete_pi_session_file(
+    path: &Path,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> anyhow::Result<()> {
+    if path.extension().and_then(OsStr::to_str) != Some("jsonl") {
+        anyhow::bail!("Refusing to delete non-session file: {}", path.display());
+    }
+    let Some(sessions_root) = pi_sessions_root(env) else {
+        return Ok(());
+    };
+    if !sessions_root.is_dir() {
+        return Ok(());
+    }
+    let canonical_root = fs::canonicalize(&sessions_root)?;
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("Session file has no parent directory: {}", path.display());
+    };
+    if !parent.exists() {
+        return Ok(());
+    }
+    let canonical_parent = fs::canonicalize(parent)?;
+    anyhow::ensure!(
+        canonical_parent.starts_with(&canonical_root),
+        "Refusing to delete session file outside Pi sessions root: {}",
+        path.display()
+    );
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}

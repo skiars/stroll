@@ -780,6 +780,7 @@ impl Workspace {
         }
 
         let control = key.modifiers.control
+            && !key.modifiers.shift
             && !key.modifiers.alt
             && !key.modifiers.platform
             && !key.modifiers.function;

@@ -1,7 +1,8 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt, h_flex,
+    ActiveTheme as _, Sizable as _, StyledExt, h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
+    popover::PopoverState,
     spinner::Spinner,
     v_flex,
 };
@@ -10,9 +11,7 @@ use rust_i18n::t;
 
 use crate::{
     agent::AgentSessionSummary,
-    workspace::{
-        Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar, quiet_button,
-    },
+    workspace::{Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar},
 };
 
 impl Workspace {
@@ -43,8 +42,10 @@ impl Workspace {
 
     pub(super) fn render_agent_session_picker(
         &self,
-        _window: &Window,
-        cx: &Context<Self>,
+        workspace: WeakEntity<Self>,
+        popup: WeakEntity<PopoverState>,
+        window: &Window,
+        cx: &App,
         colors: Palette,
     ) -> AnyElement {
         let show_worktree_badge = self.agent_panel.picker_worktree_count > 1;
@@ -53,6 +54,13 @@ impl Workspace {
         let active_running = self.agent_panel.is_streaming_or_active();
         let active_attention = self.agent_panel.needs_attention();
         let now_secs = git_time::unix_now();
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
+        let width = (self.agent_rail_width(window) - px(16.))
+            .max(px(240.))
+            .min(px(360.))
+            .min((window.viewport_size().width - px(24.)).max(px(200.)));
 
         let filtered = self.filtered_agent_sessions(cx);
         let selected_idx = self
@@ -60,74 +68,94 @@ impl Workspace {
             .session_picker_selected
             .min(filtered.len().saturating_sub(1));
 
+        let move_down_ws = workspace.clone();
+        let move_up_ws = workspace.clone();
+        let enter_ws = workspace.clone();
+        let enter_popup = popup.clone();
+        let escape_ws = workspace.clone();
+        let escape_popup = popup.clone();
+        let new_ws = workspace.clone();
+        let new_popup = popup.clone();
+        let refresh_ws = workspace.clone();
+
         v_flex()
             .id("agent-session-picker")
             .debug_selector(|| "agent-session-picker".into())
-            .w_full()
+            .w(width)
             .max_h(px(320.))
-            .rounded(px(8.))
-            .bg(colors.elevated)
-            .border_1()
-            .border_color(colors.border)
-            .shadow_lg()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                let count = this.filtered_agent_sessions(cx).len();
-                if count > 0 {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    let next = (this.agent_panel.session_picker_selected + 1) % count;
-                    this.agent_panel.session_picker_selected = next;
-                    this.agent_panel.session_picker_scroll.scroll_to_item(next);
-                    cx.notify();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                let count = this.filtered_agent_sessions(cx).len();
-                if count > 0 {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    let next = if this.agent_panel.session_picker_selected == 0 {
-                        count - 1
-                    } else {
-                        this.agent_panel.session_picker_selected - 1
-                    };
-                    this.agent_panel.session_picker_selected = next;
-                    this.agent_panel.session_picker_scroll.scroll_to_item(next);
-                    cx.notify();
-                }
-            }))
-            .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
+            .capture_action(move |_: &MoveDown, window, cx| {
+                _ = move_down_ws.update(cx, |this, cx| {
+                    let count = this.filtered_agent_sessions(cx).len();
+                    if count > 0 {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let next = (this.agent_panel.session_picker_selected + 1) % count;
+                        this.agent_panel.session_picker_selected = next;
+                        this.agent_panel.session_picker_scroll.scroll_to_item(next);
+                        cx.notify();
+                    }
+                });
+            })
+            .capture_action(move |_: &MoveUp, window, cx| {
+                _ = move_up_ws.update(cx, |this, cx| {
+                    let count = this.filtered_agent_sessions(cx).len();
+                    if count > 0 {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let next = if this.agent_panel.session_picker_selected == 0 {
+                            count - 1
+                        } else {
+                            this.agent_panel.session_picker_selected - 1
+                        };
+                        this.agent_panel.session_picker_selected = next;
+                        this.agent_panel.session_picker_scroll.scroll_to_item(next);
+                        cx.notify();
+                    }
+                });
+            })
+            .capture_action(move |action: &InputEnter, window, cx| {
                 if action.secondary || action.shift {
                     return;
                 }
-                let filtered = this.filtered_agent_sessions(cx);
-                let idx = this
-                    .agent_panel
-                    .session_picker_selected
-                    .min(filtered.len().saturating_sub(1));
-                if let Some(summary) = filtered.get(idx) {
-                    let path = summary.path.clone();
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.switch_agent_session(path, window, cx);
+                let switched = enter_ws
+                    .update(cx, |this, cx| {
+                        let filtered = this.filtered_agent_sessions(cx);
+                        let idx = this
+                            .agent_panel
+                            .session_picker_selected
+                            .min(filtered.len().saturating_sub(1));
+                        if let Some(summary) = filtered.get(idx) {
+                            let path = summary.path.clone();
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.switch_agent_session(path, window, cx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if switched {
+                    _ = enter_popup.update(cx, |state, cx| state.dismiss(window, cx));
                 }
-            }))
-            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+            })
+            .capture_action(move |_: &InputEscape, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
-                this.agent_panel.session_picker_open = false;
-                this.focus_agent_composer(window, cx);
-                cx.notify();
-            }))
+                _ = escape_ws.update(cx, |this, cx| {
+                    this.set_agent_session_picker_open(false, window, cx);
+                    this.focus_agent_composer(window, cx);
+                });
+                _ = escape_popup.update(cx, |state, cx| state.dismiss(window, cx));
+            })
             .child(
                 h_flex()
                     .p_2()
-                    .gap_1p5()
+                    .gap_1()
                     .items_center()
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.border.opacity(0.45))
                     .child(
                         div()
                             .flex_1()
@@ -141,15 +169,19 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        quiet_button("agent-session-picker-new")
-                            .debug_selector(|| "agent-session-picker-new".into())
-                            .h(px(26.))
-                            .px_2()
-                            .icon(Icon::new(IconName::Plus).size(px(12.)))
-                            .label(t!("agent.new_session"))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        compact_icon_button(
+                            "agent-session-picker-new",
+                            IconName::Plus,
+                            t!("agent.new_session"),
+                        )
+                        .debug_selector(|| "agent-session-picker-new".into())
+                        .flex_shrink_0()
+                        .on_click(move |_, window, cx| {
+                            _ = new_ws.update(cx, |this, cx| {
                                 this.start_new_agent_session(window, cx);
-                            })),
+                            });
+                            _ = new_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                        }),
                     )
                     .child(
                         compact_icon_button(
@@ -157,9 +189,12 @@ impl Workspace {
                             IconName::RefreshCw,
                             t!("agent.refresh_sessions"),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.refresh_agent_sessions(window, cx);
-                        })),
+                        .flex_shrink_0()
+                        .on_click(move |_, window, cx| {
+                            _ = refresh_ws.update(cx, |this, cx| {
+                                this.refresh_agent_sessions(window, cx);
+                            });
+                        }),
                     ),
             )
             .child(
@@ -265,6 +300,8 @@ impl Workspace {
                                 };
 
                                 let is_selected = idx == selected_idx;
+                                let row_ws = workspace.clone();
+                                let row_popup = popup.clone();
                                 h_flex()
                                     .id(SharedString::from(format!("agent-session-row:{idx}")))
                                     .debug_selector(move || {
@@ -279,9 +316,13 @@ impl Workspace {
                                     .cursor_pointer()
                                     .when(is_selected || is_current, |row| row.bg(colors.hover))
                                     .hover(|s| s.bg(colors.hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_agent_session(path.clone(), window, cx);
-                                    }))
+                                    .on_click(move |_, window, cx| {
+                                        _ = row_ws.update(cx, |this, cx| {
+                                            this.switch_agent_session(path.clone(), window, cx);
+                                        });
+                                        _ = row_popup
+                                            .update(cx, |state, cx| state.dismiss(window, cx));
+                                    })
                                     .child(
                                         div()
                                             .w(px(8.))
@@ -315,7 +356,7 @@ impl Workspace {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .text_xs()
+                                                            .text_size(meta_size)
                                                             .font_medium()
                                                             .text_color(colors.ink)
                                                             .truncate()
@@ -335,11 +376,9 @@ impl Workspace {
                                                                     .gap_1()
                                                                     .px_1p5()
                                                                     .py(px(1.))
-                                                                    .rounded(px(4.))
+                                                                    .rounded(px(5.))
                                                                     .bg(colors.soft)
-                                                                    .border_1()
-                                                                    .border_color(colors.border)
-                                                                    .text_size(px(10.))
+                                                                    .text_size(micro_size)
                                                                     .text_color(colors.muted)
                                                                     .child(icon(
                                                                         badge_icon,
@@ -360,7 +399,7 @@ impl Workspace {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(micro_size)
                                                     .text_color(colors.muted)
                                                     .child(meta_text),
                                             ),

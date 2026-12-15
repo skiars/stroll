@@ -15,9 +15,7 @@ use gpui_base::{
     CheckboxIndicator, CheckboxIndicatorColors, CheckboxState, text::PreparedMarkdown,
 };
 use gpui_component::{
-    ActiveTheme, Colorize as _, Selectable as _, StyledExt,
-    button::Button,
-    h_flex,
+    ActiveTheme, Colorize as _, Selectable as _, StyledExt, h_flex,
     input::{DocumentFind, Escape, SelectAll},
     scroll::ScrollbarViewport as _,
     text::{
@@ -2084,57 +2082,21 @@ impl Render for DocReader {
         }
         let theme = cx.theme();
         let colors = Palette::for_mode(theme.mode);
-        let dark = theme.mode == gpui_component::ThemeMode::Dark;
-        let body_foreground = Hsla::from(rgb(if dark { 0xc5c8d0 } else { 0x24262b }));
-        let quote_border = if dark {
-            rgb(0x404550).into()
-        } else {
-            colors.surface
-        };
+        let DocumentMarkdownStyle {
+            style,
+            inline_code_style: inline_code,
+            body_foreground,
+            quote_border,
+        } = document_markdown_style(
+            px(self.typography.body_font_size as f32),
+            px(self.typography.code_block_font_size as f32),
+            rems(0.9),
+            false,
+            cx,
+        );
         let translation_foreground = body_foreground.mix_oklab(colors.muted, 0.8);
         let reader = cx.weak_entity();
-        let code_font = crate::workspace::ui_code_font(cx);
-        let inline_code = StyleRefinement::default().font_family(code_font.clone());
         let images = self.images();
-        let mut table = StyleRefinement::default().rounded(px(9.));
-        table.overflow.x = Some(Overflow::Scroll);
-        let mut code_block = StyleRefinement::default()
-            .rounded(px(9.))
-            .border_0()
-            .p(px(12.))
-            .line_height(relative(1.5))
-            .font_family(code_font.clone())
-            .text_size(px(self.typography.code_block_font_size as f32));
-        code_block.overflow.x = Some(Overflow::Scroll);
-        let style = TextViewStyle {
-            heading_base_font_size: px(self.typography.body_font_size as f32),
-            highlight_theme: theme.highlight_theme.clone(),
-            inline_code: HighlightStyle {
-                background_color: Some(colors.soft),
-                ..HighlightStyle::default()
-            },
-            is_dark: dark,
-            ..TextViewStyle::default()
-        }
-        .paragraph_gap(rems(0.9))
-        .heading_font_size(|level, base| {
-            base * match level {
-                1 => 1.30,
-                2 => 1.125,
-                3 => 1.03,
-                _ => 1.,
-            }
-        })
-        .table(table)
-        .table_head(
-            StyleRefinement::default()
-                .bg(colors.hover)
-                .text_color(colors.ink),
-        )
-        // Tables keep only their row rules: a transparent cell border color
-        // leaves the column dividers painted by the row slack invisible.
-        .table_cell(StyleRefinement::default().border_color(theme.transparent))
-        .code_block(code_block);
         let code_languages = self
             .workspace
             .upgrade()
@@ -2309,9 +2271,15 @@ impl Render for DocReader {
                 },
             )
             .on_link_click(follow_link)
-            .code_block_actions(|code, _, _| {
-                let code = code.code();
-                copy_button(code)
+            .code_block_actions(|code, _, cx| {
+                code_block_overlay(
+                    code.lang().filter(|l| !l.is_empty()),
+                    code.code(),
+                    "docs-code-lang",
+                    "docs-copy-code",
+                    false,
+                    cx,
+                )
             });
         let show_outline = self.outline_visible(window);
         if show_outline && !self.outline_was_visible {
@@ -2426,12 +2394,131 @@ impl Render for DocReader {
     }
 }
 
-fn copy_button(code: SharedString) -> Button {
-    compact_icon_button("copy-code", IconName::Copy, t!("docs.copy_code"))
-        .debug_selector(|| "docs-copy-code".into())
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+pub(crate) fn code_block_overlay(
+    lang: Option<SharedString>,
+    code: SharedString,
+    lang_selector: &'static str,
+    copy_selector: &'static str,
+    show_toast: bool,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = Palette::for_mode(theme.mode);
+    let micro_size = (theme.font_size - px(1.5)).max(px(10.5));
+    h_flex()
+        .id("code-block-overlay")
+        .items_center()
+        .gap_1()
+        .pl_1p5()
+        .pr_0p5()
+        .py(px(1.))
+        .rounded(px(5.))
+        .opacity(0.42)
+        .hover(move |s| s.opacity(1.0).bg(colors.elevated.opacity(0.86)))
+        .when_some(lang, |bar, lang| {
+            bar.child(
+                div()
+                    .debug_selector(move || lang_selector.into())
+                    .font_family(theme.font_family.clone())
+                    .text_size(micro_size)
+                    .text_color(colors.muted)
+                    .child(lang),
+            )
         })
+        .child(
+            compact_icon_button("copy-code", IconName::Copy, t!("docs.copy_code"))
+                .debug_selector(move || copy_selector.into())
+                .size(px(18.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    if show_toast {
+                        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+#[derive(Clone)]
+pub(crate) struct DocumentMarkdownStyle {
+    pub(crate) style: TextViewStyle,
+    pub(crate) inline_code_style: StyleRefinement,
+    pub(crate) body_foreground: Hsla,
+    pub(crate) quote_border: Hsla,
+}
+
+pub(crate) fn document_markdown_style(
+    body_font_size: Pixels,
+    code_block_font_size: Pixels,
+    paragraph_gap: Rems,
+    restrict_scroll_to_axis: bool,
+    cx: &App,
+) -> DocumentMarkdownStyle {
+    let theme = cx.theme();
+    let colors = Palette::for_mode(theme.mode);
+    let dark = theme.mode == gpui_component::ThemeMode::Dark;
+    let body_foreground = Hsla::from(rgb(if dark { 0xc5c8d0 } else { 0x24262b }));
+    let quote_border = if dark {
+        rgb(0x404550).into()
+    } else {
+        colors.surface
+    };
+    let code_font = crate::workspace::ui_code_font(cx);
+    let inline_code_style = StyleRefinement::default().font_family(code_font.clone());
+    let mut table = StyleRefinement::default().rounded(px(9.));
+    table.overflow.x = Some(Overflow::Scroll);
+    if restrict_scroll_to_axis {
+        table.restrict_scroll_to_axis = Some(true);
+    }
+    let mut code_block = StyleRefinement::default()
+        .rounded(px(9.))
+        .border_0()
+        .p(px(12.))
+        .line_height(relative(1.5))
+        .font_family(code_font)
+        .text_size(code_block_font_size);
+    code_block.overflow.x = Some(Overflow::Scroll);
+    if restrict_scroll_to_axis {
+        code_block.restrict_scroll_to_axis = Some(true);
+    }
+    let style = TextViewStyle {
+        heading_base_font_size: body_font_size,
+        highlight_theme: theme.highlight_theme.clone(),
+        inline_code: HighlightStyle {
+            background_color: Some(colors.soft),
+            ..HighlightStyle::default()
+        },
+        is_dark: dark,
+        ..TextViewStyle::default()
+    }
+    .paragraph_gap(paragraph_gap)
+    .heading_font_size(|level, base| {
+        base * match level {
+            1 => 1.30,
+            2 => 1.125,
+            3 => 1.03,
+            _ => 1.,
+        }
+    })
+    .table(table)
+    .table_head(
+        StyleRefinement::default()
+            .bg(colors.hover)
+            .text_color(colors.ink),
+    )
+    // Tables keep only their row rules: a transparent cell border color
+    // leaves the column dividers painted by the row slack invisible.
+    .table_cell(StyleRefinement::default().border_color(theme.transparent))
+    .code_block(code_block);
+
+    DocumentMarkdownStyle {
+        style,
+        inline_code_style,
+        body_foreground,
+        quote_border,
+    }
 }
 
 pub(crate) fn read_for_reload(repo: Option<&Repository>, path: &Path) -> Result<Option<String>> {
