@@ -2,4 +2,6 @@
 .runtime/
 /target/
 temp/
+
 .env
+.package-macos-*

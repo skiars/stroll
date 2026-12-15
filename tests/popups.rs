@@ -317,6 +317,8 @@ fn directx_blurs_the_scene_under_the_popup() -> anyhow::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn gpu_blurs_underlying_pixels_inside_clip_and_leaves_foreground_sharp() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    use anyhow::Context as _;
     use gpui::DevicePixels;
     use gpui::PlatformHeadlessRenderer;
     #[cfg(target_os = "macos")]
@@ -327,7 +329,8 @@ fn gpu_blurs_underlying_pixels_inside_clip_and_leaves_foreground_sharp() -> anyh
     #[cfg(target_os = "linux")]
     let mut renderer = WgpuHeadlessRenderer::new()?;
     #[cfg(target_os = "macos")]
-    let mut renderer = MetalHeadlessRenderer::new()?;
+    let mut renderer = MetalHeadlessRenderer::new()
+        .context("initializing the Metal renderer used by macOS windows")?;
     let mut scene = Scene::default();
     let area = bounds(0., 0., 80., 64.);
     scene.insert_primitive(solid(area, 0x000000));
@@ -358,6 +361,38 @@ fn gpu_blurs_underlying_pixels_inside_clip_and_leaves_foreground_sharp() -> anyh
     assert!(
         softened[0] > softened[1] && softened[1] > 30,
         "stacked blur: {softened:?}"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn broad_backdrop_blur_averages_edge_pixels_before_extending_the_kernel() -> anyhow::Result<()> {
+    use gpui::{DevicePixels, PlatformHeadlessRenderer};
+    #[cfg(target_os = "macos")]
+    use gpui_apple::metal_renderer::MetalHeadlessRenderer;
+    #[cfg(target_os = "linux")]
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    #[cfg(target_os = "linux")]
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    #[cfg(target_os = "macos")]
+    let mut renderer = MetalHeadlessRenderer::new()?;
+    let mut scene = Scene::default();
+    let canvas = bounds(0., 0., 160., 96.);
+    scene.insert_primitive(solid(canvas, 0xffffff));
+    scene.insert_primitive(solid(bounds(0., 0., 1., 96.), 0x000000));
+    let mut effect = blur(canvas);
+    effect.radius = ScaledPixels(20.);
+    scene.insert_backdrop_blur(effect);
+    scene.finish();
+
+    let image =
+        renderer.render_scene_to_image(&scene, size(DevicePixels(160), DevicePixels(96)))?;
+    let [r, g, b, a] = image.get_pixel(1, 48).0;
+    assert!(
+        (218..=225).contains(&r) && r == g && g == b && a == 255,
+        "blurred one-pixel border: {r}, {g}, {b}, {a}"
     );
     Ok(())
 }
@@ -393,13 +428,19 @@ fn gpu_backdrop_preserves_opaque_pixels_near_a_transparent_window_edge() -> anyh
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn gpu_matches_css_blur_spread_and_keeps_the_outer_shadow_outside() -> anyhow::Result<()> {
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Shadow};
+    #[cfg(target_os = "macos")]
+    use gpui_apple::metal_renderer::MetalHeadlessRenderer;
+    #[cfg(target_os = "linux")]
     use gpui_wgpu::WgpuHeadlessRenderer;
 
+    #[cfg(target_os = "linux")]
     let mut renderer = WgpuHeadlessRenderer::new()?;
+    #[cfg(target_os = "macos")]
+    let mut renderer = MetalHeadlessRenderer::new()?;
     let mut scene = Scene::default();
     let canvas = bounds(0., 0., 160., 96.);
     let popup = bounds(12., 8., 136., 80.);

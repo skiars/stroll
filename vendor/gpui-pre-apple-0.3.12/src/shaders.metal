@@ -18,14 +18,15 @@ vertex float4 backdrop_vertex(uint vertex_id [[vertex_id]]) {
   return float4(vertex_id == 1 ? 3. : -1., vertex_id == 2 ? 3. : -1., 0., 1.);
 }
 
-float4 backdrop_sample(texture2d<float> source, float2 pixel, float2 size, float scale) {
-  if (scale == 1.) {
-    return source.sample(backdrop_sampler, pixel / size, level(0.));
-  }
+fragment float4 backdrop_downsample(float4 position [[position]],
+                                    texture2d<float> source [[texture(0)]],
+                                    constant BackdropParams &params [[buffer(0)]]) {
   // Average the downsample footprint before filtering. Every sample covers a
   // 2x2 block through bilinear filtering.
+  float2 size = float2(source.get_width(), source.get_height());
+  float scale = params.filter_params.x;
   uint blocks = uint(scale) / 2;
-  float2 start = pixel - scale * 0.5;
+  float2 start = floor(position.xy) * scale;
   float4 color = 0.;
   for (uint y = 0; y < blocks; ++y) {
     for (uint x = 0; x < blocks; ++x) {
@@ -36,19 +37,29 @@ float4 backdrop_sample(texture2d<float> source, float2 pixel, float2 size, float
   return color / float(blocks * blocks);
 }
 
+float4 backdrop_gaussian(texture2d<float> source, float2 pixel, float2 direction,
+                         constant BackdropParams &params) {
+  float2 size = float2(source.get_width(), source.get_height());
+  float2 uv = pixel / size;
+  float4 color = params.filter_params.z * source.sample(backdrop_sampler, uv, level(0.));
+  for (uint i = 0; i < uint(params.filter_params.y); ++i) {
+    float2 offset = direction * params.taps[i].x / size;
+    color += params.taps[i].y * (source.sample(backdrop_sampler, uv - offset, level(0.)) +
+                                 source.sample(backdrop_sampler, uv + offset, level(0.)));
+  }
+  return color;
+}
+
 fragment float4 backdrop_horizontal(float4 position [[position]],
                                     texture2d<float> source [[texture(0)]],
                                     constant BackdropParams &params [[buffer(0)]]) {
-  float2 size = float2(source.get_width(), source.get_height());
-  float scale = params.filter_params.x;
-  float2 pixel = position.xy * scale;
-  float4 color = params.filter_params.z * backdrop_sample(source, pixel, size, scale);
-  for (uint i = 0; i < uint(params.filter_params.y); ++i) {
-    float2 offset = float2(params.taps[i].x * scale, 0.);
-    color += params.taps[i].y * (backdrop_sample(source, pixel - offset, size, scale) +
-                                 backdrop_sample(source, pixel + offset, size, scale));
-  }
-  return color;
+  return backdrop_gaussian(source, position.xy, float2(1., 0.), params);
+}
+
+fragment float4 backdrop_vertical(float4 position [[position]],
+                                  texture2d<float> source [[texture(0)]],
+                                  constant BackdropParams &params [[buffer(0)]]) {
+  return backdrop_gaussian(source, position.xy, float2(0., 1.), params);
 }
 
 fragment float4 backdrop_composite(float4 position [[position]],
@@ -62,12 +73,7 @@ fragment float4 backdrop_composite(float4 position [[position]],
   float4 unfiltered = original.read(uint2(local));
   float2 size = float2(filtered.get_width(), filtered.get_height());
   float2 uv = local / (params.filter_params.x * size);
-  float4 color = params.filter_params.z * filtered.sample(backdrop_sampler, uv, level(0.));
-  for (uint i = 0; i < uint(params.filter_params.y); ++i) {
-    float2 offset = float2(0., params.taps[i].x / size.y);
-    color += params.taps[i].y * (filtered.sample(backdrop_sampler, uv - offset, level(0.)) +
-                                 filtered.sample(backdrop_sampler, uv + offset, level(0.)));
-  }
+  float4 color = filtered.sample(backdrop_sampler, uv, level(0.));
   // Preserve the opacity of opaque content near a transparent window edge.
   if (color.a < unfiltered.a) {
     color = color.a > 0. ? float4(color.rgb * (unfiltered.a / color.a), unfiltered.a) : unfiltered;
@@ -635,6 +641,10 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
                                       shadow.element_corner_radii);
     alpha *= saturate(0.5 - element_distance);
+  } else if (shadow.clip_interior != 0u) {
+    float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
+                                      shadow.element_corner_radii);
+    alpha *= saturate(0.5 + element_distance);
   }
 
   return input.color * float4(1., 1., 1., alpha);
@@ -801,7 +811,7 @@ fragment float4 polychrome_sprite_fragment(
   PolychromeSprite sprite = sprites[input.sprite_id];
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 sample_area;
+  float4 sample;
   if (sprite.nearest_neighbor != 0u) {
     float2 atlas_size(atlas_texture.get_width(), atlas_texture.get_height());
     int2 first_texel(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);

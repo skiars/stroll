@@ -15,11 +15,15 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 pub(super) struct Renderer {
+    downsample: Pipeline,
     horizontal: Pipeline,
+    vertical: Pipeline,
     composite: Pipeline,
     copy: Pipeline,
     scene: Option<Texture>,
     original: Option<Texture>,
+    reduced: Option<Texture>,
+    scratch: Option<Texture>,
     filtered: Option<Texture>,
 }
 
@@ -52,11 +56,15 @@ impl Renderer {
                 .with_context(|| format!("creating {fragment} render pipeline"))
         };
         Ok(Self {
+            downsample: pipeline("backdrop_downsample")?,
             horizontal: pipeline("backdrop_horizontal")?,
+            vertical: pipeline("backdrop_vertical")?,
             composite: pipeline("backdrop_composite")?,
             copy: pipeline("backdrop_copy")?,
             scene: None,
             original: None,
+            reduced: None,
+            scratch: None,
             filtered: None,
         })
     }
@@ -102,6 +110,11 @@ impl Renderer {
         let original = texture(device, &mut self.original, width, height)?;
         let filtered_width = width.div_ceil(scale);
         let filtered_height = height.div_ceil(scale);
+        let filtered_size = size(
+            DevicePixels(filtered_width as i32),
+            DevicePixels(filtered_height as i32),
+        );
+        let scratch = texture(device, &mut self.scratch, filtered_width, filtered_height)?;
         let filtered = texture(device, &mut self.filtered, filtered_width, filtered_height)?;
         let blit = commands
             .blitCommandEncoder()
@@ -145,27 +158,21 @@ impl Renderer {
             sample: [sample_x as f32, sample_y as f32, blur.opacity, 0.],
             taps: kernel.taps,
         };
-        let horizontal = new_command_encoder_for_texture(
-            commands,
-            &filtered,
-            size(
-                DevicePixels(filtered_width as i32),
-                DevicePixels(filtered_height as i32),
-            ),
-            Some(MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha: 0.,
-            }),
-        )?;
-        draw(
-            &horizontal,
-            &self.horizontal,
-            &original,
-            None,
-            Some(&params),
-        );
+        let filter_pass = |pipeline: &Pipeline, source: &Texture, destination: &Texture| {
+            let encoder =
+                new_command_encoder_for_texture(commands, destination, filtered_size, None)?;
+            draw(&encoder, pipeline, source, None, Some(&params));
+            Ok::<_, anyhow::Error>(())
+        };
+        let source = if scale > 1 {
+            let reduced = texture(device, &mut self.reduced, filtered_width, filtered_height)?;
+            filter_pass(&self.downsample, &original, &reduced)?;
+            reduced
+        } else {
+            original.clone()
+        };
+        filter_pass(&self.horizontal, &source, &scratch)?;
+        filter_pass(&self.vertical, &scratch, &filtered)?;
 
         let composite = new_command_encoder_for_texture(commands, target, viewport, None)?;
         composite.setScissorRect(MTLScissorRect {

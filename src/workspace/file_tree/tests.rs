@@ -179,7 +179,6 @@ fn watched_tree(
     Ok((root, workspace, visual.clone()))
 }
 
-#[cfg(target_os = "linux")]
 fn tree_row<'a>(workspace: &'a Workspace, path: &str) -> Option<&'a TreeRow> {
     workspace
         .rows
