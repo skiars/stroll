@@ -402,10 +402,22 @@ impl Terminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LspMemoryGuard {
+    #[default]
+    Auto,
+    Compact,
+    Relaxed,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct Lsp {
     pub enabled: bool,
+    pub memory_guard: LspMemoryGuard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
     pub rust: Server,
     pub clangd: Server,
     pub typescript: Server,
@@ -423,6 +435,8 @@ impl Default for Lsp {
     fn default() -> Self {
         Self {
             enabled: true,
+            memory_guard: LspMemoryGuard::default(),
+            memory_limit_mb: None,
             rust: Server::default(),
             clangd: Server::default(),
             typescript: Server::default(),
@@ -439,6 +453,21 @@ impl Default for Lsp {
 }
 
 impl Lsp {
+    pub(crate) fn restart_required(&self, other: &Self) -> bool {
+        self.enabled != other.enabled
+            || self.rust != other.rust
+            || self.clangd != other.clangd
+            || self.typescript != other.typescript
+            || self.python != other.python
+            || self.vue != other.vue
+            || self.html != other.html
+            || self.json != other.json
+            || self.tombi != other.tombi
+            || self.yaml != other.yaml
+            || self.marksman != other.marksman
+            || self.lean != other.lean
+    }
+
     pub(crate) fn server(&self, server: LanguageServer) -> &Server {
         match server {
             LanguageServer::Rust => &self.rust,
@@ -572,6 +601,10 @@ impl Config {
             shell.is_empty()
                 || (Path::new(shell).is_absolute() && !shell.contains(char::is_control)),
             t!("config.invalid_shell")
+        );
+        ensure!(
+            self.lsp.memory_limit_mb.is_none_or(|mb| mb >= 256),
+            "lsp.memory_limit_mb must be at least 256"
         );
         for (key, command) in [
             ("lsp.rust.command", &self.lsp.rust.command),
@@ -1391,6 +1424,23 @@ PI_LOG = "1"
         ] {
             assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lsp_memory_guard_config_validates_and_applies_live() -> Result<()> {
+        let parsed = decode(b"[lsp]\nmemory_guard = \"compact\"\nmemory_limit_mb = 2048\n")?;
+        assert_eq!(parsed.lsp.memory_guard, LspMemoryGuard::Compact);
+        assert_eq!(parsed.lsp.memory_limit_mb, Some(2048));
+        assert!(decode(b"[lsp]\nmemory_limit_mb = 128\n").is_err());
+
+        let mut a = Lsp::default();
+        let mut b = Lsp::default();
+        b.memory_guard = LspMemoryGuard::Compact;
+        b.memory_limit_mb = Some(1024);
+        assert!(!a.restart_required(&b));
+        a.enabled = false;
+        assert!(a.restart_required(&b));
         Ok(())
     }
 }

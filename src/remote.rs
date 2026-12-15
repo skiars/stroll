@@ -78,6 +78,7 @@ pub(crate) const GIT_PUSH_AND_BRANCH_TOOLS_VERSION: u32 = 55;
 pub(crate) const GIT_TAGS_AND_STASH_VERSION: u32 = 56;
 pub(crate) const GIT_REFLOG_AND_HISTORY_TOOLS_VERSION: u32 = 57;
 pub(crate) const AGENT_VERSION: u32 = 58;
+pub(crate) const LSP_MEMORY_GUARD_VERSION: u32 = 59;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[cfg(feature = "desktop")]
@@ -395,6 +396,8 @@ pub(crate) enum Request {
     RegisterLspMemory,
     LspMemory(u64),
     ReleaseLspMemory(u64),
+    LspMemorySnapshot,
+    KillLspMemory(u64),
     SourceHistory(git::SourceHistoryTarget, usize),
     RemoteLspProjectForLanguage(
         RepoPath,
@@ -525,6 +528,12 @@ pub(crate) enum RemoteLspProject {
         root: PathBuf,
         language_id: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteMemorySnapshot {
+    pub host: Option<crate::process_memory::HostMemory>,
+    pub processes: Vec<(u64, crate::process_memory::ProcessMemory)>,
 }
 
 #[derive(Serialize, Deserialize)]

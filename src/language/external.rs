@@ -167,6 +167,44 @@ impl ExternalLsp {
         command.args(&self.server.args).envs(&self.server.env);
         command
     }
+
+    #[cfg(feature = "desktop")]
+    pub fn standalone_project_root(&self, file: &Path) -> PathBuf {
+        let paths: Vec<_> = self
+            .root_markers
+            .iter()
+            .map(|marker| {
+                let glob = if marker.contains('*') && !marker.contains(['/', '\\']) {
+                    globset::Glob::new(marker)
+                        .ok()
+                        .map(|glob| glob.compile_matcher())
+                } else {
+                    None
+                };
+                (marker, glob)
+            })
+            .collect();
+        for dir in file.ancestors().skip(1) {
+            if paths.iter().any(|(marker, glob)| {
+                dir.join(marker).exists()
+                    || glob.as_ref().is_some_and(|glob| {
+                        std::fs::read_dir(dir).is_ok_and(|entries| {
+                            entries
+                                .flatten()
+                                .any(|entry| glob.is_match(entry.file_name()))
+                        })
+                    })
+            }) {
+                return dir.to_owned();
+            }
+            if dir.join(".git").exists() {
+                return dir.to_owned();
+            }
+        }
+        file.parent()
+            .map(Path::to_owned)
+            .unwrap_or_else(|| file.to_owned())
+    }
 }
 
 pub(super) fn validate_root_markers(markers: &[String]) -> Result<()> {

@@ -263,16 +263,18 @@ impl Workspace {
                 installed,
             }))
         });
+        let rkey = self.registry_key(key);
         let key = key.clone();
         let checked = cx.spawn({
             let key = key.clone();
+            let rkey = rkey.clone();
             async move |this, cx| {
                 let result = checking.await;
                 _ = this.update(cx, |this, cx| {
                     if !this.can_start_language_service(&key)
                         || this.language_service_files(&key).is_empty()
                     {
-                        this.lsp.language_servers.remove(&key);
+                        this.remove_language_service_if_unattached(&rkey, cx);
                         return;
                     }
                     match result {
@@ -281,18 +283,18 @@ impl Workspace {
                         }
                         Ok(None) => this.launch_language_service(&key, None, cx),
                         Err(error) => {
-                            this.lsp
-                                .language_servers
-                                .insert(key, LanguageService::Failed(format!("{error:#}")));
+                            this.insert_language_service(
+                                &key,
+                                LanguageService::Failed(format!("{error:#}")),
+                                cx,
+                            );
                             cx.notify();
                         }
                     }
                 });
             }
         });
-        self.lsp
-            .language_servers
-            .insert(key, LanguageService::Checking { _task: checked });
+        self.insert_language_service(&key, LanguageService::Checking { _task: checked }, cx);
         cx.notify();
         true
     }
@@ -331,20 +333,22 @@ impl Workspace {
                 shared
             });
         let prompt = PromptKey { install, server };
+        let rkey = self.registry_key(key);
         let watch = cx.observe(&shared, {
             let key = key.clone();
+            let rkey = rkey.clone();
             move |this, shared, cx| {
                 if let InstallState::Ready(installed) = &shared.read(cx).state {
                     if this.can_start_language_service(&key)
                         && !this.language_service_files(&key).is_empty()
-                        && matches!(this.lsp.language_servers.get(&key),
+                        && matches!(this.language_service(&key, cx),
                             Some(LanguageService::Setup(setup)) if setup.shared == shared)
                     {
                         this.launch_language_service(&key, Some(installed.clone()), cx);
-                    } else if matches!(this.lsp.language_servers.get(&key),
+                    } else if matches!(this.language_service(&key, cx),
                         Some(LanguageService::Setup(setup)) if setup.shared == shared)
                     {
-                        this.lsp.language_servers.remove(&key);
+                        this.remove_language_service_if_unattached(&rkey, cx);
                     }
                 }
                 cx.notify();
@@ -361,9 +365,7 @@ impl Workspace {
             _watch: watch,
         };
         self.show_install_prompt(key, &setup, cx);
-        self.lsp
-            .language_servers
-            .insert(key.clone(), LanguageService::Setup(setup));
+        self.insert_language_service(key, LanguageService::Setup(setup), cx);
         cx.notify();
     }
 
@@ -459,7 +461,7 @@ impl Workspace {
         if !self.can_start_language_service(key) || self.language_service_files(key).is_empty() {
             return;
         }
-        let Some(LanguageService::Setup(setup)) = self.lsp.language_servers.get(key) else {
+        let Some(LanguageService::Setup(setup)) = self.language_service(key, cx) else {
             return;
         };
         if prompt.is_some_and(|prompt| prompt != &setup.prompt)
@@ -472,6 +474,7 @@ impl Workspace {
         }
         let source = setup.source.clone();
         let install = setup.prompt.install.clone();
+        let shared = setup.shared.clone();
         let prompts = cx
             .default_global::<SetupRegistry>()
             .shown
@@ -490,7 +493,7 @@ impl Workspace {
                 _ = update.send_blocking(progress);
             })
         });
-        setup.shared.update(cx, |shared, cx| {
+        shared.update(cx, |shared, cx| {
             shared.state = InstallState::Installing(None);
             shared._task = cx.spawn(async move |this, cx| {
                 while let Ok(progress) = updates.recv().await {
@@ -511,7 +514,7 @@ impl Workspace {
             cx.notify();
         });
         if prompt.is_some() && self.active_language_service_key() == Some(key) {
-            self.open_language_service_panel(Some(key.clone()), cx);
+            self.open_language_service_panel(Some(self.registry_key(key)), cx);
             cx.notify();
         }
     }

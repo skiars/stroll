@@ -100,6 +100,21 @@ fn publish_lsp_process(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn read_lsp_process_identity(directory: &Path) -> Option<crate::process_memory::ProcessIdentity> {
+    use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
+
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("pid"))
+        .ok()?
+        .take(256);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 #[derive(Deserialize, Serialize)]
 struct LspSnapshotFile {
     root: PathBuf,
@@ -253,7 +268,12 @@ impl Server {
     fn request(&self, request: Request) -> Result<Value> {
         match request {
             Request::Hello(version) => {
-                if cfg!(target_os = "linux") && version == super::LSP_MEMORY_VERSION {
+                if cfg!(target_os = "linux")
+                    && matches!(
+                        version,
+                        super::LSP_MEMORY_VERSION | super::LSP_MEMORY_GUARD_VERSION
+                    )
+                {
                     return value(version);
                 }
                 ensure!(
@@ -472,23 +492,39 @@ impl Server {
             }
             #[cfg(target_os = "linux")]
             Request::LspMemory(id) => {
-                use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
-
                 let processes = self.lsp_memory.lock().unwrap();
-                let memory = processes.get(&id).and_then(|directory| {
-                    let mut file = std::fs::File::options()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(directory.path().join("pid"))
-                        .ok()?
-                        .take(256);
-                    let mut bytes = Vec::new();
-                    file.read_to_end(&mut bytes).ok()?;
-                    let process: crate::process_memory::ProcessIdentity =
-                        serde_json::from_slice(&bytes).ok()?;
-                    process.sample()
-                });
+                let memory = processes
+                    .get(&id)
+                    .and_then(|directory| read_lsp_process_identity(directory.path()))
+                    .and_then(|process| process.sample());
                 value(memory)
+            }
+            #[cfg(target_os = "linux")]
+            Request::LspMemorySnapshot => {
+                let processes = self.lsp_memory.lock().unwrap();
+                let sampled = processes
+                    .iter()
+                    .filter_map(|(&id, directory)| {
+                        let process = read_lsp_process_identity(directory.path())?;
+                        let memory = process.sample()?;
+                        Some((id, memory))
+                    })
+                    .collect();
+                value(super::RemoteMemorySnapshot {
+                    host: crate::process_memory::host_memory(),
+                    processes: sampled,
+                })
+            }
+            #[cfg(target_os = "linux")]
+            Request::KillLspMemory(id) => {
+                let processes = self.lsp_memory.lock().unwrap();
+                if let Some(process) = processes
+                    .get(&id)
+                    .and_then(|directory| read_lsp_process_identity(directory.path()))
+                {
+                    process.kill_tree();
+                }
+                value(())
             }
             #[cfg(target_os = "linux")]
             Request::ReleaseLspMemory(id) => {
@@ -496,7 +532,11 @@ impl Server {
                 value(())
             }
             #[cfg(not(target_os = "linux"))]
-            Request::RegisterLspMemory | Request::LspMemory(_) | Request::ReleaseLspMemory(_) => {
+            Request::RegisterLspMemory
+            | Request::LspMemory(_)
+            | Request::ReleaseLspMemory(_)
+            | Request::LspMemorySnapshot
+            | Request::KillLspMemory(_) => {
                 anyhow::bail!("Language server memory sampling is unavailable")
             }
             Request::EntryVersion(path) => value(repo.entry_version(path.as_path())?),
@@ -1582,6 +1622,15 @@ pub fn serve_lsp(options: &str) -> Result<()> {
             if let Some(environment) = &environment {
                 command.env_clear().envs(environment);
             }
+            #[cfg(target_os = "linux")]
+            if server == LanguageServer::Rust
+                && !environment
+                    .as_ref()
+                    .is_some_and(|env| env.contains_key(std::ffi::OsStr::new("MALLOC_ARENA_MAX")))
+                && std::env::var_os("MALLOC_ARENA_MAX").is_none()
+            {
+                command.env("MALLOC_ARENA_MAX", "2");
+            }
             command
         }
     };
@@ -1589,6 +1638,17 @@ pub fn serve_lsp(options: &str) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
 
+        // Isolate the remote LSP into its own process group so KillLspMemory reaps the entire tree.
+        unsafe {
+            libc::setpgid(0, 0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            }
+            let _ = std::fs::write("/proc/self/oom_score_adj", b"700");
+        }
         #[cfg(target_os = "linux")]
         if let Some(path) = &options.memory {
             // Memory reporting is optional and must not prevent the language server from starting.

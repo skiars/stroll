@@ -1,5 +1,10 @@
+mod guard;
+mod registry;
 mod setup;
 mod worktree_config;
+pub(super) use guard::{GuardLevel, PauseReason};
+use registry::WindowAttachment;
+pub(in crate::workspace) use registry::{LspRegistry, MemoryDomain, RegistryKey};
 pub(super) use worktree_config::{WorktreeLanguageState, read_config as read_worktree_lsp};
 
 use rust_i18n::t;
@@ -43,8 +48,8 @@ use crate::{
 };
 
 use super::{
-    OpenFile, Palette, Workspace, action_button, baseline_aligned, compact_icon_button, icon,
-    language_for, quiet_button, status_button, toast,
+    OpenFile, Palette, Workspace, action_button, app_coordinator::AppCoordinator, baseline_aligned,
+    compact_icon_button, icon, language_for, quiet_button, status_button, toast,
 };
 
 const DIAGNOSTIC_SETTLE_DELAY: Duration = Duration::from_millis(300);
@@ -251,6 +256,7 @@ impl Hash for WorktreeTarget {
 }
 
 impl ServerKey {
+    #[cfg(test)]
     pub(super) fn is_remote(&self) -> bool {
         self.remote
     }
@@ -322,13 +328,66 @@ impl ServerProject {
         if language == Some("text") {
             return None;
         }
-        Self::resolve(
-            None,
-            path.parent()?,
-            path,
-            None,
-            language.map(lsp_language_id),
-        )
+        let entries = match external::load() {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("Could not load external language servers: {error:#}");
+                Vec::new()
+            }
+        };
+        let disabled: HashSet<_> = entries
+            .iter()
+            .filter(|entry| entry.disabled)
+            .map(|entry| entry.id.clone())
+            .collect();
+        let excluded = LanguageServer::ALL
+            .into_iter()
+            .filter(|server| disabled.contains(server.id()))
+            .collect::<Vec<_>>();
+        let language = language.map(lsp_language_id);
+        if let Some((server, language_id)) = external::select(entries, path, language, |_| false) {
+            let root = server.standalone_project_root(path);
+            return Some(Self {
+                key: ServerKey {
+                    server: ServiceServer::External(server.into()),
+                    root,
+                    remote: false,
+                },
+                language_id: language_id.into(),
+            });
+        }
+        let project = BuiltinProject::resolve_standalone(path, &excluded, language)?;
+        Some(Self {
+            key: ServerKey {
+                server: ServiceServer::Builtin(project.server),
+                root: project.root,
+                remote: false,
+            },
+            language_id: project.language_id.into(),
+        })
+    }
+
+    pub(super) fn reuse_for_external(&self, path: &Path, language: Option<&str>) -> Option<Self> {
+        if language == Some("text") {
+            return None;
+        }
+        let language = language.map(lsp_language_id);
+        let name = path.file_name().and_then(|name| name.to_str())?;
+        let language_id = match &self.key.server {
+            ServiceServer::Builtin(server) => server
+                .languages()
+                .iter()
+                .find(|(suffix, id)| {
+                    name.ends_with(suffix) && language.is_none_or(|language| language == *id)
+                })
+                .map(|(_, id)| *id)?,
+            ServiceServer::External(server) => server.language_id(path, language)?.0,
+            ServiceServer::Worktree(server) => server.0.entry.language_id(path, language)?.0,
+        };
+        Some(Self {
+            key: self.key.clone(),
+            language_id: language_id.to_owned().into(),
+        })
     }
 
     fn resolve(
@@ -473,11 +532,12 @@ pub(super) enum LanguageService {
         managed: Option<Installed>,
         _watch: Task<()>,
     },
+    Paused(PauseReason),
     Failed(String),
 }
 
 impl LanguageService {
-    fn client(&self) -> Option<&Client> {
+    pub(super) fn client(&self) -> Option<&Client> {
         match self {
             Self::Session { client, .. } => Some(client),
             _ => None,
@@ -485,12 +545,8 @@ impl LanguageService {
     }
 }
 
-type LanguageServiceMemory = HashMap<ServerKey, (LanguageProcess, ProcessMemory)>;
-
 pub(super) struct LanguageServicePanel {
-    selected: Option<ServerKey>,
-    memory: LanguageServiceMemory,
-    _poll_memory: Option<Task<()>>,
+    selected: Option<RegistryKey>,
 }
 
 struct LanguageServiceTooltip {
@@ -500,38 +556,90 @@ struct LanguageServiceTooltip {
 
 impl LanguageServiceTooltip {
     fn request(
-        workspace: WeakEntity<Workspace>,
-        label: String,
+        base_label: String,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> TooltipRequest {
-        let sample = workspace
-            .read_with(cx, Workspace::sample_language_service_memory)
-            .ok();
+        let cached_total = cx
+            .try_global::<LspRegistry>()
+            .map(LspRegistry::total_used_bytes_all_domains)
+            .filter(|&bytes| bytes > 0);
+        let initial_label = match cached_total {
+            Some(bytes) => format!("{base_label} · {}", super::format_binary_size(bytes)),
+            None => base_label.clone(),
+        };
+        let processes: Vec<(RegistryKey, LanguageProcess)> = cx
+            .try_global::<LspRegistry>()
+            .map(|registry| {
+                registry
+                    .entries
+                    .iter()
+                    .filter_map(|(key, entry)| {
+                        let client = entry.service.client()?;
+                        if !matches!(client.state(), SessionState::Starting | SessionState::Ready) {
+                            return None;
+                        }
+                        Some((key.clone(), client.memory_process()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let tooltip = cx.new(|cx: &mut Context<Self>| {
-            let sample = sample.map(|sample| {
+            let sample = (!processes.is_empty()).then(|| {
+                let sample = cx.background_spawn(async move {
+                    processes
+                        .into_iter()
+                        .filter_map(|(key, process)| {
+                            Some((key, (process.clone(), process.sample()?)))
+                        })
+                        .collect::<HashMap<_, _>>()
+                });
                 cx.spawn(async move |tooltip, cx| {
                     let samples = sample.await;
-                    let total = workspace
-                        .read_with(cx, |workspace, _| {
-                            total_memory(samples.iter().filter_map(|(key, sample)| {
-                                workspace.valid_language_service_memory(key, sample)
-                            }))
-                        })
-                        .ok()
-                        .flatten();
+                    let total = cx.update(|cx| {
+                        let registry = cx.try_global::<LspRegistry>()?;
+                        let sum: u64 = registry
+                            .entries
+                            .keys()
+                            .filter_map(|key| {
+                                #[cfg(test)]
+                                if let Some(mem) = registry.process_memory_overrides.get(key)
+                                    && registry.get(key).and_then(|s| s.client()).is_some_and(|c| {
+                                        matches!(
+                                            c.state(),
+                                            SessionState::Starting | SessionState::Ready
+                                        )
+                                    })
+                                {
+                                    return Some(mem.bytes);
+                                }
+                                if let Some((proc, mem)) = samples.get(key)
+                                    && let Some(current) =
+                                        registry.get(key)?.client()?.memory_process()
+                                    && &current == proc
+                                {
+                                    return Some(mem.bytes);
+                                }
+                                registry.memory_for(key).map(|m| m.bytes)
+                            })
+                            .fold(0_u64, u64::saturating_add);
+                        (sum > 0).then_some(sum)
+                    });
                     if let Some(bytes) = total {
+                        let next_label =
+                            format!("{base_label} · {}", super::format_binary_size(bytes));
                         _ = tooltip.update(cx, |tooltip, cx| {
-                            tooltip.label.push_str(" · ");
-                            tooltip.label.push_str(&super::format_binary_size(bytes));
-                            cx.notify();
+                            if tooltip.label != next_label {
+                                tooltip.label = next_label;
+                                cx.notify();
+                            }
                         });
                     }
                 })
             });
             Self {
-                label,
+                label: initial_label,
                 _sample: sample,
             }
         });
@@ -554,6 +662,7 @@ impl Render for LanguageServiceTooltip {
 
 #[derive(PartialEq, Eq)]
 enum ServiceStatus {
+    #[cfg(test)]
     Unsupported,
     Disabled,
     Idle,
@@ -565,12 +674,14 @@ enum ServiceStatus {
     Ready,
     Stopping,
     Stopped,
+    Paused(PauseReason),
     Failed(String),
 }
 
 impl ServiceStatus {
     fn label(&self) -> std::borrow::Cow<'static, str> {
         match self {
+            #[cfg(test)]
             Self::Unsupported => t!("lsp.unsupported"),
             Self::Disabled => t!("lsp.disabled"),
             Self::Idle => t!("lsp.idle"),
@@ -582,18 +693,21 @@ impl ServiceStatus {
             Self::Ready => t!("lsp.ready"),
             Self::Stopping => t!("lsp.stopping"),
             Self::Stopped => t!("lsp.stopped"),
+            Self::Paused(PauseReason::MemoryGuard { .. }) => t!("lsp.paused_memory_guard"),
+            Self::Paused(PauseReason::BackgroundMemory) => t!("lsp.paused_background"),
+            Self::Paused(PauseReason::Idle | PauseReason::Manual) => t!("lsp.paused"),
             Self::Failed(_) => t!("lsp.failed"),
         }
     }
 
     fn controls(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Self::Unsupported) {
+            return false;
+        }
         !matches!(
             self,
-            Self::Unsupported
-                | Self::Disabled
-                | Self::NotInstalled
-                | Self::Installing
-                | Self::InstallFailed
+            Self::Disabled | Self::NotInstalled | Self::Installing | Self::InstallFailed
         )
     }
 
@@ -607,6 +721,7 @@ impl ServiceStatus {
     fn signal(&self, working: bool) -> ServiceSignal {
         match self {
             Self::Failed(_) | Self::InstallFailed => ServiceSignal::Failed,
+            Self::Paused(PauseReason::MemoryGuard { .. }) => ServiceSignal::PausedGuard,
             Self::StartingSlow => ServiceSignal::Slow,
             Self::Ready if working => ServiceSignal::Busy,
             Self::Ready => ServiceSignal::Ready,
@@ -620,6 +735,7 @@ impl ServiceStatus {
 #[derive(Clone, Copy)]
 enum ServiceSignal {
     Failed,
+    PausedGuard,
     Slow,
     Busy,
     Missing,
@@ -628,8 +744,9 @@ enum ServiceSignal {
 }
 
 impl ServiceSignal {
-    const PRIORITY: [Self; 6] = [
+    const PRIORITY: [Self; 7] = [
         Self::Failed,
+        Self::PausedGuard,
         Self::Slow,
         Self::Busy,
         Self::Missing,
@@ -640,6 +757,7 @@ impl ServiceSignal {
     fn count_label(self, count: usize) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Failed => t!("lsp.failed_count", count = count),
+            Self::PausedGuard => t!("lsp.paused_count", count = count),
             Self::Slow => t!("lsp.starting_slow_count", count = count),
             Self::Busy => t!("lsp.busy_count", count = count),
             Self::Missing => t!("lsp.missing_count", count = count),
@@ -651,6 +769,7 @@ impl ServiceSignal {
     fn style(self, colors: Palette, cx: &App) -> (IconName, Hsla) {
         match self {
             Self::Failed => (IconName::CircleAlert, colors.danger),
+            Self::PausedGuard => (IconName::TriangleAlert, colors.warning),
             Self::Slow => (IconName::Hourglass, colors.warning),
             Self::Busy => (IconName::Loader, colors.accent),
             Self::Missing => (IconName::Download, colors.warning),
@@ -763,20 +882,428 @@ impl Workspace {
         options
     }
 
+    pub(super) fn memory_domain(&self) -> MemoryDomain {
+        if let Some(ssh) = self.repository.as_ref().and_then(|repo| repo.ssh.as_ref()) {
+            MemoryDomain::Remote(ssh.target().host.clone())
+        } else {
+            MemoryDomain::Local
+        }
+    }
+
+    pub(super) fn registry_key(&self, key: &ServerKey) -> RegistryKey {
+        RegistryKey {
+            key: key.clone(),
+            domain: if key.remote {
+                self.memory_domain()
+            } else {
+                MemoryDomain::Local
+            },
+        }
+    }
+
+    fn ssh_host_for(&self, key: &ServerKey) -> Option<String> {
+        if !key.remote {
+            return None;
+        }
+        self.repository
+            .as_ref()
+            .and_then(|repo| repo.ssh.as_ref())
+            .map(|ssh| ssh.target().host.clone())
+    }
+
+    pub(super) fn language_service<'a>(
+        &self,
+        key: &ServerKey,
+        cx: &'a App,
+    ) -> Option<&'a LanguageService> {
+        cx.try_global::<LspRegistry>()?.get(&self.registry_key(key))
+    }
+
+    pub(super) fn has_any_language_service(&self, cx: &App) -> bool {
+        self.files
+            .values()
+            .any(|file| file.server_project.is_some())
+            || cx
+                .try_global::<LspRegistry>()
+                .is_some_and(|registry| !registry.entries.is_empty())
+    }
+
+    pub(super) fn is_language_service_active(&self, key: &ServerKey, cx: &App) -> bool {
+        matches!(
+            self.language_service(key, cx).and_then(LanguageService::client),
+            Some(client) if matches!(client.state(), SessionState::Starting | SessionState::Ready)
+        )
+    }
+
+    pub(super) fn should_auto_start_review_lsp(&self, cx: &App) -> bool {
+        if !self.lsp.startup_lsp.enabled {
+            return false;
+        }
+        let Some(registry) = cx.try_global::<LspRegistry>() else {
+            return true;
+        };
+        let budget = registry.domain_budget(
+            &self.memory_domain(),
+            self.lsp.startup_lsp.memory_guard,
+            self.lsp.startup_lsp.memory_limit_mb,
+        );
+        budget.level == GuardLevel::Normal
+    }
+
+    fn registry_attachment_snapshot(
+        &self,
+        recency: &HashMap<EntityId, (bool, u64)>,
+        cx: &Context<Self>,
+    ) -> HashMap<RegistryKey, (usize, bool, String, Option<String>)> {
+        let active = self.tabs.active();
+        let mut by_key: HashMap<RegistryKey, (usize, bool, String, Option<String>)> =
+            HashMap::new();
+        for (path, file) in &self.files {
+            let Some(project) = &file.server_project else {
+                continue;
+            };
+            let rkey = self.registry_key(&project.key);
+            let is_active = active.is_some_and(|active_path| active_path == path.as_path());
+            let open_doc = usize::from(file.language_server.is_some());
+            let entry = by_key.entry(rkey).or_insert_with(|| {
+                (
+                    0,
+                    false,
+                    self.language_service_program(&project.key, cx),
+                    self.ssh_host_for(&project.key),
+                )
+            });
+            entry.0 += open_doc;
+            entry.1 |= is_active;
+        }
+        let _ = recency;
+        by_key
+    }
+
+    fn window_attachment(
+        &self,
+        open_docs: usize,
+        has_active_file: bool,
+        recency: &HashMap<EntityId, (bool, u64)>,
+        cx: &Context<Self>,
+    ) -> WindowAttachment {
+        let ws_id = cx.entity_id();
+        let (is_active_window, recency_seq) = recency.get(&ws_id).copied().unwrap_or((true, 0));
+        WindowAttachment {
+            workspace: cx.weak_entity(),
+            window_handle: self.lsp.lsp_window,
+            open_docs,
+            has_active_file,
+            recency_seq,
+            is_active_window,
+        }
+    }
+
+    pub(super) fn sync_lsp_registry(&mut self, cx: &mut Context<Self>) {
+        LspRegistry::ensure(cx);
+        let ws_id = cx.entity_id();
+        let ws = cx.weak_entity();
+        let handle = self.lsp.lsp_window;
+        let recency = AppCoordinator::workspace_recency_map(cx);
+        let by_key = self.registry_attachment_snapshot(&recency, cx);
+        cx.update_global::<LspRegistry, _>(|registry, _| {
+            registry.sync_workspace_attachments(ws_id, ws, handle, &recency, by_key);
+        });
+    }
+
+    pub(super) fn insert_language_service(
+        &mut self,
+        key: &ServerKey,
+        service: LanguageService,
+        cx: &mut Context<Self>,
+    ) {
+        LspRegistry::ensure(cx);
+        let rkey = self.registry_key(key);
+        let program = self.language_service_program(key, cx);
+        let ssh_host = self.ssh_host_for(key);
+        let recency = AppCoordinator::workspace_recency_map(cx);
+        let active = self.tabs.active();
+        let mut open_docs = 0_usize;
+        let mut has_active_file = false;
+        for (path, file) in &self.files {
+            if file
+                .server_project
+                .as_ref()
+                .is_some_and(|project| &project.key == key)
+            {
+                open_docs += usize::from(file.language_server.is_some());
+                has_active_file |= active.is_some_and(|active_path| active_path == path.as_path());
+            }
+        }
+        let attachment = self.window_attachment(open_docs, has_active_file, &recency, cx);
+        let ws_id = cx.entity_id();
+        cx.update_global::<LspRegistry, _>(|registry, cx| {
+            registry.insert_service(rkey, service, program, ssh_host, Some((ws_id, attachment)));
+            registry.ensure_monitor(cx);
+        });
+    }
+
+    pub(super) fn remove_language_service_if_unattached(
+        &mut self,
+        rkey: &RegistryKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(affected) = cx.has_global::<LspRegistry>().then(|| {
+            let ws_id = cx.entity_id();
+            cx.update_global::<LspRegistry, _>(|registry, _| {
+                if let Some(entry) = registry.entries.get_mut(rkey) {
+                    entry.attachments.remove(&ws_id);
+                    entry
+                        .attachments
+                        .retain(|_, att| att.workspace.upgrade().is_some());
+                    if entry.attachments.is_empty() {
+                        return registry.stop_key(rkey);
+                    }
+                }
+                Vec::new()
+            })
+        }) else {
+            return;
+        };
+        if !affected.is_empty() {
+            cx.defer(move |cx| {
+                for ws in affected {
+                    _ = ws.update(cx, |this, cx| this.on_lsp_registry_changed(cx));
+                }
+            });
+        }
+    }
+
+    pub(super) fn detach_open_file_lsp(file: &mut OpenFile, cx: &mut App) {
+        if let Some(server) = file.language_server.take() {
+            server.document.close();
+        }
+        file.newline = None;
+        file.newline_task = Task::ready(());
+        file.lsp_folding_task = Task::ready(());
+        file.diagnostic_settler.borrow_mut().reset();
+        file.inlay_hints.set_provider(None, cx);
+        file.caret_hints.clear(cx);
+    }
+
+    pub(super) fn detach_review_buffer_lsp(
+        &mut self,
+        keep_paths: &HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut detached = false;
+        let paths: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| self.tabs.index(path).is_none() && !keep_paths.contains(*path))
+            .cloned()
+            .collect();
+        for path in paths {
+            if let Some(file) = self.files.get_mut(&path)
+                && file.language_server.is_some()
+            {
+                Self::detach_open_file_lsp(file, cx);
+                detached = true;
+            }
+        }
+        if detached {
+            self.sync_lsp_registry(cx);
+        }
+    }
+
+    pub(super) fn prune_review_buffers(
+        &mut self,
+        keep_paths: &HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let candidate_paths: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| self.tabs.index(path).is_none() && !keep_paths.contains(*path))
+            .cloned()
+            .collect();
+        if candidate_paths.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for path in candidate_paths {
+            let can_remove = !self.tab_is_dirty(&path)
+                && self.files.get(&path).is_some_and(|file| {
+                    file.editor
+                        .read(cx)
+                        .edit_history_snapshot()
+                        .is_ok_and(|snapshot| {
+                            snapshot.is_none_or(|bytes| {
+                                serde_json::from_slice::<(
+                                    Vec<serde_json::Value>,
+                                    Vec<serde_json::Value>,
+                                )>(&bytes)
+                                .is_ok_and(|(undo, redo)| undo.is_empty() && redo.is_empty())
+                            })
+                        })
+                });
+            if can_remove {
+                if let Some(mut file) = self.files.remove(&path) {
+                    if file.language_server.is_some() {
+                        changed = true;
+                    }
+                    Self::detach_open_file_lsp(&mut file, cx);
+                }
+                self.lsp.external_origins.remove(&path);
+            } else if let Some(file) = self.files.get_mut(&path)
+                && file.language_server.is_some()
+            {
+                Self::detach_open_file_lsp(file, cx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_lsp_registry(cx);
+        }
+    }
+
+    pub(super) fn detach_all_language_services(&mut self, cx: &mut Context<Self>) {
+        for file in self.files.values_mut() {
+            Self::detach_open_file_lsp(file, cx);
+        }
+        if !cx.has_global::<LspRegistry>() {
+            return;
+        }
+        let ws_id = cx.entity_id();
+        cx.update_global::<LspRegistry, _>(|registry, _| {
+            _ = registry.detach_workspace(ws_id, None);
+        });
+    }
+
+    pub(super) fn detach_remote_language_services(&mut self, cx: &mut Context<Self>) {
+        let remote_domain = self.memory_domain();
+        if remote_domain == MemoryDomain::Local {
+            return;
+        }
+        for file in self.files.values_mut() {
+            if file
+                .server_project
+                .as_ref()
+                .is_some_and(|project| project.key.remote)
+            {
+                Self::detach_open_file_lsp(file, cx);
+            }
+        }
+        if !cx.has_global::<LspRegistry>() {
+            return;
+        }
+        let ws_id = cx.entity_id();
+        cx.update_global::<LspRegistry, _>(|registry, _| {
+            _ = registry.detach_workspace(ws_id, Some(&remote_domain));
+        });
+    }
+
+    pub(super) fn attach_file_if_service_running(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.connect_file_to_language_service(path, cx);
+    }
+
+    pub(super) fn on_lsp_registry_changed(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.files.keys().cloned().collect();
+        for path in paths {
+            let needs_disconnect = self.files.get(&path).is_some_and(|file| {
+                match (&file.language_server, &file.server_project) {
+                    (Some(_), Some(project)) => !self.is_language_service_active(&project.key, cx),
+                    (Some(_), None) => true,
+                    (None, Some(project)) => {
+                        self.tabs.index(&path).is_some()
+                            && self.is_language_service_active(&project.key, cx)
+                    }
+                    (None, None) => false,
+                }
+            });
+            if needs_disconnect {
+                self.connect_file_to_language_service(&path, cx);
+            }
+        }
+        let active_domain = self.memory_domain();
+        if let Some(panel) = &mut self.lsp.lsp_panel
+            && let Some(selected) = &panel.selected
+        {
+            let still_known = cx
+                .try_global::<LspRegistry>()
+                .is_some_and(|registry| registry.entries.contains_key(selected))
+                || (selected.domain == MemoryDomain::Local || selected.domain == active_domain)
+                    && self.files.values().any(|file| {
+                        file.server_project
+                            .as_ref()
+                            .is_some_and(|p| &p.key == &selected.key)
+                    });
+            if !still_known {
+                panel.selected = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn release_background_language_services(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<LspRegistry>() {
+            return;
+        }
+        let domain = self.memory_domain();
+        let active_ws = cx.entity_id();
+        let affected = cx.update_global::<LspRegistry, _>(|registry, _| {
+            registry.release_background(active_ws, &domain)
+        });
+        let mut seen = HashSet::from([cx.entity_id()]);
+        let others: Vec<_> = affected
+            .into_iter()
+            .filter_map(|(ws, _)| seen.insert(ws.entity_id()).then_some(ws))
+            .collect();
+        self.on_lsp_registry_changed(cx);
+        if !others.is_empty() {
+            cx.defer(move |cx| {
+                for ws in others {
+                    _ = ws.update(cx, |this, cx| this.on_lsp_registry_changed(cx));
+                }
+            });
+        }
+    }
+
     fn launch_language_service(
         &mut self,
         key: &ServerKey,
         managed: Option<Installed>,
         cx: &mut Context<Self>,
     ) {
-        let barriers = &mut self.lsp.worktree_language.retiring;
-        barriers.retain(|(_, _, stopped)| !stopped.is_closed());
-        let wait: Vec<_> = barriers
-            .iter()
-            .filter_map(|(id, remote, stopped)| {
-                (id == key.server_id() && *remote == key.remote).then(|| stopped.clone())
-            })
-            .collect();
+        LspRegistry::ensure(cx);
+        let rkey = self.registry_key(key);
+        let guard = self.lsp.startup_lsp.memory_guard;
+        let limit_mb = self.lsp.startup_lsp.memory_limit_mb;
+        let recency = AppCoordinator::workspace_recency_map(cx);
+        let (admit, evicted_targets, wait) = cx.update_global::<LspRegistry, _>(|registry, _| {
+            let (admit, evicted) = registry.try_admit(&rkey, guard, limit_mb, &recency);
+            let wait = registry.take_retiring_barriers(key.server_id(), &rkey.domain);
+            (admit, evicted, wait)
+        });
+        if !evicted_targets.is_empty() {
+            let mut seen = HashSet::from([cx.entity_id()]);
+            let others: Vec<_> = evicted_targets
+                .into_iter()
+                .filter_map(|(ws, _)| seen.insert(ws.entity_id()).then_some(ws))
+                .collect();
+            self.on_lsp_registry_changed(cx);
+            if !others.is_empty() {
+                cx.defer(move |cx| {
+                    for ws in others {
+                        _ = ws.update(cx, |this, cx| this.on_lsp_registry_changed(cx));
+                    }
+                });
+            }
+        }
+        if let Err(reason) = admit {
+            self.insert_language_service(key, LanguageService::Paused(reason), cx);
+            for path in self.language_service_files(key) {
+                self.connect_file_to_language_service(&path, cx);
+            }
+            cx.notify();
+            return;
+        }
+
         let wait_for_exit = move || {
             for stopped in wait {
                 _ = stopped.recv_blocking();
@@ -818,26 +1345,40 @@ impl Workspace {
                 match &key.server {
                     ServiceServer::Builtin(server) => {
                         let server = *server;
-                        let (command, source) = server
+                        let (mut command, source) = server
                             .local_command(&self.lsp.startup_lsp.server(server).command)
                             .expect("startup LSP configuration was validated");
+                        #[cfg(target_os = "linux")]
+                        let tune_rust_malloc = server == LanguageServer::Rust;
+                        #[cfg(not(target_os = "linux"))]
+                        let tune_rust_malloc = false;
                         Client::start_with_command(
                             move || {
                                 wait_for_exit();
-                                match source {
+                                let mut command = match source {
                                     CommandSource::Path => {
                                         if let Some((tools, installed)) = installed {
-                                            tools.command(server, &installed, None, None)
+                                            tools.command(server, &installed, None, None)?
                                         } else {
                                             anyhow::ensure!(
                                                 server.bundle().is_none(),
                                                 "Managed language tools have not been installed"
                                             );
-                                            Ok(server.default_command_for_root(&project))
+                                            server.default_command_for_root(&project)
                                         }
                                     }
-                                    _ => Ok(command),
+                                    _ => std::mem::replace(
+                                        &mut command,
+                                        std::process::Command::new(""),
+                                    ),
+                                };
+                                if tune_rust_malloc
+                                    && command.get_envs().all(|(k, _)| k != "MALLOC_ARENA_MAX")
+                                    && std::env::var_os("MALLOC_ARENA_MAX").is_none()
+                                {
+                                    command.env("MALLOC_ARENA_MAX", "2");
                                 }
+                                Ok(command)
                             },
                             key.root.clone(),
                             options,
@@ -878,11 +1419,12 @@ impl Workspace {
         let client = match start {
             Ok(client) => client,
             Err(error) => {
-                self.lsp.language_servers.insert(
-                    key.clone(),
+                self.insert_language_service(
+                    key,
                     LanguageService::Failed(format!(
                         "Could not start the language server: {error:#}"
                     )),
+                    cx,
                 );
                 for path in self.language_service_files(key) {
                     self.connect_file_to_language_service(&path, cx);
@@ -892,50 +1434,78 @@ impl Workspace {
             }
         };
 
-        client.stop_on_quit(cx);
         let changes = client.state_changes();
-        let watched_key = key.clone();
+        let watched_key = rkey.clone();
         let mut was_ready = client.state() == SessionState::Ready;
-        let watch = cx.spawn(async move |this, cx| {
+        let watch = (&mut **cx).spawn(async move |cx| {
             while changes.recv().await.is_ok() {
-                if this
-                    .update(cx, |this, cx| {
-                        let is_ready = matches!(
-                            this.lsp.language_servers.get(&watched_key),
-                            Some(LanguageService::Session { client, .. })
-                                if client.state() == SessionState::Ready
-                        );
-                        if is_ready && !was_ready {
-                            was_ready = true;
-                            for path in this.language_service_files(&watched_key) {
-                                this.schedule_lsp_folding_refresh(&path, 0, cx);
+                let (is_ready, attached) = cx.update_global::<LspRegistry, _>(|registry, _| {
+                    let Some(entry) = registry.entries.get(&watched_key) else {
+                        return (false, Vec::new());
+                    };
+                    let ready = entry
+                        .service
+                        .client()
+                        .is_some_and(|c| c.state() == SessionState::Ready);
+                    let list: Vec<_> = entry
+                        .attachments
+                        .values()
+                        .map(|att| att.workspace.clone())
+                        .collect();
+                    (ready, list)
+                });
+                if is_ready && !was_ready {
+                    was_ready = true;
+                    for ws in &attached {
+                        _ = ws.update(cx, |this, cx| {
+                            let active = this.tabs.active().map(Path::to_owned);
+                            for path in this.language_service_files(&watched_key.key) {
+                                if active.as_deref() == Some(path.as_path()) {
+                                    this.schedule_lsp_folding_refresh(&path, 0, cx);
+                                } else if this.tabs.index(&path).is_some() {
+                                    this.schedule_lsp_folding_refresh(&path, 150, cx);
+                                }
                                 if this.is_lean_file(&path) {
                                     this.schedule_lean_symbols_refresh(&path, 0, cx);
                                     this.sync_lean_gutter_indicators(&path, cx);
                                 }
                             }
-                        } else if !is_ready {
-                            was_ready = false;
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
+                            cx.notify();
+                        });
+                    }
+                } else {
+                    if !is_ready {
+                        was_ready = false;
+                    }
+                    for ws in &attached {
+                        _ = ws.update(cx, |_, cx| cx.notify());
+                    }
                 }
             }
-            _ = this.update(cx, |this, cx| {
-                this.language_service_exited(&watched_key, cx)
+            let first_ws = cx.update_global::<LspRegistry, _>(|registry, _| {
+                registry.entries.get(&watched_key).and_then(|entry| {
+                    entry
+                        .attachments
+                        .values()
+                        .next()
+                        .map(|att| att.workspace.clone())
+                })
             });
+            if let Some(ws) = first_ws {
+                _ = ws.update(cx, |this, cx| {
+                    this.language_service_exited(&watched_key, cx);
+                });
+            }
         });
-        self.lsp.language_servers.insert(
-            key.clone(),
+        self.insert_language_service(
+            key,
             LanguageService::Session {
                 client,
                 restart: false,
                 managed,
                 _watch: watch,
             },
+            cx,
         );
 
         for path in self.language_service_files(key) {
@@ -984,6 +1554,20 @@ impl Workspace {
         self.connect_file_to_language_service(path, cx);
 
         if super::untitled::is_untitled(path) || language.as_deref() == Some("text") {
+            return;
+        }
+        if path.is_absolute()
+            && let Some(reused) = self
+                .lsp
+                .external_origins
+                .get(path)
+                .and_then(|origin| origin.reuse_for_external(path, language.as_deref()))
+        {
+            if let Some(file) = self.files.get_mut(path) {
+                file.server_project = Some(reused);
+                self.refresh_file_language_service(path, cx);
+                cx.notify();
+            }
             return;
         }
         let repo = self.repository.clone().filter(|_| !path.is_absolute());
@@ -1036,12 +1620,38 @@ impl Workspace {
     pub(super) fn refresh_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.lsp.startup_lsp.enabled
             && let Some(project) = &self.files[path].server_project
-            && !self.lsp.language_servers.contains_key(&project.key)
         {
-            self.start_language_service(&project.key.clone(), cx);
-        } else {
-            self.connect_file_to_language_service(path, cx);
+            let existing = self.language_service(&project.key, cx);
+            if existing.is_none() {
+                if self.lsp.preview_lsp_debounce.as_deref() == Some(path) {
+                    let deferred_path = path.to_owned();
+                    let preview_task = cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(400))
+                            .await;
+                        _ = this.update(cx, |this, cx| {
+                            if this.tabs.active() == Some(deferred_path.as_path())
+                                && this.files.contains_key(&deferred_path)
+                            {
+                                this.refresh_file_language_service(&deferred_path, cx);
+                            }
+                        });
+                    });
+                    if let Some(file) = self.files.get_mut(path) {
+                        file._lsp_resolve = preview_task;
+                    }
+                    self.connect_file_to_language_service(path, cx);
+                    return;
+                }
+                self.start_language_service(&project.key.clone(), cx);
+                return;
+            }
+            if matches!(existing, Some(LanguageService::Paused(_))) {
+                self.connect_file_to_language_service(path, cx);
+                return;
+            }
         }
+        self.connect_file_to_language_service(path, cx);
     }
 
     pub(super) fn connect_file_to_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1051,7 +1661,7 @@ impl Workspace {
         }
         let connection = file.server_project.as_ref().and_then(|project| {
             let Some(LanguageService::Session { client, .. }) =
-                self.lsp.language_servers.get(&project.key)
+                self.language_service(&project.key, cx)
             else {
                 return None;
             };
@@ -1278,7 +1888,10 @@ impl Workspace {
                 panel.schedule_snapshot_alignment(cx);
             });
         }
-        self.schedule_lsp_folding_refresh(path, 0, cx);
+        self.sync_lsp_registry(cx);
+        if self.tabs.index(path).is_some() || self.is_lean_file(path) {
+            self.schedule_lsp_folding_refresh(path, 0, cx);
+        }
         if self.is_lean_file(path) {
             self.schedule_lean_symbols_refresh(path, 0, cx);
             self.sync_lean_gutter_indicators(path, cx);
@@ -1295,54 +1908,165 @@ impl Workspace {
         }
     }
 
-    fn language_service_exited(&mut self, key: &ServerKey, cx: &mut Context<Self>) {
-        let Some(LanguageService::Session { restart, .. }) = self.lsp.language_servers.get(key)
+    fn language_service_exited(&mut self, rkey: &RegistryKey, cx: &mut Context<Self>) {
+        let Some(LanguageService::Session { restart, .. }) =
+            cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey))
         else {
             return;
         };
-        if *restart {
-            self.start_language_service(key, cx);
+        let restart = *restart;
+        let workspaces = cx
+            .try_global::<LspRegistry>()
+            .and_then(|r| r.entries.get(rkey))
+            .map(|entry| {
+                entry
+                    .attachments
+                    .values()
+                    .map(|att| att.workspace.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if restart {
+            self.start_language_service(&rkey.key, cx);
         } else {
-            for path in self.language_service_files(key) {
-                if self.files[&path].language_server.is_some() {
-                    self.connect_file_to_language_service(&path, cx);
-                }
+            self.on_lsp_registry_changed(cx);
+            let current_id = cx.entity_id();
+            let others: Vec<_> = workspaces
+                .into_iter()
+                .filter(|ws| ws.entity_id() != current_id)
+                .collect();
+            if !others.is_empty() {
+                cx.defer(move |cx| {
+                    for ws in others {
+                        _ = ws.update(cx, |this, cx| this.on_lsp_registry_changed(cx));
+                    }
+                });
             }
-            cx.notify();
         }
     }
 
-    fn control_language_service(&mut self, key: &ServerKey, start: bool, cx: &mut Context<Self>) {
-        if !self.can_start_language_service(key) {
+    pub(super) fn control_language_service(
+        &mut self,
+        key: &ServerKey,
+        start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rkey = self.registry_key(key);
+        self.control_registry_service(&rkey, start, cx);
+    }
+
+    fn control_registry_service(
+        &mut self,
+        rkey: &RegistryKey,
+        start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.lsp.startup_lsp.enabled {
             return;
         }
-        if matches!(
-            self.lsp.language_servers.get(key),
-            Some(LanguageService::Checking { .. } | LanguageService::Setup(_))
-        ) {
+        let same_domain = rkey.domain == MemoryDomain::Local || rkey.domain == self.memory_domain();
+        if same_domain && !self.can_start_language_service(&rkey.key) {
             return;
         }
-        if let Some(LanguageService::Session {
-            client, restart, ..
-        }) = self.lsp.language_servers.get_mut(key)
-        {
-            match client.state() {
-                SessionState::Starting if start => return,
-                SessionState::Starting | SessionState::Ready => {
-                    *restart = start;
-                    client.stop();
-                    for path in self.language_service_files(key) {
-                        self.connect_file_to_language_service(&path, cx);
-                    }
-                    cx.notify();
-                    return;
+        enum Action {
+            Return,
+            StopClient(Client, Vec<WeakEntity<Workspace>>),
+            StartLocal,
+            ForwardStart(WeakEntity<Workspace>),
+        }
+        let action = cx
+            .try_global::<LspRegistry>()
+            .map(|registry| match registry.get(rkey) {
+                Some(LanguageService::Checking { .. } | LanguageService::Setup(_)) => {
+                    Action::Return
                 }
-                SessionState::Stopping => return,
-                SessionState::Stopped | SessionState::Failed(_) => {}
+                Some(LanguageService::Session { client, .. }) => match client.state() {
+                    SessionState::Starting if start => Action::Return,
+                    SessionState::Starting | SessionState::Ready => {
+                        let workspaces = registry
+                            .entries
+                            .get(rkey)
+                            .map(|entry| {
+                                entry
+                                    .attachments
+                                    .values()
+                                    .map(|att| att.workspace.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Action::StopClient(client.clone(), workspaces)
+                    }
+                    SessionState::Stopping => Action::Return,
+                    SessionState::Stopped | SessionState::Failed(_) => {
+                        if start {
+                            if same_domain {
+                                Action::StartLocal
+                            } else if let Some(target) = registry.entries.get(rkey).and_then(|e| {
+                                e.attachments.values().next().map(|a| a.workspace.clone())
+                            }) {
+                                Action::ForwardStart(target)
+                            } else {
+                                Action::Return
+                            }
+                        } else {
+                            Action::Return
+                        }
+                    }
+                },
+                Some(LanguageService::Paused(_) | LanguageService::Failed(_)) | None => {
+                    if !start {
+                        Action::Return
+                    } else if same_domain {
+                        Action::StartLocal
+                    } else if let Some(target) = registry
+                        .entries
+                        .get(rkey)
+                        .and_then(|e| e.attachments.values().next().map(|a| a.workspace.clone()))
+                    {
+                        Action::ForwardStart(target)
+                    } else {
+                        Action::Return
+                    }
+                }
+            });
+        match action.unwrap_or(if start && same_domain {
+            Action::StartLocal
+        } else {
+            Action::Return
+        }) {
+            Action::Return => {}
+            Action::StopClient(client, workspaces) => {
+                if cx.has_global::<LspRegistry>() {
+                    cx.update_global::<LspRegistry, _>(|registry, _| {
+                        registry.set_restart_flag(rkey, start);
+                    });
+                }
+                client.stop();
+                self.on_lsp_registry_changed(cx);
+                let current_id = cx.entity_id();
+                let others: Vec<_> = workspaces
+                    .into_iter()
+                    .filter(|ws| ws.entity_id() != current_id)
+                    .collect();
+                if !others.is_empty() {
+                    cx.defer(move |cx| {
+                        for ws in others {
+                            _ = ws.update(cx, |this, cx| this.on_lsp_registry_changed(cx));
+                        }
+                    });
+                }
             }
-        }
-        if start {
-            self.start_language_service(key, cx);
+            Action::StartLocal => {
+                self.start_language_service(&rkey.key, cx);
+            }
+            Action::ForwardStart(target) => {
+                let forward_key = rkey.key.clone();
+                cx.defer(move |cx| {
+                    _ = target.update(cx, |this, cx| {
+                        this.start_language_service(&forward_key, cx);
+                    });
+                });
+            }
         }
     }
 
@@ -1350,29 +2074,68 @@ impl Workspace {
         Some(&self.active_file()?.server_project.as_ref()?.key)
     }
 
-    fn language_service_keys(&self) -> HashSet<&ServerKey> {
-        self.lsp
-            .language_servers
-            .keys()
-            .chain(
-                self.files
+    fn registry_service_keys(
+        &self,
+        workspace_id: EntityId,
+        cx: &App,
+    ) -> (Vec<RegistryKey>, Vec<RegistryKey>) {
+        let ws_id = workspace_id;
+        let mut current: HashSet<RegistryKey> = self
+            .files
+            .values()
+            .filter_map(|file| {
+                file.server_project
+                    .as_ref()
+                    .map(|project| self.registry_key(&project.key))
+            })
+            .collect();
+        let mut other = Vec::new();
+        if let Some(registry) = cx.try_global::<LspRegistry>() {
+            for (rkey, entry) in &registry.entries {
+                if entry.attachments.contains_key(&ws_id) {
+                    current.insert(rkey.clone());
+                } else if entry
+                    .attachments
                     .values()
-                    .filter_map(|file| file.server_project.as_ref().map(|project| &project.key)),
-            )
-            .collect()
+                    .any(|att| att.workspace.upgrade().is_some())
+                {
+                    other.push(rkey.clone());
+                }
+            }
+        }
+        let mut current: Vec<_> = current.into_iter().collect();
+        current.sort_by(|a, b| {
+            a.key
+                .server_id()
+                .cmp(b.key.server_id())
+                .then_with(|| a.key.root.cmp(&b.key.root))
+        });
+        other.sort_by(|a, b| {
+            a.key
+                .server_id()
+                .cmp(b.key.server_id())
+                .then_with(|| a.key.root.cmp(&b.key.root))
+        });
+        (current, other)
     }
 
+    #[cfg(test)]
     fn language_service_state(&self, key: Option<&ServerKey>, cx: &App) -> ServiceStatus {
         let Some(key) = key else {
             return ServiceStatus::Unsupported;
         };
+        self.registry_service_state(&self.registry_key(key), cx)
+    }
+
+    fn registry_service_state(&self, rkey: &RegistryKey, cx: &App) -> ServiceStatus {
         if !self.lsp.startup_lsp.enabled {
             return ServiceStatus::Disabled;
         }
-        match self.lsp.language_servers.get(key) {
+        match cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey)) {
             None => ServiceStatus::Idle,
             Some(LanguageService::Checking { .. }) => ServiceStatus::Starting,
             Some(LanguageService::Setup(setup)) => setup.status(cx),
+            Some(LanguageService::Paused(reason)) => ServiceStatus::Paused(reason.clone()),
             Some(LanguageService::Failed(error)) => ServiceStatus::Failed(error.clone()),
             Some(LanguageService::Session { client, .. }) => match client.state() {
                 SessionState::Starting if client.is_slow_startup() => ServiceStatus::StartingSlow,
@@ -1385,87 +2148,27 @@ impl Workspace {
         }
     }
 
-    fn language_memory_process(&self, key: &ServerKey) -> Option<LanguageProcess> {
-        self.lsp
-            .language_servers
-            .get(key)?
-            .client()?
-            .memory_process()
+    fn language_service_memory(&self, rkey: &RegistryKey, cx: &App) -> Option<ProcessMemory> {
+        cx.try_global::<LspRegistry>()?.memory_for(rkey)
     }
 
-    fn language_service_memory(&self, key: &ServerKey) -> Option<ProcessMemory> {
-        self.valid_language_service_memory(key, self.lsp.lsp_panel.as_ref()?.memory.get(key)?)
+    #[cfg(test)]
+    fn language_memory_process(&self, key: &ServerKey, cx: &App) -> Option<LanguageProcess> {
+        self.language_service(key, cx)?.client()?.memory_process()
     }
 
-    fn valid_language_service_memory(
-        &self,
-        key: &ServerKey,
-        (process, memory): &(LanguageProcess, ProcessMemory),
-    ) -> Option<ProcessMemory> {
-        (self.language_memory_process(key).as_ref() == Some(process)).then_some(*memory)
-    }
-
-    fn sample_language_service_memory(&self, cx: &App) -> Task<LanguageServiceMemory> {
-        let processes: Vec<_> = self
-            .lsp
-            .language_servers
-            .keys()
-            .filter_map(|key| Some((key.clone(), self.language_memory_process(key)?)))
-            .collect();
-        if processes.is_empty() {
-            return Task::ready(HashMap::new());
-        }
-        cx.background_spawn(async move {
-            processes
-                .into_iter()
-                .filter_map(|(key, process)| {
-                    let sample = process.sample()?;
-                    Some((key, (process, sample)))
-                })
-                .collect()
-        })
-    }
-
-    fn open_language_service_panel(&mut self, selected: Option<ServerKey>, cx: &mut Context<Self>) {
+    fn open_language_service_panel(
+        &mut self,
+        selected: Option<RegistryKey>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(panel) = &mut self.lsp.lsp_panel {
             panel.selected = selected;
-            return;
+        } else {
+            self.lsp.lsp_panel = Some(LanguageServicePanel { selected });
         }
-        let remotely = self
-            .repository
-            .as_ref()
-            .is_some_and(|repo| repo.ssh.is_some());
-        let poll =
-            (self.lsp.startup_lsp.enabled && (ProcessMemory::SUPPORTED || remotely)).then(|| {
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        let Ok(sample) = this.read_with(cx, Self::sample_language_service_memory)
-                        else {
-                            return;
-                        };
-                        let samples = sample.await;
-                        if this
-                            .update(cx, |this, cx| {
-                                if let Some(panel) = &mut this.lsp.lsp_panel
-                                    && panel.memory != samples
-                                {
-                                    panel.memory = samples;
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        cx.background_executor().timer(Duration::from_secs(2)).await;
-                    }
-                })
-            });
-        self.lsp.lsp_panel = Some(LanguageServicePanel {
-            selected,
-            memory: HashMap::new(),
-            _poll_memory: poll,
-        });
+        LspRegistry::ensure(cx);
+        LspRegistry::evaluate_in_app(cx);
     }
 
     pub(super) fn language_service_progress(
@@ -1476,7 +2179,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let project = file.server_project.as_ref()?;
-        let client = self.lsp.language_servers.get(&project.key)?.client()?;
+        let client = self.language_service(&project.key, cx)?.client()?;
         if let Some(progress) = client.progress() {
             let label = progress_label(&progress);
             return Some(
@@ -1514,7 +2217,7 @@ impl Workspace {
             );
         }
         if client.is_slow_startup() {
-            let key = project.key.clone();
+            let key = self.registry_key(&project.key);
             let label = t!("lsp.starting_slow");
             let tooltip = t!("lsp.starting_slow_tooltip").into_owned();
             return Some(
@@ -1553,14 +2256,18 @@ impl Workspace {
         None
     }
 
-    fn language_service_overview(&self, cx: &App) -> (ServiceSignal, String) {
+    fn language_service_overview(
+        &self,
+        workspace_id: EntityId,
+        cx: &App,
+    ) -> (ServiceSignal, String) {
         let mut counts = [0; ServiceSignal::PRIORITY.len()];
-        for key in self.language_service_keys() {
-            let status = self.language_service_state(Some(key), cx);
-            let working = self
-                .lsp
-                .language_servers
-                .get(key)
+        let (current, other) = self.registry_service_keys(workspace_id, cx);
+        for key in current.iter().chain(other.iter()) {
+            let status = self.registry_service_state(key, cx);
+            let working = cx
+                .try_global::<LspRegistry>()
+                .and_then(|r| r.get(key))
                 .and_then(LanguageService::client)
                 .is_some_and(|client| client.progress().is_some());
             counts[status.signal(working) as usize] += 1;
@@ -1586,10 +2293,16 @@ impl Workspace {
         (signal, summary)
     }
 
-    fn language_service_control_state(&self, key: &ServerKey, cx: &App) -> ServiceControlState {
-        let status = self.language_service_state(Some(key), cx);
-        let service = self.lsp.language_servers.get(key);
-        let controllable = self.can_start_language_service(key)
+    fn registry_service_control_state(&self, rkey: &RegistryKey, cx: &App) -> ServiceControlState {
+        let status = self.registry_service_state(rkey, cx);
+        let service = cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey));
+        let same_domain = rkey.domain == MemoryDomain::Local || rkey.domain == self.memory_domain();
+        let can_control_key = if same_domain {
+            self.can_start_language_service(&rkey.key)
+        } else {
+            self.lsp.startup_lsp.enabled
+        };
+        let controllable = can_control_key
             && !matches!(
                 service,
                 Some(LanguageService::Checking { .. } | LanguageService::Setup(_))
@@ -1622,9 +2335,30 @@ impl Workspace {
         colors: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let (signal, summary) = self.language_service_overview(cx);
+        let (signal, summary) = self.language_service_overview(cx.entity_id(), cx);
         let tooltip = t!("lsp.tooltip", status = summary).into_owned();
-        let (glyph, color) = signal.style(colors, cx);
+        let (glyph, mut color) = signal.style(colors, cx);
+        let domain = self.memory_domain();
+        let budget = cx.try_global::<LspRegistry>().map(|registry| {
+            registry.domain_budget(
+                &domain,
+                self.lsp.startup_lsp.memory_guard,
+                self.lsp.startup_lsp.memory_limit_mb,
+            )
+        });
+        let trigger_label = match budget {
+            Some(budget) if budget.level != GuardLevel::Normal => {
+                if matches!(signal, ServiceSignal::Ready | ServiceSignal::Inactive) {
+                    color = match budget.level {
+                        GuardLevel::Elevated => colors.warning,
+                        GuardLevel::Critical => colors.danger,
+                        GuardLevel::Normal => color,
+                    };
+                }
+                format!("LSP · {}", super::format_binary_size(budget.used_lsp_bytes))
+            }
+            _ => "LSP".to_owned(),
+        };
         let workspace = cx.weak_entity();
         let popover = Popover::new("language-service")
             .dropdown_motion()
@@ -1658,7 +2392,7 @@ impl Workspace {
                         !matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
                         |button| button.icon(icon(glyph, color, 12.)),
                     )
-                    .label("LSP"),
+                    .label(trigger_label),
             )
             .content({
                 let workspace = workspace.clone();
@@ -1683,7 +2417,6 @@ impl Workspace {
             .when(self.lsp.lsp_panel.is_none(), |trigger| {
                 trigger.managed_tooltip_request(false, move |bounds, window, cx| {
                     Some(LanguageServiceTooltip::request(
-                        workspace.clone(),
                         tooltip.clone(),
                         bounds,
                         window,
@@ -1702,7 +2435,8 @@ impl Workspace {
         colors: Palette,
         cx: &App,
     ) -> impl IntoElement {
-        let keys = self.language_service_keys();
+        let workspace_id = workspace.entity_id();
+        let (current_keys, other_keys) = self.registry_service_keys(workspace_id, cx);
         let panel = v_flex()
             .debug_selector(|| "language-service-panel".into())
             .w(px(344.).min((viewport.width - px(42.)).max(px(0.))))
@@ -1714,7 +2448,7 @@ impl Workspace {
             .lsp_panel
             .as_ref()
             .and_then(|panel| panel.selected.as_ref())
-            && keys.contains(key)
+            && (current_keys.contains(key) || other_keys.contains(key))
         {
             let back_workspace = workspace.clone();
             panel
@@ -1743,75 +2477,162 @@ impl Workspace {
                         .overflow_y_popup_scrollbar(),
                 )
         } else {
-            let mut services: Vec<_> = keys
-                .into_iter()
-                .map(|key| {
-                    let program = self.language_service_program(key);
-                    let name = service_name(&program).to_owned();
-                    let control = self.language_service_control_state(key, cx);
-                    (key, name, self.language_service_memory(key), control)
-                })
-                .collect();
-            services.sort_by(|(left, left_name, _, _), (right, right_name, _, _)| {
-                left_name
-                    .cmp(right_name)
-                    .then_with(|| left.root.cmp(&right.root))
-                    .then_with(|| left.server_id().cmp(right.server_id()))
-                    .then_with(|| left.remote.cmp(&right.remote))
-            });
+            let build_entries = |keys: Vec<RegistryKey>| -> Vec<_> {
+                let mut services: Vec<_> = keys
+                    .into_iter()
+                    .map(|rkey| {
+                        let program = self.registry_service_program(&rkey, cx);
+                        let name = service_name(&program).to_owned();
+                        let control = self.registry_service_control_state(&rkey, cx);
+                        let memory = self.language_service_memory(&rkey, cx);
+                        (rkey, name, memory, control)
+                    })
+                    .collect();
+                services.sort_by(|(left, left_name, _, _), (right, right_name, _, _)| {
+                    left_name
+                        .cmp(right_name)
+                        .then_with(|| left.key.root.cmp(&right.key.root))
+                        .then_with(|| left.key.server_id().cmp(right.key.server_id()))
+                        .then_with(|| left.key.remote.cmp(&right.key.remote))
+                });
+                services
+            };
+            let current_services = build_entries(current_keys);
+            let other_services = build_entries(other_keys);
+            let has_other_windows = !other_services.is_empty();
 
             let mut any_controllable = false;
             let mut any_running_or_starting = false;
             let mut restartable_keys = Vec::new();
             let mut stoppable_keys = Vec::new();
-            for (key, _, _, control) in &services {
+            let mut sample_iter = Vec::new();
+            for (rkey, _, memory, control) in current_services.iter().chain(other_services.iter()) {
+                if let Some(sample) = memory {
+                    sample_iter.push(*sample);
+                }
                 if control.controllable {
                     any_controllable = true;
                     if control.running || control.starting {
                         any_running_or_starting = true;
                     }
                     if !control.start_disabled {
-                        restartable_keys.push((*key).clone());
+                        restartable_keys.push(rkey.clone());
                     }
                     if !control.stop_disabled {
-                        stoppable_keys.push((*key).clone());
+                        stoppable_keys.push(rkey.clone());
                     }
                 }
             }
 
-            let total = total_memory(services.iter().filter_map(|(_, _, sample, _)| *sample));
-            let count = services.len();
+            let domain = self.memory_domain();
+            let budget = cx
+                .try_global::<LspRegistry>()
+                .map(|registry| {
+                    registry.domain_budget(
+                        &domain,
+                        self.lsp.startup_lsp.memory_guard,
+                        self.lsp.startup_lsp.memory_limit_mb,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    guard::DomainBudget::fallback(
+                        total_memory(sample_iter.iter().copied()).unwrap_or(0),
+                        self.lsp.startup_lsp.memory_guard,
+                        self.lsp.startup_lsp.memory_limit_mb,
+                    )
+                });
+            let total = total_memory(sample_iter.into_iter());
+            let count = current_services.len() + other_services.len();
             let count_label = if count == 1 {
                 t!("lsp.service_count_one", count = count)
             } else {
                 t!("lsp.service_count_other", count = count)
             };
-            let summary = format!("{} · {}", count_label, memory_label(total));
+            let used_text = memory_label(total);
+            let pressured = budget.level != GuardLevel::Normal;
+            let summary = if pressured {
+                format!(
+                    "{count_label} · {} / {}",
+                    super::format_binary_size(budget.used_lsp_bytes),
+                    super::format_binary_size(budget.budget_bytes)
+                )
+            } else {
+                format!("{count_label} · {used_text}")
+            };
+            let summary_color = match budget.level {
+                GuardLevel::Normal => colors.muted,
+                GuardLevel::Elevated => colors.warning,
+                GuardLevel::Critical => colors.danger,
+            };
+            let bar_color = match budget.level {
+                GuardLevel::Normal => cx.theme().success,
+                GuardLevel::Elevated => colors.warning,
+                GuardLevel::Critical => colors.danger,
+            };
+            let bar_ratio = if total.is_some() || budget.used_lsp_bytes > 0 {
+                budget.ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
             let empty = if self.lsp.startup_lsp.enabled {
                 t!("lsp.no_services")
             } else {
                 t!("lsp.disabled")
             };
             let list_height = if any_controllable {
-                (body_height - px(36.)).max(px(0.))
+                (body_height - px(40.)).max(px(0.))
             } else {
                 body_height
             };
+            let is_empty = current_services.is_empty() && other_services.is_empty();
             let rows = v_flex()
                 .id("language-service-list")
-                .when(services.is_empty(), |rows| {
+                .when(is_empty, |rows| {
                     rows.child(div().py_2().text_color(colors.muted).child(empty))
                 })
-                .children(services.into_iter().map(|(key, name, memory, control)| {
-                    self.language_service_row(
-                        key, name, memory, control, &workspace, &focus, colors, cx,
-                    )
-                }))
+                .children(
+                    current_services
+                        .into_iter()
+                        .map(|(rkey, name, memory, control)| {
+                            self.language_service_row(
+                                &rkey, true, name, memory, control, &workspace, &focus, colors, cx,
+                            )
+                        }),
+                )
                 .children(self.worktree_language_controls(workspace.clone(), colors))
+                .when(has_other_windows, |rows| {
+                    rows.child(
+                        div()
+                            .px(px(4.))
+                            .pt_2()
+                            .pb(px(2.))
+                            .text_size(px(11.))
+                            .font_medium()
+                            .text_color(colors.muted)
+                            .debug_selector(|| "language-service-group-other".into())
+                            .child(t!("lsp.other_windows")),
+                    )
+                    .children(
+                        other_services
+                            .into_iter()
+                            .map(|(rkey, name, memory, control)| {
+                                self.language_service_row(
+                                    &rkey, false, name, memory, control, &workspace, &focus,
+                                    colors, cx,
+                                )
+                            }),
+                    )
+                })
                 .max_h(list_height)
                 .overflow_y_popup_scrollbar();
+
+            let show_release_background = pressured
+                && cx.try_global::<LspRegistry>().is_some_and(|registry| {
+                    registry.has_releasable_background(workspace_id, &domain)
+                });
             let footer = any_controllable.then(|| {
-                let (signal, overview_summary) = self.language_service_overview(cx);
+                let (signal, overview_summary) = self.language_service_overview(workspace_id, cx);
                 let (glyph, signal_color) = signal.style(colors, cx);
                 let restart_all_disabled = restartable_keys.is_empty();
                 let stop_all_disabled = stoppable_keys.is_empty();
@@ -1826,6 +2647,7 @@ impl Workspace {
                 );
                 let stop_all_color = action_icon_color(stop_all_disabled, colors.danger, colors);
                 let restart_workspace = workspace.clone();
+                let release_workspace = workspace.clone();
                 let stop_workspace = workspace.clone();
                 h_flex()
                     .debug_selector(|| "language-service-footer".into())
@@ -1866,30 +2688,53 @@ impl Workspace {
                             .flex_shrink_0()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                action_button("language-service-restart-all")
-                                    .debug_selector(|| "language-service-restart-all".into())
-                                    .small()
-                                    .secondary()
-                                    .disabled(restart_all_disabled)
-                                    .icon(lsp_restart_icon(
-                                        any_running_or_starting,
-                                        restart_all_color,
-                                        12.,
-                                    ))
-                                    .label(if any_running_or_starting {
-                                        t!("lsp.restart_all")
-                                    } else {
-                                        t!("lsp.start_all")
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        _ = restart_workspace.update(cx, |this, cx| {
-                                            for key in &restartable_keys {
-                                                this.control_language_service(key, true, cx);
-                                            }
-                                        });
-                                    }),
-                            )
+                            .when(show_release_background, |actions| {
+                                actions.child(
+                                    action_button("language-service-release-background")
+                                        .debug_selector(|| {
+                                            "language-service-release-background".into()
+                                        })
+                                        .small()
+                                        .custom(tinted_ghost_variant(
+                                            colors.warning,
+                                            colors.ink,
+                                            cx,
+                                        ))
+                                        .icon(icon(IconName::Minimize2, colors.warning, 12.))
+                                        .label(t!("lsp.release_background"))
+                                        .on_click(move |_, _, cx| {
+                                            _ = release_workspace.update(cx, |this, cx| {
+                                                this.release_background_language_services(cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(!show_release_background, |actions| {
+                                actions.child(
+                                    action_button("language-service-restart-all")
+                                        .debug_selector(|| "language-service-restart-all".into())
+                                        .small()
+                                        .secondary()
+                                        .disabled(restart_all_disabled)
+                                        .icon(lsp_restart_icon(
+                                            any_running_or_starting,
+                                            restart_all_color,
+                                            12.,
+                                        ))
+                                        .label(if any_running_or_starting {
+                                            t!("lsp.restart_all")
+                                        } else {
+                                            t!("lsp.start_all")
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            _ = restart_workspace.update(cx, |this, cx| {
+                                                for key in &restartable_keys {
+                                                    this.control_registry_service(key, true, cx);
+                                                }
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
                                 action_button("language-service-stop-all")
                                     .debug_selector(|| "language-service-stop-all".into())
@@ -1901,13 +2746,19 @@ impl Workspace {
                                     .on_click(move |_, _, cx| {
                                         _ = stop_workspace.update(cx, |this, cx| {
                                             for key in &stoppable_keys {
-                                                this.control_language_service(key, false, cx);
+                                                this.control_registry_service(key, false, cx);
                                             }
                                         });
                                     }),
                             ),
                     )
             });
+
+            let header_title = if let Some(host) = domain.host_label() {
+                format!("{} · {host}", t!("common.language_server"))
+            } else {
+                t!("common.language_server").into_owned()
+            };
             panel
                 .child(
                     h_flex()
@@ -1921,35 +2772,56 @@ impl Workspace {
                                 .truncate()
                                 .font_semibold()
                                 .text_size(px(13.))
-                                .child(t!("common.language_server")),
+                                .child(header_title),
                         )
                         .child(
                             div()
                                 .id("language-service-summary")
                                 .flex_shrink_0()
-                                .text_color(colors.muted)
+                                .text_color(summary_color)
                                 .debug_selector({
                                     let summary = summary.clone();
                                     move || format!("language-service-summary: {summary}")
                                 })
-                                .managed_tooltip(|window, cx| {
-                                    Tooltip::new(t!("lsp.total_memory_hint").into_owned())
-                                        .build(window, cx)
-                                })
                                 .child(summary),
                         ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "language-service-memory-bar".into())
+                        .w_full()
+                        .h(px(2.5))
+                        .rounded(px(2.))
+                        .bg(colors.border.opacity(0.65))
+                        .overflow_hidden()
+                        .when(bar_ratio > 0.0, |track| {
+                            track.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(bar_ratio))
+                                    .rounded(px(2.))
+                                    .bg(bar_color),
+                            )
+                        }),
                 )
                 .child(rows)
                 .children(footer)
         }
     }
 
-    fn language_service_program(&self, key: &ServerKey) -> String {
+    fn language_service_program(&self, key: &ServerKey, cx: &App) -> String {
+        let rkey = self.registry_key(key);
+        self.registry_service_program(&rkey, cx)
+    }
+
+    fn registry_service_program(&self, rkey: &RegistryKey, cx: &App) -> String {
+        let key = &rkey.key;
+        let service = cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey));
         match &key.server {
             ServiceServer::Builtin(server) => {
                 if key.remote
                     || matches!(
-                        self.lsp.language_servers.get(key),
+                        service,
                         Some(
                             LanguageService::Setup(_)
                                 | LanguageService::Session {
@@ -1974,7 +2846,8 @@ impl Workspace {
 
     fn language_service_row(
         &self,
-        key: &ServerKey,
+        rkey: &RegistryKey,
+        in_current_window: bool,
         name: String,
         memory: Option<ProcessMemory>,
         control: ServiceControlState,
@@ -1982,12 +2855,11 @@ impl Workspace {
         focus: &FocusHandle,
         colors: Palette,
         cx: &App,
-    ) -> impl IntoElement {
-        let status = self.language_service_state(Some(key), cx);
-        let progress = self
-            .lsp
-            .language_servers
-            .get(key)
+    ) -> impl IntoElement + use<> {
+        let key = &rkey.key;
+        let status = self.registry_service_state(rkey, cx);
+        let service = cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey));
+        let progress = service
             .and_then(LanguageService::client)
             .and_then(Client::progress);
         let signal = status.signal(progress.is_some());
@@ -2005,32 +2877,37 @@ impl Workspace {
             .unwrap_or_else(|| status.label().into_owned());
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
+        rkey.hash(&mut hasher);
         let row_id = hasher.finish();
-        let ssh = self
-            .repository
-            .as_ref()
-            .and_then(|repo| repo.ssh.as_ref())
-            .filter(|_| key.remote);
+        let ssh_host = rkey.domain.host_label().map(str::to_owned).or_else(|| {
+            self.repository
+                .as_ref()
+                .and_then(|repo| repo.ssh.as_ref())
+                .filter(|_| key.remote)
+                .map(|ssh| ssh.target().host.clone())
+        });
         let root = paths::display(&key.root);
         let server_id = key.server_id();
         let selector = format!("language-service-row:{server_id}:{root}");
-        let short_root = self
-            .repository
-            .as_ref()
-            .and_then(|repo| key.root.strip_prefix(&repo.root).ok())
-            .map(|relative| {
-                if relative.as_os_str().is_empty() {
-                    ".".into()
-                } else {
-                    paths::display(relative)
-                }
-            })
-            .unwrap_or_else(|| root.clone());
-        let location = ssh
-            .map(|ssh| format!("{short_root} · {}", ssh.target().host))
+        let short_root = if in_current_window {
+            self.repository
+                .as_ref()
+                .and_then(|repo| key.root.strip_prefix(&repo.root).ok())
+                .map(|relative| {
+                    if relative.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        paths::display(relative)
+                    }
+                })
+                .unwrap_or_else(|| root.clone())
+        } else {
+            root.clone()
+        };
+        let location = ssh_host
+            .map(|host| format!("{short_root} · {host}"))
             .unwrap_or(short_root);
-        let current = self.active_language_service_key() == Some(key);
+        let current = in_current_window && self.active_language_service_key() == Some(key);
         let memory = memory_label(memory.map(|sample| sample.bytes));
         let mut accessibility_label = format!("{name} · {location} · {state} · {memory}");
         if current {
@@ -2038,7 +2915,7 @@ impl Workspace {
             accessibility_label.push_str(&t!("lsp.current_file"));
         }
 
-        let detail_key = key.clone();
+        let detail_key = rkey.clone();
         let detail_workspace = workspace.clone();
         let detail_focus = focus.clone();
         let open_detail: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
@@ -2066,8 +2943,8 @@ impl Workspace {
         let stop_tooltip: SharedString = t!("lsp.stop_server", server = &name).into_owned().into();
         let restart_selector = format!("language-service-row-restart:{server_id}:{root}");
         let stop_selector = format!("language-service-row-stop:{server_id}:{root}");
-        let restart_key = key.clone();
-        let stop_key = key.clone();
+        let restart_key = rkey.clone();
+        let stop_key = rkey.clone();
         let restart_workspace = workspace.clone();
         let stop_workspace = workspace.clone();
 
@@ -2184,7 +3061,7 @@ impl Workspace {
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     _ = restart_workspace.update(cx, |this, cx| {
-                                        this.control_language_service(&restart_key, true, cx);
+                                        this.control_registry_service(&restart_key, true, cx);
                                     });
                                 }),
                         )
@@ -2204,7 +3081,7 @@ impl Workspace {
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     _ = stop_workspace.update(cx, |this, cx| {
-                                        this.control_language_service(&stop_key, false, cx);
+                                        this.control_registry_service(&stop_key, false, cx);
                                     });
                                 }),
                         ),
@@ -2226,14 +3103,15 @@ impl Workspace {
 
     fn language_service_detail(
         &self,
-        key: &ServerKey,
+        rkey: &RegistryKey,
         workspace: WeakEntity<Self>,
         colors: Palette,
         cx: &App,
     ) -> Div {
-        let status = self.language_service_state(Some(key), cx);
-        let control = self.language_service_control_state(key, cx);
-        let service = self.lsp.language_servers.get(key);
+        let key = &rkey.key;
+        let status = self.registry_service_state(rkey, cx);
+        let control = self.registry_service_control_state(rkey, cx);
+        let service = cx.try_global::<LspRegistry>().and_then(|r| r.get(rkey));
         let setup = match service {
             Some(LanguageService::Setup(setup)) => Some(setup),
             _ => None,
@@ -2248,19 +3126,24 @@ impl Workspace {
                 .or_else(|| managed.map(|tool| tool.version.clone())),
             _ => setup.map(|setup| setup.version().to_owned()),
         };
-        let memory = memory_label(self.language_service_memory(key).map(|sample| sample.bytes));
-        let program = self.language_service_program(key);
+        let memory = memory_label(
+            self.language_service_memory(rkey, cx)
+                .map(|sample| sample.bytes),
+        );
+        let program = self.registry_service_program(rkey, cx);
         let name = service_name(&program).to_owned();
         let service_label = version.as_deref().map_or_else(
             || program.clone(),
             |version| format!("{program} · {version}"),
         );
         let root_display = paths::display(&key.root);
-        let ssh = self
-            .repository
-            .as_ref()
-            .and_then(|repo| repo.ssh.as_ref())
-            .filter(|_| key.remote);
+        let ssh_host = rkey.domain.host_label().map(str::to_owned).or_else(|| {
+            self.repository
+                .as_ref()
+                .and_then(|repo| repo.ssh.as_ref())
+                .filter(|_| key.remote)
+                .map(|ssh| ssh.target().host.clone())
+        });
         let progress = service
             .and_then(LanguageService::client)
             .and_then(Client::progress);
@@ -2271,6 +3154,10 @@ impl Workspace {
                     .and_then(Client::stderr_tail)
             })
             .flatten();
+        let guard_peak_bytes = match &status {
+            ServiceStatus::Paused(PauseReason::MemoryGuard { peak_bytes, .. }) => Some(*peak_bytes),
+            _ => None,
+        };
         let status_label = status.label();
         let last_error_text = if let Some(setup) = setup {
             setup.error(cx)
@@ -2286,7 +3173,7 @@ impl Workspace {
             status: status_label.as_ref(),
             memory: &memory,
             root: &root_display,
-            ssh_host: ssh.map(|ssh| ssh.target().host.as_str()),
+            ssh_host: ssh_host.as_deref(),
             last_error: last_error_text.as_deref(),
         });
 
@@ -2370,10 +3257,10 @@ impl Workspace {
                 colors,
             ))
             .child(service_detail(t!("lsp.project_root"), root_display, colors))
-            .when_some(ssh, |panel, ssh| {
+            .when_some(ssh_host.as_deref(), |panel, host| {
                 panel.child(service_detail(
                     t!("common.ssh_host"),
-                    ssh.target().host.clone(),
+                    host.to_owned(),
                     colors,
                 ))
             })
@@ -2404,7 +3291,8 @@ impl Workspace {
                 )
             });
 
-        let key = key.clone();
+        let rkey = rkey.clone();
+        let server_key = rkey.key.clone();
         if let Some(setup) = setup {
             panel = panel
                 .children(setup.progress_panel(cx, colors))
@@ -2429,7 +3317,7 @@ impl Workspace {
                                 })
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |this, cx| {
-                                        this.install_language_service_tools(&key, cx);
+                                        this.install_language_service_tools(&server_key, cx);
                                     });
                                 }),
                         )
@@ -2437,7 +3325,8 @@ impl Workspace {
                 );
         } else if status.controls() {
             let stop_workspace = workspace.clone();
-            let stop_key = key.clone();
+            let stop_key = rkey.clone();
+            let is_paused = matches!(status, ServiceStatus::Paused(_));
             let start_tint = if control.running {
                 colors.accent
             } else {
@@ -2447,6 +3336,9 @@ impl Workspace {
             let stop_icon_color = action_icon_color(control.stop_disabled, colors.danger, colors);
             let is_slow_startup = status == ServiceStatus::StartingSlow;
             panel = panel
+                .when_some(guard_peak_bytes, |panel, peak_bytes| {
+                    panel.child(memory_guard_notice(peak_bytes, colors))
+                })
                 .when_some(
                     match status {
                         ServiceStatus::Failed(error) => Some(error),
@@ -2469,13 +3361,15 @@ impl Workspace {
                                 .icon(lsp_restart_icon(control.running, start_icon_color, 12.))
                                 .label(if control.running {
                                     t!("lsp.restart")
+                                } else if is_paused {
+                                    t!("lsp.resume")
                                 } else {
                                     t!("lsp.start")
                                 })
                                 .tooltip(t!("lsp.shared_server"))
                                 .on_click(move |_, _, cx| {
                                     _ = workspace.update(cx, |this, cx| {
-                                        this.control_language_service(&key, true, cx);
+                                        this.control_registry_service(&rkey, true, cx);
                                     });
                                 }),
                         )
@@ -2490,7 +3384,7 @@ impl Workspace {
                                 .tooltip(t!("lsp.shared_server"))
                                 .on_click(move |_, _, cx| {
                                     _ = stop_workspace.update(cx, |this, cx| {
-                                        this.control_language_service(&stop_key, false, cx);
+                                        this.control_registry_service(&stop_key, false, cx);
                                     });
                                 }),
                         ),
@@ -2623,6 +3517,24 @@ fn progress_circle(
         .accessibility_label(label.clone())
         .loading(progress.percentage.is_none())
         .value(progress.percentage.unwrap_or_default() as f32)
+}
+
+fn memory_guard_notice(peak_bytes: u64, colors: Palette) -> impl IntoElement {
+    let size = super::format_binary_size(peak_bytes);
+    v_flex()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(colors.soft)
+        .text_color(colors.warning)
+        .debug_selector(|| "language-service-memory-guard-notice".into())
+        .child(div().font_semibold().child(t!("lsp.paused_memory_guard")))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors.muted)
+                .child(t!("lsp.guard_paused_notice", size = size)),
+        )
 }
 
 fn slow_startup_notice(output: Option<String>, colors: Palette) -> impl IntoElement {
@@ -2897,7 +3809,9 @@ mod tests {
                     let view = workspace.read(cx);
                     let file = view.active_file().unwrap();
                     let key = &file.server_project.as_ref().unwrap().key;
-                    let LanguageService::Session { client, .. } = &view.lsp.language_servers[key]
+                    let LanguageService::Session { client, .. } = view
+                        .language_service(key, cx)
+                        .expect("Expected a running language server")
                     else {
                         panic!("Expected a running language server");
                     };
@@ -3619,7 +4533,7 @@ while True:
                     .unwrap()
                     .key;
                 matches!(
-                    view.lsp.language_servers.get(key),
+                    view.language_service(key, cx),
                     Some(LanguageService::Session { client, .. })
                         if client.state() == SessionState::Stopped
                 )

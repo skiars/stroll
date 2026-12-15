@@ -97,7 +97,7 @@ pub(super) fn with_workspace_editor(
                         !expect_server || (file.language_server.is_some()
                             && file.server_project.as_ref().is_some_and(|project| {
                                 matches!(
-                                    workspace.lsp.language_servers.get(&project.key),
+                                    workspace.language_service(&project.key, cx),
                                     Some(LanguageService::Session { client, .. }) if client.state() == SessionState::Ready
                                 )
                             }))
@@ -1660,7 +1660,7 @@ fn workspace_routes_vue_and_typescript_to_the_same_session() -> Result<()> {
                             workspace.files.get(Path::new(file)).is_some_and(|file| {
                                 file.language_server.is_some()
                                     && file.server_project.as_ref().is_some_and(|project| {
-                                        matches!(workspace.lsp.language_servers.get(&project.key),
+                                        matches!(workspace.language_service(&project.key, cx),
                                             Some(LanguageService::Session { client, .. })
                                             if client.state() == SessionState::Ready)
                                     })

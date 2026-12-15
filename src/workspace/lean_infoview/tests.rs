@@ -324,7 +324,7 @@ fn with_lean_workspace(
                     file.language_server.is_some()
                         && file.server_project.as_ref().is_some_and(|project| {
                             matches!(
-                                ws.lsp.language_servers.get(&project.key),
+                                ws.language_service(&project.key, cx),
                                 Some(LanguageService::Session { client, .. })
                                     if client.state() == crate::lsp::SessionState::Ready
                             )
@@ -697,14 +697,14 @@ fn lean_infoview_missing_or_failed_server_shows_no_server_message() -> Result<()
         let ws = workspace.read(cx);
         let live = ws.lean_infoview.live.as_ref().unwrap();
         assert_eq!(
-            ws.live_placeholder_message(live).as_ref(),
+            ws.live_placeholder_message(live, cx).as_ref(),
             rust_i18n::t!("lean_infoview.no_server").as_ref()
         );
     });
 
     // Also verify failed LanguageService state yields no_server rather than waiting_for_server.
     visual.update(|_, cx| {
-        workspace.update(cx, |ws, _cx| {
+        workspace.update(cx, |ws, cx| {
             let key = ws
                 .files
                 .get(Path::new("Main.lean"))
@@ -712,13 +712,11 @@ fn lean_infoview_missing_or_failed_server_shows_no_server_message() -> Result<()
                 .map(|p| p.key.clone());
             if let Some(key) = key {
                 ws.lsp.startup_lsp.enabled = true;
-                ws.lsp
-                    .language_servers
-                    .insert(key, LanguageService::Failed("lean failed".into()));
+                ws.insert_language_service(&key, LanguageService::Failed("lean failed".into()), cx);
             }
             let live = ws.lean_infoview.live.as_ref().unwrap();
             assert_eq!(
-                ws.live_placeholder_message(live).as_ref(),
+                ws.live_placeholder_message(live, cx).as_ref(),
                 rust_i18n::t!("lean_infoview.no_server").as_ref()
             );
         });

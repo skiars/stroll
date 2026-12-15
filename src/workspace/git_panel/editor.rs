@@ -3396,6 +3396,15 @@ impl GitPanel {
         ))
     }
 
+    pub(in crate::workspace) fn review_origin_file_path(&self) -> Option<&str> {
+        self.review
+            .as_ref()?
+            .detail
+            .files
+            .first()
+            .map(|file| file.path.as_str())
+    }
+
     pub(in crate::workspace) fn schedule_snapshot_alignment(&self, cx: &mut Context<Self>) {
         if !self.review.as_ref().is_some_and(|review| {
             super::review::aligns_historical_snapshots(&review.detail.comparison)
@@ -3929,10 +3938,22 @@ impl GitPanel {
         let panel = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             _ = workspace.update(cx, |workspace, cx| {
+                if !paths.is_empty() {
+                    workspace.detach_review_buffer_lsp(&paths, cx);
+                }
                 for path in paths {
                     if let Some(file) = workspace.files.get(&path) {
+                        let needs_lsp =
+                            file.language_server.is_none() && file.server_project.is_some();
                         file.editor
                             .update(cx, |editor, cx| editor.prepare_language(window, cx));
+                        if needs_lsp {
+                            if workspace.should_auto_start_review_lsp(cx) {
+                                workspace.refresh_file_language_service(&path, cx);
+                            } else {
+                                workspace.attach_file_if_service_running(&path, cx);
+                            }
+                        }
                         continue;
                     }
                     let panel = panel.clone();

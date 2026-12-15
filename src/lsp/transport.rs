@@ -21,8 +21,50 @@ const STDERR_TAIL_BYTES: usize = 4096;
 const GRACEFUL_TERM_TIMEOUT: Duration = Duration::from_millis(500);
 const TERM_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+#[cfg(windows)]
+struct JobGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+
+#[cfg(windows)]
+impl JobGuard {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        #[link(name = "stroll_conpty")]
+        unsafe extern "C" {
+            fn reader_job_create_and_assign(
+                process: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        let job = unsafe { reader_job_create_and_assign(child.as_raw_handle()) };
+        (!job.is_null()).then_some(Self(job))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        #[link(name = "stroll_conpty")]
+        unsafe extern "C" {
+            fn reader_job_close(job: *mut std::ffi::c_void);
+        }
+
+        if !self.0.is_null() {
+            unsafe { reader_job_close(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 pub(super) struct Transport {
     child: Child,
+    #[cfg(unix)]
+    pgid: u32,
+    #[cfg(windows)]
+    job: Option<JobGuard>,
     local_process: Option<LocalProcess>,
     output: Option<SyncSender<Value>>,
 }
@@ -41,17 +83,51 @@ impl Transport {
         if let Some(root) = root {
             command.current_dir(root);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                let parent_pid = unsafe { libc::getpid() };
+                // SAFETY: pre_exec runs in the forked child before execve; only async-signal-safe syscalls are used.
+                unsafe {
+                    command.pre_exec(move || {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
+                        let path = b"/proc/self/oom_score_adj\0";
+                        let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+                        if fd >= 0 {
+                            let val = b"700";
+                            _ = libc::write(fd, val.as_ptr().cast(), val.len());
+                            libc::close(fd);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        #[cfg(unix)]
+        let pgid = child.id();
+        #[cfg(windows)]
+        let job = JobGuard::attach(&child);
         let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
         let stderr = child.stderr.take().expect("piped stderr");
         let (outgoing, messages) = mpsc::sync_channel::<Value>(256);
         let transport = Self {
             child,
+            #[cfg(unix)]
+            pgid,
+            #[cfg(windows)]
+            job,
             local_process,
             output: Some(outgoing),
         };
@@ -141,31 +217,43 @@ impl Drop for Transport {
             process.set_pid(0);
         }
         drop(self.output.take());
-        terminate_child(&mut self.child);
+        terminate_child(
+            &mut self.child,
+            #[cfg(unix)]
+            self.pgid,
+        );
+        #[cfg(windows)]
+        drop(self.job.take());
     }
 }
 
-fn terminate_child(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
+fn terminate_child(child: &mut Child, #[cfg(unix)] pgid: u32) {
+    let already_exited = matches!(child.try_wait(), Ok(Some(_)));
     #[cfg(unix)]
     {
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        if !already_exited && pgid > 1 {
+            unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGTERM) };
             let deadline = Instant::now() + GRACEFUL_TERM_TIMEOUT;
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => {
+                        // Reap/kill any straggling descendants in the same process group.
+                        crate::process_memory::kill_process_group(pgid, Duration::from_millis(50));
+                        return;
+                    }
                     Ok(None) if Instant::now() < deadline => thread::sleep(TERM_POLL_INTERVAL),
                     _ => break,
                 }
             }
         }
+        if pgid > 1 {
+            crate::process_memory::kill_process_group(pgid, Duration::from_millis(50));
+        }
     }
-    _ = child.kill();
-    _ = child.wait();
+    if !already_exited {
+        _ = child.kill();
+        _ = child.wait();
+    }
 }
 
 fn read_message(input: &mut impl BufRead) -> Result<Value> {

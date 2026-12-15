@@ -74,6 +74,43 @@ impl BuiltinProject {
             language_id: language_id.into(),
         })
     }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn resolve_standalone(
+        file: &Path,
+        excluded: &[LanguageServer],
+        language: Option<&str>,
+    ) -> Option<Self> {
+        let (server, language_id) = if let Some(language) = language {
+            LanguageServer::ALL.into_iter().find_map(|server| {
+                server
+                    .languages()
+                    .iter()
+                    .find_map(|(_, id)| (*id == language).then_some((server, *id)))
+            })?
+        } else {
+            LanguageServer::for_path(file)?
+        };
+        if server == LanguageServer::TypeScript
+            && !excluded.contains(&LanguageServer::Vue)
+            && let Some(root) = vue::standalone_project_root(file)
+        {
+            return Some(Self {
+                server: LanguageServer::Vue,
+                root,
+                language_id: language_id.into(),
+            });
+        }
+        if excluded.contains(&server) {
+            return None;
+        }
+        let root = server.standalone_project_root(file)?;
+        Some(Self {
+            server,
+            root,
+            language_id: language_id.into(),
+        })
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -343,6 +380,60 @@ impl LanguageServer {
         repository.to_owned()
     }
 
+    #[cfg(feature = "desktop")]
+    pub fn standalone_project_root(self, file: &Path) -> Option<PathBuf> {
+        if self == Self::Rust {
+            if is_toolchain_cache_path(file) {
+                return None;
+            }
+            let mut nearest_cargo: Option<PathBuf> = None;
+            let mut workspace_cargo: Option<PathBuf> = None;
+            for directory in file.ancestors().skip(1) {
+                let manifest = directory.join("Cargo.toml");
+                if manifest.is_file() {
+                    if nearest_cargo.is_none() {
+                        nearest_cargo = Some(directory.to_owned());
+                    }
+                    if std::fs::read_to_string(&manifest)
+                        .is_ok_and(|content| content.contains("[workspace]"))
+                    {
+                        workspace_cargo = Some(directory.to_owned());
+                    }
+                }
+            }
+            return workspace_cargo
+                .or(nearest_cargo)
+                .or_else(|| file.parent().map(Path::to_owned));
+        }
+        if self == Self::Vue {
+            return vue::standalone_project_root(file)
+                .or_else(|| file.parent().map(Path::to_owned));
+        }
+        let markers: &[_] = match self {
+            Self::Html | Self::Json | Self::Tombi | Self::Yaml => {
+                return standalone_git_root(file).or_else(|| file.parent().map(Path::to_owned));
+            }
+            Self::Clangd => &["compile_commands.json", "compile_flags.txt", ".clangd"],
+            Self::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
+            Self::Python => &["pyproject.toml", "setup.py"],
+            Self::Marksman => &[".marksman.toml"],
+            Self::Lean => &["lakefile.toml", "lakefile.lean", "lean-toolchain"],
+            Self::Rust | Self::Vue => unreachable!(),
+        };
+        for directory in file.ancestors().skip(1) {
+            if markers
+                .iter()
+                .any(|marker| directory.join(marker).is_file())
+            {
+                return Some(directory.to_owned());
+            }
+            if directory.join(".git").exists() {
+                return Some(directory.to_owned());
+            }
+        }
+        file.parent().map(Path::to_owned)
+    }
+
     pub fn initialization_options(self) -> Value {
         match self {
             Self::Rust => json!({
@@ -355,6 +446,31 @@ impl LanguageServer {
             _ => Value::Null,
         }
     }
+}
+
+#[cfg(feature = "desktop")]
+fn standalone_git_root(file: &Path) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .find(|directory| directory.join(".git").exists())
+        .map(Path::to_owned)
+}
+
+#[cfg(feature = "desktop")]
+fn is_toolchain_cache_path(path: &Path) -> bool {
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    parts.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [".cargo", "registry" | "git"] | [".rustup", "toolchains"]
+        )
+    })
 }
 
 #[cfg(feature = "desktop")]
@@ -601,6 +717,59 @@ mod tests {
             rust_options.request_timeout,
             std::time::Duration::from_secs(4)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_rust_prefers_cargo_workspace_root_and_excludes_toolchain_caches() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+
+        let ws_root = root.join("workspace");
+        let member = ws_root.join("crates/app");
+        let member_src = member.join("src");
+        std::fs::create_dir_all(&member_src)?;
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\n",
+        )?;
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )?;
+        let main_rs = member_src.join("main.rs");
+        std::fs::write(&main_rs, "fn main() {}\n")?;
+
+        let project = BuiltinProject::resolve_standalone(&main_rs, &[], None).unwrap();
+        assert_eq!(project.server, LanguageServer::Rust);
+        assert_eq!(project.language_id, "rust");
+        assert_eq!(project.root, ws_root);
+
+        let single = root.join("single/src");
+        std::fs::create_dir_all(&single)?;
+        std::fs::write(
+            root.join("single/Cargo.toml"),
+            "[package]\nname = \"single\"\n",
+        )?;
+        let lib_rs = single.join("lib.rs");
+        std::fs::write(&lib_rs, "pub fn hi() {}\n")?;
+        let single_proj = BuiltinProject::resolve_standalone(&lib_rs, &[], None).unwrap();
+        assert_eq!(single_proj.root, root.join("single"));
+
+        for cached in [
+            root.join("home/.cargo/registry/src/index/foo-0.1.0/src/lib.rs"),
+            root.join("home/.cargo/git/checkouts/bar/abc/src/lib.rs"),
+            root.join(
+                "home/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/lib.rs",
+            ),
+        ] {
+            std::fs::create_dir_all(cached.parent().unwrap())?;
+            std::fs::write(&cached, "pub fn dep() {}\n")?;
+            assert!(
+                BuiltinProject::resolve_standalone(&cached, &[], None).is_none(),
+                "expected toolchain cache path {cached:?} to be excluded from standalone LSP"
+            );
+        }
         Ok(())
     }
 }

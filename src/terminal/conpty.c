@@ -109,3 +109,21 @@ void reader_conpty_close(ReaderConPty *pty) {
     WaitForSingleObject(pty->process, INFINITE);
     CloseHandle(pty->process);
 }
+
+HANDLE reader_job_create_and_assign(HANDLE process) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) return NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                 &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, process)) {
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
+
+void reader_job_close(HANDLE job) {
+    if (job) CloseHandle(job);
+}

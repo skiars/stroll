@@ -21,7 +21,7 @@ use lsp_types::{DiagnosticSeverity, Position};
 use rust_i18n::t;
 
 use crate::lsp::{
-    self, Document, SessionState,
+    self, Document,
     lean::{
         CodeWithInfos, FileProgressProcessingInfo, GoToKind, InfoPopup, InteractiveDiagnostic,
         InteractiveGoal, InteractiveHypothesisBundle, InteractiveTermGoal, LeanInfoSnapshot,
@@ -32,8 +32,8 @@ use crate::lsp::{
 
 use super::{
     FileOpen, Palette, SourcePosition, Workspace, compact_icon_button, file_name,
-    flash_editor_range, language_for, language_service::LanguageService, pane_resize_handle,
-    pane_scrollbar, quiet_button, reveal_editor_range, shortcuts, toast, ui_code_font,
+    flash_editor_range, language_for, pane_resize_handle, pane_scrollbar, quiet_button,
+    reveal_editor_range, shortcuts, toast, ui_code_font,
 };
 
 mod tagged_text;
@@ -2177,6 +2177,7 @@ impl Workspace {
     pub(super) fn live_placeholder_message(
         &self,
         live: &LiveGoalState,
+        cx: &App,
     ) -> std::borrow::Cow<'static, str> {
         let file = self.files.get(&live.path);
         let server_active = live.loading
@@ -2184,13 +2185,7 @@ impl Workspace {
             || (self.lsp.startup_lsp.enabled
                 && file
                     .and_then(|f| f.server_project.as_ref())
-                    .is_some_and(|proj| match self.lsp.language_servers.get(&proj.key) {
-                        Some(LanguageService::Checking { .. }) => true,
-                        Some(LanguageService::Session { client, .. }) => {
-                            matches!(client.state(), SessionState::Starting | SessionState::Ready)
-                        }
-                        _ => false,
-                    }));
+                    .is_some_and(|proj| self.is_language_service_active(&proj.key, cx)));
         if server_active {
             t!("lean_infoview.waiting_for_server")
         } else {
@@ -2223,7 +2218,7 @@ impl Workspace {
         }
 
         let Some(snapshot) = &live.snapshot else {
-            let message = self.live_placeholder_message(live);
+            let message = self.live_placeholder_message(live, cx);
             return div()
                 .id("lean-infoview-live-placeholder")
                 .debug_selector(|| "lean-infoview-live-placeholder".into())

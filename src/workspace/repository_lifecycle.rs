@@ -505,7 +505,7 @@ impl Workspace {
                     }
                     if let Some(error) = error {
                         this.agent_panel.remote_disconnected = true;
-                        this.lsp.language_servers.retain(|key, _| !key.is_remote());
+                        this.detach_remote_language_services(cx);
                         let paths = this
                             .files
                             .keys()
@@ -565,7 +565,7 @@ impl Workspace {
         self.git_edit.clear();
         self.git_history.busy = false;
         self.git_watch = Task::ready(());
-        self.lsp.language_servers.retain(|key, _| !key.is_remote());
+        self.detach_remote_language_services(cx);
         self.rebuild_tree();
         self.watch_connection(window, cx);
         self.load_docs_tree(window, cx);
@@ -731,7 +731,9 @@ impl Workspace {
         self.session = session;
         self.restore_panel_preferences();
         self.window_session.session_revision += 1;
+        self.detach_all_language_services(cx);
         self.files.clear();
+        self.lsp.external_origins.clear();
         self.large_files.clear();
         self.standalone_state.untitled_titles.clear();
         self.standalone_state.untitled_destinations.clear();
@@ -752,7 +754,6 @@ impl Workspace {
         self.document_translation = Default::default();
         self.audio_preview.stop();
         self.review_loads.clear();
-        self.lsp.language_servers.clear();
         self.lsp.lsp_panel = None;
         self.tab_bar.tab_scroll = ScrollHandle::new();
         self.tab_bar.tab_viewport_width = px(0.);

@@ -348,7 +348,7 @@ impl Workspace {
             })
             .when(
                 self.repository.is_some()
-                    || !self.lsp.language_servers.is_empty()
+                    || self.has_any_language_service(cx)
                     || self
                         .files
                         .values()

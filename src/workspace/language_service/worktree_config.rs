@@ -11,7 +11,6 @@ pub(in crate::workspace) struct WorktreeLanguageState {
     prompted: bool,
     configured: bool,
     pub(super) error: Option<String>,
-    pub(super) retiring: Vec<(String, bool, async_channel::Receiver<()>)>,
 }
 
 impl Default for WorktreeLanguageState {
@@ -21,7 +20,6 @@ impl Default for WorktreeLanguageState {
             prompted: false,
             configured: false,
             error: None,
-            retiring: Vec::new(),
         }
     }
 }
@@ -247,11 +245,20 @@ impl Workspace {
         let mut previous = HashSet::new();
         let mut changed = Vec::new();
         for (path, project) in projects {
+            let old_key = self
+                .files
+                .get(&path)
+                .filter(|file| file.server_project != project)
+                .and_then(|file| {
+                    file.server_project
+                        .as_ref()
+                        .map(|old| self.registry_key(&old.key))
+                });
             if let Some(file) = self.files.get_mut(&path)
                 && file.server_project != project
             {
-                if let Some(old) = &file.server_project {
-                    previous.insert(old.key.clone());
+                if let Some(old_rkey) = old_key {
+                    previous.insert(old_rkey);
                 }
                 file.server_project = project;
                 changed.push(path);
@@ -263,30 +270,45 @@ impl Workspace {
             .filter_map(|file| {
                 file.server_project
                     .as_ref()
-                    .map(|project| project.key.clone())
+                    .map(|project| self.registry_key(&project.key))
             })
             .collect();
-        self.lsp.language_servers.retain(|key, service| {
-            let obsolete = match &key.server {
-                ServiceServer::Worktree(server) => {
-                    config.entry(&server.0.entry.id).is_none_or(|entry| {
-                        !entry.enabled() || entry.fingerprint != server.0.fingerprint
-                    })
-                }
-                _ => false,
-            };
-            if !in_use.contains(key) && (obsolete || previous.contains(key)) {
-                if let LanguageService::Session { client, .. } = service {
+        self.sync_lsp_registry(cx);
+        let ws_id = cx.entity_id();
+        cx.update_global::<LspRegistry, _>(|registry, _| {
+            let obsolete_keys: Vec<_> = registry
+                .entries
+                .iter()
+                .filter_map(|(rkey, entry)| {
+                    let obsolete = match &rkey.key.server {
+                        ServiceServer::Worktree(server) => {
+                            config.entry(&server.0.entry.id).is_none_or(|entry| {
+                                !entry.enabled() || entry.fingerprint != server.0.fingerprint
+                            })
+                        }
+                        _ => false,
+                    };
+                    let other_attached = entry
+                        .attachments
+                        .iter()
+                        .any(|(&id, att)| id != ws_id && att.workspace.upgrade().is_some());
+                    (!other_attached
+                        && !in_use.contains(rkey)
+                        && (obsolete || previous.contains(rkey)))
+                    .then(|| rkey.clone())
+                })
+                .collect();
+            for rkey in obsolete_keys {
+                if let Some(entry) = registry.entries.remove(&rkey)
+                    && let LanguageService::Session { client, .. } = entry.service
+                {
                     client.stop();
-                    self.lsp.worktree_language.retiring.push((
-                        key.server_id().to_owned(),
-                        key.remote,
+                    registry.retiring.push((
+                        rkey.key.server_id().to_owned(),
+                        rkey.domain.clone(),
                         client.stopped(),
                     ));
                 }
-                false
-            } else {
-                true
             }
         });
         for path in changed {
@@ -294,7 +316,7 @@ impl Workspace {
                 .server_project
                 .as_ref()
                 .map(|project| project.key.clone());
-            if let Some(key) = key.filter(|key| !self.lsp.language_servers.contains_key(key)) {
+            if let Some(key) = key.filter(|key| self.language_service(key, cx).is_none()) {
                 self.start_language_service(&key, cx);
             } else {
                 self.connect_file_to_language_service(&path, cx);

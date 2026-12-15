@@ -130,8 +130,15 @@ impl AppCoordinator {
             return;
         }
         let mut changed = false;
+        let mut detached_workspaces = Vec::new();
         cx.update_global::<Self, _>(|this, _| {
             let before = this.windows.len();
+            detached_workspaces = this
+                .windows
+                .iter()
+                .filter(|item| item.handle.window_id() == id)
+                .map(|item| item.workspace.entity_id())
+                .collect();
             this.windows.retain(|item| item.handle.window_id() != id);
             changed = this.windows.len() != before;
             if this
@@ -148,6 +155,9 @@ impl AppCoordinator {
                 this.settings = None;
             }
         });
+        for ws_id in detached_workspaces {
+            super::language_service::LspRegistry::detach_workspace_in_app(ws_id, cx);
+        }
         if changed {
             app_menu::sync_app_menus(cx);
         }
@@ -158,8 +168,15 @@ impl AppCoordinator {
             return;
         }
         let mut changed = false;
+        let mut detached_workspaces = Vec::new();
         cx.update_global::<Self, _>(|this, _| {
             let before = this.windows.len();
+            detached_workspaces = this
+                .windows
+                .iter()
+                .filter(|item| item.handle == handle)
+                .map(|item| item.workspace.entity_id())
+                .collect();
             this.windows.retain(|item| item.handle != handle);
             changed = this.windows.len() != before;
             if this.active_window == Some(handle) {
@@ -173,6 +190,9 @@ impl AppCoordinator {
                 this.settings = None;
             }
         });
+        for ws_id in detached_workspaces {
+            super::language_service::LspRegistry::detach_workspace_in_app(ws_id, cx);
+        }
         if changed {
             app_menu::sync_app_menus(cx);
         }
@@ -251,11 +271,19 @@ impl AppCoordinator {
     pub(super) fn replace_workspace(window: &Window, workspace: &Entity<Workspace>, cx: &mut App) {
         if cx.has_global::<Self>() {
             let handle = window.window_handle();
-            cx.update_global::<Self, _>(|this, _| {
+            let next_id = workspace.entity_id();
+            let replaced = cx.update_global::<Self, _>(|this, _| {
                 if let Some(item) = this.windows.iter_mut().find(|item| item.handle == handle) {
+                    let prev_id = item.workspace.entity_id();
                     item.workspace = workspace.downgrade();
+                    (prev_id != next_id).then_some(prev_id)
+                } else {
+                    None
                 }
             });
+            if let Some(old_id) = replaced {
+                super::language_service::LspRegistry::detach_workspace_in_app(old_id, cx);
+            }
         }
     }
 
@@ -318,6 +346,25 @@ impl AppCoordinator {
             })
             .max_by_key(|(seq, _, _)| *seq)
             .map(|(_, handle, ws)| (handle, ws))
+    }
+
+    pub(super) fn workspace_recency_map(
+        cx: &App,
+    ) -> std::collections::HashMap<EntityId, (bool, u64)> {
+        let Some(this) = cx.try_global::<Self>() else {
+            return std::collections::HashMap::new();
+        };
+        let active = this.active_window;
+        this.windows
+            .iter()
+            .filter(|item| item.workspace.upgrade().is_some())
+            .map(|item| {
+                (
+                    item.workspace.entity_id(),
+                    (active == Some(item.handle), item.last_active_seq),
+                )
+            })
+            .collect()
     }
 
     pub(super) fn windows_by_recency(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {

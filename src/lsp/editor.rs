@@ -338,12 +338,14 @@ impl DocumentRangeSemanticTokensProvider for EditorLsp {
     fn semantic_tokens(
         &self,
         text: &Rope,
-        _: ByteRange<usize>,
+        range: ByteRange<usize>,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<SemanticTokens>> {
         let text = text.clone();
-        let request = self.document.semantic_tokens(text.clone());
+        let request = self
+            .document
+            .semantic_tokens_in_range(text.clone(), Some(range));
         cx.background_spawn(async move {
             Ok(match request.await? {
                 Some((tokens, legend)) => translate_tokens(&text, tokens, &legend),

@@ -72,7 +72,8 @@ fn workspace_install_progress_keeps_the_lsp_panel_height() -> Result<()> {
                     },
                     cx,
                 );
-                let LanguageService::Setup(setup) = &workspace.lsp.language_servers[&key] else {
+                let Some(LanguageService::Setup(setup)) = workspace.language_service(&key, cx)
+                else {
                     unreachable!()
                 };
                 Ok(setup.shared.clone())
@@ -327,7 +328,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
                 .server_project
                 .as_ref()
                 .unwrap();
-            let LanguageService::Setup(setup) = &workspace.lsp.language_servers[&project.key]
+            let Some(LanguageService::Setup(setup)) = workspace.language_service(&project.key, cx)
             else {
                 unreachable!()
             };
@@ -382,7 +383,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
                             .server_project
                             .as_ref()
                             .unwrap();
-                        match workspace.lsp.language_servers.get(&project.key) {
+                        match workspace.language_service(&project.key, cx) {
                             Some(LanguageService::Setup(setup)) => setup.error(cx).unwrap(),
                             _ => unreachable!(),
                         }
@@ -401,7 +402,7 @@ fn workspace_managed_typescript_installs_from_the_panel_after_prompt_dismissal()
             assert!(workspace.store.lsp_prompt_dismissed("local", "tsc").unwrap());
             let file = workspace.active_file().unwrap();
             let key = &file.server_project.as_ref().unwrap().key;
-            assert!(matches!(workspace.lsp.language_servers.get(key), Some(LanguageService::Session { managed: Some(tool), .. }) if tool.version == Bundle::TypeScript.version()));
+            assert!(matches!(workspace.language_service(key, cx), Some(LanguageService::Session { managed: Some(tool), .. }) if tool.version == Bundle::TypeScript.version()));
             file.language_server.as_ref().unwrap().document.clone()
         });
         let hover = block_on(doc.hover(source.into(), source.rfind("answer").unwrap()))?;
@@ -479,20 +480,20 @@ fn workspace_managed_typescript_shares_ssh_setup_between_windows() -> Result<()>
                 )?;
                 Ok(entity.unwrap())
             })?;
-            let current_install = |view: &Workspace| {
+            let current_install = |view: &Workspace, cx: &App| {
                 let key = &view.active_file()?.server_project.as_ref()?.key;
-                match view.lsp.language_servers.get(key)? {
+                match view.language_service(key, cx)? {
                     LanguageService::Setup(setup) => Some(setup.shared.clone()),
                     _ => None,
                 }
             };
             wait(visual, "shared missing SSH installation", |visual| {
-                visual.update(|_, cx| current_install(second.read(cx)).is_some())
+                visual.update(|_, cx| current_install(second.read(cx), cx).is_some())
             })?;
             visual.update(|_, cx| {
                 assert_eq!(
-                    current_install(first.read(cx)),
-                    current_install(second.read(cx))
+                    current_install(first.read(cx), cx),
+                    current_install(second.read(cx), cx)
                 );
                 assert_eq!(cx.global::<SetupRegistry>().shown.len(), 1);
             });
@@ -522,8 +523,8 @@ fn workspace_managed_typescript_shares_ssh_setup_between_windows() -> Result<()>
                             }
                             ServiceStatus::Failed(error) => anyhow::bail!("{error}"),
                             ServiceStatus::InstallFailed => {
-                                let LanguageService::Setup(setup) =
-                                    &view.lsp.language_servers[&project.key]
+                                let Some(LanguageService::Setup(setup)) =
+                                    view.language_service(&project.key, cx)
                                 else {
                                     unreachable!()
                                 };

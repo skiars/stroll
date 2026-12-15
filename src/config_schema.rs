@@ -400,6 +400,18 @@ pub fn config_toml_schema() -> Value {
                         "type": "boolean",
                         "default": true
                     },
+                    "memory_guard": {
+                        "type": "string",
+                        "enum": ["auto", "compact", "relaxed"],
+                        "default": "auto",
+                        "description": "Automatic memory protection level for language servers."
+                    },
+                    "memory_limit_mb": {
+                        "type": ["integer", "null"],
+                        "minimum": 256,
+                        "default": null,
+                        "description": "Optional hard memory budget cap (in MiB) for language servers per host."
+                    },
                     "rust": { "$ref": "#/$defs/lspServer" },
                     "clangd": { "$ref": "#/$defs/lspServer" },
                     "typescript": { "$ref": "#/$defs/lspServer" },
@@ -607,16 +619,25 @@ pub fn tombi_schema_notification(
     config_path: Option<&Path>,
     server_root: &Path,
 ) -> Option<(String, Value)> {
-    let schema_path = match crate::language::language_home() {
-        Some(home) => home.join("schemas/stroll-config.schema.json"),
-        None => std::env::temp_dir().join("stroll-schemas/stroll-config.schema.json"),
-    };
     let bytes = serde_json::to_vec_pretty(&config_toml_schema()).ok()?;
-    if fs::read(&schema_path).ok().as_deref() != Some(bytes.as_slice()) {
-        let parent = schema_path.parent()?;
-        fs::create_dir_all(parent).ok()?;
-        crate::repository::atomic_write(&schema_path, &bytes).ok()?;
-    }
+    let ensure_schema_file = |path: &Path| -> Option<()> {
+        if fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
+            let parent = path.parent()?;
+            fs::create_dir_all(parent).ok()?;
+            crate::repository::atomic_write(path, &bytes).ok()?;
+        }
+        Some(())
+    };
+    let fallback_path = std::env::temp_dir().join("stroll-schemas/stroll-config.schema.json");
+    let schema_path = match crate::language::language_home()
+        .map(|home| home.join("schemas/stroll-config.schema.json"))
+    {
+        Some(primary) if ensure_schema_file(&primary).is_some() => primary,
+        _ => {
+            ensure_schema_file(&fallback_path)?;
+            fallback_path
+        }
+    };
 
     let uri = Url::from_file_path(&schema_path).ok()?.to_string();
     let mut file_matches = vec![

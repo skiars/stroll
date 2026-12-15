@@ -124,9 +124,7 @@ use editor_preview::{EditorPreviews, PreviewKind};
 use file_details::{EditorLoad, FileInformation};
 use file_icons::file_type_icon;
 use git_panel::GitPanel;
-use language_service::{
-    LanguageService, LanguageServicePanel, ServerKey, ServerProject, WorktreeLanguageState,
-};
+use language_service::{LanguageServicePanel, ServerProject, WorktreeLanguageState};
 use project_gradient::{PaneGradient, ProjectGradient};
 use repository_ui::RepositoryUi;
 use settings::SettingsWindow;
@@ -425,9 +423,10 @@ pub(in crate::workspace) struct TreeRow {
 pub(in crate::workspace) struct LspState {
     pub(in crate::workspace) startup_lsp: Lsp,
     pub(in crate::workspace) lsp_window: AnyWindowHandle,
-    pub(in crate::workspace) language_servers: HashMap<ServerKey, LanguageService>,
     pub(in crate::workspace) worktree_language: WorktreeLanguageState,
     pub(in crate::workspace) lsp_panel: Option<LanguageServicePanel>,
+    pub(in crate::workspace) external_origins: HashMap<PathBuf, ServerProject>,
+    pub(in crate::workspace) preview_lsp_debounce: Option<PathBuf>,
     pub(in crate::workspace) language_action_groups: BTreeMap<u64, Vec<PathBuf>>,
     pub(in crate::workspace) language_rename: Task<()>,
     pub(in crate::workspace) language_format: Task<()>,
@@ -440,9 +439,10 @@ impl LspState {
         Self {
             startup_lsp,
             lsp_window,
-            language_servers: HashMap::new(),
             worktree_language: WorktreeLanguageState::default(),
             lsp_panel: None,
+            external_origins: HashMap::new(),
+            preview_lsp_debounce: None,
             language_action_groups: BTreeMap::new(),
             language_rename: Task::ready(()),
             language_format: Task::ready(()),
@@ -841,6 +841,7 @@ impl Workspace {
                 });
             })
             .detach();
+        language_service::LspRegistry::ensure(cx);
         let config = config_watch::subscribe(config, window, cx);
         let messages =
             toast::Messages::attach(config.current().notifications.do_not_disturb, window, cx);
@@ -1085,8 +1086,12 @@ impl Workspace {
             doc.update(cx, |doc, cx| doc.release_online_images(cx));
         }
         self.finish_tree_edit(window, cx);
+        let previous_view = self.view;
         self.terminal_view_changed();
         self.view = view;
+        if previous_view == WorkspaceView::Git && view != WorkspaceView::Git {
+            self.prune_review_buffers(&HashSet::new(), cx);
+        }
         if self.standalone_state.standalone {
             app_menu::sync_app_menus(cx);
         }

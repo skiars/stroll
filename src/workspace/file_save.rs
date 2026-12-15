@@ -1402,6 +1402,7 @@ impl Workspace {
         }
         let changed = self.tabs.active() != previous;
         if changed {
+            self.sync_lsp_registry(cx);
             self.cancel_vim_keys(cx);
             self.cancel_editor_preview_history();
             if let Some(file) = previous.and_then(|path| self.files.get_mut(path)) {
@@ -1533,6 +1534,12 @@ impl Workspace {
 
     pub(super) fn keep_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.tabs.keep(path) {
+            if let Some(file) = self.files.get(path)
+                && file.language_server.is_none()
+                && file.server_project.is_some()
+            {
+                self.refresh_file_language_service(path, cx);
+            }
             cx.notify();
         }
     }
@@ -1678,7 +1685,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn remove_tab(&mut self, path: &Path, window: &mut Window, cx: &App) {
+    pub(super) fn remove_tab(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.active() == Some(path) {
             self.lsp.language_format = Task::ready(());
             self.capture_active_file_position(cx);
@@ -1694,7 +1701,10 @@ impl Workspace {
         {
             self.tabs.open(preferred, true);
         }
-        self.files.remove(path);
+        if let Some(mut removed) = self.files.remove(path) {
+            Self::detach_open_file_lsp(&mut removed, cx);
+        }
+        self.lsp.external_origins.remove(path);
         self.large_files.remove(path);
         self.standalone_state.untitled_titles.remove(path);
         self.standalone_state.untitled_destinations.remove(path);
@@ -1702,6 +1712,7 @@ impl Workspace {
         self.remove_image_tab(path, window);
         self.forget_editor_preview(path);
         self.forget_lean_infoview(path);
+        self.sync_lsp_registry(cx);
     }
 
     pub(super) fn confirm_tab_close(

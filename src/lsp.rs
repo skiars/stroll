@@ -54,7 +54,7 @@ const WORKSPACE_CONFIGURATION_CHANGED: &str = "workspace/didChangeConfiguration"
 const WATCHED_FILES_CHANGED: &str = "workspace/didChangeWatchedFiles";
 const COMMAND_EDIT_CAPTURED: &str = "The editor will handle the text changes";
 const DIAGNOSTIC_DEBOUNCE: Duration = Duration::from_millis(150);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(400);
 
 pub use crate::language::LanguageServer;
 
@@ -300,24 +300,12 @@ impl Client {
                 progress.lock().unwrap().clear();
                 _ = changed.try_send(());
                 if let Some(process) = remote_process {
+                    process.kill_remote();
                     process.release();
                 }
                 drop(running);
             })?;
         Ok(Self(Arc::new(handle)))
-    }
-
-    pub(crate) fn stop_on_quit(&self, cx: &gpui::App) {
-        let client = Arc::downgrade(&self.0);
-        let stopped = self.0.stopped.clone();
-        cx.on_app_quit(move |_| {
-            if let Some(client) = client.upgrade() {
-                _ = client.events.send(Event::Stop);
-            }
-            let stopped = stopped.clone();
-            async move { _ = stopped.recv().await }
-        })
-        .detach();
     }
 
     pub fn is_alive(&self) -> bool {
@@ -686,8 +674,29 @@ impl Document {
         &self,
         text: Rope,
     ) -> impl Future<Output = Result<Option<(SemanticTokens, SemanticTokensLegend)>>> + use<> {
-        let end = lsp_position(&text, text.len());
-        let request = self.begin_request(Query::Tokens(Range::new(Position::default(), end)), text);
+        self.semantic_tokens_in_range(text, None)
+    }
+
+    pub(crate) fn semantic_tokens_in_range(
+        &self,
+        text: Rope,
+        byte_range: Option<std::ops::Range<usize>>,
+    ) -> impl Future<Output = Result<Option<(SemanticTokens, SemanticTokensLegend)>>> + use<> {
+        let len = text.len();
+        let (range, partial) = match byte_range {
+            Some(span) if span.start < span.end && (span.start > 0 || span.end < len) => (
+                Range::new(
+                    lsp_position(&text, span.start),
+                    lsp_position(&text, span.end),
+                ),
+                true,
+            ),
+            _ => (
+                Range::new(Position::default(), lsp_position(&text, len)),
+                false,
+            ),
+        };
+        let request = self.begin_request(Query::Tokens(range, partial), text);
         async move {
             let response = request?.await.context("The LSP session is closed")??;
             let tokens: Option<SemanticTokens> = serde_json::from_value(response.value)?;
@@ -719,11 +728,7 @@ impl Document {
             .context("The LSP session is closed")?
     }
 
-    fn begin_request(
-        &self,
-        query: Query,
-        text: Rope,
-    ) -> Result<oneshot::Receiver<Result<Response>>> {
+    fn begin_request(&self, query: Query, text: Rope) -> Result<PendingReply> {
         let (reply, result) = oneshot::channel();
         self.client
             .0
@@ -735,7 +740,10 @@ impl Document {
                 reply,
             })
             .map_err(|_| anyhow!("The LSP session is closed"))?;
-        Ok(result)
+        Ok(PendingReply {
+            receiver: Some(result),
+            events: self.client.0.events.clone(),
+        })
     }
 }
 
@@ -746,7 +754,7 @@ enum Query {
     SignatureHelp(Position, lsp_types::SignatureHelpContext),
     Definition(Position, Option<i32>),
     References(Position, bool),
-    Tokens(Range),
+    Tokens(Range, bool),
     InlayHints(Range),
     FoldingRanges,
     DocumentSymbols,
@@ -781,6 +789,38 @@ struct Response {
 
 type Reply = oneshot::Sender<Result<Response>>;
 
+struct PendingReply {
+    receiver: Option<oneshot::Receiver<Result<Response>>>,
+    events: Sender<Event>,
+}
+
+impl Future for PendingReply {
+    type Output = std::result::Result<Result<Response>, oneshot::Canceled>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let receiver = self
+            .receiver
+            .as_mut()
+            .expect("PendingReply polled after completion");
+        let poll = std::pin::Pin::new(receiver).poll(cx);
+        if poll.is_ready() {
+            self.receiver = None;
+        }
+        poll
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if self.receiver.take().is_some() {
+            _ = self.events.send(Event::Wake);
+        }
+    }
+}
+
 enum Event {
     Open {
         document: DocumentId,
@@ -810,6 +850,7 @@ enum Event {
         refs: Vec<lean::RpcRef>,
     },
     Restart(DocumentId, Rope),
+    Wake,
     Incoming(Value),
     Disconnected(anyhow::Error),
     Stop,
@@ -913,7 +954,7 @@ impl DeferredEvents {
             | Event::LeanRpcKeepAlive { document, .. }
             | Event::LeanRpcRelease { document, .. }
             | Event::Restart(document, _) => Some(document),
-            Event::Incoming(_) | Event::Disconnected(_) | Event::Stop => None,
+            Event::Incoming(_) | Event::Disconnected(_) | Event::Stop | Event::Wake => None,
         }
     }
 
@@ -986,7 +1027,7 @@ impl DeferredEvents {
                     self.0.push(event);
                 }
             }
-            Event::LeanRpcKeepAlive { .. } | Event::LeanRpcRelease { .. } => {}
+            Event::LeanRpcKeepAlive { .. } | Event::LeanRpcRelease { .. } | Event::Wake => {}
             Event::Incoming(_) | Event::Disconnected(_) | Event::Stop => {}
         }
     }
@@ -1408,6 +1449,7 @@ impl Session {
                     _ = refresh.try_send(());
                 }
             }
+            Event::Wake => {}
             Event::Incoming(message) => self.incoming(message)?,
             Event::Disconnected(error) => {
                 return Err(error.context("The language server disconnected"));
@@ -1494,7 +1536,7 @@ impl Session {
         }
         if matches!(
             query,
-            Query::Tokens(_)
+            Query::Tokens(..)
                 | Query::InlayHints(_)
                 | Query::FoldingRanges
                 | Query::LeanPlainGoal(_)
@@ -1763,7 +1805,7 @@ impl Session {
                 params["range"] = json!(range);
                 (Some("textDocument/inlayHint"), None)
             }
-            Query::Tokens(range) => {
+            Query::Tokens(range, partial) => {
                 let options = self
                     .capabilities
                     .semantic_tokens_provider
@@ -1775,13 +1817,17 @@ impl Session {
                         ) => &options.semantic_tokens_options,
                     });
                 let method = options.and_then(|options| {
-                    if options
+                    let has_full = options
                         .full
                         .as_ref()
-                        .is_some_and(|full| *full != SemanticTokensFullOptions::Bool(false))
-                    {
+                        .is_some_and(|full| *full != SemanticTokensFullOptions::Bool(false));
+                    let has_range = options.range == Some(true);
+                    if partial && has_range {
+                        params["range"] = json!(range);
+                        Some("textDocument/semanticTokens/range")
+                    } else if has_full {
                         Some("textDocument/semanticTokens/full")
-                    } else if options.range == Some(true) {
+                    } else if has_range {
                         params["range"] = json!(range);
                         Some("textDocument/semanticTokens/range")
                     } else {

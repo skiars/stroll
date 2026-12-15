@@ -1012,11 +1012,11 @@ fn agent_panel_lean_infoview_coexistence_stacked_tabbed_and_send_goal() -> Resul
                 .live
                 .as_ref()
                 .map(|l| (l.loading, l.snapshot.is_some(), l.error.clone()));
-            let servers: Vec<_> = ws
-                .lsp
-                .language_servers
-                .values()
-                .map(|v| match v {
+            let servers: Vec<_> = cx
+                .try_global::<crate::workspace::language_service::LspRegistry>()
+                .into_iter()
+                .flat_map(|r| r.entries.values())
+                .map(|entry| match &entry.service {
                     crate::workspace::language_service::LanguageService::Checking { .. } => {
                         "Checking"
                     }

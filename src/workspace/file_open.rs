@@ -327,7 +327,16 @@ impl Workspace {
                 match result {
                     Ok(load) => {
                         this.editor_previews.svg_source_errors.remove(&path);
+                        let defer_preview = matches!(
+                            request,
+                            FileOpen::Tree { preview: true }
+                                | FileOpen::Select { preview: true, .. }
+                        );
+                        if defer_preview {
+                            this.lsp.preview_lsp_debounce = Some(path.clone());
+                        }
                         this.install_editor_load(&path, load, window, cx);
+                        this.lsp.preview_lsp_debounce = None;
                         this.select_loaded_file(path, request, window, cx);
                     }
                     Err(error) => {
@@ -757,12 +766,16 @@ impl Workspace {
         let previous = self.tabs.active().map(Path::to_owned);
         let preview = preview && !path.is_absolute() && !self.tab_is_dirty(path);
         if let Some(replaced) = self.tabs.open(path.to_owned(), preview) {
-            self.files.remove(&replaced);
+            if let Some(mut old) = self.files.remove(&replaced) {
+                Self::detach_open_file_lsp(&mut old, cx);
+            }
+            self.lsp.external_origins.remove(&replaced);
             self.large_files.remove(&replaced);
             self.file_information.remove(&replaced);
             self.remove_image_tab(&replaced, window);
             self.forget_editor_preview(&replaced);
             self.forget_lean_infoview(&replaced);
+            self.sync_lsp_registry(cx);
         }
         self.finish_tab_selection_with_options(
             previous.as_deref(),
@@ -826,7 +839,15 @@ impl Workspace {
                 let completions = this.review_loads.remove(&path).unwrap_or_default();
                 let result = result.map(|(buffer, project)| {
                     if !this.files.contains_key(&path) {
-                        this.install_file(&path, buffer, project, window, cx);
+                        let attach_only = !this.should_auto_start_review_lsp(cx);
+                        this.install_file_with_options(
+                            &path,
+                            buffer,
+                            project,
+                            attach_only,
+                            window,
+                            cx,
+                        );
                     }
                 });
                 let error = result.err().map(|error| format!("{error:#}"));
@@ -1018,6 +1039,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.install_file_with_options(path, buffer, project, false, window, cx);
+    }
+
+    pub(super) fn install_file_with_options(
+        &mut self,
+        path: &Path,
+        buffer: FileBuffer,
+        project: Option<ServerProject>,
+        attach_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.file_information.remove(path);
         self.large_files.remove(path);
         let format = if buffer.document.disk_issue == Some(crate::repository::FileReadIssue::Binary)
@@ -1099,7 +1132,17 @@ impl Workspace {
                     .as_ref()
                     .map_or(!current.is_empty(), |loaded| !Arc::ptr_eq(loaded, &current))
             });
-        let project = if stale_project { None } else { project };
+        let project = if large_file {
+            None
+        } else if path.is_absolute()
+            && let Some(origin) = self.lsp.external_origins.get(path)
+        {
+            Some(origin.clone())
+        } else if stale_project {
+            None
+        } else {
+            project
+        };
         let FileBuffer {
             mut document,
             text,
@@ -1297,8 +1340,12 @@ impl Workspace {
                 self.ensure_conflict_file_data(path, window, cx);
             }
             self.sync_conflict_decorations(path, cx);
-            self.refresh_file_language_service(path, cx);
-            if stale_project {
+            if attach_only {
+                self.attach_file_if_service_running(path, cx);
+            } else {
+                self.refresh_file_language_service(path, cx);
+            }
+            if stale_project && !attach_only {
                 self.resolve_file_language_service(path, cx);
             }
         }
@@ -1397,10 +1444,32 @@ impl Workspace {
             let repo = repo.filter(|repo| !local_source && repo.ssh.is_none())?;
             Self::language_source_path(Some(repo), uri, true)
         });
+        let origin_project = self
+            .active_file()
+            .and_then(|file| file.server_project.clone())
+            .or_else(|| {
+                (self.view == WorkspaceView::Git).then(|| {
+                    self.git.as_ref().and_then(|panel| {
+                        let panel = panel.read(cx);
+                        panel.review_origin_file_path().and_then(|row_path| {
+                            self.files
+                                .get(Path::new(row_path))
+                                .and_then(|file| file.server_project.clone())
+                        })
+                    })
+                })?
+            });
         let Some(path) = path else {
             toast::info(window, cx, t!("workspace.external_definition"));
             return;
         };
+        if path.is_absolute()
+            && let Some(reused) = origin_project
+                .as_ref()
+                .and_then(|origin| origin.reuse_for_external(&path, None))
+        {
+            self.lsp.external_origins.insert(path.clone(), reused);
+        }
         if !has_position
             && self.standalone_state.standalone
             && self.standalone_active_path() != Some(path.as_path())

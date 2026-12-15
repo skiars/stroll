@@ -1,11 +1,11 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use crate::{
-    process_memory::{ProcessMemory, process_memory},
-    remote::{LSP_MEMORY_VERSION, Request, SshSession},
+    process_memory::{ProcessMemory, process_memory_with_pgid},
+    remote::{LSP_MEMORY_GUARD_VERSION, LSP_MEMORY_VERSION, Request, SshSession},
 };
 use std::{path::PathBuf, sync::Mutex};
 
@@ -32,7 +32,7 @@ impl LocalProcess {
         if pid == 0 {
             return None;
         }
-        let memory = process_memory(pid)?;
+        let memory = process_memory_with_pgid(pid, Some(pid))?;
         // The transport clears the PID before reaping the child.
         self.is_running().then_some(memory)
     }
@@ -44,6 +44,7 @@ pub(crate) struct RemoteProcess(Arc<RemoteProcessState>);
 struct RemoteProcessState {
     ssh: SshSession,
     id: Mutex<Option<u64>>,
+    guard_supported: AtomicBool,
 }
 
 impl PartialEq for RemoteProcess {
@@ -57,21 +58,40 @@ impl RemoteProcess {
         Self(Arc::new(RemoteProcessState {
             ssh,
             id: Mutex::new(None),
+            guard_supported: AtomicBool::new(false),
         }))
     }
 
     pub(crate) fn prepare(&self) -> Option<PathBuf> {
-        let version = self
+        let guard_ok = self
             .0
             .ssh
-            .call::<u32>(Request::Hello(LSP_MEMORY_VERSION))
-            .ok()?;
-        if version != LSP_MEMORY_VERSION {
-            return None;
+            .call::<u32>(Request::Hello(LSP_MEMORY_GUARD_VERSION))
+            .ok()
+            == Some(LSP_MEMORY_GUARD_VERSION);
+        self.0.guard_supported.store(guard_ok, Ordering::Relaxed);
+        if !guard_ok {
+            let version = self
+                .0
+                .ssh
+                .call::<u32>(Request::Hello(LSP_MEMORY_VERSION))
+                .ok()?;
+            if version != LSP_MEMORY_VERSION {
+                return None;
+            }
         }
         let (id, path) = self.0.ssh.call(Request::RegisterLspMemory).ok()?;
         *self.0.id.lock().unwrap() = Some(id);
         Some(path)
+    }
+
+    pub(crate) fn kill_remote(&self) {
+        if !self.0.guard_supported.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(id) = *self.0.id.lock().unwrap() {
+            _ = self.0.ssh.call::<()>(Request::KillLspMemory(id));
+        }
     }
 
     pub(super) fn release(&self) {
@@ -83,6 +103,18 @@ impl RemoteProcess {
 
     pub(super) fn is_running(&self) -> bool {
         self.0.id.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn id(&self) -> Option<u64> {
+        *self.0.id.lock().unwrap()
+    }
+
+    pub(crate) fn ssh(&self) -> &SshSession {
+        &self.0.ssh
+    }
+
+    pub(crate) fn supports_guard(&self) -> bool {
+        self.0.guard_supported.load(Ordering::Relaxed)
     }
 
     fn sample(&self) -> Option<ProcessMemory> {
