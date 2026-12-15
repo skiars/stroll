@@ -9,7 +9,7 @@ use gpui_component::input::Rope;
 use rust_i18n::t;
 
 use super::completion_tests::{frame, wait, with_workspace_editor};
-use super::{PauseReason, ServerProject, SessionState, paths};
+use super::{ServerProject, SessionState, paths};
 use crate::{
     config::ConfigFile,
     process_memory::{HostMemory, MemoryPressure, ProcessMemory},
@@ -168,6 +168,10 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
         fs::write(root.join(project).join(".clangd"), "")?;
         fs::write(root.join(project).join("main.cpp"), "int main() {}\n")?;
     }
+    fs::write(
+        root.join("alpha").join("extra.cpp"),
+        "int extra() { return 1; }\n",
+    )?;
     fs::write(root.join("notes.txt"), "Workspace notes\n")?;
     with_workspace_editor(
         fixture.path(),
@@ -402,6 +406,33 @@ fn language_service_list_samples_each_project_and_controls_the_selected_server()
                     .is_some_and(|bytes| bounds(visual, bytes).is_some())
             })?;
             assert!(visual.debug_bounds(alpha_row).is_some());
+
+            // Manually stopped server stays stopped when opening another file in the same project
+            // until the user explicitly starts/restarts it.
+            open(visual, "alpha/extra.cpp");
+            wait(
+                visual,
+                "alpha/extra.cpp opened with resolved project",
+                |visual| {
+                    visual.update(|_, cx| {
+                        workspace.read(cx).active_file().is_some_and(|file| {
+                            file.path == std::path::Path::new("alpha/extra.cpp")
+                                && file.server_project.is_some()
+                        })
+                    })
+                },
+            )?;
+            for _ in 0..5 {
+                frame(visual);
+            }
+            visual.update(|_, cx| {
+                let view = workspace.read(cx);
+                assert!(
+                    view.language_service(&alpha, cx)
+                        .and_then(|service| service.client())
+                        .is_some_and(|client| client.state() == SessionState::Stopped)
+                );
+            });
             Ok(())
         },
     )
@@ -448,6 +479,10 @@ fn multi_window_shared_lsp_groups_windows_and_pressure_ui() -> Result<()> {
         fs::write(root.join(project).join(".clangd"), "")?;
         fs::write(root.join(project).join("main.cpp"), "int main() {}\n")?;
     }
+    fs::write(
+        root.join("alpha").join("extra.cpp"),
+        "int extra() { return 1; }\n",
+    )?;
     let other_root = fixture.path().join("other_repo");
     fs::create_dir_all(&other_root)?;
     ensure!(
@@ -612,11 +647,7 @@ fn multi_window_shared_lsp_groups_windows_and_pressure_ui() -> Result<()> {
                         .insert(other_rkey.clone(), ProcessMemory { bytes: 600 * mib });
                     registry.evaluate_now(cx);
                     registry
-                        .domain_budget(
-                            &super::MemoryDomain::Local,
-                            crate::config::LspMemoryGuard::Auto,
-                            None,
-                        )
+                        .domain_budget(&super::MemoryDomain::Local)
                         .budget_bytes
                 })
             });
@@ -666,7 +697,7 @@ fn multi_window_shared_lsp_groups_windows_and_pressure_ui() -> Result<()> {
             })?;
             assert!(visual.debug_bounds("language-service-row-switch").is_none());
 
-            // Clicking `释放后台` pauses background `other_key` while keeping `alpha` active.
+            // Clicking `释放后台` stops background `other_key` and removes it from the list while keeping `alpha` active.
             click(visual, "language-service-release-background")?;
             visual.update(|_, cx| {
                 let first_view = first.read(cx);
@@ -675,15 +706,43 @@ fn multi_window_shared_lsp_groups_windows_and_pressure_ui() -> Result<()> {
                     first_view.language_service(&alpha, cx),
                     Some(super::LanguageService::Session { .. })
                 ));
-                assert!(matches!(
-                    second_view.language_service(&other_key, cx),
-                    Some(super::LanguageService::Paused(
-                        PauseReason::BackgroundMemory
-                    ))
-                ));
+                assert!(second_view.language_service(&other_key, cx).is_none());
+                assert!(
+                    !cx.global::<super::LspRegistry>()
+                        .entries
+                        .contains_key(&other_rkey)
+                );
             });
 
-            // Even a different-domain (SSH) service in another live window is grouped under `其他窗口`
+            // Once memory headroom is normal again, activating `second`'s active file automatically restarts `other_key`.
+            visual.update(|_, cx| {
+                cx.update_global::<super::LspRegistry, _>(|registry, _| {
+                    registry.host_memory_overrides.insert(
+                        super::MemoryDomain::Local,
+                        HostMemory {
+                            total_bytes: 64 * gib,
+                            available_bytes: 40 * gib,
+                            pressure: MemoryPressure::Normal,
+                        },
+                    );
+                });
+                second.update(cx, |view, cx| view.ensure_active_file_language_service(cx));
+            });
+            wait(
+                visual,
+                "background-evicted server auto-restarted",
+                |visual| {
+                    visual.update(|_, cx| {
+                        second
+                            .read(cx)
+                            .language_service(&other_key, cx)
+                            .and_then(|s| s.client())
+                            .is_some_and(|c| c.state() == SessionState::Ready)
+                    })
+                },
+            )?;
+
+            // Even a different-domain (SSH) failed service in another live window is grouped under `其他窗口`
             // from a local window.
             visual.update(|_, cx| {
                 let mut remote_server_key = other_key.clone();
@@ -697,8 +756,6 @@ fn multi_window_shared_lsp_groups_windows_and_pressure_ui() -> Result<()> {
                     window_handle: second.read(cx).lsp.lsp_window,
                     open_docs: 1,
                     has_active_file: true,
-                    recency_seq: 1,
-                    is_active_window: false,
                 };
                 cx.update_global::<super::LspRegistry, _>(|registry, _| {
                     registry.insert_service(

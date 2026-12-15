@@ -400,18 +400,6 @@ pub fn config_toml_schema() -> Value {
                         "type": "boolean",
                         "default": true
                     },
-                    "memory_guard": {
-                        "type": "string",
-                        "enum": ["auto", "compact", "relaxed"],
-                        "default": "auto",
-                        "description": "Automatic memory protection level for language servers."
-                    },
-                    "memory_limit_mb": {
-                        "type": ["integer", "null"],
-                        "minimum": 256,
-                        "default": null,
-                        "description": "Optional hard memory budget cap (in MiB) for language servers per host."
-                    },
                     "rust": { "$ref": "#/$defs/lspServer" },
                     "clangd": { "$ref": "#/$defs/lspServer" },
                     "typescript": { "$ref": "#/$defs/lspServer" },

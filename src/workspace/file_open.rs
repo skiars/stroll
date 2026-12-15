@@ -336,8 +336,8 @@ impl Workspace {
                             this.lsp.preview_lsp_debounce = Some(path.clone());
                         }
                         this.install_editor_load(&path, load, window, cx);
-                        this.lsp.preview_lsp_debounce = None;
                         this.select_loaded_file(path, request, window, cx);
+                        this.lsp.preview_lsp_debounce = None;
                     }
                     Err(error) => {
                         if matches!(request, FileOpen::Background) {

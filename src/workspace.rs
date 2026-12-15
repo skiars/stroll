@@ -962,6 +962,10 @@ impl Workspace {
                 } else {
                     this.rescan_workspace(window, cx);
                 }
+                this.sync_lsp_registry(cx);
+                if this.view == WorkspaceView::Editor {
+                    this.ensure_active_file_language_service(cx);
+                }
             }
         })
         .detach();

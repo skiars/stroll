@@ -11,20 +11,16 @@ use gpui_component::notification::NotificationType;
 use rust_i18n::t;
 
 use crate::{
-    config::LspMemoryGuard,
     lsp::{LanguageProcess, ProcessMemory, SessionState},
     process_memory::{HostMemory, host_memory},
     remote::{RemoteMemorySnapshot, Request, SshSession},
 };
 
 use super::{
-    super::{
-        app_coordinator::AppCoordinator,
-        toast::{self, Message, MessageAction},
-    },
+    super::toast::{self, Message, MessageAction},
     LanguageService, ServerKey, Workspace,
     guard::{
-        DomainBudget, GuardLevel, PauseReason, ServerSample, compute_domain_budget, evaluate_guard,
+        DomainBudget, EvictKind, GuardLevel, ServerSample, compute_domain_budget, evaluate_guard,
     },
 };
 
@@ -61,8 +57,6 @@ pub(in crate::workspace) struct WindowAttachment {
     pub window_handle: AnyWindowHandle,
     pub open_docs: usize,
     pub has_active_file: bool,
-    pub recency_seq: u64,
-    pub is_active_window: bool,
 }
 
 pub(in crate::workspace) struct RegistryEntry {
@@ -89,7 +83,7 @@ impl Default for DomainState {
     fn default() -> Self {
         Self {
             last_host: None,
-            budget: DomainBudget::fallback(0, LspMemoryGuard::Auto, None),
+            budget: DomainBudget::fallback(0),
             last_toast_at: None,
         }
     }
@@ -191,12 +185,7 @@ impl LspRegistry {
         (process == &current).then_some(*memory)
     }
 
-    pub(super) fn domain_budget(
-        &self,
-        domain: &MemoryDomain,
-        guard: LspMemoryGuard,
-        limit_mb: Option<u64>,
-    ) -> DomainBudget {
+    pub(super) fn domain_budget(&self, domain: &MemoryDomain) -> DomainBudget {
         let used = self.domain_used_bytes(domain);
         let prev = self
             .domains
@@ -205,7 +194,7 @@ impl LspRegistry {
             .unwrap_or(GuardLevel::Normal);
         #[cfg(test)]
         if let Some(&host) = self.host_memory_overrides.get(domain) {
-            return compute_domain_budget(host, used, guard, limit_mb, prev);
+            return compute_domain_budget(host, used, prev);
         }
         if let Some(host) = self
             .domains
@@ -213,9 +202,9 @@ impl LspRegistry {
             .and_then(|state| state.last_host)
             .or_else(|| (*domain == MemoryDomain::Local).then(host_memory).flatten())
         {
-            compute_domain_budget(host, used, guard, limit_mb, prev)
+            compute_domain_budget(host, used, prev)
         } else {
-            DomainBudget::fallback(used, guard, limit_mb)
+            DomainBudget::fallback(used)
         }
     }
 
@@ -310,12 +299,9 @@ impl LspRegistry {
         workspace_id: EntityId,
         workspace: WeakEntity<Workspace>,
         window_handle: AnyWindowHandle,
-        recency: &HashMap<EntityId, (bool, u64)>,
         files_by_key: HashMap<RegistryKey, (usize, bool, String, Option<String>)>,
     ) {
         let now = Instant::now();
-        let (is_active_window, recency_seq) =
-            recency.get(&workspace_id).copied().unwrap_or((true, 0));
 
         for (key, entry) in &mut self.entries {
             entry
@@ -328,7 +314,11 @@ impl LspRegistry {
                 if ssh_host.is_some() {
                     entry.ssh_host = ssh_host.clone();
                 }
-                if *open_docs > 0 {
+                let prev_open_docs = entry
+                    .attachments
+                    .get(&workspace_id)
+                    .map_or(0, |att| att.open_docs);
+                if *has_active_file || (*open_docs > 0 && prev_open_docs == 0) {
                     entry.last_used = now;
                 }
                 entry.attachments.insert(
@@ -338,22 +328,12 @@ impl LspRegistry {
                         window_handle,
                         open_docs: *open_docs,
                         has_active_file: *has_active_file,
-                        recency_seq,
-                        is_active_window,
                     },
                 );
             } else if let Some(att) = entry.attachments.get_mut(&workspace_id) {
                 att.open_docs = 0;
                 att.has_active_file = false;
                 att.window_handle = window_handle;
-                att.is_active_window = is_active_window;
-                att.recency_seq = recency_seq;
-            }
-            for (id, att) in &mut entry.attachments {
-                if let Some(&(active, seq)) = recency.get(id) {
-                    att.is_active_window = active;
-                    att.recency_seq = seq;
-                }
             }
         }
     }
@@ -393,59 +373,46 @@ impl LspRegistry {
         stopped_keys
     }
 
-    pub(super) fn try_admit(
-        &mut self,
-        key: &RegistryKey,
-        guard: LspMemoryGuard,
-        limit_mb: Option<u64>,
-        recency: &HashMap<EntityId, (bool, u64)>,
-    ) -> (
-        Result<(), PauseReason>,
-        Vec<(WeakEntity<Workspace>, RegistryKey)>,
-    ) {
+    pub(super) fn try_admit(&mut self, key: &RegistryKey) -> (bool, Vec<WeakEntity<Workspace>>) {
         let mut notify_targets = Vec::new();
-        let mut budget = self.domain_budget(&key.domain, guard, limit_mb);
+        let mut budget = self.domain_budget(&key.domain);
         if budget.level != GuardLevel::Critical
             && budget.available_host_bytes
                 >= budget
                     .reserve_bytes
                     .saturating_add(ADMISSION_HEADROOM_BYTES)
         {
-            return (Ok(()), notify_targets);
+            return (true, notify_targets);
         }
 
-        // Attempt to evict Tier 0 (0-doc) & Tier 1 (background window) servers before rejecting.
+        // Reclaim idle and lower-priority servers before rejecting a new start.
         let now = Instant::now();
-        let samples = self.domain_samples(&key.domain, recency);
-        let plan = evaluate_guard(&budget, &samples, now, guard);
+        let samples = self.domain_samples(&key.domain);
+        let plan = evaluate_guard(&budget, &samples, now);
+        let mut reclaimed_bytes = 0_u64;
         for decision in plan.evict {
-            if matches!(
-                decision.reason,
-                PauseReason::Idle | PauseReason::BackgroundMemory
-            ) && let Some((evicted_key, workspaces)) =
-                self.pause_by_id(decision.id, decision.reason)
-            {
-                for ws in workspaces {
-                    notify_targets.push((ws, evicted_key.clone()));
-                }
+            if let Some((_, bytes, workspaces)) = self.evict_by_id(decision.id) {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                notify_targets.extend(workspaces);
             }
         }
 
-        budget = self.domain_budget(&key.domain, guard, limit_mb);
-        if budget.available_host_bytes < budget.reserve_bytes {
-            return (
-                Err(PauseReason::MemoryGuard {
-                    reason: SharedString::from(format!(
-                        "available {} < reserve {}",
-                        crate::workspace::format_binary_size(budget.available_host_bytes),
-                        crate::workspace::format_binary_size(budget.reserve_bytes)
-                    )),
-                    peak_bytes: budget.used_lsp_bytes,
-                }),
-                notify_targets,
-            );
+        budget = self.domain_budget(&key.domain);
+        let admitted =
+            budget.available_host_bytes.saturating_add(reclaimed_bytes) >= budget.reserve_bytes;
+        (admitted, notify_targets)
+    }
+
+    pub(super) fn should_toast_domain(&mut self, domain: &MemoryDomain) -> bool {
+        let now = Instant::now();
+        let state = self.domains.entry(domain.clone()).or_default();
+        let allowed = state
+            .last_toast_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= TOAST_COOLDOWN);
+        if allowed {
+            state.last_toast_at = Some(now);
         }
-        (Ok(()), notify_targets)
+        allowed
     }
 
     pub(super) fn has_releasable_background(
@@ -532,7 +499,7 @@ impl LspRegistry {
         &mut self,
         active_workspace: EntityId,
         domain: &MemoryDomain,
-    ) -> Vec<(WeakEntity<Workspace>, RegistryKey)> {
+    ) -> Vec<WeakEntity<Workspace>> {
         let mut affected = Vec::new();
         let keys: Vec<_> = self
             .entries
@@ -552,70 +519,23 @@ impl LspRegistry {
                 continue;
             }
             if matches!(entry.service, LanguageService::Session { .. }) {
-                let reason = if entry
-                    .attachments
-                    .get(&active_workspace)
-                    .is_some_and(|att| att.open_docs > 0)
-                {
-                    PauseReason::Manual
-                } else {
-                    PauseReason::BackgroundMemory
-                };
-                if let Some((evicted_key, workspaces)) = self.pause_entry(&key, reason) {
-                    for ws in workspaces {
-                        affected.push((ws, evicted_key.clone()));
-                    }
-                }
+                affected.extend(self.stop_key(&key));
             }
         }
         affected
     }
 
-    pub(super) fn pause_entry(
-        &mut self,
-        key: &RegistryKey,
-        reason: PauseReason,
-    ) -> Option<(RegistryKey, Vec<WeakEntity<Workspace>>)> {
-        let entry = self.entries.get_mut(key)?;
-        if let LanguageService::Session { client, .. } = &entry.service {
-            client.stop();
-            self.retiring.push((
-                key.key.server_id().to_owned(),
-                key.domain.clone(),
-                client.stopped(),
-            ));
-        } else {
-            return None;
-        }
-        entry.service = LanguageService::Paused(reason);
-        entry.memory = None;
-        entry.prev_sample = None;
-        entry.fast_growth = false;
-        let workspaces: Vec<_> = entry
-            .attachments
-            .values()
-            .map(|att| att.workspace.clone())
-            .collect();
-        Some((key.clone(), workspaces))
-    }
-
-    fn pause_by_id(
-        &mut self,
-        id: usize,
-        reason: PauseReason,
-    ) -> Option<(RegistryKey, Vec<WeakEntity<Workspace>>)> {
+    fn evict_by_id(&mut self, id: usize) -> Option<(RegistryKey, u64, Vec<WeakEntity<Workspace>>)> {
         let key = self
             .entries
             .iter()
             .find_map(|(k, entry)| (entry.id == id).then(|| k.clone()))?;
-        self.pause_entry(&key, reason)
+        let bytes = self.memory_for(&key).map_or(0, |m| m.bytes);
+        let workspaces = self.stop_key(&key);
+        Some((key, bytes, workspaces))
     }
 
-    fn domain_samples(
-        &self,
-        domain: &MemoryDomain,
-        recency: &HashMap<EntityId, (bool, u64)>,
-    ) -> Vec<ServerSample> {
+    fn domain_samples(&self, domain: &MemoryDomain) -> Vec<ServerSample> {
         self.entries
             .iter()
             .filter(|(k, entry)| {
@@ -629,30 +549,16 @@ impl LspRegistry {
                 }
                 let memory_bytes = self.memory_for(k).map_or(0, |m| m.bytes);
                 let mut open_docs = 0_usize;
-                let mut has_active_window = false;
                 let mut is_active_tab = false;
-                let mut newest_seq = 0_u64;
-                for (ws_id, att) in &entry.attachments {
+                for att in entry.attachments.values() {
                     open_docs += att.open_docs;
-                    let (active_win, seq) = recency
-                        .get(ws_id)
-                        .copied()
-                        .unwrap_or((att.is_active_window, att.recency_seq));
-                    if active_win {
-                        has_active_window = true;
-                        if att.has_active_file {
-                            is_active_tab = true;
-                        }
-                    }
-                    newest_seq = newest_seq.max(seq);
+                    is_active_tab |= att.has_active_file;
                 }
                 Some(ServerSample {
                     id: entry.id,
                     memory_bytes,
                     open_docs,
-                    has_active_window,
                     is_active_tab,
-                    newest_window_seq: newest_seq,
                     last_used: entry.last_used,
                     is_starting: state == SessionState::Starting,
                 })
@@ -688,8 +594,8 @@ impl LspRegistry {
     }
 
     async fn monitor_tick(cx: &mut gpui::AsyncApp) -> Option<Duration> {
-        let work = cx.update_global::<Self, _>(|registry, cx| registry.prepare_sample_batch(cx))?;
-        let (local_processes, remote_sessions, legacy_remotes, guard, limit_mb) = work;
+        let work = cx.update_global::<Self, _>(|registry, _| registry.prepare_sample_batch())?;
+        let (local_processes, remote_sessions, legacy_remotes) = work;
         let sampled = cx
             .background_spawn(async move {
                 let local_host = if ProcessMemory::SUPPORTED {
@@ -730,15 +636,11 @@ impl LspRegistry {
 
         let (local_host, local_samples, remote_hosts, remote_samples) = sampled;
         cx.update_global::<Self, _>(|registry, cx| {
-            let recency = AppCoordinator::workspace_recency_map(cx);
             registry.apply_samples_and_evaluate(
                 local_host,
                 local_samples,
                 remote_hosts,
                 remote_samples,
-                guard,
-                limit_mb,
-                &recency,
                 cx,
             )
         })
@@ -746,7 +648,6 @@ impl LspRegistry {
 
     fn prepare_sample_batch(
         &self,
-        cx: &App,
     ) -> Option<(
         Vec<(RegistryKey, LanguageProcess)>,
         Vec<(
@@ -755,15 +656,10 @@ impl LspRegistry {
             HashMap<u64, (RegistryKey, LanguageProcess)>,
         )>,
         Vec<(RegistryKey, LanguageProcess)>,
-        LspMemoryGuard,
-        Option<u64>,
     )> {
         if !self.has_live_sessions() {
             return None;
         }
-        let lsp = AppCoordinator::config(cx)
-            .map(|c| c.current().lsp.clone())
-            .unwrap_or_default();
         let mut local = Vec::new();
         let mut remote_batches: HashMap<
             MemoryDomain,
@@ -798,25 +694,15 @@ impl LspRegistry {
             .into_iter()
             .map(|(domain, (ssh, map))| (domain, ssh, map))
             .collect();
-        Some((
-            local,
-            remote_sessions,
-            legacy_remotes,
-            lsp.memory_guard,
-            lsp.memory_limit_mb,
-        ))
+        Some((local, remote_sessions, legacy_remotes))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_samples_and_evaluate(
         &mut self,
         local_host: Option<HostMemory>,
         local_samples: Vec<(RegistryKey, LanguageProcess, ProcessMemory)>,
         remote_hosts: Vec<(MemoryDomain, HostMemory)>,
         remote_samples: Vec<(RegistryKey, LanguageProcess, ProcessMemory)>,
-        guard: LspMemoryGuard,
-        limit_mb: Option<u64>,
-        recency: &HashMap<EntityId, (bool, u64)>,
         cx: &mut App,
     ) -> Option<Duration> {
         let now = Instant::now();
@@ -865,19 +751,14 @@ impl LspRegistry {
             .collect();
 
         let mut reconnect_workspaces: Vec<WeakEntity<Workspace>> = Vec::new();
-        let mut active_toast_alerts: Vec<(
-            AnyWindowHandle,
-            WeakEntity<Workspace>,
-            RegistryKey,
-            String,
-            u64,
-        )> = Vec::new();
+        let mut active_toast_alerts: Vec<(AnyWindowHandle, WeakEntity<Workspace>, String, u64)> =
+            Vec::new();
         let mut any_fast = false;
 
         for domain in domains {
-            let budget = self.domain_budget(&domain, guard, limit_mb);
-            let samples = self.domain_samples(&domain, recency);
-            let plan = evaluate_guard(&budget, &samples, now, guard);
+            let budget = self.domain_budget(&domain);
+            let samples = self.domain_samples(&domain);
+            let plan = evaluate_guard(&budget, &samples, now);
             let state = self.domains.entry(domain.clone()).or_default();
             if state.budget != budget {
                 changed_any = true;
@@ -903,48 +784,26 @@ impl LspRegistry {
                         .unwrap_or(&entry.program)
                         .to_owned();
                     let active_target = entry.attachments.values().find_map(|att| {
-                        let (active_win, _) = recency
-                            .get(&att.workspace.entity_id())
-                            .copied()
-                            .unwrap_or((att.is_active_window, att.recency_seq));
-                        (active_win && att.has_active_file)
+                        att.has_active_file
                             .then(|| (att.window_handle, att.workspace.clone()))
                     });
                     (name, active_target)
                 };
-                let peak_bytes = match &decision.reason {
-                    PauseReason::MemoryGuard { peak_bytes, .. } => *peak_bytes,
-                    _ => self.memory_for(&entry_key).map_or(0, |m| m.bytes),
+                let peak_bytes = match decision.kind {
+                    EvictKind::MemoryGuard { peak_bytes } => peak_bytes,
+                    EvictKind::Idle => self.memory_for(&entry_key).map_or(0, |m| m.bytes),
                 };
-                let show_toast = matches!(decision.reason, PauseReason::MemoryGuard { .. })
-                    && active_target.is_some()
-                    && self
-                        .domains
-                        .get(&domain)
-                        .and_then(|s| s.last_toast_at)
-                        .is_none_or(|t| now.saturating_duration_since(t) >= TOAST_COOLDOWN);
-
-                if let Some((evicted_key, workspaces)) =
-                    self.pause_entry(&entry_key, decision.reason)
+                let workspaces = self.stop_key(&entry_key);
+                changed_any = true;
+                reconnect_workspaces.extend(workspaces);
+                if matches!(decision.kind, EvictKind::MemoryGuard { .. })
+                    && let Some((handle, ws)) = active_target
+                    && self.should_toast_domain(&domain)
                 {
-                    changed_any = true;
-                    reconnect_workspaces.extend(workspaces);
-                    if show_toast && let Some((handle, ws)) = active_target {
-                        self.domains
-                            .entry(domain.clone())
-                            .or_default()
-                            .last_toast_at = Some(now);
-                        active_toast_alerts.push((
-                            handle,
-                            ws,
-                            evicted_key,
-                            program_name,
-                            peak_bytes,
-                        ));
-                    }
+                    active_toast_alerts.push((handle, ws, program_name, peak_bytes));
                 }
             }
-            let updated_budget = self.domain_budget(&domain, guard, limit_mb);
+            let updated_budget = self.domain_budget(&domain);
             self.domains.entry(domain).or_default().budget = updated_budget;
         }
 
@@ -976,8 +835,8 @@ impl LspRegistry {
                         this.on_lsp_registry_changed(cx);
                     });
                 }
-                for (handle, ws, key, program, peak) in active_toast_alerts {
-                    post_memory_guard_toast(handle, ws, key, program, peak, cx);
+                for (handle, ws, program, peak) in active_toast_alerts {
+                    post_memory_guard_toast(handle, ws, program, peak, cx);
                 }
             });
         }
@@ -993,7 +852,7 @@ impl LspRegistry {
     }
 
     pub(super) fn evaluate_now(&mut self, cx: &mut App) {
-        let Some((local_processes, _, _, guard, limit_mb)) = self.prepare_sample_batch(cx) else {
+        let Some((local_processes, _, _)) = self.prepare_sample_batch() else {
             return;
         };
         let local_host = if ProcessMemory::SUPPORTED {
@@ -1007,62 +866,62 @@ impl LspRegistry {
                 local_samples.push((key, process, mem));
             }
         }
-        let recency = AppCoordinator::workspace_recency_map(cx);
-        _ = self.apply_samples_and_evaluate(
-            local_host,
-            local_samples,
-            Vec::new(),
-            Vec::new(),
-            guard,
-            limit_mb,
-            &recency,
-            cx,
-        );
+        _ = self.apply_samples_and_evaluate(local_host, local_samples, Vec::new(), Vec::new(), cx);
     }
 }
 
 fn post_memory_guard_toast(
     handle: AnyWindowHandle,
     workspace: WeakEntity<Workspace>,
-    key: RegistryKey,
     program: String,
     peak_bytes: u64,
     cx: &mut App,
 ) {
     let size = crate::workspace::format_binary_size(peak_bytes);
-    let text = t!("lsp.guard_paused_toast", server = program, size = size).into_owned();
-    let toast_key: SharedString = format!("lsp-memory-guard:{}", key.key.server_id()).into();
-    let view_ws = workspace.clone();
-    let resume_ws = workspace;
-    let view_key = key.clone();
-    let resume_key = key.key;
+    let text = t!("lsp.guard_stopped_toast", server = program, size = size).into_owned();
+    let toast_key: SharedString = format!("lsp-memory-guard:{program}").into();
     _ = handle.update(cx, |_, window, cx| {
         let message = Message::new(NotificationType::Warning, text)
             .key(toast_key.clone())
-            .actions(vec![
-                MessageAction::new(
-                    "lsp-guard-view-usage",
-                    t!("lsp.guard_view_usage"),
-                    false,
-                    move |_, window, cx| {
-                        toast::remove_key(&toast_key, window, cx);
-                        _ = view_ws.update(cx, |this, cx| {
-                            this.open_language_service_panel(Some(view_key.clone()), cx);
-                            cx.notify();
-                        });
-                    },
-                ),
-                MessageAction::new(
-                    "lsp-guard-resume",
-                    t!("lsp.resume"),
-                    true,
-                    move |_, _, cx| {
-                        _ = resume_ws.update(cx, |this, cx| {
-                            this.control_language_service(&resume_key, true, cx);
-                        });
-                    },
-                ),
-            ]);
+            .actions(vec![MessageAction::new(
+                "lsp-guard-view-usage",
+                t!("lsp.guard_view_usage"),
+                true,
+                move |_, window, cx| {
+                    toast::remove_key(&toast_key, window, cx);
+                    _ = workspace.update(cx, |this, cx| {
+                        this.open_language_service_panel(None, cx);
+                        cx.notify();
+                    });
+                },
+            )]);
+        toast::post(message, window, cx);
+    });
+}
+
+pub(super) fn post_memory_guard_denied_toast(
+    handle: AnyWindowHandle,
+    workspace: WeakEntity<Workspace>,
+    program: String,
+    cx: &mut App,
+) {
+    let text = t!("lsp.guard_denied_toast", server = program).into_owned();
+    let toast_key: SharedString = format!("lsp-memory-guard:{program}").into();
+    _ = handle.update(cx, |_, window, cx| {
+        let message = Message::new(NotificationType::Warning, text)
+            .key(toast_key.clone())
+            .actions(vec![MessageAction::new(
+                "lsp-guard-view-usage",
+                t!("lsp.guard_view_usage"),
+                true,
+                move |_, window, cx| {
+                    toast::remove_key(&toast_key, window, cx);
+                    _ = workspace.update(cx, |this, cx| {
+                        this.open_language_service_panel(None, cx);
+                        cx.notify();
+                    });
+                },
+            )]);
         toast::post(message, window, cx);
     });
 }

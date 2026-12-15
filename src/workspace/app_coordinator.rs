@@ -348,25 +348,6 @@ impl AppCoordinator {
             .map(|(_, handle, ws)| (handle, ws))
     }
 
-    pub(super) fn workspace_recency_map(
-        cx: &App,
-    ) -> std::collections::HashMap<EntityId, (bool, u64)> {
-        let Some(this) = cx.try_global::<Self>() else {
-            return std::collections::HashMap::new();
-        };
-        let active = this.active_window;
-        this.windows
-            .iter()
-            .filter(|item| item.workspace.upgrade().is_some())
-            .map(|item| {
-                (
-                    item.workspace.entity_id(),
-                    (active == Some(item.handle), item.last_active_seq),
-                )
-            })
-            .collect()
-    }
-
     pub(super) fn windows_by_recency(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
         let Some(this) = cx.try_global::<Self>() else {
             return Vec::new();

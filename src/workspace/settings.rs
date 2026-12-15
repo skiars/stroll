@@ -31,8 +31,8 @@ use crate::{
     agent::{AgentProbeResult, AgentProfile, AgentProtocol, discovery::probe_profiles},
     config::{
         CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout, EDITOR_LINE_HEIGHT_RANGE,
-        EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, LspMemoryGuard, Theme,
-        UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN,
+        EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX,
+        UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN,
     },
     language::CommandSource,
     locale::Language,
@@ -822,8 +822,6 @@ impl Workspace {
         let rainbow_brackets_changed =
             previous.editor.rainbow_brackets != config.editor.rainbow_brackets;
         let agent_changed = previous.agent != config.agent;
-        let lsp_guard_changed = previous.lsp.memory_guard != config.lsp.memory_guard
-            || previous.lsp.memory_limit_mb != config.lsp.memory_limit_mb;
         if previous.editor.selection_highlight != config.editor.selection_highlight {
             self.refresh_active_selection_highlight(window, cx);
         }
@@ -835,9 +833,6 @@ impl Workspace {
         }
         if agent_changed {
             self.on_agent_config_changed(window, cx);
-        }
-        if lsp_guard_changed {
-            super::language_service::LspRegistry::evaluate_in_app(cx);
         }
         if wrap_or_indent_changed {
             let paths: Vec<std::path::PathBuf> = self.files.keys().cloned().collect();
@@ -1718,37 +1713,10 @@ impl SettingsPage {
                 )
                 .description(t!("settings.terminal_restore_scrollback_description").into_owned()),
             );
-        let mut lsp = SettingGroup::new()
-            .item(setting_item(
-                t!("settings.enable_lsp"),
-                self.switch(default.lsp.enabled, |c| &mut c.lsp.enabled),
-            ))
-            .item(
-                setting_item(
-                    t!("settings.lsp_memory_guard"),
-                    self.dropdown(
-                        &[
-                            ("auto", t!("settings.lsp_memory_guard_auto")),
-                            ("compact", t!("settings.lsp_memory_guard_compact")),
-                            ("relaxed", t!("settings.lsp_memory_guard_relaxed")),
-                        ],
-                        "auto",
-                        |c| match c.lsp.memory_guard {
-                            LspMemoryGuard::Auto => "auto",
-                            LspMemoryGuard::Compact => "compact",
-                            LspMemoryGuard::Relaxed => "relaxed",
-                        },
-                        |c, value| {
-                            c.lsp.memory_guard = match value {
-                                "compact" => LspMemoryGuard::Compact,
-                                "relaxed" => LspMemoryGuard::Relaxed,
-                                _ => LspMemoryGuard::Auto,
-                            }
-                        },
-                    ),
-                )
-                .description(t!("settings.lsp_memory_guard_description").into_owned()),
-            );
+        let mut lsp = SettingGroup::new().item(setting_item(
+            t!("settings.enable_lsp"),
+            self.switch(default.lsp.enabled, |c| &mut c.lsp.enabled),
+        ));
         let startup_lsp = workspace.map(|workspace| &workspace.lsp.startup_lsp);
         for (server, title, field) in [
             (

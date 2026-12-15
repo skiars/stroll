@@ -2,7 +2,7 @@ mod guard;
 mod registry;
 mod setup;
 mod worktree_config;
-pub(super) use guard::{GuardLevel, PauseReason};
+pub(super) use guard::GuardLevel;
 use registry::WindowAttachment;
 pub(in crate::workspace) use registry::{LspRegistry, MemoryDomain, RegistryKey};
 pub(super) use worktree_config::{WorktreeLanguageState, read_config as read_worktree_lsp};
@@ -48,8 +48,8 @@ use crate::{
 };
 
 use super::{
-    OpenFile, Palette, Workspace, action_button, app_coordinator::AppCoordinator, baseline_aligned,
-    compact_icon_button, icon, language_for, quiet_button, status_button, toast,
+    OpenFile, Palette, Workspace, action_button, baseline_aligned, compact_icon_button, icon,
+    language_for, quiet_button, status_button, toast,
 };
 
 const DIAGNOSTIC_SETTLE_DELAY: Duration = Duration::from_millis(300);
@@ -532,7 +532,6 @@ pub(super) enum LanguageService {
         managed: Option<Installed>,
         _watch: Task<()>,
     },
-    Paused(PauseReason),
     Failed(String),
 }
 
@@ -674,7 +673,6 @@ enum ServiceStatus {
     Ready,
     Stopping,
     Stopped,
-    Paused(PauseReason),
     Failed(String),
 }
 
@@ -693,9 +691,6 @@ impl ServiceStatus {
             Self::Ready => t!("lsp.ready"),
             Self::Stopping => t!("lsp.stopping"),
             Self::Stopped => t!("lsp.stopped"),
-            Self::Paused(PauseReason::MemoryGuard { .. }) => t!("lsp.paused_memory_guard"),
-            Self::Paused(PauseReason::BackgroundMemory) => t!("lsp.paused_background"),
-            Self::Paused(PauseReason::Idle | PauseReason::Manual) => t!("lsp.paused"),
             Self::Failed(_) => t!("lsp.failed"),
         }
     }
@@ -721,7 +716,6 @@ impl ServiceStatus {
     fn signal(&self, working: bool) -> ServiceSignal {
         match self {
             Self::Failed(_) | Self::InstallFailed => ServiceSignal::Failed,
-            Self::Paused(PauseReason::MemoryGuard { .. }) => ServiceSignal::PausedGuard,
             Self::StartingSlow => ServiceSignal::Slow,
             Self::Ready if working => ServiceSignal::Busy,
             Self::Ready => ServiceSignal::Ready,
@@ -735,7 +729,6 @@ impl ServiceStatus {
 #[derive(Clone, Copy)]
 enum ServiceSignal {
     Failed,
-    PausedGuard,
     Slow,
     Busy,
     Missing,
@@ -744,9 +737,8 @@ enum ServiceSignal {
 }
 
 impl ServiceSignal {
-    const PRIORITY: [Self; 7] = [
+    const PRIORITY: [Self; 6] = [
         Self::Failed,
-        Self::PausedGuard,
         Self::Slow,
         Self::Busy,
         Self::Missing,
@@ -757,7 +749,6 @@ impl ServiceSignal {
     fn count_label(self, count: usize) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Failed => t!("lsp.failed_count", count = count),
-            Self::PausedGuard => t!("lsp.paused_count", count = count),
             Self::Slow => t!("lsp.starting_slow_count", count = count),
             Self::Busy => t!("lsp.busy_count", count = count),
             Self::Missing => t!("lsp.missing_count", count = count),
@@ -769,7 +760,6 @@ impl ServiceSignal {
     fn style(self, colors: Palette, cx: &App) -> (IconName, Hsla) {
         match self {
             Self::Failed => (IconName::CircleAlert, colors.danger),
-            Self::PausedGuard => (IconName::TriangleAlert, colors.warning),
             Self::Slow => (IconName::Hourglass, colors.warning),
             Self::Busy => (IconName::Loader, colors.accent),
             Self::Missing => (IconName::Download, colors.warning),
@@ -942,17 +932,11 @@ impl Workspace {
         let Some(registry) = cx.try_global::<LspRegistry>() else {
             return true;
         };
-        let budget = registry.domain_budget(
-            &self.memory_domain(),
-            self.lsp.startup_lsp.memory_guard,
-            self.lsp.startup_lsp.memory_limit_mb,
-        );
-        budget.level == GuardLevel::Normal
+        registry.domain_budget(&self.memory_domain()).level == GuardLevel::Normal
     }
 
     fn registry_attachment_snapshot(
         &self,
-        recency: &HashMap<EntityId, (bool, u64)>,
         cx: &Context<Self>,
     ) -> HashMap<RegistryKey, (usize, bool, String, Option<String>)> {
         let active = self.tabs.active();
@@ -976,7 +960,6 @@ impl Workspace {
             entry.0 += open_doc;
             entry.1 |= is_active;
         }
-        let _ = recency;
         by_key
     }
 
@@ -984,18 +967,13 @@ impl Workspace {
         &self,
         open_docs: usize,
         has_active_file: bool,
-        recency: &HashMap<EntityId, (bool, u64)>,
         cx: &Context<Self>,
     ) -> WindowAttachment {
-        let ws_id = cx.entity_id();
-        let (is_active_window, recency_seq) = recency.get(&ws_id).copied().unwrap_or((true, 0));
         WindowAttachment {
             workspace: cx.weak_entity(),
             window_handle: self.lsp.lsp_window,
             open_docs,
             has_active_file,
-            recency_seq,
-            is_active_window,
         }
     }
 
@@ -1004,10 +982,9 @@ impl Workspace {
         let ws_id = cx.entity_id();
         let ws = cx.weak_entity();
         let handle = self.lsp.lsp_window;
-        let recency = AppCoordinator::workspace_recency_map(cx);
-        let by_key = self.registry_attachment_snapshot(&recency, cx);
+        let by_key = self.registry_attachment_snapshot(cx);
         cx.update_global::<LspRegistry, _>(|registry, _| {
-            registry.sync_workspace_attachments(ws_id, ws, handle, &recency, by_key);
+            registry.sync_workspace_attachments(ws_id, ws, handle, by_key);
         });
     }
 
@@ -1021,7 +998,6 @@ impl Workspace {
         let rkey = self.registry_key(key);
         let program = self.language_service_program(key, cx);
         let ssh_host = self.ssh_host_for(key);
-        let recency = AppCoordinator::workspace_recency_map(cx);
         let active = self.tabs.active();
         let mut open_docs = 0_usize;
         let mut has_active_file = false;
@@ -1035,7 +1011,7 @@ impl Workspace {
                 has_active_file |= active.is_some_and(|active_path| active_path == path.as_path());
             }
         }
-        let attachment = self.window_attachment(open_docs, has_active_file, &recency, cx);
+        let attachment = self.window_attachment(open_docs, has_active_file, cx);
         let ws_id = cx.entity_id();
         cx.update_global::<LspRegistry, _>(|registry, cx| {
             registry.insert_service(rkey, service, program, ssh_host, Some((ws_id, attachment)));
@@ -1220,19 +1196,12 @@ impl Workspace {
                 self.connect_file_to_language_service(&path, cx);
             }
         }
-        let active_domain = self.memory_domain();
         if let Some(panel) = &mut self.lsp.lsp_panel
             && let Some(selected) = &panel.selected
         {
             let still_known = cx
                 .try_global::<LspRegistry>()
-                .is_some_and(|registry| registry.entries.contains_key(selected))
-                || (selected.domain == MemoryDomain::Local || selected.domain == active_domain)
-                    && self.files.values().any(|file| {
-                        file.server_project
-                            .as_ref()
-                            .is_some_and(|p| &p.key == &selected.key)
-                    });
+                .is_some_and(|registry| registry.entries.contains_key(selected));
             if !still_known {
                 panel.selected = None;
             }
@@ -1252,7 +1221,7 @@ impl Workspace {
         let mut seen = HashSet::from([cx.entity_id()]);
         let others: Vec<_> = affected
             .into_iter()
-            .filter_map(|(ws, _)| seen.insert(ws.entity_id()).then_some(ws))
+            .filter(|ws| seen.insert(ws.entity_id()))
             .collect();
         self.on_lsp_registry_changed(cx);
         if !others.is_empty() {
@@ -1272,19 +1241,18 @@ impl Workspace {
     ) {
         LspRegistry::ensure(cx);
         let rkey = self.registry_key(key);
-        let guard = self.lsp.startup_lsp.memory_guard;
-        let limit_mb = self.lsp.startup_lsp.memory_limit_mb;
-        let recency = AppCoordinator::workspace_recency_map(cx);
-        let (admit, evicted_targets, wait) = cx.update_global::<LspRegistry, _>(|registry, _| {
-            let (admit, evicted) = registry.try_admit(&rkey, guard, limit_mb, &recency);
-            let wait = registry.take_retiring_barriers(key.server_id(), &rkey.domain);
-            (admit, evicted, wait)
-        });
+        let (admit, evicted_targets, wait, show_denied_toast) =
+            cx.update_global::<LspRegistry, _>(|registry, _| {
+                let (admit, evicted) = registry.try_admit(&rkey);
+                let wait = registry.take_retiring_barriers(key.server_id(), &rkey.domain);
+                let show_toast = !admit && registry.should_toast_domain(&rkey.domain);
+                (admit, evicted, wait, show_toast)
+            });
         if !evicted_targets.is_empty() {
             let mut seen = HashSet::from([cx.entity_id()]);
             let others: Vec<_> = evicted_targets
                 .into_iter()
-                .filter_map(|(ws, _)| seen.insert(ws.entity_id()).then_some(ws))
+                .filter(|ws| seen.insert(ws.entity_id()))
                 .collect();
             self.on_lsp_registry_changed(cx);
             if !others.is_empty() {
@@ -1295,8 +1263,20 @@ impl Workspace {
                 });
             }
         }
-        if let Err(reason) = admit {
-            self.insert_language_service(key, LanguageService::Paused(reason), cx);
+        if !admit {
+            if show_denied_toast {
+                let program = self.language_service_program(key, cx);
+                let program_name = Path::new(&program)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&program)
+                    .to_owned();
+                let handle = self.lsp.lsp_window;
+                let ws = cx.weak_entity();
+                cx.defer(move |cx| {
+                    registry::post_memory_guard_denied_toast(handle, ws, program_name, cx);
+                });
+            }
             for path in self.language_service_files(key) {
                 self.connect_file_to_language_service(&path, cx);
             }
@@ -1617,6 +1597,29 @@ impl Workspace {
         self.files.get_mut(path).unwrap()._lsp_resolve = apply;
     }
 
+    pub(super) fn ensure_active_file_language_service(&mut self, cx: &mut Context<Self>) {
+        if !self.lsp.startup_lsp.enabled {
+            return;
+        }
+        let Some(path) = self.tabs.active().map(Path::to_owned) else {
+            return;
+        };
+        if self.lsp.preview_lsp_debounce.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        let should_start = self.files.get(&path).is_some_and(|file| {
+            !file.large_file
+                && file.language_server.is_none()
+                && file
+                    .server_project
+                    .as_ref()
+                    .is_some_and(|project| self.language_service(&project.key, cx).is_none())
+        });
+        if should_start {
+            self.refresh_file_language_service(&path, cx);
+        }
+    }
+
     pub(super) fn refresh_file_language_service(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.lsp.startup_lsp.enabled
             && let Some(project) = &self.files[path].server_project
@@ -1644,10 +1647,6 @@ impl Workspace {
                     return;
                 }
                 self.start_language_service(&project.key.clone(), cx);
-                return;
-            }
-            if matches!(existing, Some(LanguageService::Paused(_))) {
-                self.connect_file_to_language_service(path, cx);
                 return;
             }
         }
@@ -2013,7 +2012,7 @@ impl Workspace {
                         }
                     }
                 },
-                Some(LanguageService::Paused(_) | LanguageService::Failed(_)) | None => {
+                Some(LanguageService::Failed(_)) | None => {
                     if !start {
                         Action::Return
                     } else if same_domain {
@@ -2079,21 +2078,18 @@ impl Workspace {
         workspace_id: EntityId,
         cx: &App,
     ) -> (Vec<RegistryKey>, Vec<RegistryKey>) {
-        let ws_id = workspace_id;
-        let mut current: HashSet<RegistryKey> = self
-            .files
-            .values()
-            .filter_map(|file| {
-                file.server_project
-                    .as_ref()
-                    .map(|project| self.registry_key(&project.key))
-            })
-            .collect();
+        let mut current = Vec::new();
         let mut other = Vec::new();
         if let Some(registry) = cx.try_global::<LspRegistry>() {
             for (rkey, entry) in &registry.entries {
-                if entry.attachments.contains_key(&ws_id) {
-                    current.insert(rkey.clone());
+                let belongs_here = entry.attachments.contains_key(&workspace_id)
+                    || self.files.values().any(|file| {
+                        file.server_project
+                            .as_ref()
+                            .is_some_and(|project| self.registry_key(&project.key) == *rkey)
+                    });
+                if belongs_here {
+                    current.push(rkey.clone());
                 } else if entry
                     .attachments
                     .values()
@@ -2103,7 +2099,6 @@ impl Workspace {
                 }
             }
         }
-        let mut current: Vec<_> = current.into_iter().collect();
         current.sort_by(|a, b| {
             a.key
                 .server_id()
@@ -2135,7 +2130,6 @@ impl Workspace {
             None => ServiceStatus::Idle,
             Some(LanguageService::Checking { .. }) => ServiceStatus::Starting,
             Some(LanguageService::Setup(setup)) => setup.status(cx),
-            Some(LanguageService::Paused(reason)) => ServiceStatus::Paused(reason.clone()),
             Some(LanguageService::Failed(error)) => ServiceStatus::Failed(error.clone()),
             Some(LanguageService::Session { client, .. }) => match client.state() {
                 SessionState::Starting if client.is_slow_startup() => ServiceStatus::StartingSlow,
@@ -2339,13 +2333,9 @@ impl Workspace {
         let tooltip = t!("lsp.tooltip", status = summary).into_owned();
         let (glyph, mut color) = signal.style(colors, cx);
         let domain = self.memory_domain();
-        let budget = cx.try_global::<LspRegistry>().map(|registry| {
-            registry.domain_budget(
-                &domain,
-                self.lsp.startup_lsp.memory_guard,
-                self.lsp.startup_lsp.memory_limit_mb,
-            )
-        });
+        let budget = cx
+            .try_global::<LspRegistry>()
+            .map(|registry| registry.domain_budget(&domain));
         let trigger_label = match budget {
             Some(budget) if budget.level != GuardLevel::Normal => {
                 if matches!(signal, ServiceSignal::Ready | ServiceSignal::Inactive) {
@@ -2527,18 +2517,10 @@ impl Workspace {
             let domain = self.memory_domain();
             let budget = cx
                 .try_global::<LspRegistry>()
-                .map(|registry| {
-                    registry.domain_budget(
-                        &domain,
-                        self.lsp.startup_lsp.memory_guard,
-                        self.lsp.startup_lsp.memory_limit_mb,
-                    )
-                })
+                .map(|registry| registry.domain_budget(&domain))
                 .unwrap_or_else(|| {
                     guard::DomainBudget::fallback(
                         total_memory(sample_iter.iter().copied()).unwrap_or(0),
-                        self.lsp.startup_lsp.memory_guard,
-                        self.lsp.startup_lsp.memory_limit_mb,
                     )
                 });
             let total = total_memory(sample_iter.into_iter());
@@ -3154,10 +3136,6 @@ impl Workspace {
                     .and_then(Client::stderr_tail)
             })
             .flatten();
-        let guard_peak_bytes = match &status {
-            ServiceStatus::Paused(PauseReason::MemoryGuard { peak_bytes, .. }) => Some(*peak_bytes),
-            _ => None,
-        };
         let status_label = status.label();
         let last_error_text = if let Some(setup) = setup {
             setup.error(cx)
@@ -3326,7 +3304,6 @@ impl Workspace {
         } else if status.controls() {
             let stop_workspace = workspace.clone();
             let stop_key = rkey.clone();
-            let is_paused = matches!(status, ServiceStatus::Paused(_));
             let start_tint = if control.running {
                 colors.accent
             } else {
@@ -3336,9 +3313,6 @@ impl Workspace {
             let stop_icon_color = action_icon_color(control.stop_disabled, colors.danger, colors);
             let is_slow_startup = status == ServiceStatus::StartingSlow;
             panel = panel
-                .when_some(guard_peak_bytes, |panel, peak_bytes| {
-                    panel.child(memory_guard_notice(peak_bytes, colors))
-                })
                 .when_some(
                     match status {
                         ServiceStatus::Failed(error) => Some(error),
@@ -3361,8 +3335,6 @@ impl Workspace {
                                 .icon(lsp_restart_icon(control.running, start_icon_color, 12.))
                                 .label(if control.running {
                                     t!("lsp.restart")
-                                } else if is_paused {
-                                    t!("lsp.resume")
                                 } else {
                                     t!("lsp.start")
                                 })
@@ -3517,24 +3489,6 @@ fn progress_circle(
         .accessibility_label(label.clone())
         .loading(progress.percentage.is_none())
         .value(progress.percentage.unwrap_or_default() as f32)
-}
-
-fn memory_guard_notice(peak_bytes: u64, colors: Palette) -> impl IntoElement {
-    let size = super::format_binary_size(peak_bytes);
-    v_flex()
-        .gap_1()
-        .p_2()
-        .rounded_md()
-        .bg(colors.soft)
-        .text_color(colors.warning)
-        .debug_selector(|| "language-service-memory-guard-notice".into())
-        .child(div().font_semibold().child(t!("lsp.paused_memory_guard")))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(colors.muted)
-                .child(t!("lsp.guard_paused_notice", size = size)),
-        )
 }
 
 fn slow_startup_notice(output: Option<String>, colors: Palette) -> impl IntoElement {

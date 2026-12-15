@@ -1,14 +1,12 @@
 use std::time::{Duration, Instant};
 
-use gpui::SharedString;
-
-use crate::{
-    config::LspMemoryGuard,
-    process_memory::{HostMemory, MemoryPressure},
-};
+use crate::process_memory::{HostMemory, MemoryPressure};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const RESERVE_PCT: f64 = 0.18;
+const CAP_PCT: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::workspace) enum GuardLevel {
@@ -18,15 +16,10 @@ pub(in crate::workspace) enum GuardLevel {
     Critical,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::workspace) enum PauseReason {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EvictKind {
     Idle,
-    BackgroundMemory,
-    MemoryGuard {
-        reason: SharedString,
-        peak_bytes: u64,
-    },
-    Manual,
+    MemoryGuard { peak_bytes: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,62 +34,36 @@ pub(in crate::workspace) struct DomainBudget {
 }
 
 impl DomainBudget {
-    pub(super) fn fallback(
-        used_lsp_bytes: u64,
-        guard: LspMemoryGuard,
-        limit_mb: Option<u64>,
-    ) -> Self {
+    pub(super) fn fallback(used_lsp_bytes: u64) -> Self {
         let fallback_total = 16 * GIB;
         let host = HostMemory {
             total_bytes: fallback_total,
             available_bytes: fallback_total.saturating_sub(used_lsp_bytes),
             pressure: MemoryPressure::Normal,
         };
-        compute_domain_budget(host, used_lsp_bytes, guard, limit_mb, GuardLevel::Normal)
-    }
-}
-
-pub(super) fn idle_timeout(guard: LspMemoryGuard) -> Duration {
-    match guard {
-        LspMemoryGuard::Auto => Duration::from_secs(60),
-        LspMemoryGuard::Compact => Duration::from_secs(30),
-        LspMemoryGuard::Relaxed => Duration::from_secs(180),
+        compute_domain_budget(host, used_lsp_bytes, GuardLevel::Normal)
     }
 }
 
 pub(super) fn compute_domain_budget(
     host: HostMemory,
     used_lsp_bytes: u64,
-    guard: LspMemoryGuard,
-    limit_mb: Option<u64>,
     previous_level: GuardLevel,
 ) -> DomainBudget {
     let total = host.total_bytes.max(512 * MIB);
     let available = host.available_bytes.min(total);
-
-    let (reserve_pct, min_reserve, max_reserve, cap_pct) = match guard {
-        LspMemoryGuard::Auto => (
-            0.18_f64,
-            if total <= 8 * GIB {
-                1536 * MIB
-            } else {
-                2 * GIB
-            },
-            6 * GIB,
-            0.35_f64,
-        ),
-        LspMemoryGuard::Compact => (0.25_f64, 2 * GIB, 8 * GIB, 0.20_f64),
-        LspMemoryGuard::Relaxed => (0.12_f64, 1536 * MIB, 4 * GIB, 0.55_f64),
+    let min_reserve = if total <= 8 * GIB {
+        1536 * MIB
+    } else {
+        2 * GIB
     };
+    let max_reserve = 6 * GIB;
 
-    let reserve_bytes = ((total as f64 * reserve_pct) as u64)
+    let reserve_bytes = ((total as f64 * RESERVE_PCT) as u64)
         .clamp(min_reserve, max_reserve)
         .min(total / 2);
 
-    let static_cap = limit_mb
-        .map(|mb| mb.saturating_mul(MIB))
-        .unwrap_or_else(|| (total as f64 * cap_pct) as u64);
-
+    let static_cap = (total as f64 * CAP_PCT) as u64;
     let dynamic_headroom = available
         .saturating_add(used_lsp_bytes)
         .saturating_sub(reserve_bytes);
@@ -144,17 +111,15 @@ pub(super) struct ServerSample {
     pub id: usize,
     pub memory_bytes: u64,
     pub open_docs: usize,
-    pub has_active_window: bool,
     pub is_active_tab: bool,
-    pub newest_window_seq: u64,
     pub last_used: Instant,
     pub is_starting: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct EvictionDecision {
     pub id: usize,
-    pub reason: PauseReason,
+    pub kind: EvictKind,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -168,26 +133,24 @@ pub(super) fn evaluate_guard(
     budget: &DomainBudget,
     servers: &[ServerSample],
     now: Instant,
-    guard: LspMemoryGuard,
 ) -> GuardPlan {
     let mut projected_used = budget.used_lsp_bytes;
     let mut projected_available = budget.available_host_bytes;
     let mut evicted = vec![false; servers.len()];
     let mut decisions = Vec::new();
-    let timeout = idle_timeout(guard);
 
-    // Phase 1: Reap idle zero-document servers regardless of pressure.
+    // Phase 1: Under normal memory, only reap zero-document servers idle for 10 minutes.
     for (idx, server) in servers.iter().enumerate() {
         if server.open_docs == 0
             && !server.is_starting
-            && now.saturating_duration_since(server.last_used) >= timeout
+            && now.saturating_duration_since(server.last_used) >= IDLE_TIMEOUT
         {
             evicted[idx] = true;
             projected_used = projected_used.saturating_sub(server.memory_bytes);
             projected_available = projected_available.saturating_add(server.memory_bytes);
             decisions.push(EvictionDecision {
                 id: server.id,
-                reason: PauseReason::Idle,
+                kind: EvictKind::Idle,
             });
         }
     }
@@ -200,17 +163,29 @@ pub(super) fn evaluate_guard(
         };
     }
 
-    // Phase 2: Under Elevated/Critical pressure, reclaim down to 65% budget & 125% reserve.
-    let target_used = (budget.budget_bytes as f64 * 0.65) as u64;
-    let target_available = (budget.reserve_bytes as f64 * 1.25) as u64;
+    // Phase 2: Under Elevated/Critical pressure, actively reclaim down to target levels.
+    let (target_used, target_available) = match budget.level {
+        GuardLevel::Normal => unreachable!(),
+        GuardLevel::Elevated => (
+            (budget.budget_bytes as f64 * 0.65) as u64,
+            (budget.reserve_bytes as f64 * 1.25) as u64,
+        ),
+        GuardLevel::Critical => (
+            (budget.budget_bytes as f64 * 0.50) as u64,
+            (budget.reserve_bytes as f64 * 1.50) as u64,
+        ),
+    };
 
     loop {
         let need_reclaim = projected_used > target_used || projected_available < target_available;
         if !need_reclaim {
             break;
         }
-        let still_critical = budget.level == GuardLevel::Critical
-            && (projected_used > budget.budget_bytes || projected_available < budget.reserve_bytes);
+        let remaining_active_tabs = servers
+            .iter()
+            .enumerate()
+            .filter(|(idx, server)| !evicted[*idx] && server.is_active_tab)
+            .count();
 
         let next = servers
             .iter()
@@ -219,12 +194,10 @@ pub(super) fn evaluate_guard(
             .filter_map(|(idx, server)| {
                 let tier = if server.open_docs == 0 {
                     0_u8
-                } else if !server.has_active_window {
-                    1_u8
                 } else if !server.is_active_tab {
+                    1_u8
+                } else if budget.level == GuardLevel::Critical || remaining_active_tabs > 1 {
                     2_u8
-                } else if still_critical {
-                    3_u8
                 } else {
                     return None;
                 };
@@ -232,16 +205,14 @@ pub(super) fn evaluate_guard(
             })
             .min_by(|(_, tier_a, a), (_, tier_b, b)| {
                 tier_a.cmp(tier_b).then_with(|| match tier_a {
-                    // Tier 1 (background windows): oldest window recency first, then largest memory.
-                    1 => a
-                        .newest_window_seq
-                        .cmp(&b.newest_window_seq)
+                    2 if budget.level == GuardLevel::Elevated => a
+                        .last_used
+                        .cmp(&b.last_used)
                         .then_with(|| b.memory_bytes.cmp(&a.memory_bytes)),
-                    // Tiers 0, 2, 3: largest measured memory first (no hardcoded server names).
                     _ => b
                         .memory_bytes
                         .cmp(&a.memory_bytes)
-                        .then_with(|| a.newest_window_seq.cmp(&b.newest_window_seq)),
+                        .then_with(|| a.last_used.cmp(&b.last_used)),
                 })
             });
 
@@ -251,17 +222,16 @@ pub(super) fn evaluate_guard(
         evicted[idx] = true;
         projected_used = projected_used.saturating_sub(server.memory_bytes);
         projected_available = projected_available.saturating_add(server.memory_bytes);
-        let reason = match tier {
-            0 => PauseReason::Idle,
-            1 => PauseReason::BackgroundMemory,
-            _ => PauseReason::MemoryGuard {
-                reason: SharedString::from(format_guard_reason(budget)),
+        let kind = if tier == 0 {
+            EvictKind::Idle
+        } else {
+            EvictKind::MemoryGuard {
                 peak_bytes: server.memory_bytes,
-            },
+            }
         };
         decisions.push(EvictionDecision {
             id: server.id,
-            reason,
+            kind,
         });
     }
 
@@ -269,22 +239,6 @@ pub(super) fn evaluate_guard(
         evict: decisions,
         projected_used_bytes: projected_used,
         projected_available_bytes: projected_available,
-    }
-}
-
-fn format_guard_reason(budget: &DomainBudget) -> String {
-    if budget.available_host_bytes < budget.reserve_bytes {
-        format!(
-            "available {} < reserve {}",
-            crate::workspace::format_binary_size(budget.available_host_bytes),
-            crate::workspace::format_binary_size(budget.reserve_bytes)
-        )
-    } else {
-        format!(
-            "used {} > budget {}",
-            crate::workspace::format_binary_size(budget.used_lsp_bytes),
-            crate::workspace::format_binary_size(budget.budget_bytes)
-        )
     }
 }
 
@@ -305,9 +259,7 @@ mod tests {
                 id: 1,
                 memory_bytes: 350 * MIB,
                 open_docs: 2,
-                has_active_window: true,
                 is_active_tab: true,
-                newest_window_seq: 10,
                 last_used: now,
                 is_starting: false,
             },
@@ -315,130 +267,116 @@ mod tests {
                 id: 2,
                 memory_bytes: 350 * MIB,
                 open_docs: 1,
-                has_active_window: false,
                 is_active_tab: false,
-                newest_window_seq: 5,
-                last_used: now,
+                last_used: now - Duration::from_secs(30),
                 is_starting: false,
             },
             ServerSample {
                 id: 3,
                 memory_bytes: 350 * MIB,
                 open_docs: 1,
-                has_active_window: false,
-                is_active_tab: false,
-                newest_window_seq: 3,
-                last_used: now,
+                is_active_tab: true,
+                last_used: now - Duration::from_secs(60),
                 is_starting: false,
             },
         ];
         let used = servers.iter().map(|s| s.memory_bytes).sum();
-        let budget =
-            compute_domain_budget(host, used, LspMemoryGuard::Auto, None, GuardLevel::Normal);
+        let budget = compute_domain_budget(host, used, GuardLevel::Normal);
         assert_eq!(budget.level, GuardLevel::Normal);
-        let plan = evaluate_guard(&budget, &servers, now, LspMemoryGuard::Auto);
+        let plan = evaluate_guard(&budget, &servers, now);
         assert!(plan.evict.is_empty());
     }
 
     #[test]
-    fn evicts_oldest_background_window_first_and_protects_active_window() {
+    fn elevated_actively_evicts_inactive_tabs_and_older_extra_active_servers() {
         let now = Instant::now();
         let host = HostMemory {
             total_bytes: 16 * GIB,
-            available_bytes: 3 * GIB,
+            available_bytes: 4000 * MIB,
             pressure: MemoryPressure::Normal,
         };
         let servers = vec![
             ServerSample {
                 id: 1,
-                memory_bytes: 2 * GIB,
+                memory_bytes: 1800 * MIB,
                 open_docs: 2,
-                has_active_window: true,
                 is_active_tab: true,
-                newest_window_seq: 20,
                 last_used: now,
                 is_starting: false,
             },
             ServerSample {
                 id: 2,
-                memory_bytes: 2 * GIB,
+                memory_bytes: 500 * MIB,
                 open_docs: 1,
-                has_active_window: false,
                 is_active_tab: false,
-                newest_window_seq: 8,
-                last_used: now,
+                last_used: now - Duration::from_secs(10),
                 is_starting: false,
             },
             ServerSample {
                 id: 3,
-                memory_bytes: 2 * GIB,
+                memory_bytes: 2200 * MIB,
                 open_docs: 1,
-                has_active_window: false,
-                is_active_tab: false,
-                newest_window_seq: 2,
-                last_used: now,
+                is_active_tab: true,
+                last_used: now - Duration::from_secs(30),
                 is_starting: false,
             },
         ];
-        let used = 6 * GIB;
-        let budget =
-            compute_domain_budget(host, used, LspMemoryGuard::Auto, None, GuardLevel::Normal);
-        assert_eq!(budget.level, GuardLevel::Critical);
-        let plan = evaluate_guard(&budget, &servers, now, LspMemoryGuard::Auto);
+        let used = 4500 * MIB;
+        let budget = compute_domain_budget(host, used, GuardLevel::Normal);
+        assert_eq!(budget.level, GuardLevel::Elevated);
+        let plan = evaluate_guard(&budget, &servers, now);
         assert_eq!(
             plan.evict,
             vec![
                 EvictionDecision {
-                    id: 3,
-                    reason: PauseReason::BackgroundMemory,
+                    id: 2,
+                    kind: EvictKind::MemoryGuard {
+                        peak_bytes: 500 * MIB,
+                    },
                 },
                 EvictionDecision {
-                    id: 2,
-                    reason: PauseReason::BackgroundMemory,
+                    id: 3,
+                    kind: EvictKind::MemoryGuard {
+                        peak_bytes: 2200 * MIB,
+                    },
                 },
             ]
         );
     }
 
     #[test]
-    fn external_memory_pressure_triggers_background_then_active_eviction() {
+    fn critical_aggressively_evicts_even_last_active_server_to_prevent_oom() {
         let now = Instant::now();
         let host = HostMemory {
             total_bytes: 16 * GIB,
-            available_bytes: 1500 * MIB, // Below 2.88 GiB reserve!
+            available_bytes: 1500 * MIB,
             pressure: MemoryPressure::Normal,
         };
         let servers = vec![ServerSample {
             id: 1,
             memory_bytes: 1800 * MIB,
             open_docs: 1,
-            has_active_window: true,
             is_active_tab: true,
-            newest_window_seq: 10,
             last_used: now,
             is_starting: false,
         }];
-        let budget = compute_domain_budget(
-            host,
-            1800 * MIB,
-            LspMemoryGuard::Auto,
-            None,
-            GuardLevel::Normal,
-        );
+        let budget = compute_domain_budget(host, 1800 * MIB, GuardLevel::Normal);
         assert_eq!(budget.level, GuardLevel::Critical);
-        let plan = evaluate_guard(&budget, &servers, now, LspMemoryGuard::Auto);
-        assert_eq!(plan.evict.len(), 1);
-        assert_eq!(plan.evict[0].id, 1);
-        assert!(matches!(
-            plan.evict[0].reason,
-            PauseReason::MemoryGuard { .. }
-        ));
+        let plan = evaluate_guard(&budget, &servers, now);
+        assert_eq!(
+            plan.evict,
+            vec![EvictionDecision {
+                id: 1,
+                kind: EvictKind::MemoryGuard {
+                    peak_bytes: 1800 * MIB,
+                },
+            }]
+        );
     }
 
     #[test]
-    fn idle_zero_doc_server_is_reaped_and_hysteresis_holds_elevated() {
+    fn idle_zero_doc_server_reaped_after_ten_minutes_and_hysteresis_holds_elevated() {
         let now = Instant::now();
-        let old = now - Duration::from_secs(70);
         let host = HostMemory {
             total_bytes: 16 * GIB,
             available_bytes: 8 * GIB,
@@ -446,29 +384,35 @@ mod tests {
         };
         // 35% of 16 GiB = 5.6 GiB budget; 70% = 3.92 GiB (between 0.65 and 0.75)
         let used = (5.6 * GIB as f64 * 0.70) as u64;
-        let normal =
-            compute_domain_budget(host, used, LspMemoryGuard::Auto, None, GuardLevel::Normal);
+        let normal = compute_domain_budget(host, used, GuardLevel::Normal);
         assert_eq!(normal.level, GuardLevel::Normal);
-        let held =
-            compute_domain_budget(host, used, LspMemoryGuard::Auto, None, GuardLevel::Elevated);
+        let held = compute_domain_budget(host, used, GuardLevel::Elevated);
         assert_eq!(held.level, GuardLevel::Elevated);
 
-        let servers = vec![ServerSample {
+        let seventy_secs = vec![ServerSample {
             id: 42,
             memory_bytes: 500 * MIB,
             open_docs: 0,
-            has_active_window: true,
             is_active_tab: false,
-            newest_window_seq: 1,
-            last_used: old,
+            last_used: now - Duration::from_secs(70),
             is_starting: false,
         }];
-        let plan = evaluate_guard(&normal, &servers, now, LspMemoryGuard::Auto);
+        assert!(evaluate_guard(&normal, &seventy_secs, now).evict.is_empty());
+
+        let ten_minutes = vec![ServerSample {
+            id: 42,
+            memory_bytes: 500 * MIB,
+            open_docs: 0,
+            is_active_tab: false,
+            last_used: now - Duration::from_secs(600),
+            is_starting: false,
+        }];
+        let plan = evaluate_guard(&normal, &ten_minutes, now);
         assert_eq!(
             plan.evict,
             vec![EvictionDecision {
                 id: 42,
-                reason: PauseReason::Idle,
+                kind: EvictKind::Idle,
             }]
         );
     }

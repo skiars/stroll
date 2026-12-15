@@ -1403,6 +1403,7 @@ impl Workspace {
         let changed = self.tabs.active() != previous;
         if changed {
             self.sync_lsp_registry(cx);
+            self.ensure_active_file_language_service(cx);
             self.cancel_vim_keys(cx);
             self.cancel_editor_preview_history();
             if let Some(file) = previous.and_then(|path| self.files.get_mut(path)) {
