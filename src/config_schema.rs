@@ -297,6 +297,20 @@ pub fn config_toml_schema() -> Value {
                         "type": "boolean",
                         "default": false
                     },
+                    "render_whitespace": {
+                        "type": "string",
+                        "enum": ["none", "selection", "boundary", "trailing", "all"],
+                        "default": "none"
+                    },
+                    "auto_save": {
+                        "type": "string",
+                        "enum": ["off", "after_delay", "on_focus_change"],
+                        "default": "off"
+                    },
+                    "format_on_save": {
+                        "type": "boolean",
+                        "default": false
+                    },
                     "tab_size": {
                         "type": "integer",
                         "minimum": *EDITOR_TAB_SIZE_RANGE.start(),
@@ -756,6 +770,17 @@ mod tests {
         assert_eq!(editor["tab_size"]["default"], 4);
         assert_eq!(editor["hard_tabs"]["default"], false);
         assert_eq!(editor["detect_indentation"]["default"], true);
+        assert_eq!(editor["auto_save"]["default"], "off");
+        assert_eq!(
+            editor["auto_save"]["enum"],
+            json!(["off", "after_delay", "on_focus_change"])
+        );
+        assert_eq!(editor["format_on_save"]["default"], false);
+        assert_eq!(editor["render_whitespace"]["default"], "none");
+        assert_eq!(
+            editor["render_whitespace"]["enum"],
+            json!(["none", "selection", "boundary", "trailing", "all"])
+        );
         assert_eq!(
             editor["languages"]["properties"]["rust"]["$ref"],
             "#/$defs/languageEditorSettings"

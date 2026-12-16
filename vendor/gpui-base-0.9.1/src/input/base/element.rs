@@ -1,7 +1,7 @@
 use crate::input::{
     DiagnosticColors, DiagnosticSeverity, DisplayMap, FoldRange, GutterDecorationPlacement,
     GutterIcon, GutterIconKind, InputExtras as _, InputModeKind, OverviewRulerLane,
-    inlay_hints::InlayLine,
+    RenderWhitespace, inlay_hints::InlayLine,
 };
 use gpui::{Animation, AnimationExt as _, Corners, Half, TransformationMatrix, percentage};
 use gpui::{
@@ -35,8 +35,8 @@ use crate::{
 
 use super::{
     InputBaseState, PrepaintCaretGeometry, RangeDecorationStyle, TextDecoration,
-    cursor::CursorSelection,
-    layout::{LastLayout, WhitespaceIndicators},
+    cursor::{CursorSelection, Selections},
+    layout::{LastLayout, WhitespaceFilter, WhitespaceIndicators},
     mode::LayoutMode,
     state::ProjectedScroll,
     tab_stops::{expand_tabs, expanded_width, tab_stop_width},
@@ -3355,7 +3355,7 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
         _cx: &App,
     ) -> Option<WhitespaceIndicators> {
-        if !state.show_whitespaces {
+        if state.render_whitespace == RenderWhitespace::None || state.masked {
             return None;
         }
 
@@ -3758,8 +3758,11 @@ impl<M: InputModeKind> TextElement<M> {
 
             let mut icons_by_line: BTreeMap<usize, GutterIcon> = BTreeMap::new();
             if has_icons {
-                let span =
-                    visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
+                let span = visible_buffer_span(
+                    &state.text,
+                    &state.display_map,
+                    &last_layout.visible_range,
+                );
                 for icon in state.extras.gutter_icons(span.start..span.end + 1) {
                     let row = state.text.offset_to_point(icon.range().start).row;
                     icons_by_line.entry(row).or_insert_with(|| icon.clone());
@@ -3773,7 +3776,8 @@ impl<M: InputModeKind> TextElement<M> {
                 let is_fold_candidate = folding && state.display_map.is_fold_candidate(buffer_line);
                 let gutter_icon = icons_by_line.remove(&buffer_line);
                 if is_fold_candidate || gutter_icon.is_some() {
-                    let is_folded = is_fold_candidate && state.display_map.is_folded_at(buffer_line);
+                    let is_folded =
+                        is_fold_candidate && state.display_map.is_folded_at(buffer_line);
                     infos.push(SlotInfo {
                         buffer_line,
                         is_fold_candidate,
@@ -3896,21 +3900,17 @@ impl<M: InputModeKind> TextElement<M> {
                 let kind = icon.kind();
                 let color = icon.color();
                 let (kind_name, path, svg) = match kind {
-                    GutterIconKind::Check => (
-                        "check",
-                        "input-gutter-icon-check",
-                        GUTTER_ICON_CHECK_SVG,
-                    ),
+                    GutterIconKind::Check => {
+                        ("check", "input-gutter-icon-check", GUTTER_ICON_CHECK_SVG)
+                    }
                     GutterIconKind::Warning => (
                         "warning",
                         "input-gutter-icon-warning",
                         GUTTER_ICON_WARNING_SVG,
                     ),
-                    GutterIconKind::Error => (
-                        "error",
-                        "input-gutter-icon-error",
-                        GUTTER_ICON_ERROR_SVG,
-                    ),
+                    GutterIconKind::Error => {
+                        ("error", "input-gutter-icon-error", GUTTER_ICON_ERROR_SVG)
+                    }
                     GutterIconKind::Spinner => (
                         "spinner",
                         "input-gutter-icon-spinner",
@@ -4017,9 +4017,8 @@ impl<M: InputModeKind> TextElement<M> {
                 None
             };
 
-            let slot_hitbox =
-                (fold_icon.is_some() && gutter_icon.is_some() && !info.is_folded)
-                    .then(|| window.insert_hitbox(fold_slot_bounds, HitboxBehavior::Normal));
+            let slot_hitbox = (fold_icon.is_some() && gutter_icon.is_some() && !info.is_folded)
+                .then(|| window.insert_hitbox(fold_slot_bounds, HitboxBehavior::Normal));
 
             icon_layout.slots.push(FoldSlot {
                 buffer_line,
@@ -4198,9 +4197,7 @@ impl<M: InputModeKind> TextElement<M> {
             }
             if let Some(gutter_icon) = slot.gutter_icon.as_mut() {
                 let slot_hovered = hovered_slot == Some(slot.buffer_line);
-                if slot_hovered
-                    && let Some(fold_icon) = slot.fold_icon.as_mut()
-                {
+                if slot_hovered && let Some(fold_icon) = slot.fold_icon.as_mut() {
                     fold_icon.paint(window, cx);
                 } else {
                     gutter_icon.paint(window, cx);
@@ -4845,10 +4842,25 @@ impl<M: InputModeKind> TextElement<M> {
                 .shape_line(text, font_size, line_runs, None);
             expand_tabs(&mut shaped_line, tab_stop);
 
+            let line_filter = whitespace_indicators.as_ref().and_then(|_| {
+                line_whitespace_filter(
+                    state.render_whitespace,
+                    display_text.slice_line(0),
+                    0,
+                    &state.selections,
+                )
+            });
+            let line_whitespace = line_filter
+                .as_ref()
+                .and(whitespace_indicators.as_ref())
+                .cloned();
             let line_layout = LineLayout::new()
                 .lines(smallvec::smallvec![shaped_line])
                 .with_background(has_background(line_runs))
-                .with_whitespaces(whitespace_indicators);
+                .with_whitespaces(
+                    line_whitespace,
+                    line_filter.as_ref().unwrap_or(&WhitespaceFilter::All),
+                );
             return vec![Rc::new(line_layout)];
         }
 
@@ -4873,7 +4885,7 @@ impl<M: InputModeKind> TextElement<M> {
             let line_layout = LineLayout::new()
                 .lines(placeholder_lines)
                 .with_background(line_has_background)
-                .with_whitespaces(whitespace_indicators);
+                .with_whitespaces(None, &WhitespaceFilter::All);
             return vec![Rc::new(line_layout)];
         }
 
@@ -4909,6 +4921,18 @@ impl<M: InputModeKind> TextElement<M> {
                 line.len(),
                 inlays.map_or_else(|| text.len(), |line| line.text.len())
             );
+            let line_filter = whitespace_indicators.as_ref().and_then(|_| {
+                line_whitespace_filter(
+                    state.render_whitespace,
+                    text,
+                    last_layout.visible_line_byte_offsets[vi],
+                    &state.selections,
+                )
+            });
+            let line_whitespace = line_filter
+                .as_ref()
+                .and(whitespace_indicators.as_ref())
+                .cloned();
 
             let slice_spec = line_slices.get(vi).unwrap_or(&LineSliceSpec::Full);
             let hint_run = TextRun {
@@ -4944,7 +4968,7 @@ impl<M: InputModeKind> TextElement<M> {
                     let styled_runs = vec![line_runs];
                     run_offset += text.len() + 1;
 
-                    let cache_row = whitespace_indicators.is_none() && win.len() <= 64 * 1024;
+                    let cache_row = line_whitespace.is_none() && win.len() <= 64 * 1024;
                     if cache_row
                         && let Some(row) = previous.remove(&buffer_line)
                         && row.window_start == win.start
@@ -4988,7 +5012,10 @@ impl<M: InputModeKind> TextElement<M> {
                                 text.len(),
                             )
                             .with_background(line_has_background)
-                            .with_whitespaces(whitespace_indicators.clone()),
+                            .with_whitespaces(
+                                line_whitespace.clone(),
+                                line_filter.as_ref().unwrap_or(&WhitespaceFilter::All),
+                            ),
                     );
                     if cache_row {
                         cache.rows.insert(
@@ -5051,9 +5078,8 @@ impl<M: InputModeKind> TextElement<M> {
                     let slice_start = sub_wraps.first().map_or(*first_byte_offset, |r| r.start);
                     let slice_end = sub_wraps.last().map_or(slice_start, |r| r.end);
                     let sub_bytes = slice_end.saturating_sub(slice_start);
-                    let cache_row = whitespace_indicators.is_none()
-                        && inlays.is_none()
-                        && sub_bytes <= 64 * 1024;
+                    let cache_row =
+                        line_whitespace.is_none() && inlays.is_none() && sub_bytes <= 64 * 1024;
                     if cache_row
                         && let Some(row) = previous.remove(&buffer_line)
                         && row.window_start == 0
@@ -5129,7 +5155,10 @@ impl<M: InputModeKind> TextElement<M> {
                             .wrap_indent(wrap_indent)
                             .with_background(line_has_background)
                             .with_inlays(inlays.cloned())
-                            .with_whitespaces(whitespace_indicators.clone()),
+                            .with_whitespaces(
+                                line_whitespace.clone(),
+                                line_filter.as_ref().unwrap_or(&WhitespaceFilter::All),
+                            ),
                     );
                     if cache_row {
                         cache.rows.insert(
@@ -5179,7 +5208,7 @@ impl<M: InputModeKind> TextElement<M> {
                         .collect::<Vec<_>>();
                     run_offset += text.len() + 1;
 
-                    let cache_row = whitespace_indicators.is_none() && text.len() <= 64 * 1024;
+                    let cache_row = line_whitespace.is_none() && text.len() <= 64 * 1024;
                     if cache_row
                         && let Some(row) = previous.remove(&buffer_line)
                         && row.window_start == 0
@@ -5227,7 +5256,10 @@ impl<M: InputModeKind> TextElement<M> {
                             .wrap_indent(wrap_indent)
                             .with_background(line_has_background)
                             .with_inlays(inlays.cloned())
-                            .with_whitespaces(whitespace_indicators.clone()),
+                            .with_whitespaces(
+                                line_whitespace.clone(),
+                                line_filter.as_ref().unwrap_or(&WhitespaceFilter::All),
+                            ),
                     );
                     if cache_row {
                         cache.rows.insert(
@@ -7791,6 +7823,122 @@ fn split_runs_by_bg_segments(
     result
 }
 
+fn line_whitespace_filter(
+    mode: RenderWhitespace,
+    line: ropey::RopeSlice<'_>,
+    line_start_offset: usize,
+    selections: &Selections,
+) -> Option<WhitespaceFilter> {
+    match mode {
+        RenderWhitespace::None => None,
+        RenderWhitespace::All => Some(WhitespaceFilter::All),
+        RenderWhitespace::Selection => {
+            let line_len = line.len();
+            let line_end = line_start_offset + line_len;
+            let mut ranges = SmallVec::<[Range<usize>; 2]>::new();
+            for sel in selections.iter() {
+                if sel.is_empty() {
+                    continue;
+                }
+                let start = sel.start.max(line_start_offset);
+                let end = sel.end.min(line_end);
+                if start < end {
+                    ranges.push((start - line_start_offset)..(end - line_start_offset));
+                }
+            }
+            if ranges.is_empty() {
+                None
+            } else {
+                Some(WhitespaceFilter::Selection(ranges))
+            }
+        }
+        RenderWhitespace::Trailing => {
+            let mut trailing_start = 0;
+            let mut offset = 0;
+            let mut has_ws_after = false;
+            for chunk in line.chunks() {
+                for (ix, ch) in chunk.char_indices() {
+                    let byte_ix = offset + ix;
+                    if !ch.is_whitespace() {
+                        trailing_start = byte_ix + ch.len_utf8();
+                        has_ws_after = false;
+                    } else if matches!(ch, ' ' | '\t') {
+                        has_ws_after = true;
+                    }
+                }
+                offset += chunk.len();
+            }
+            if has_ws_after {
+                Some(WhitespaceFilter::Trailing { trailing_start })
+            } else {
+                None
+            }
+        }
+        RenderWhitespace::Boundary => {
+            let mut leading_end = None;
+            let mut trailing_start = 0;
+            let mut offset = 0;
+            let mut space_run_start: Option<usize> = None;
+            let mut multi_space_ranges = SmallVec::<[Range<usize>; 4]>::new();
+            let mut has_renderable = false;
+
+            for chunk in line.chunks() {
+                for (ix, ch) in chunk.char_indices() {
+                    let byte_ix = offset + ix;
+                    if ch == ' ' {
+                        if space_run_start.is_none() {
+                            space_run_start = Some(byte_ix);
+                        }
+                        if leading_end.is_none() {
+                            has_renderable = true;
+                        }
+                    } else {
+                        if let Some(run_start) = space_run_start.take()
+                            && byte_ix - run_start >= 2
+                        {
+                            has_renderable = true;
+                            multi_space_ranges.push(run_start..byte_ix);
+                        }
+                        if ch == '\t' {
+                            has_renderable = true;
+                        } else if !ch.is_whitespace() {
+                            if leading_end.is_none() {
+                                leading_end = Some(byte_ix);
+                            }
+                            trailing_start = byte_ix + ch.len_utf8();
+                        }
+                    }
+                }
+                offset += chunk.len();
+            }
+            if let Some(run_start) = space_run_start
+                && offset - run_start >= 2
+            {
+                has_renderable = true;
+                multi_space_ranges.push(run_start..offset);
+            }
+            let leading_end = leading_end.unwrap_or(offset);
+            if trailing_start < offset
+                && line
+                    .slice(trailing_start..offset)
+                    .chars()
+                    .any(|c| matches!(c, ' ' | '\t'))
+            {
+                has_renderable = true;
+            }
+            if !has_renderable {
+                None
+            } else {
+                Some(WhitespaceFilter::Boundary {
+                    leading_end,
+                    trailing_start,
+                    multi_space_ranges,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10090,6 +10238,105 @@ mod tests {
         assert_eq!(
             reveal_row(offset, px(80.), px(20.), px(10.), px(60.)),
             offset
+        );
+    }
+
+    #[gpui::test]
+    fn render_whitespace_modes_filter_spaces_tabs_inlays_and_selections(cx: &mut TestAppContext) {
+        let text = "  a b  c\td \n   \nhello world ";
+        let (editor, window) = decoration_editor(cx, text, true);
+
+        let counts = |mode: RenderWhitespace,
+                      selection: Option<Range<usize>>,
+                      with_inlay: bool,
+                      window: &gpui::WindowHandle<DecorationHarness>,
+                      cx: &mut TestAppContext|
+         -> Vec<(usize, usize)> {
+            window
+                .update(cx, |_, window, cx| {
+                    editor.update(cx, |state, cx| {
+                        state.set_render_whitespace(mode, window, cx);
+                        if with_inlay {
+                            state.set_inlay_hints(
+                                vec![crate::input::InlayHint {
+                                    offset: 3,
+                                    label: ": int ".into(),
+                                }],
+                                cx,
+                            );
+                        } else {
+                            state.set_inlay_hints(Vec::new(), cx);
+                        }
+                        if let Some(sel) = selection.clone() {
+                            state.set_selection(sel.start, sel.end);
+                        } else {
+                            state.set_selection(0, 0);
+                        }
+                    });
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+
+            editor.read_with(cx, |state, _| {
+                state
+                    .last_layout
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        let spaces = line
+                            .whitespace_chars
+                            .iter()
+                            .filter(|(_, _, is_tab)| !*is_tab)
+                            .count();
+                        let tabs = line
+                            .whitespace_chars
+                            .iter()
+                            .filter(|(_, _, is_tab)| *is_tab)
+                            .count();
+                        (spaces, tabs)
+                    })
+                    .collect()
+            })
+        };
+
+        // Line 0: "  a b  c\td " -> 2 leading, 1 single inner, 2 multi inner, 1 tab, 1 trailing = (6 spaces, 1 tab)
+        // Line 1: "   " -> (3 spaces, 0 tabs)
+        // Line 2: "hello world " -> 1 inner, 1 trailing = (2 spaces, 0 tabs)
+        assert_eq!(
+            counts(RenderWhitespace::None, None, false, &window, cx),
+            vec![(0, 0), (0, 0), (0, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::All, None, false, &window, cx),
+            vec![(6, 1), (3, 0), (2, 0)]
+        );
+        // Trailing: line 0 has 1 trailing space; line 1 is all whitespace (3); line 2 has 1 trailing space.
+        assert_eq!(
+            counts(RenderWhitespace::Trailing, None, false, &window, cx),
+            vec![(1, 0), (3, 0), (1, 0)]
+        );
+        // Boundary: line 0 skips only the single inner space between `a` and `b` -> 5 spaces, 1 tab;
+        // line 1 has all 3; line 2 skips `hello world`'s single inner space -> 1 trailing space.
+        assert_eq!(
+            counts(RenderWhitespace::Boundary, None, false, &window, cx),
+            vec![(5, 1), (3, 0), (1, 0)]
+        );
+        // Selection: select "b  c\t" (bytes 4..9) -> 2 spaces + 1 tab on line 0, 0 elsewhere.
+        assert_eq!(
+            counts(RenderWhitespace::Selection, Some(4..9), false, &window, cx),
+            vec![(2, 1), (0, 0), (0, 0)]
+        );
+        // Inlay hints: an inlay with spaces at offset 3 must never render whitespace markers inside the inlay text,
+        // and selection offset mapping must still align with source bytes 4..9.
+        assert_eq!(
+            counts(RenderWhitespace::All, None, true, &window, cx),
+            vec![(6, 1), (3, 0), (2, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::Selection, Some(4..9), true, &window, cx),
+            vec![(2, 1), (0, 0), (0, 0)]
         );
     }
 }

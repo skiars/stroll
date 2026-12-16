@@ -1181,6 +1181,7 @@ impl Workspace {
             &detected_id,
             &text,
         );
+        let render_whitespace = self.config.current().editor.render_whitespace.to_editor();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .progressive_wrap()
@@ -1191,6 +1192,7 @@ impl Workspace {
                 .folding(!large_file)
                 .soft_wrap(wrap)
                 .line_number(line_numbers)
+                .render_whitespace(render_whitespace)
                 .tab_size(resolved_indent.tab)
                 .default_file_text_with_longest(text, longest_row, max_line_bytes)
         });
@@ -1266,9 +1268,19 @@ impl Workspace {
             move |this, editor, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.editor_changed(editor.clone(), window, cx),
                 InputEvent::Focus if this.config.current().keyboard.vim_mode => cx.notify(),
-                InputEvent::Blur if this.config.current().keyboard.vim_mode => {
-                    this.cancel_vim_keys(cx);
-                    cx.notify();
+                InputEvent::Blur => {
+                    if this.config.current().keyboard.vim_mode {
+                        this.cancel_vim_keys(cx);
+                        cx.notify();
+                    }
+                    if let Some(path) = this
+                        .files
+                        .values()
+                        .find(|file| &file.editor == editor)
+                        .map(|file| file.path.clone())
+                    {
+                        this.auto_save_on_focus_change(vec![path], window, cx);
+                    }
                 }
                 InputEvent::PressEnter {
                     secondary: false,
@@ -1331,6 +1343,7 @@ impl Workspace {
                 _lsp_resolve: Task::ready(()),
                 _lsp_refresh: Task::ready(()),
                 lsp_folding_task: Task::ready(()),
+                auto_save_task: Task::ready(()),
                 diagnostic_settler,
                 lean_gutter,
                 inlay_hints,
@@ -1586,6 +1599,7 @@ impl Workspace {
                 self.sync_document_paths(vec![resync_path], window, cx);
             }
             self.schedule_draft_write(window, cx);
+            self.schedule_auto_save_delay(path.clone(), window, cx);
             self.refresh_auto_language(&path, true, window, cx);
             self.schedule_lsp_folding_refresh(&path, 250, cx);
             self.schedule_lean_symbols_refresh(&path, 250, cx);
@@ -1634,6 +1648,7 @@ impl Workspace {
             self.sync_document_paths(vec![path], window, cx);
         }
         self.schedule_draft_write(window, cx);
+        self.schedule_auto_save_delay(path.clone(), window, cx);
         self.refresh_auto_language(&path, true, window, cx);
         self.schedule_lsp_folding_refresh(&path, super::lean_gutter::FOLD_DEBOUNCE_MS, cx);
         self.schedule_lean_symbols_refresh(&path, super::lean_gutter::SYMBOL_DEBOUNCE_MS, cx);

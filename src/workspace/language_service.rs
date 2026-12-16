@@ -28,6 +28,7 @@ use gpui_component::{
     progress::ProgressCircle,
     scroll::ScrollableElement as _,
     spinner::Spinner,
+    switch::Switch,
     tooltip::{ManagedTooltipExt as _, Tooltip, TooltipRequest},
     v_flex,
 };
@@ -2741,6 +2742,8 @@ impl Workspace {
             } else {
                 t!("common.language_server").into_owned()
             };
+            let inlay_hints = self.config.current().editor.inlay_hints;
+            let inlay_workspace = workspace.clone();
             panel
                 .child(
                     h_flex()
@@ -2785,6 +2788,36 @@ impl Workspace {
                                     .bg(bar_color),
                             )
                         }),
+                )
+                .child(
+                    h_flex()
+                        .debug_selector(|| "language-service-inlay-hints-row".into())
+                        .px(px(4.))
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(colors.border.opacity(0.45))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.ink)
+                                .child(t!("menu.inlay_hints")),
+                        )
+                        .child(
+                            Switch::new("language-service-inlay-hints")
+                                .small()
+                                .checked(inlay_hints)
+                                .on_click(move |&checked, window, cx| {
+                                    _ = inlay_workspace.update(cx, |this, cx| {
+                                        this.update_config_setting(
+                                            |draft| draft.editor.inlay_hints = checked,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
                 )
                 .child(rows)
                 .children(footer)

@@ -1,6 +1,16 @@
 use super::*;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SaveMode {
+    Manual,
+    AutoDelay,
+    AutoFocus,
+}
+
 impl Workspace {
+    const AUTO_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+    const FORMAT_ON_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
     pub(super) fn save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.repository_ui.picker_open
             || self.repository_ui.opening.is_some()
@@ -528,7 +538,172 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_buffer(path, close, None, window, cx);
+        self.save_buffer_with_mode(path, close, None, SaveMode::Manual, window, cx);
+    }
+
+    pub(super) fn can_auto_save_file(&self, path: &Path, cx: &App) -> bool {
+        let Some(file) = self.files.get(path) else {
+            return false;
+        };
+        !untitled::is_untitled(path)
+            && !file.large_file
+            && !file.missing
+            && !file.document.conflict
+            && file.document.disk_issue.is_none()
+            && !file.conflict.active
+            && !self.file_editor_locked(file)
+            && !self.tree_busy
+            && !self.saving.contains(path)
+            && !self.formatting_for_save.contains(path)
+            && !self.git_edit.contains(path)
+            && file.has_unsaved_changes()
+            && !file.editor.read(cx).is_composing()
+    }
+
+    pub(super) fn schedule_auto_save_delay(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.current().editor.auto_save != crate::config::AutoSave::AfterDelay {
+            return;
+        }
+        let Some(revision) = self.files.get(&path).map(|file| file.revision) else {
+            return;
+        };
+        let target_path = path.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Self::AUTO_SAVE_DELAY).await;
+            _ = this.update_in(cx, |workspace, window, cx| {
+                if workspace.config.current().editor.auto_save
+                    != crate::config::AutoSave::AfterDelay
+                {
+                    return;
+                }
+                if workspace
+                    .files
+                    .get(&target_path)
+                    .is_some_and(|file| file.revision == revision)
+                    && workspace.can_auto_save_file(&target_path, cx)
+                {
+                    workspace.save_buffer_with_mode(
+                        target_path,
+                        false,
+                        None,
+                        SaveMode::AutoDelay,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        });
+        if let Some(file) = self.files.get_mut(&path) {
+            file.auto_save_task = task;
+        }
+    }
+
+    pub(super) fn auto_save_on_focus_change(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.current().editor.auto_save != crate::config::AutoSave::OnFocusChange {
+            return;
+        }
+        for path in paths {
+            if self.can_auto_save_file(&path, cx) {
+                self.save_buffer_with_mode(path, false, None, SaveMode::AutoFocus, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn save_buffer_with_mode(
+        &mut self,
+        path: PathBuf,
+        close: bool,
+        overwrite: Option<[u8; 32]>,
+        mode: SaveMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_busy
+            || self.saving.contains(&path)
+            || self.formatting_for_save.contains(&path)
+            || self.git_edit.contains(&path)
+        {
+            return;
+        }
+        let should_format = self.config.current().editor.format_on_save
+            && mode != SaveMode::AutoDelay
+            && overwrite.is_none();
+        if should_format
+            && let Some(file) = self.files.get(&path)
+            && self.can_format_file(file, cx)
+            && !file.large_file
+            && !file.missing
+            && file.document.disk_issue.is_none()
+            && let Some(server) = &file.language_server
+        {
+            let editor = file.editor.clone();
+            let editor_id = editor.entity_id();
+            let revision = editor.read(cx).document_revision();
+            let text = editor.read(cx).text().clone();
+            let tab = editor.read(cx).tab_settings();
+            let format_task = server.document.format_document(
+                text,
+                lsp_types::FormattingOptions {
+                    tab_size: tab.tab_size as u32,
+                    insert_spaces: !tab.hard_tabs,
+                    ..Default::default()
+                },
+            );
+            let timeout = cx.background_executor().timer(Self::FORMAT_ON_SAVE_TIMEOUT);
+            self.formatting_for_save.insert(path.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                let mut format_fut = std::pin::pin!(format_task);
+                let mut timeout_fut = std::pin::pin!(timeout);
+                let outcome = std::future::poll_fn(|poll_cx| {
+                    if let std::task::Poll::Ready(result) = format_fut.as_mut().poll(poll_cx) {
+                        return std::task::Poll::Ready(Some(result));
+                    }
+                    if timeout_fut.as_mut().poll(poll_cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                _ = this.update_in(cx, |workspace, window, cx| {
+                    workspace.formatting_for_save.remove(&path);
+                    if let Some(Ok(Some(edits))) = outcome
+                        && !edits.is_empty()
+                        && let Some(file) = workspace.files.get(&path)
+                        && file.editor.entity_id() == editor_id
+                        && file.editor.read(cx).document_revision() == revision
+                        && !file.document.conflict
+                        && !file.editor.read(cx).is_composing()
+                    {
+                        editor.update(cx, |editor, cx| {
+                            super::language_actions::apply_language_text_edits(
+                                editor, &edits, None, window, cx,
+                            );
+                        });
+                        workspace.flush_file_diagnostics(&path, cx);
+                    }
+                    if workspace
+                        .files
+                        .get(&path)
+                        .is_some_and(|file| file.editor.entity_id() == editor_id)
+                    {
+                        workspace.save_buffer(path, close, overwrite, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.save_buffer(path, close, overwrite, window, cx);
     }
 
     pub(super) fn save_buffer(
@@ -539,8 +714,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tree_busy || self.saving.contains(&path) || self.git_edit.contains(&path) {
+        if self.tree_busy
+            || self.saving.contains(&path)
+            || self.formatting_for_save.contains(&path)
+            || self.git_edit.contains(&path)
+        {
             return;
+        }
+        if let Some(file) = self.files.get_mut(&path) {
+            file.auto_save_task = Task::ready(());
         }
         if let Some(issue) = self
             .files
@@ -1402,6 +1584,10 @@ impl Workspace {
         }
         let changed = self.tabs.active() != previous;
         if changed {
+            self.set_go_to_line_open(false, false, window, cx);
+            if let Some(prev) = previous {
+                self.auto_save_on_focus_change(vec![prev.to_owned()], window, cx);
+            }
             self.sync_lsp_registry(cx);
             self.ensure_active_file_language_service(cx);
             self.cancel_vim_keys(cx);
@@ -2147,6 +2333,224 @@ mod indentation_tests {
             });
         });
 
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_save_after_delay_and_on_focus_change_work_safely() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        std::fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        std::fs::write(root.join("alpha.rs"), "fn alpha() {}\n")?;
+        std::fs::write(root.join("beta.rs"), "fn beta() {}\n")?;
+        let config_path = fixture.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[lsp]\nenabled = false\n[editor]\nauto_save = \"after_delay\"\n",
+        )?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.update(|window, _| window.activate_window());
+
+        let open = |visual: &mut VisualTestContext, rel: &str| {
+            let path = PathBuf::from(rel);
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    if this.repository.is_none() {
+                        this.open_repository(
+                            Location {
+                                root: root.clone(),
+                                file: Some(path.clone()),
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.open_file(path.clone(), false, window, cx);
+                    }
+                });
+            });
+            visual.run_until_parked();
+        };
+
+        open(visual, "alpha.rs");
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.files[Path::new("alpha.rs")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("fn alpha_delayed() {}\n", window, cx);
+                    });
+            });
+        });
+        // Not saved before the 1s debounce expires.
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha.rs"))?,
+            "fn alpha() {}\n"
+        );
+
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
+        for _ in 0..50 {
+            visual.run_until_parked();
+            if std::fs::read_to_string(root.join("alpha.rs"))? == "fn alpha_delayed() {}\n" {
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha.rs"))?,
+            "fn alpha_delayed() {}\n"
+        );
+
+        // Untitled files are skipped by auto-save.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.new_file(&crate::workspace::app_menu::NewFile, window, cx);
+                let path = ws.tabs.active().unwrap().to_owned();
+                ws.files[&path].editor.clone().update(cx, |editor, cx| {
+                    editor.replace_all("untitled draft\n", window, cx);
+                });
+            });
+        });
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+
+        // Switch to OnFocusChange and verify tab switch, view switch, and editor blur.
+        open(visual, "beta.rs");
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.update_config_setting(
+                    |draft| draft.editor.auto_save = crate::config::AutoSave::OnFocusChange,
+                    window,
+                    cx,
+                );
+                ws.activate_tab(Path::new("alpha.rs"), window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.files[Path::new("alpha.rs")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("fn alpha_tab_switch() {}\n", window, cx);
+                    });
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate_tab(Path::new("beta.rs"), window, cx);
+            });
+        });
+        for _ in 0..50 {
+            visual.run_until_parked();
+            if std::fs::read_to_string(root.join("alpha.rs"))? == "fn alpha_tab_switch() {}\n" {
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha.rs"))?,
+            "fn alpha_tab_switch() {}\n"
+        );
+
+        // View switch saves active file.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.files[Path::new("beta.rs")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("fn beta_view_switch() {}\n", window, cx);
+                    });
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_view(WorkspaceView::Docs, window, cx);
+            });
+        });
+        for _ in 0..50 {
+            visual.run_until_parked();
+            if std::fs::read_to_string(root.join("beta.rs"))? == "fn beta_view_switch() {}\n" {
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta.rs"))?,
+            "fn beta_view_switch() {}\n"
+        );
+
+        // Editor blur (focusing tree) saves active file.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_view(WorkspaceView::Editor, window, cx);
+                ws.files[Path::new("beta.rs")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.focus(window, cx);
+                        editor.replace_all("fn beta_blur() {}\n", window, cx);
+                    });
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.focus_tree(PathBuf::new(), window, cx);
+            });
+        });
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        for _ in 0..50 {
+            visual.run_until_parked();
+            if std::fs::read_to_string(root.join("beta.rs"))? == "fn beta_blur() {}\n" {
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta.rs"))?,
+            "fn beta_blur() {}\n"
+        );
         Ok(())
     }
 }

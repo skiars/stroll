@@ -32,6 +32,7 @@ mod folder_icons;
 mod git_history;
 mod git_panel;
 mod git_time;
+mod go_to_line;
 mod hover_info;
 pub(crate) mod image_preview;
 mod image_tab;
@@ -190,7 +191,12 @@ actions!(
         OpenLocator,
         FindReferences,
         FormatDocument,
+        GoToLine,
         SaveFile,
+        ToggleInlayHints,
+        ToggleLanguageWrap,
+        ToggleLineNumbers,
+        ToggleRenderWhitespace,
         ToggleWrap,
         CloseTab,
         NextTab,
@@ -280,6 +286,7 @@ pub(in crate::workspace) struct OpenFile {
     pub(in crate::workspace) _lsp_resolve: Task<()>,
     pub(in crate::workspace) _lsp_refresh: Task<()>,
     pub(in crate::workspace) lsp_folding_task: Task<()>,
+    pub(in crate::workspace) auto_save_task: Task<()>,
     pub(in crate::workspace) diagnostic_settler: Rc<RefCell<language_service::DiagnosticSettler>>,
     pub(in crate::workspace) lean_gutter: lean_gutter::LeanGutterState,
     pub(in crate::workspace) inlay_hints: inlay_hints::InlayHints,
@@ -674,6 +681,7 @@ pub struct Workspace {
     pub(in crate::workspace) system_files: system_files::SystemFiles,
     pub(in crate::workspace) standalone_state: StandaloneState,
     pub(in crate::workspace) language_picker: language_picker::LanguagePicker,
+    pub(in crate::workspace) go_to_line: go_to_line::GoToLinePicker,
     pub(in crate::workspace) editor_diagnostics: editor_diagnostics::EditorDiagnostics,
     #[cfg(not(target_os = "macos"))]
     pub(in crate::workspace) app_menu: app_menu::InlineAppMenu,
@@ -722,6 +730,8 @@ pub struct Workspace {
     pub(in crate::workspace) audio_preview: audio_preview::AudioPreview,
     pub(in crate::workspace) review_loads: HashMap<PathBuf, Vec<ReviewBufferCallback>>,
     pub(in crate::workspace) saving: BTreeSet<PathBuf>,
+    pub(in crate::workspace) formatting_for_save: HashSet<PathBuf>,
+    pub(in crate::workspace) last_render_whitespace: crate::config::RenderWhitespace,
     pub(in crate::workspace) connection_watch: Task<()>,
     pub(in crate::workspace) worktree_watch: Task<()>,
     pub(in crate::workspace) repository_watch: Task<()>,
@@ -849,6 +859,10 @@ impl Workspace {
         let editor_font = Self::configured_editor_font(config.current(), cx);
         let terminal_font = Self::configured_terminal_font(config.current(), cx);
         let startup_lsp = config.current().lsp.clone();
+        let last_render_whitespace = match config.current().editor.render_whitespace {
+            crate::config::RenderWhitespace::None => crate::config::RenderWhitespace::All,
+            mode => mode,
+        };
         let ai = store.ai(&config);
         let vim_key_interceptor = Self::intercept_vim_keys(window, cx);
         let mut workspace = Self {
@@ -878,6 +892,7 @@ impl Workspace {
             system_files: Default::default(),
             standalone_state: StandaloneState::new(standalone),
             language_picker: language_picker::LanguagePicker::new(cx),
+            go_to_line: go_to_line::GoToLinePicker::new(cx),
             editor_diagnostics: editor_diagnostics::EditorDiagnostics::new(cx),
             #[cfg(not(target_os = "macos"))]
             app_menu: app_menu::InlineAppMenu::new(cx),
@@ -923,6 +938,8 @@ impl Workspace {
             audio_preview: audio_preview::AudioPreview::default(),
             review_loads: HashMap::new(),
             saving: BTreeSet::new(),
+            formatting_for_save: HashSet::new(),
+            last_render_whitespace,
             connection_watch: Task::ready(()),
             worktree_watch: Task::ready(()),
             repository_watch: Task::ready(()),
@@ -953,6 +970,8 @@ impl Workspace {
                 #[cfg(not(target_os = "macos"))]
                 this.close_inline_menu_bar(false, window, cx);
                 this.cancel_vim_keys(cx);
+                let paths: Vec<PathBuf> = this.files.keys().cloned().collect();
+                this.auto_save_on_focus_change(paths, window, cx);
             }
             if window.is_window_active() {
                 app_coordinator::AppCoordinator::mark_active(window.window_handle(), cx);
@@ -1068,9 +1087,15 @@ impl Workspace {
         self.cancel_editor_preview_history();
         self.vim.forget_tree_origin();
         self.close_locator(false, window, cx);
+        self.set_go_to_line_open(false, false, window, cx);
         self.repository_ui.menu_open = false;
         self.lsp.language_rename = Task::ready(());
         self.lsp.language_format = Task::ready(());
+        if self.view == WorkspaceView::Editor
+            && let Some(path) = self.tabs.active().map(Path::to_owned)
+        {
+            self.auto_save_on_focus_change(vec![path], window, cx);
+        }
         if let Some(file) = self.active_file() {
             file.editor.update(cx, |editor, cx| {
                 editor.cancel_scroll_navigation();
@@ -1797,9 +1822,20 @@ impl Workspace {
     /// the row of buttons it replaced.
     pub(in crate::workspace) fn workspace_actions(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
-        let editor = self
-            .active_file()
-            .map(|file| file.editor.read(cx).focus_handle(cx));
+        let active = self.active_file();
+        let editor = active.map(|file| file.editor.read(cx).focus_handle(cx));
+        let can_format = active.is_some_and(|file| self.can_format_file(file, cx));
+        let lang_wrap_info = active.map(|file| {
+            let lang_id = self.file_language_id(file);
+            let display = self.effective_language_display(file);
+            let enabled = self.config.current().editor.effective_soft_wrap(lang_id);
+            (display, enabled)
+        });
+        let editor_cfg = &self.config.current().editor;
+        let inlay_hints = editor_cfg.inlay_hints;
+        let line_numbers = editor_cfg.line_numbers;
+        let render_whitespace =
+            editor_cfg.render_whitespace != crate::config::RenderWhitespace::None;
         let standalone = self.standalone_state.standalone;
         div()
             .debug_selector(|| "workspace-actions-trigger".into())
@@ -1846,6 +1882,84 @@ impl Workspace {
                                         });
                                     }),
                             );
+                            let format = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("menu.format_document"))
+                                    .disabled(!can_format)
+                                    .action(Box::new(FormatDocument))
+                                    .on_click(move |_, window, _| {
+                                        let format = format.clone();
+                                        window.on_next_frame(move |window, cx| {
+                                            _ = format.update(cx, |this, cx| {
+                                                this.format_document(&FormatDocument, window, cx);
+                                            });
+                                        });
+                                    }),
+                            );
+                            menu = menu.separator();
+                            let inlay_view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("menu.inlay_hints"))
+                                    .checked(inlay_hints)
+                                    .action(Box::new(ToggleInlayHints))
+                                    .on_click(move |_, window, cx| {
+                                        _ = inlay_view.update(cx, |this, cx| {
+                                            this.toggle_inlay_hints(&ToggleInlayHints, window, cx);
+                                        });
+                                    }),
+                            );
+                            let line_num_view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("menu.line_numbers"))
+                                    .checked(line_numbers)
+                                    .action(Box::new(ToggleLineNumbers))
+                                    .on_click(move |_, window, cx| {
+                                        _ = line_num_view.update(cx, |this, cx| {
+                                            this.toggle_line_numbers(
+                                                &ToggleLineNumbers,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            let whitespace_view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("menu.render_whitespace"))
+                                    .checked(render_whitespace)
+                                    .action(Box::new(ToggleRenderWhitespace))
+                                    .on_click(move |_, window, cx| {
+                                        _ = whitespace_view.update(cx, |this, cx| {
+                                            this.toggle_render_whitespace(
+                                                &ToggleRenderWhitespace,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            if let Some((lang_display, lang_wrap)) = &lang_wrap_info {
+                                let lang_view = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!(
+                                        "workspace.wrap_for_language",
+                                        language = lang_display.as_ref()
+                                    ))
+                                    .checked(*lang_wrap)
+                                    .action(Box::new(ToggleLanguageWrap))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            _ = lang_view.update(cx, |this, cx| {
+                                                this.toggle_language_wrap(
+                                                    &ToggleLanguageWrap,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
                             if !standalone {
                                 menu = menu.separator();
                             }
@@ -1884,6 +1998,73 @@ impl Workspace {
                     },
                 ),
             )
+    }
+
+    pub(in crate::workspace) fn toggle_inlay_hints(
+        &mut self,
+        _: &ToggleInlayHints,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config_setting(
+            |draft| draft.editor.inlay_hints = !draft.editor.inlay_hints,
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::workspace) fn toggle_line_numbers(
+        &mut self,
+        _: &ToggleLineNumbers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config_setting(
+            |draft| draft.editor.line_numbers = !draft.editor.line_numbers,
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::workspace) fn toggle_render_whitespace(
+        &mut self,
+        _: &ToggleRenderWhitespace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.config.current().editor.render_whitespace;
+        let next = if current == crate::config::RenderWhitespace::None {
+            match self.last_render_whitespace {
+                crate::config::RenderWhitespace::None => crate::config::RenderWhitespace::All,
+                mode => mode,
+            }
+        } else {
+            self.last_render_whitespace = current;
+            crate::config::RenderWhitespace::None
+        };
+        self.update_config_setting(|draft| draft.editor.render_whitespace = next, window, cx);
+    }
+
+    pub(in crate::workspace) fn toggle_language_wrap(
+        &mut self,
+        _: &ToggleLanguageWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        let lang_id = self.file_language_id(file).to_owned();
+        let next = !self.config.current().editor.effective_soft_wrap(&lang_id);
+        if self.update_config_setting(
+            |draft| draft.editor.set_language_soft_wrap(&lang_id, next),
+            window,
+            cx,
+        ) && self.session.file_wraps.contains_key(&path)
+        {
+            self.set_file_wrap(&path, None, window, cx);
+        }
     }
 
     pub(in crate::workspace) fn docs_content(
@@ -2097,6 +2278,9 @@ impl Render for Workspace {
                 },
             ))
             .on_action(cx.listener(Self::toggle_wrap))
+            .on_action(cx.listener(Self::toggle_inlay_hints))
+            .on_action(cx.listener(Self::toggle_line_numbers))
+            .on_action(cx.listener(Self::toggle_render_whitespace))
             .on_action(cx.listener(Self::toggle_terminal_shortcut))
             .on_action(cx.listener(Self::toggle_terminal_maximized_shortcut))
             .on_action(cx.listener(Self::toggle_agent_panel_action))
@@ -2141,6 +2325,8 @@ impl Render for Workspace {
                 }))
                 .on_action(cx.listener(Self::find_references))
                 .on_action(cx.listener(Self::format_document))
+                .on_action(cx.listener(Self::open_go_to_line))
+                .on_action(cx.listener(Self::toggle_language_wrap))
                 .on_action(cx.listener(Self::toggle_lean_infoview_action))
                 .on_action(cx.listener(Self::pin_lean_goal_action))
                 .on_action(cx.listener(Self::restart_lean_file_action))

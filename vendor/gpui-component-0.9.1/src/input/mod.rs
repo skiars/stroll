@@ -51,12 +51,13 @@ pub use gpui_base::input::{
     MoveToPreviousWord, MoveToStart, MoveToStartOfLine, MoveUp, Outdent, OutdentInline,
     OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Paste, Point,
     PrepaintCaretGeometry, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
-    RedoCursor, Replace, Rope, RopeExt, RopeLines, Search, SelectAll, SelectAllOccurrences,
-    SelectAllSearchMatches, SelectNextOccurrence, SelectToEnd, SelectToEndOfLine,
-    SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, Selection,
-    ShowCharacterPalette, ShowCompletions, ShowDocumentHandler, SkipNextOccurrence, TabSize,
-    TextDecoration, TextDecorationCollection, TextareaState, ToggleCodeActions, Undo, UndoCursor,
-    WrappingIndent, highlight_characters, highlight_contains, highlight_prefix,
+    RedoCursor, RenderWhitespace, Replace, Rope, RopeExt, RopeLines, Search, SelectAll,
+    SelectAllOccurrences, SelectAllSearchMatches, SelectNextOccurrence, SelectToEnd,
+    SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
+    SelectToStartOfLine, Selection, ShowCharacterPalette, ShowCompletions, ShowDocumentHandler,
+    SkipNextOccurrence, TabSize, TextDecoration, TextDecorationCollection, TextareaState,
+    ToggleCodeActions, Undo, UndoCursor, WrappingIndent, highlight_characters, highlight_contains,
+    highlight_prefix,
 };
 pub use gpui_base::input::{EditorMode, InputMode, InputModeKind, TextareaMode};
 pub use gpui_base::input::{

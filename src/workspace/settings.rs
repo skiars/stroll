@@ -31,9 +31,10 @@ use super::{
 use crate::{
     agent::{AgentProbeResult, AgentProtocol},
     config::{
-        CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout, EDITOR_LINE_HEIGHT_RANGE,
-        EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN, Theme, UI_FONT_SIZE_MAX,
-        UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN,
+        AutoSave, CodeContrast, CodeTheme, Config, ConfigFile, DiffLayout,
+        EDITOR_LINE_HEIGHT_RANGE, EDITOR_TAB_SIZE_RANGE, FONT_SIZE_MAX, FONT_SIZE_MIN,
+        RenderWhitespace, Theme, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_SCALE_DEFAULT,
+        UI_SCALE_MAX, UI_SCALE_MIN,
     },
     language::CommandSource,
     locale::Language,
@@ -443,7 +444,10 @@ impl Workspace {
     }
 
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tab_bar.confirming_close || !self.saving.is_empty() {
+        if self.tab_bar.confirming_close
+            || !self.saving.is_empty()
+            || !self.formatting_for_save.is_empty()
+        {
             return false;
         }
         let dirty = if self.standalone_state.standalone {
@@ -531,29 +535,48 @@ impl Workspace {
         }
     }
 
-    pub(super) fn toggle_vim_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn update_config_setting(
+        &mut self,
+        mutate: impl FnOnce(&mut Config),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let base = self.config.current().clone();
         let mut draft = base.clone();
-        let enabled = !base.keyboard.vim_mode;
-        draft.keyboard.vim_mode = enabled;
+        mutate(&mut draft);
+        let updated = draft.clone();
         match self.commit_settings(draft, window, cx) {
             Ok(()) => {
                 if let Some(settings) = &self.settings {
                     _ = settings.page.update(cx, |page, cx| {
                         if page.base == base {
-                            page.base.keyboard.vim_mode = enabled;
+                            page.base = updated.clone();
                             page.draft.update(cx, |draft, cx| {
-                                draft.keyboard.vim_mode = enabled;
+                                *draft = updated;
                                 cx.notify();
                             });
                         }
                     });
                 }
-                if self.view == WorkspaceView::Editor && !self.terminal_maximized() {
-                    self.focus_workspace_content(None, window, cx);
-                }
+                super::app_menu::sync_app_menus(cx);
+                true
             }
-            Err(error) => self.show_error(error, window, cx),
+            Err(error) => {
+                self.show_error(error, window, cx);
+                false
+            }
+        }
+    }
+
+    pub(super) fn toggle_vim_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_config_setting(
+            |draft| draft.keyboard.vim_mode = !draft.keyboard.vim_mode,
+            window,
+            cx,
+        ) && self.view == WorkspaceView::Editor
+            && !self.terminal_maximized()
+        {
+            self.focus_workspace_content(None, window, cx);
         }
     }
 
@@ -798,6 +821,28 @@ impl Workspace {
                     panel.set_inlay_hints_enabled(enabled, window, cx)
                 });
             }
+        }
+        if config.editor.render_whitespace != RenderWhitespace::None {
+            self.last_render_whitespace = config.editor.render_whitespace;
+        }
+        if previous.editor.render_whitespace != config.editor.render_whitespace {
+            let mode = config.editor.render_whitespace.to_editor();
+            for file in self.files.values() {
+                file.editor.update(cx, |editor, cx| {
+                    editor.set_render_whitespace(mode, window, cx);
+                });
+            }
+        }
+        if previous.editor.auto_save != config.editor.auto_save {
+            for file in self.files.values_mut() {
+                file.auto_save_task = Task::ready(());
+            }
+        }
+        if previous.editor.inlay_hints != config.editor.inlay_hints
+            || previous.editor.line_numbers != config.editor.line_numbers
+            || previous.editor.render_whitespace != config.editor.render_whitespace
+        {
+            super::app_menu::sync_app_menus(cx);
         }
         if previous.git != config.git
             && let Some(panel) = &self.git
@@ -1640,6 +1685,43 @@ impl SettingsPage {
                 }),
             )
             .description(t!("settings.rainbow_brackets_description").into_owned()),
+            setting_item(
+                t!("settings.render_whitespace"),
+                self.dropdown(
+                    &[
+                        ("none", t!("settings.render_whitespace_none")),
+                        ("selection", t!("settings.render_whitespace_selection")),
+                        ("boundary", t!("settings.render_whitespace_boundary")),
+                        ("trailing", t!("settings.render_whitespace_trailing")),
+                        ("all", t!("settings.render_whitespace_all")),
+                    ],
+                    "none",
+                    |c| c.editor.render_whitespace.config_value(),
+                    |c, value| c.editor.render_whitespace = RenderWhitespace::from_config(value),
+                ),
+            )
+            .description(t!("settings.render_whitespace_description").into_owned()),
+            setting_item(
+                t!("settings.auto_save"),
+                self.dropdown(
+                    &[
+                        ("off", t!("settings.auto_save_off")),
+                        ("after_delay", t!("settings.auto_save_after_delay")),
+                        ("on_focus_change", t!("settings.auto_save_on_focus_change")),
+                    ],
+                    "off",
+                    |c| c.editor.auto_save.config_value(),
+                    |c, value| c.editor.auto_save = AutoSave::from_config(value),
+                ),
+            )
+            .description(t!("settings.auto_save_description").into_owned()),
+            setting_item(
+                t!("settings.format_on_save"),
+                self.switch(default.editor.format_on_save, |c| {
+                    &mut c.editor.format_on_save
+                }),
+            )
+            .description(t!("settings.format_on_save_description").into_owned()),
         ]);
         let git = SettingGroup::new().items([
             setting_item(

@@ -16,9 +16,10 @@ use rust_i18n::t;
 use crate::paths;
 
 use super::{
-    CloseTab, FindInDocument, FindReferences, FormatDocument, OpenLocator, OpenRepository,
-    SaveFile, SwitchWorkspaceView, ToggleSettings, ToggleTerminal, ToggleWrap, Workspace,
-    WorkspaceView, app_coordinator::AppCoordinator, toast, ui_scale::AdjustUiScale, untitled,
+    CloseTab, FindInDocument, FindReferences, FormatDocument, GoToLine, OpenLocator,
+    OpenRepository, SaveFile, SwitchWorkspaceView, ToggleInlayHints, ToggleLineNumbers,
+    ToggleRenderWhitespace, ToggleSettings, ToggleTerminal, ToggleWrap, Workspace, WorkspaceView,
+    app_coordinator::AppCoordinator, toast, ui_scale::AdjustUiScale, untitled,
 };
 #[cfg(not(target_os = "macos"))]
 use super::{Palette, icon_button, quiet_button, titlebar_actions, topbar_segments};
@@ -180,16 +181,22 @@ struct ActiveMenuContext {
     standalone: bool,
     in_editor: bool,
     has_active_file: bool,
+    has_go_to_line_target: bool,
     can_save: bool,
     can_save_as: bool,
     can_open_containing_repo: bool,
     active_view: Option<WorkspaceView>,
+    inlay_hints: bool,
+    line_numbers: bool,
+    render_whitespace: bool,
 }
 
 impl ActiveMenuContext {
     fn from_workspace(ws: &Workspace) -> Self {
         let in_editor = ws.view == WorkspaceView::Editor;
         let has_active_file = in_editor && ws.active_file().is_some();
+        let has_go_to_line_target =
+            has_active_file || (in_editor && ws.active_large_file().is_some());
         let active_real_standalone = ws
             .standalone_state
             .standalone
@@ -201,6 +208,7 @@ impl ActiveMenuContext {
         } else {
             ws.active_file().is_some_and(|file| {
                 !ws.saving.contains(&file.path)
+                    && !ws.formatting_for_save.contains(&file.path)
                     && file.document.disk_issue.is_none()
                     && (untitled::is_untitled(&file.path)
                         || file.is_dirty()
@@ -211,6 +219,7 @@ impl ActiveMenuContext {
         let can_save_as = ws
             .active_file()
             .is_some_and(|file| !ws.saving.contains(&file.path));
+        let editor_cfg = &ws.config.current().editor;
         Self {
             has_window: true,
             has_repository: ws.repository.is_some(),
@@ -218,10 +227,15 @@ impl ActiveMenuContext {
             standalone: ws.standalone_state.standalone,
             in_editor,
             has_active_file,
+            has_go_to_line_target,
             can_save,
             can_save_as,
             can_open_containing_repo: active_real_standalone,
             active_view: Some(ws.view),
+            inlay_hints: editor_cfg.inlay_hints,
+            line_numbers: editor_cfg.line_numbers,
+            render_whitespace: editor_cfg.render_whitespace
+                != crate::config::RenderWhitespace::None,
         }
     }
 
@@ -234,10 +248,14 @@ impl ActiveMenuContext {
                 standalone: false,
                 in_editor: false,
                 has_active_file: false,
+                has_go_to_line_target: false,
                 can_save: false,
                 can_save_as: false,
                 can_open_containing_repo: false,
                 active_view: None,
+                inlay_hints: false,
+                line_numbers: true,
+                render_whitespace: false,
             };
         };
         Self::from_workspace(ws.read(cx))
@@ -381,6 +399,19 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
         MenuItem::action(t!("menu.select_language").into_owned(), SelectLanguage)
             .disabled(!ctx.has_active_file),
         MenuItem::separator(),
+        MenuItem::action(t!("menu.inlay_hints").into_owned(), ToggleInlayHints)
+            .checked(ctx.inlay_hints)
+            .disabled(!ctx.has_window),
+        MenuItem::action(t!("menu.line_numbers").into_owned(), ToggleLineNumbers)
+            .checked(ctx.line_numbers)
+            .disabled(!ctx.has_window),
+        MenuItem::action(
+            t!("menu.render_whitespace").into_owned(),
+            ToggleRenderWhitespace,
+        )
+        .checked(ctx.render_whitespace)
+        .disabled(!ctx.has_window),
+        MenuItem::separator(),
         MenuItem::action(t!("menu.zoom_in").into_owned(), AdjustUiScale::Increase)
             .disabled(!ctx.has_window),
         MenuItem::action(t!("menu.zoom_out").into_owned(), AdjustUiScale::Decrease)
@@ -397,6 +428,8 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
         Menu::new(t!("menu.go").into_owned()).items([
             MenuItem::action(t!("menu.go_to_file").into_owned(), OpenLocator)
                 .disabled(!ctx.has_repository),
+            MenuItem::action(t!("menu.go_to_line").into_owned(), GoToLine)
+                .disabled(!ctx.has_go_to_line_target),
             MenuItem::separator(),
             MenuItem::action(
                 t!("menu.back").into_owned(),

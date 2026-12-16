@@ -2100,4 +2100,153 @@ mod layout_tests {
         })?;
         Ok(())
     }
+
+    #[::core::prelude::v1::test]
+    fn workspace_actions_menu_and_per_language_wrap_toggle() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(root.join("alpha.rs"), "fn main() { let x = 1; }\n")?;
+        fs::write(root.join("notes.md"), "# Notes\n")?;
+        let config_path = fixture.path().join("config.toml");
+        fs::write(&config_path, "[lsp]\nenabled = false\n")?;
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(600.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("alpha.rs")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        for _ in 0..50 {
+            draw(visual);
+            let ready = visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.repository_ui.opening.is_none() && ws.files.contains_key(Path::new("alpha.rs"))
+            });
+            if ready {
+                break;
+            }
+        }
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(PathBuf::from("notes.md"), false, window, cx);
+            });
+        });
+        for _ in 0..50 {
+            draw(visual);
+            let ready =
+                visual.update(|_, cx| workspace.read(cx).files.contains_key(Path::new("notes.md")));
+            if ready {
+                break;
+            }
+        }
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.activate_tab(Path::new("alpha.rs"), window, cx);
+            });
+        });
+        draw(visual);
+
+        // Toggle inlay hints, line numbers, and render whitespace.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.toggle_inlay_hints(&ToggleInlayHints, window, cx);
+                this.toggle_line_numbers(&ToggleLineNumbers, window, cx);
+                this.toggle_render_whitespace(&ToggleRenderWhitespace, window, cx);
+                let cfg = this.config.current();
+                assert!(cfg.editor.inlay_hints);
+                assert!(!cfg.editor.line_numbers);
+                assert_eq!(
+                    cfg.editor.render_whitespace,
+                    crate::config::RenderWhitespace::All
+                );
+                let file = this.active_file().unwrap();
+                assert!(file.inlay_hints.enabled());
+                assert!(!file.line_numbers);
+                assert_eq!(
+                    file.editor.read(cx).render_whitespace_mode(),
+                    gpui_component::input::RenderWhitespace::All
+                );
+            });
+        });
+
+        // Set a per-file wrap override on alpha.rs, then toggle wrap for Rust language:
+        // per-file override must clear and Rust must persist soft_wrap = false without affecting notes.md.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.set_file_wrap(Path::new("alpha.rs"), Some(true), window, cx);
+                assert_eq!(
+                    this.session.file_wraps.get(Path::new("alpha.rs")),
+                    Some(&true)
+                );
+                this.toggle_language_wrap(&ToggleLanguageWrap, window, cx);
+                assert!(!this.session.file_wraps.contains_key(Path::new("alpha.rs")));
+                assert!(!this.config.current().editor.effective_soft_wrap("rust"));
+                assert!(!this.files[Path::new("alpha.rs")].wrap);
+                assert!(this.files[Path::new("notes.md")].wrap);
+            });
+        });
+        assert!(fs::read_to_string(&config_path)?.contains("[editor.languages.rust]"));
+
+        // Toggling language wrap back to global default removes the redundant override.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.toggle_language_wrap(&ToggleLanguageWrap, window, cx);
+                assert!(this.config.current().editor.effective_soft_wrap("rust"));
+                assert!(this.files[Path::new("alpha.rs")].wrap);
+                assert!(!this.config.current().editor.languages.contains_key("rust"));
+            });
+        });
+
+        // LSP popover includes the Inlay Hints toggle row.
+        draw(visual);
+        let lsp_trigger = visual
+            .debug_bounds("status-language-service")
+            .expect("LSP status button");
+        visual.simulate_click(lsp_trigger.center(), Modifiers::none());
+        draw(visual);
+        assert!(
+            visual
+                .debug_bounds("language-service-inlay-hints-row")
+                .is_some()
+        );
+        Ok(())
+    }
 }

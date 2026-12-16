@@ -279,6 +279,92 @@ pub(crate) struct LanguageEditorSettings {
     pub soft_wrap: Option<bool>,
 }
 
+impl LanguageEditorSettings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tab_size.is_none()
+            && self.hard_tabs.is_none()
+            && self.detect_indentation.is_none()
+            && self.soft_wrap.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoSave {
+    #[default]
+    Off,
+    AfterDelay,
+    OnFocusChange,
+}
+
+impl AutoSave {
+    pub(crate) const ALL: [Self; 3] = [Self::Off, Self::AfterDelay, Self::OnFocusChange];
+
+    pub(crate) fn config_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AfterDelay => "after_delay",
+            Self::OnFocusChange => "on_focus_change",
+        }
+    }
+
+    pub(crate) fn from_config(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.config_value() == value)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RenderWhitespace {
+    #[default]
+    None,
+    Selection,
+    Boundary,
+    Trailing,
+    All,
+}
+
+impl RenderWhitespace {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::None,
+        Self::Selection,
+        Self::Boundary,
+        Self::Trailing,
+        Self::All,
+    ];
+
+    pub(crate) fn config_value(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Selection => "selection",
+            Self::Boundary => "boundary",
+            Self::Trailing => "trailing",
+            Self::All => "all",
+        }
+    }
+
+    pub(crate) fn from_config(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.config_value() == value)
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn to_editor(self) -> gpui_component::input::RenderWhitespace {
+        match self {
+            Self::None => gpui_component::input::RenderWhitespace::None,
+            Self::Selection => gpui_component::input::RenderWhitespace::Selection,
+            Self::Boundary => gpui_component::input::RenderWhitespace::Boundary,
+            Self::Trailing => gpui_component::input::RenderWhitespace::Trailing,
+            Self::All => gpui_component::input::RenderWhitespace::All,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct Editor {
@@ -291,6 +377,9 @@ pub(crate) struct Editor {
     pub inlay_hints: bool,
     pub selection_highlight: bool,
     pub rainbow_brackets: bool,
+    pub render_whitespace: RenderWhitespace,
+    pub auto_save: AutoSave,
+    pub format_on_save: bool,
     pub tab_size: usize,
     pub hard_tabs: bool,
     pub detect_indentation: bool,
@@ -310,6 +399,9 @@ impl Default for Editor {
             inlay_hints: false,
             selection_highlight: true,
             rainbow_brackets: false,
+            render_whitespace: RenderWhitespace::None,
+            auto_save: AutoSave::Off,
+            format_on_save: false,
             tab_size: 4,
             hard_tabs: false,
             detect_indentation: true,
@@ -328,6 +420,32 @@ impl Editor {
                 .find(|(key, _)| key.eq_ignore_ascii_case(language))
                 .map(|(_, settings)| settings)
         })
+    }
+
+    /// Sets or clears the per-language soft-wrap override. When `soft_wrap`
+    /// matches the global default, the redundant override is removed.
+    pub(crate) fn set_language_soft_wrap(&mut self, language: &str, soft_wrap: bool) {
+        let key = if self.languages.contains_key(language) {
+            language.to_owned()
+        } else if let Some(existing) = self
+            .languages
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(language))
+        {
+            existing.clone()
+        } else {
+            language.to_owned()
+        };
+        if soft_wrap == self.soft_wrap {
+            if let Some(entry) = self.languages.get_mut(&key) {
+                entry.soft_wrap = None;
+                if entry.is_empty() {
+                    self.languages.remove(&key);
+                }
+            }
+        } else {
+            self.languages.entry(key).or_default().soft_wrap = Some(soft_wrap);
+        }
     }
 
     /// Returns whether soft wrap is enabled for `language`.
@@ -1364,6 +1482,52 @@ mod tests {
         assert!(!editor.effective_detect_indentation("markdown"));
         assert!(editor.effective_detect_indentation("rust"));
         assert!(editor.effective_detect_indentation("unknown"));
+
+        // Setting soft_wrap back to global removes the redundant override while preserving sibling settings.
+        editor.set_language_soft_wrap("markdown", true);
+        assert!(editor.effective_soft_wrap("markdown"));
+        assert_eq!(editor.languages["Markdown"].soft_wrap, None);
+        assert_eq!(editor.languages["Markdown"].detect_indentation, Some(false));
+
+        // Setting soft_wrap back to global removes an otherwise-empty entry.
+        editor.set_language_soft_wrap("python", false);
+        assert!(!editor.effective_soft_wrap("python"));
+        assert!(editor.languages.contains_key("python"));
+        editor.set_language_soft_wrap("PYTHON", true);
+        assert!(editor.effective_soft_wrap("python"));
+        assert!(!editor.languages.contains_key("python"));
+
+        // Preserves non-empty sibling settings when clearing soft_wrap.
+        editor.set_language_soft_wrap("rust", false);
+        assert!(!editor.effective_soft_wrap("rust"));
+        editor.set_language_soft_wrap("RUST", true);
+        assert!(editor.effective_soft_wrap("rust"));
+        assert_eq!(editor.languages["rust"].tab_size, Some(4));
+        assert_eq!(editor.languages["rust"].soft_wrap, None);
+    }
+
+    #[test]
+    fn editor_auto_save_format_on_save_and_whitespace_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let mut file = ConfigFile::load(Some(path.clone()));
+        let defaults = file.current();
+        assert_eq!(defaults.editor.auto_save, AutoSave::Off);
+        assert!(!defaults.editor.format_on_save);
+        assert_eq!(defaults.editor.render_whitespace, RenderWhitespace::None);
+
+        let mut updated = defaults.clone();
+        updated.editor.auto_save = AutoSave::AfterDelay;
+        updated.editor.format_on_save = true;
+        updated.editor.render_whitespace = RenderWhitespace::Boundary;
+        file.save(updated.clone())?;
+
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("auto_save = \"after_delay\""));
+        assert!(saved.contains("format_on_save = true"));
+        assert!(saved.contains("render_whitespace = \"boundary\""));
+        assert_eq!(ConfigFile::load(Some(path)).current(), &updated);
+        Ok(())
     }
 
     #[test]

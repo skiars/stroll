@@ -10,11 +10,12 @@ use rust_i18n::t;
 use super::{
     CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
     CompleteSuggestion, FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences,
-    FormatDocument, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath, NextTab,
-    OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal,
+    FormatDocument, GoToLine, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath,
+    NextTab, OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal,
     PreviousRepositoryPath, PreviousTab, QuitApp, RestartLeanFile, SaveFile, SaveFileAs,
-    SelectLanguage, SwitchWorkspaceView, ToggleAgentPanel, ToggleLeanInfoView, ToggleSettings,
-    ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    SelectLanguage, SwitchWorkspaceView, ToggleAgentPanel, ToggleInlayHints, ToggleLanguageWrap,
+    ToggleLeanInfoView, ToggleLineNumbers, ToggleRenderWhitespace, ToggleSettings, ToggleTerminal,
+    ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -45,7 +46,7 @@ const COMMAND_VIEWS: &str = "!Terminal && !Locator && !RepoPicker && !SettingsPa
 
 struct Rule {
     id: &'static str,
-    key: &'static str,
+    key: Option<&'static str>,
     action: Box<dyn Action>,
     context: Option<&'static str>,
     default_only: bool,
@@ -67,15 +68,27 @@ fn rules() -> Vec<Rule> {
     };
     macro_rules! bind {
         ($id:literal, $key:expr, $action:expr, $context:expr) => {
-            add($id, $key, Box::new($action), $context, false, false)
+            add($id, Some($key), Box::new($action), $context, false, false)
         };
         ($id:literal, $key:expr, $action:expr, $context:expr, alias) => {
-            add($id, $key, Box::new($action), $context, true, false)
+            add($id, Some($key), Box::new($action), $context, true, false)
+        };
+    }
+    macro_rules! unassigned {
+        ($id:literal, $action:expr, $context:expr) => {
+            add($id, None, Box::new($action), $context, false, false)
         };
     }
     macro_rules! raw {
         ($id:literal, $key:expr, $context:literal) => {
-            add($id, $key, Box::new(NoAction), Some($context), false, true)
+            add(
+                $id,
+                Some($key),
+                Box::new(NoAction),
+                Some($context),
+                false,
+                true,
+            )
         };
     }
 
@@ -389,6 +402,32 @@ fn rules() -> Vec<Rule> {
         "secondary-shift-space",
         ShowSignatureHelp,
         Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "editor.go_to_line",
+        "ctrl-g",
+        GoToLine,
+        Some("WorkspaceEditor && !Terminal && !Locator && !LargeFile")
+    );
+    unassigned!(
+        "editor.toggle_inlay_hints",
+        ToggleInlayHints,
+        Some(OUTSIDE_TERMINAL)
+    );
+    unassigned!(
+        "editor.toggle_line_numbers",
+        ToggleLineNumbers,
+        Some(OUTSIDE_TERMINAL)
+    );
+    unassigned!(
+        "editor.toggle_whitespace",
+        ToggleRenderWhitespace,
+        Some(OUTSIDE_TERMINAL)
+    );
+    unassigned!(
+        "editor.toggle_language_wrap",
+        ToggleLanguageWrap,
+        Some("WorkspaceEditor && !Terminal && !Locator")
     );
     bind!(
         "lean.toggle_infoview",
@@ -1057,26 +1096,33 @@ fn compile(overrides: &Overrides, original: &[KeyBinding], cx: &App) -> Result<C
         }
     }
 
+    let mut unassigned_ids = Vec::new();
     for rule in rules() {
         let context = predicate(rule.context);
         let id = rule.id;
         if overrides.contains_key(id) {
-            let default_key = Keystroke::parse_with_os(rule.key, cx.platform_info().os)?
-                .unparse(cx.platform_info().os);
-            original_keys.push((
-                id,
-                rule.action.boxed_clone(),
-                context.clone(),
-                default_key.clone(),
-            ));
-            if rule.default_only {
-                layout_aliases.push((id, default_key, context));
+            if let Some(key) = rule.key {
+                let default_key = Keystroke::parse_with_os(key, cx.platform_info().os)?
+                    .unparse(cx.platform_info().os);
+                original_keys.push((
+                    id,
+                    rule.action.boxed_clone(),
+                    context.clone(),
+                    default_key.clone(),
+                ));
+                if rule.default_only {
+                    layout_aliases.push((id, default_key, context));
+                } else {
+                    replacements.push((id, rule.action, context, rule.raw));
+                }
             } else {
                 replacements.push((id, rule.action, context, rule.raw));
             }
-        } else {
-            let binding = load(rule.key, rule.action, context, cx)?;
+        } else if let Some(key) = rule.key {
+            let binding = load(key, rule.action, context, cx)?;
             add(Some(id), binding, rule.raw, false, true);
+        } else {
+            unassigned_ids.push(id);
         }
     }
 
@@ -1153,6 +1199,9 @@ fn compile(overrides: &Overrides, original: &[KeyBinding], cx: &App) -> Result<C
         }
     }
     drop(add);
+    for id in unassigned_ids {
+        result.active.entry(id).or_default();
+    }
     // GPUI selects the last equally scoped binding for in-app menu labels.
     // Keep configured keys in user order in the model and reverse the installed alternatives.
     if let Some(first) = candidates.iter().position(|candidate| candidate.custom) {
@@ -1490,10 +1539,59 @@ mod tests {
                 &config(&[
                     ("editor.rename_symbol", &["f2", "f9"]),
                     ("git.submit_history_edit", &["ctrl-enter", "f10"]),
+                    ("editor.toggle_inlay_hints", &["alt-shift-h"]),
                 ]),
                 cx,
             )
             .unwrap();
         });
+    }
+
+    #[::core::prelude::v1::test]
+    fn unassigned_toggle_commands_and_go_to_line_register_and_accept_overrides() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        let mut file = ConfigFile::load(Some(path.clone()));
+        let app = TestAppContext::single();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            initialize(&file, cx);
+            for id in [
+                "editor.go_to_line",
+                "editor.toggle_inlay_hints",
+                "editor.toggle_line_numbers",
+                "editor.toggle_whitespace",
+                "editor.toggle_language_wrap",
+            ] {
+                assert!(command_ids(cx).contains(&id), "missing command {id}");
+            }
+            assert!(!configured_keys("editor.go_to_line", cx).is_empty());
+            for id in [
+                "editor.toggle_inlay_hints",
+                "editor.toggle_line_numbers",
+                "editor.toggle_whitespace",
+                "editor.toggle_language_wrap",
+            ] {
+                assert!(
+                    configured_keys(id, cx).is_empty(),
+                    "{id} must default unassigned"
+                );
+            }
+        });
+
+        std::fs::write(
+            &path,
+            "[keyboard.shortcuts]\n\"editor.toggle_inlay_hints\" = [\"f9\"]\n",
+        )?;
+        file.reload()?;
+        app.update(|cx| {
+            reload(&file, cx);
+            assert!(error(cx).is_none());
+            assert_eq!(
+                display("editor.toggle_inlay_hints", cx).as_deref(),
+                Some("F9")
+            );
+        });
+        Ok(())
     }
 }

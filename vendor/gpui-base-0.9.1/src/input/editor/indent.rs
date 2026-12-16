@@ -128,8 +128,7 @@ impl<M: InputModeKind> TextElement<M> {
             }
             let y = last_layout.line_top(ix);
             for column in (0..previous_count).step_by(step) {
-                let x =
-                    last_layout.line_number_width + indent_width * column as f32 / step as f32;
+                let x = last_layout.line_number_width + indent_width * column as f32 / step as f32;
                 guides.push(Bounds::new(
                     bounds.origin + point(x - px(0.5), y),
                     size(px(1.), last_layout.line_height),

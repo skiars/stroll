@@ -1223,11 +1223,7 @@ impl LargeFileView {
             return;
         }
         if super::shortcuts::matches("large_file.go_to_line", &event.keystroke, cx) {
-            self.goto_open = true;
-            self.find_open = false;
-            self.goto_input
-                .update(cx, |input, cx| input.focus(window, cx));
-            cx.notify();
+            self.open_goto(window, cx);
             return;
         }
         if super::shortcuts::matches("editor.copy", &event.keystroke, cx) {
@@ -1331,16 +1327,22 @@ impl LargeFileView {
             }
             ":" if !ctrl_or_cmd => {
                 self.vim_pending_g = false;
-                self.goto_open = true;
-                self.find_open = false;
-                self.goto_input
-                    .update(cx, |input, cx| input.focus(window, cx));
+                self.open_goto(window, cx);
+                return;
             }
             _ => {
                 self.vim_pending_g = false;
                 return;
             }
         }
+        cx.notify();
+    }
+
+    pub(super) fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_open = true;
+        self.find_open = false;
+        self.goto_input
+            .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 }

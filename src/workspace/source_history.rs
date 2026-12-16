@@ -51,7 +51,7 @@ impl SourceLocation {
                 .is_some_and(|(first, second)| first.mode == second.mode)
     }
 
-    fn same_destination(&self, other: &Self) -> bool {
+    pub(super) fn same_destination(&self, other: &Self) -> bool {
         if self.path != other.path || self.git != other.git {
             return false;
         }

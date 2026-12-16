@@ -1,16 +1,17 @@
+use crate::ThemeStyled as _;
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollbarViewport;
 use crate::tooltip::label_with_overflow_tooltip;
-use crate::ThemeStyled as _;
-use crate::{h_flex, v_flex, ActiveTheme, ElementExt, Icon, IconName, Sizable as _};
-use crate::{kbd::Kbd, Side, Size};
+use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
+use crate::{Side, Size, kbd::Kbd};
 use gpui::{
-    anchored, deferred, div, prelude::FluentBuilder, px, rems, Action, Anchor, AnyElement, App,
-    AppContext, Bounds, Context, DismissEvent, Edges, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Rems, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
+    prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription};
 use gpui_base::TestSupportExt as _;

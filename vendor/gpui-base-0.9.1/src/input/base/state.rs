@@ -43,7 +43,8 @@ use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use crate::input::blink_cursor::CURSOR_WIDTH;
 use crate::input::movement::MoveDirection;
 use crate::input::{
-    InputEdit, InputExtras as _, Position, RopeExt as _, element::RIGHT_MARGIN, layout::LastLayout,
+    InputEdit, InputExtras as _, Position, RenderWhitespace, RopeExt as _, element::RIGHT_MARGIN,
+    layout::LastLayout,
 };
 use crate::overscroll::Overscroll;
 use crate::{AutoScroll, StepAction, TestSupportExt as _};
@@ -732,7 +733,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) input_action: Option<TextInputAction>,
     pub(super) autocorrect: Option<bool>,
     pub(super) autocapitalize: Option<Autocapitalize>,
-    pub(super) show_whitespaces: bool,
+    pub(super) render_whitespace: RenderWhitespace,
     /// This flag tells the renderer to prefer the end of the current visual line.
     pub(crate) cursor_line_end_affinity: bool,
     pub(super) pattern: Option<regex::Regex>,
@@ -1262,7 +1263,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             input_action: None,
             autocorrect: None,
             autocapitalize: None,
-            show_whitespaces: false,
+            render_whitespace: RenderWhitespace::None,
             loading: false,
             pattern: None,
             validate: None,
@@ -1896,14 +1897,78 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Set whether to show whitespace characters.
     #[doc(hidden)]
     pub fn show_whitespaces(mut self, show: bool) -> Self {
-        self.show_whitespaces = show;
+        self.render_whitespace = if show {
+            RenderWhitespace::All
+        } else {
+            RenderWhitespace::None
+        };
         self
     }
 
     /// Update whether to show whitespace characters.
-    pub fn set_show_whitespaces(&mut self, show: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_whitespaces = show;
+    pub fn set_show_whitespaces(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if show {
+            RenderWhitespace::All
+        } else {
+            RenderWhitespace::None
+        };
+        self.set_render_whitespace(mode, window, cx);
+    }
+
+    /// Set which whitespace characters to render with subtle indicators.
+    #[doc(hidden)]
+    pub fn render_whitespace(mut self, mode: RenderWhitespace) -> Self {
+        self.render_whitespace = mode;
+        self
+    }
+
+    /// Update which whitespace characters to render with subtle indicators.
+    pub fn set_render_whitespace(
+        &mut self,
+        mode: RenderWhitespace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.render_whitespace == mode {
+            return;
+        }
+        self.render_whitespace = mode;
         cx.notify();
+    }
+
+    /// Current whitespace rendering mode.
+    pub fn render_whitespace_mode(&self) -> RenderWhitespace {
+        self.render_whitespace
+    }
+
+    /// Returns `(spaces, tabs)` whitespace indicator counts per laid-out line.
+    #[doc(hidden)]
+    pub fn rendered_whitespace_counts(&self) -> Vec<(usize, usize)> {
+        let Some(layout) = self.last_layout.as_ref() else {
+            return Vec::new();
+        };
+        layout
+            .lines
+            .iter()
+            .map(|line| {
+                let spaces = line
+                    .whitespace_chars
+                    .iter()
+                    .filter(|(_, _, is_tab)| !*is_tab)
+                    .count();
+                let tabs = line
+                    .whitespace_chars
+                    .iter()
+                    .filter(|(_, _, is_tab)| *is_tab)
+                    .count();
+                (spaces, tabs)
+            })
+            .collect()
     }
 
     /// Empty rows reserved below the last line of content ("scroll

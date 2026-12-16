@@ -128,7 +128,7 @@ impl Workspace {
         self.set_language_picker_open(open, window, cx);
     }
 
-    fn set_language_picker_open(
+    pub(super) fn set_language_picker_open(
         &mut self,
         open: bool,
         window: &mut Window,

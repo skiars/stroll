@@ -12,10 +12,13 @@ impl Workspace {
         let radii = window_corner_radii(window, cx);
         let status_size = text_base_size(cx) - 0.5;
         let file = self.active_file().filter(|_| !self.terminal_maximized());
-        let large_view = self
+        let large_view_entity = self
             .active_large_file()
             .filter(|_| !self.terminal_maximized())
-            .map(|(_, view)| view.read(cx).status_summary());
+            .map(|(_, view)| view.clone());
+        let large_view = large_view_entity
+            .as_ref()
+            .map(|view| view.read(cx).status_summary());
         let path = self
             .tabs
             .active()
@@ -216,18 +219,7 @@ impl Workspace {
                 };
                 let invalid_utf8 = !file.committed_invalid_utf8.is_empty();
                 bar.children(self.status_diagnostics(file, window, cx, colors))
-                    .child(
-                        baseline_aligned(
-                            cx,
-                            status_size,
-                            status_size,
-                            div()
-                                .min_w(px(status_size * 5.5))
-                                .text_right()
-                                .child(position.clone()),
-                        )
-                        .debug_selector(|| format!("status-file-position: {position}")),
-                    )
+                    .child(self.status_position_button(file, position, status_size, colors, cx))
                     .child(self.status_language_button(file, status_size, cx, colors))
                     .child(
                         baseline_aligned(cx, status_size, status_size, "UTF-8")
@@ -270,17 +262,35 @@ impl Workspace {
             .when_some(large_view, |bar, (line, col, size, _, _)| {
                 let position = format!("Ln {line}:{col}");
                 let size_text = format_binary_size(size);
+                let debug_position = position.clone();
+                let target = large_view_entity.clone();
+                let tooltip = shortcuts::hint(
+                    t!("go_to_line.tooltip").as_ref(),
+                    "large_file.go_to_line",
+                    cx,
+                );
                 bar.child(
-                    baseline_aligned(
-                        cx,
-                        status_size,
-                        status_size,
-                        div()
-                            .min_w(px(status_size * 5.5))
-                            .text_right()
-                            .child(position.clone()),
-                    )
-                    .debug_selector(|| format!("status-file-position: {position}")),
+                    quiet_button("status-large-file-position")
+                        .with_size(px(status_size + 4.))
+                        .h(STATUS_BUTTON_HEIGHT)
+                        .min_w(px(status_size * 5.5))
+                        .px(px(4.))
+                        .py_0()
+                        .font_normal()
+                        .text_color(colors.muted)
+                        .debug_selector(move || format!("status-file-position: {debug_position}"))
+                        .tooltip(tooltip)
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = &target {
+                                view.update(cx, |view, cx| view.open_goto(window, cx));
+                            }
+                        })
+                        .child(baseline_aligned(
+                            cx,
+                            status_size,
+                            status_size,
+                            div().text_right().child(position),
+                        )),
                 )
                 .child(baseline_aligned(cx, status_size, status_size, size_text))
                 .child(
@@ -848,6 +858,9 @@ impl Workspace {
             )
         };
         let path = file.path.clone();
+        let lang_id = self.file_language_id(file).to_owned();
+        let lang_display = self.effective_language_display(file);
+        let lang_wrap = self.config.current().editor.effective_soft_wrap(&lang_id);
         let label = shortcuts::hint(label.as_ref(), "editor.toggle_wrap", cx);
         let wrap = self.session.file_wraps.get(&path).copied();
         let workspace = cx.weak_entity();
@@ -871,7 +884,7 @@ impl Workspace {
             )
             .context_menu(move |mut menu, _, _| {
                 for (choice, label) in [
-                    (None, t!("workspace.wrap_follow_global")),
+                    (None, t!("workspace.wrap_follow_default")),
                     (Some(true), t!("workspace.wrap_on")),
                     (Some(false), t!("workspace.wrap_off")),
                 ] {
@@ -885,7 +898,19 @@ impl Workspace {
                         },
                     ));
                 }
-                menu
+                let lang_workspace = workspace.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(t!(
+                        "workspace.wrap_for_language",
+                        language = lang_display.as_ref()
+                    ))
+                    .checked(lang_wrap)
+                    .on_click(move |_, window, cx| {
+                        _ = lang_workspace.update(cx, |this, cx| {
+                            this.toggle_language_wrap(&ToggleLanguageWrap, window, cx);
+                        });
+                    }),
+                )
             })
     }
 }

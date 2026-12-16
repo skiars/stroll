@@ -10,7 +10,8 @@ use gpui_component::{
     input::{
         AddCursorBelow, Editor, EditorState, FoldRange, GutterDecoration,
         GutterDecorationPlacement, GutterIcon, GutterIconKind, InlayHint, Input, InputEvent,
-        InputState, Position, RopeExt as _, SelectNextOccurrence, Textarea, TextareaState,
+        InputState, Position, RenderWhitespace, RopeExt as _, SelectNextOccurrence, Textarea,
+        TextareaState,
     },
 };
 
@@ -1745,5 +1746,69 @@ fn gutter_icons_share_fold_column_and_emit_clicks_and_fold_edge_bars(_cx: &mut T
             state.text().line_start_offset(3)
         });
         assert_eq!(icons.get_ranges(cx)[1], shifted_l2..shifted_l2);
+    });
+}
+
+#[gpui::test]
+fn render_whitespace_modes_filter_spaces_tabs_inlays_and_selections() {
+    let text = "  a b  c\td \n   \nhello world ";
+    with_editor(text, true, false, false, |visual, editor| {
+        let mut counts = |mode: RenderWhitespace,
+                          selection: Option<std::ops::Range<usize>>,
+                          with_inlay: bool|
+         -> Vec<(usize, usize)> {
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_render_whitespace(mode, window, cx);
+                    if with_inlay {
+                        state.set_inlay_hints(
+                            vec![InlayHint {
+                                offset: 3,
+                                label: ": int ".into(),
+                            }],
+                            cx,
+                        );
+                    } else {
+                        state.set_inlay_hints(Vec::new(), cx);
+                    }
+                    if let Some(sel) = selection.clone() {
+                        state.set_selected_range(sel, cx);
+                    } else {
+                        state.set_selected_range(0..0, cx);
+                    }
+                });
+            });
+            draw(visual);
+            visual.update(|_, cx| editor.read(cx).rendered_whitespace_counts())
+        };
+
+        assert_eq!(
+            counts(RenderWhitespace::None, None, false),
+            vec![(0, 0), (0, 0), (0, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::All, None, false),
+            vec![(6, 1), (3, 0), (2, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::Trailing, None, false),
+            vec![(1, 0), (3, 0), (1, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::Boundary, None, false),
+            vec![(5, 1), (3, 0), (1, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::Selection, Some(4..9), false),
+            vec![(2, 1), (0, 0), (0, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::All, None, true),
+            vec![(6, 1), (3, 0), (2, 0)]
+        );
+        assert_eq!(
+            counts(RenderWhitespace::Selection, Some(4..9), true),
+            vec![(2, 1), (0, 0), (0, 0)]
+        );
     });
 }

@@ -1,8 +1,57 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui::{Bounds, Half, Pixels, ShapedLine, TextAlign, TextStyle, px};
+use smallvec::SmallVec;
 
 use super::{WrappingIndent, display_map::LineLayout};
+
+/// Which whitespace characters to render with subtle indicators.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RenderWhitespace {
+    #[default]
+    None,
+    Selection,
+    Boundary,
+    Trailing,
+    All,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WhitespaceFilter {
+    #[default]
+    All,
+    Selection(SmallVec<[Range<usize>; 2]>),
+    Boundary {
+        leading_end: usize,
+        trailing_start: usize,
+        multi_space_ranges: SmallVec<[Range<usize>; 4]>,
+    },
+    Trailing {
+        trailing_start: usize,
+    },
+}
+
+impl WhitespaceFilter {
+    pub(crate) fn matches(&self, ch: char, source_offset: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selection(ranges) => ranges.iter().any(|r| r.contains(&source_offset)),
+            Self::Trailing { trailing_start } => source_offset >= *trailing_start,
+            Self::Boundary {
+                leading_end,
+                trailing_start,
+                multi_space_ranges,
+            } => {
+                ch == '\t'
+                    || source_offset < *leading_end
+                    || source_offset >= *trailing_start
+                    || multi_space_ranges
+                        .iter()
+                        .any(|r| r.contains(&source_offset))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct WhitespaceIndicators {

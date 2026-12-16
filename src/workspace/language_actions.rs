@@ -745,7 +745,7 @@ impl EditPlan {
     }
 }
 
-fn apply_language_text_edits(
+pub(super) fn apply_language_text_edits(
     editor: &mut EditorState,
     edits: &TextEdits,
     group: Option<u64>,
@@ -956,10 +956,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(file) = self.active_file().filter(|file| {
-            self.can_format_file(file, cx)
-                && file.editor.read(cx).focus_handle(cx).is_focused(window)
-                && !self.locator.open
-                && !window.has_active_dialog(cx)
+            self.can_format_file(file, cx) && !self.locator.open && !window.has_active_dialog(cx)
         }) else {
             return;
         };
@@ -1010,7 +1007,7 @@ impl Workspace {
         });
     }
 
-    fn can_format_file(&self, file: &super::OpenFile, cx: &App) -> bool {
+    pub(super) fn can_format_file(&self, file: &super::OpenFile, cx: &App) -> bool {
         self.view == WorkspaceView::Editor
             && self.repository_ui.opening.is_none()
             && !self.repository_overlay_open()
@@ -2651,5 +2648,167 @@ while True:
     #[ignore = "requires a disposable SSH host with a fixture clangd command"]
     fn formats_only_the_active_draft_over_ssh() -> Result<()> {
         formatting_workflow(Some(&std::env::var("STROLL_TEST_LSP_SSH_AUTHORITY")?))
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_on_save_formats_manual_save_and_handles_timeout_and_auto_delay() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir(&root)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(root.join("main.cpp"), "int init = 0;\n")?;
+        let script = fixture.path().join("format_on_save_lsp.py");
+        fs::write(
+            &script,
+            r#"import json, sys, time
+
+docs = {}
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "documentFormattingProvider": True}}})
+    elif method == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs[uri] = msg["params"]["contentChanges"][-1]["text"]
+    elif method == "textDocument/formatting":
+        uri = msg["params"]["textDocument"]["uri"]
+        text = docs.get(uri, "")
+        if "TIMEOUT" in text:
+            time.sleep(2.5)
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": []})
+        elif "int  bad=0;" in text:
+            idx = text.index("int  bad=0;")
+            lines = text[:idx].split("\n")
+            line = len(lines) - 1
+            col = len(lines[-1])
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": [{
+                    "range": {"start": {"line": line, "character": col}, "end": {"line": line, "character": col + len("int  bad=0;")}},
+                    "newText": "int good = 0;"
+                }]
+            })
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": []})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        break
+"#,
+        )?;
+        let config_path = fixture.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[editor]\nauto_save = \"after_delay\"\nformat_on_save = true\n[lsp.clangd]\ncommand = 'python3 -u {}'\n",
+                script.display()
+            ),
+        )?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(config_path));
+        let mut app = test_app();
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    crate::repository::Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("main.cpp")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        pump(visual, "clangd ready", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .and_then(|file| file.language_server.as_ref())
+                    .is_some()
+            })
+        })?;
+
+        // 1) AutoDelay saves without invoking format_on_save.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.files[Path::new("main.cpp")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("int  bad=0;\n", window, cx);
+                    });
+            });
+        });
+        visual.executor().advance_clock(Duration::from_millis(1100));
+        pump(visual, "after_delay saved unformatted", |_| {
+            fs::read_to_string(root.join("main.cpp")).is_ok_and(|s| s == "int  bad=0;\n")
+        })?;
+
+        // 2) Manual save invokes format_on_save and writes formatted text to disk.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.start_save(PathBuf::from("main.cpp"), false, window, cx);
+            });
+        });
+        pump(visual, "manual save formatted", |_| {
+            fs::read_to_string(root.join("main.cpp")).is_ok_and(|s| s == "int good = 0;\n")
+        })?;
+
+        // 3) Timeout during format_on_save must never block or drop the save.
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.files[Path::new("main.cpp")]
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| {
+                        editor.replace_all("// TIMEOUT\n", window, cx);
+                    });
+                ws.start_save(PathBuf::from("main.cpp"), false, window, cx);
+            });
+        });
+        visual.executor().advance_clock(Duration::from_millis(1600));
+        pump(visual, "save completes after format timeout", |_| {
+            fs::read_to_string(root.join("main.cpp")).is_ok_and(|s| s == "// TIMEOUT\n")
+        })?;
+        Ok(())
     }
 }

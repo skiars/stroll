@@ -25,7 +25,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::input::{
     Point as TreeSitterPoint, RopeExt, TabSize,
     inlay_hints::InlayLine,
-    layout::{LastLayout, WhitespaceIndicators},
+    layout::{LastLayout, WhitespaceFilter, WhitespaceIndicators},
     tab_stops::{expanded_width, tab_stop_width},
 };
 
@@ -1779,11 +1779,19 @@ impl LineLayout {
         self
     }
 
-    pub(crate) fn with_whitespaces(mut self, indicators: Option<WhitespaceIndicators>) -> Self {
+    pub(crate) fn with_whitespaces(
+        mut self,
+        indicators: Option<WhitespaceIndicators>,
+        filter: &WhitespaceFilter,
+    ) -> Self {
         self.whitespace_indicators = indicators;
         let Some(indicators) = self.whitespace_indicators.as_ref() else {
             return self;
         };
+        if matches!(filter, WhitespaceFilter::Selection(ranges) if ranges.is_empty()) {
+            self.whitespace_indicators = None;
+            return self;
+        }
 
         let space_indicator_offset = indicators.space.width.half();
 
@@ -1793,12 +1801,17 @@ impl LineLayout {
             .map_or(self.first_subrow_byte_offset, |win| win.start);
         for (line_index, wrapped_line) in self.wrapped_lines.iter().enumerate() {
             for (relative_offset, c) in wrapped_line.text.char_indices() {
+                let display_offset = offset + relative_offset;
                 if matches!(c, ' ' | '\t')
                     && self
                         .inlays
                         .as_ref()
-                        .is_none_or(|line| !line.contains(offset + relative_offset))
+                        .is_none_or(|line| !line.contains(display_offset))
                 {
+                    let source_offset = self.source_offset(display_offset);
+                    if !filter.matches(c, source_offset) {
+                        continue;
+                    }
                     let is_tab = c == '\t';
                     let start_x = wrapped_line.x_for_index(relative_offset);
                     let end_x = wrapped_line.x_for_index(relative_offset + c.len_utf8());
