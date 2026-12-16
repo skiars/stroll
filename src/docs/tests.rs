@@ -1012,7 +1012,6 @@ fn markdown_html_cell_jump_uses_the_target_row_within_the_table(cx: &mut TestApp
     assert!(middle < first - px(450.));
 }
 
-#[cfg(target_os = "linux")]
 fn draw_scroll_test_frame(visual: &mut VisualTestContext) {
     for _ in 0..4 {
         visual.run_until_parked();

@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+use std::{mem::MaybeUninit, ptr};
+
 use super::{ExitStatus, PtySize, ShellMode, Title};
 
 pub(super) struct Pty {
