@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use gpui::{Entity, Modifiers, Pixels, Point, VisualTestContext, point, px};
@@ -796,4 +799,197 @@ fn workspace_markdown_hover_cards_work_in_docs_full_and_split() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))?;
     }
     Ok(())
+}
+
+#[test]
+fn workspace_markdown_file_url_links_open_in_repo_and_outside_files() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repository");
+    let outside_dir = fixture.path().join("outside");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(&outside_dir)?;
+    let root_canon = root.canonicalize()?;
+    let outside_canon = outside_dir.canonicalize()?;
+
+    let repo_guide_text = "# Guide\n\nSecond line\nThird line\n";
+    let outside_notes_text = "# Outside\n\nSecond outside\n\n## Section\n\nBody\n";
+    let outside_code_text = "fn a() {}\nfn b() {}\n";
+
+    let repo_guide_disk = root_canon.join("docs/guide.md");
+    let outside_notes = outside_canon.join("notes.md");
+    let outside_code = outside_canon.join("code.rs");
+    fs::write(&repo_guide_disk, repo_guide_text)?;
+    fs::write(&outside_notes, outside_notes_text)?;
+    fs::write(&outside_code, outside_code_text)?;
+
+    let repo_guide_url = url::Url::from_file_path(&repo_guide_disk).unwrap();
+    let outside_notes_url = url::Url::from_file_path(&outside_notes).unwrap();
+    let outside_code_url = url::Url::from_file_path(&outside_code).unwrap();
+
+    let source = format!(
+        "[repo guide]({repo_guide_url}#L3-L4)\n\n[outside section]({outside_notes_url}#section)\n\n[outside lines]({outside_notes_url}#L3-L4)\n\n[outside code]({outside_code_url}#L2)\n"
+    );
+
+    with_workspace_editor(
+        fixture.path(),
+        "working.md",
+        "[lsp]\nenabled = false\n",
+        &source,
+        0,
+        |visual, workspace, _| {
+            visual.simulate_resize(gpui::size(px(1020.), px(720.)));
+            visual.update(|_, cx| {
+                cx.set_reduce_motion(true);
+                cx.set_smooth_scrolling(false);
+            });
+
+            // 1. Source editor Go-to-Definition (F12) for in-repo and outside file:// links.
+            jump(
+                visual,
+                workspace,
+                source.find("[repo guide]").unwrap() + 1,
+                "docs/guide.md",
+                repo_guide_text.find("Second line").unwrap(),
+            )?;
+            jump(
+                visual,
+                workspace,
+                source.find("[outside section]").unwrap() + 1,
+                outside_notes.to_str().unwrap(),
+                outside_notes_text.find("## Section").unwrap(),
+            )?;
+            jump(
+                visual,
+                workspace,
+                source.find("[outside lines]").unwrap() + 1,
+                outside_notes.to_str().unwrap(),
+                outside_notes_text.find("Second outside").unwrap(),
+            )?;
+            jump(
+                visual,
+                workspace,
+                source.find("[outside code]").unwrap() + 1,
+                outside_code.to_str().unwrap(),
+                outside_code_text.find("fn b()").unwrap(),
+            )?;
+
+            // 2. Editor Full Preview hover + click for outside file:// links and .md#L ranges.
+            visual.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_file(PathBuf::from("working.md"), false, window, cx);
+                    workspace
+                        .set_editor_preview_mode(Path::new("working.md"), EditorPreviewMode::Full);
+                    cx.notify();
+                });
+            });
+            wait(visual, "full preview active", |visual| {
+                visual.update(|_, cx| workspace.read(cx).active_markdown_preview().is_some())
+            })?;
+            let preview_reader = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_markdown_preview()
+                    .unwrap()
+                    .clone()
+            });
+            frame(visual);
+
+            let outside_hover_pt = reader_link_point(visual, &preview_reader, 1);
+            visual.simulate_mouse_move(outside_hover_pt, None, Modifiers::default());
+            wait(visual, "outside section hover preview", |visual| {
+                visual.debug_bounds("hover-copy-documentation").is_some()
+            })?;
+            visual.simulate_keystrokes("escape");
+            wait(visual, "hover dismissed", |visual| {
+                visual.debug_bounds("hover-copy-documentation").is_none()
+            })?;
+
+            let outside_lines_pt = reader_link_point(visual, &preview_reader, 2);
+            visual.simulate_mouse_move(outside_lines_pt, None, Modifiers::default());
+            wait(visual, "outside markdown line excerpt hover", |visual| {
+                visual.debug_bounds("hover-copy-documentation").is_some()
+            })?;
+            visual.simulate_click(outside_lines_pt, Modifiers::default());
+            let notes_line_offset = outside_notes_text.find("Second outside").unwrap();
+            wait(
+                visual,
+                "preview click opens outside markdown at line 3",
+                |visual| {
+                    visual.update(|_, cx| {
+                        workspace.read(cx).active_file().is_some_and(|file| {
+                            file.path == outside_notes
+                                && file.editor.read(cx).selected_range()
+                                    == (notes_line_offset..notes_line_offset)
+                        })
+                    })
+                },
+            )?;
+
+            // 3. Docs view: outside file:// markdown opens in Docs, and .md#L3-L4 opens in Editor at line 3.
+            visual.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.switch_view(WorkspaceView::Docs, window, cx);
+                    workspace.navigate_document(PathBuf::from("working.md"), None, window, cx);
+                });
+            });
+            wait(visual, "docs view showing working.md", |visual| {
+                visual.update(|_, cx| {
+                    workspace.read(cx).doc.as_ref().is_some_and(|doc| {
+                        let doc = doc.read(cx);
+                        doc.path == Path::new("working.md") && doc.document_parsed(cx)
+                    })
+                })
+            })?;
+            let doc_reader = visual.update(|_, cx| workspace.read(cx).doc.clone().unwrap());
+            frame(visual);
+
+            let outside_doc_pt = reader_link_point(visual, &doc_reader, 1);
+            visual.simulate_click(outside_doc_pt, Modifiers::default());
+            wait(visual, "docs view opened outside markdown", |visual| {
+                visual.update(|_, cx| {
+                    workspace.read(cx).view == WorkspaceView::Docs
+                        && workspace.read(cx).doc.as_ref().is_some_and(|doc| {
+                            let doc = doc.read(cx);
+                            doc.path == outside_notes
+                                && doc.history_location(cx).fragment.as_deref() == Some("section")
+                        })
+                })
+            })?;
+
+            visual.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.navigate_document(PathBuf::from("working.md"), None, window, cx);
+                });
+            });
+            wait(visual, "returned to working.md in docs", |visual| {
+                visual.update(|_, cx| {
+                    workspace.read(cx).doc.as_ref().is_some_and(|doc| {
+                        let doc = doc.read(cx);
+                        doc.path == Path::new("working.md") && doc.document_parsed(cx)
+                    })
+                })
+            })?;
+            let doc_reader = visual.update(|_, cx| workspace.read(cx).doc.clone().unwrap());
+            frame(visual);
+
+            let repo_line_pt = reader_link_point(visual, &doc_reader, 0);
+            visual.simulate_click(repo_line_pt, Modifiers::default());
+            let repo_line_offset = repo_guide_text.find("Second line").unwrap();
+            wait(
+                visual,
+                "docs click on .md#L3-L4 opens editor at line 3",
+                |visual| {
+                    visual.update(|_, cx| {
+                        workspace.read(cx).view == WorkspaceView::Editor
+                            && workspace.read(cx).active_file().is_some_and(|file| {
+                                file.path == Path::new("docs/guide.md")
+                                    && file.editor.read(cx).selected_range()
+                                        == (repo_line_offset..repo_line_offset)
+                            })
+                    })
+                },
+            )?;
+            Ok(())
+        },
+    )
 }

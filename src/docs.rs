@@ -758,12 +758,76 @@ pub fn destination(current: &Path, target: &str) -> Option<Destination> {
     Some(Destination::Local { path, fragment })
 }
 
+fn decode_url_fragment(uri: &Url) -> Option<String> {
+    uri.fragment()
+        .and_then(|value| percent_decode_str(value).decode_utf8().ok())
+        .filter(|value| !value.is_empty())
+        .map(|value| value.into_owned())
+}
+
+fn valid_local_file_url_path(uri: &Url) -> Option<PathBuf> {
+    let path = uri.to_file_path().ok()?;
+    if path.to_str()?.chars().any(char::is_control)
+        || path
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+pub fn file_url_destination(target: &str) -> Option<Destination> {
+    let trimmed = target.trim();
+    let uri = Url::parse(trimmed).ok()?;
+    if uri.scheme() != "file" || uri.has_host() {
+        return None;
+    }
+    let path = valid_local_file_url_path(&uri)?;
+    Some(Destination::Local {
+        path,
+        fragment: decode_url_fragment(&uri),
+    })
+}
+
+pub(crate) fn file_url_destination_for_repo(
+    repository: Option<&Repository>,
+    target: &str,
+) -> Option<Destination> {
+    let trimmed = target.trim();
+    let uri = Url::parse(trimmed).ok()?;
+    if uri.scheme() != "file" || uri.has_host() {
+        return None;
+    }
+    let path = repository
+        .and_then(|repo| repo.source_path(trimmed))
+        .or_else(|| valid_local_file_url_path(&uri))?;
+    Some(Destination::Local {
+        path,
+        fragment: decode_url_fragment(&uri),
+    })
+}
+
+pub fn link_destination(current: &Path, target: &str) -> Option<Destination> {
+    file_url_destination(target).or_else(|| destination(current, target))
+}
+
+pub(crate) fn link_destination_for_repo(
+    current: &Path,
+    repository: Option<&Repository>,
+    target: &str,
+) -> Option<Destination> {
+    file_url_destination_for_repo(repository, target).or_else(|| destination(current, target))
+}
+
 pub(crate) fn local_document_uri(
     from: &Path,
     repository: Option<&Repository>,
     target: &str,
 ) -> Option<lsp_types::Uri> {
-    let Destination::Local { path, fragment } = destination(from, target)? else {
+    let Destination::Local { path, fragment } =
+        link_destination_for_repo(from, repository, target)?
+    else {
         return None;
     };
     let mut uri = if path.is_absolute() {
@@ -1247,7 +1311,7 @@ impl DocReader {
         if let Some(Destination::Local {
             path,
             fragment: Some(fragment),
-        }) = destination(&self.path, target)
+        }) = link_destination(&self.path, target)
             && path == self.path
         {
             if !self.jump_to_fragment_with_motion(&fragment, true, cx) {
@@ -2265,7 +2329,7 @@ impl Render for DocReader {
                 },
                 move |target| {
                     matches!(
-                        destination(&link_path, target),
+                        link_destination(&link_path, target),
                         Some(Destination::Local { .. })
                     )
                 },

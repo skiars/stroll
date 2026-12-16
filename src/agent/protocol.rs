@@ -442,6 +442,10 @@ pub(crate) enum AgentEvent {
     PromptHandled {
         message: String,
     },
+    PromptRejected {
+        message: String,
+        error: String,
+    },
     QueueClearedRestored {
         steering: Vec<String>,
         follow_up: Vec<String>,
@@ -459,6 +463,7 @@ pub(crate) enum AgentEvent {
     },
     ModelsUpdated(Vec<AgentModelInfo>),
     ThinkingLevelsUpdated(Vec<String>),
+    ThinkingLevelChoicesUpdated(Vec<AgentConfigChoice>),
     ForkMessagesUpdated(Vec<ForkMessage>),
     Forked {
         restored_text: String,
@@ -514,6 +519,9 @@ pub(crate) enum AgentEvent {
     SessionForked {
         session_id: String,
         session_name: Option<String>,
+    },
+    SwitchSessionAborted {
+        error: Option<String>,
     },
     SessionsListed {
         sessions: Vec<super::AgentSessionSummary>,

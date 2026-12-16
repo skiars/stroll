@@ -960,17 +960,10 @@ impl Workspace {
         if self.view != WorkspaceView::Editor || self.tabs.active() != Some(source_tab) {
             return;
         }
-        match docs::destination(from, target) {
+        match docs::link_destination_for_repo(from, self.repository.as_deref(), target) {
             Some(Destination::External(url)) => cx.open_url(url.as_str()),
             Some(Destination::Local { path, fragment }) => {
-                let path = if !path.is_absolute() {
-                    Ok(path)
-                } else if let Some(repo) = &self.repository {
-                    repo.local_file_key(&path)
-                } else {
-                    crate::repository::canonical_local_file(&path)
-                };
-                match path {
+                match self.resolve_local_link_path(path) {
                     Ok(path) => {
                         if self.preview_kind_for(&path) == Some(PreviewKind::Svg)
                             && fragment.is_none()
@@ -981,15 +974,7 @@ impl Workspace {
                         let position = fragment.and_then(|fragment| {
                             let markdown =
                                 self.is_effective_markdown(&path) || docs::is_markdown(&path);
-                            let line = if markdown {
-                                docs::single_line_fragment(&fragment)
-                            } else {
-                                docs::line_fragment(&fragment)
-                            };
-                            line.map(|line| SourcePosition::Lsp(lsp_types::Position::new(line, 0)))
-                                .or_else(|| {
-                                    markdown.then_some(SourcePosition::MarkdownFragment(fragment))
-                                })
+                            Self::fragment_source_position(markdown, fragment)
                         });
                         self.request_file(
                             path,

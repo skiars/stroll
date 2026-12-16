@@ -1,17 +1,16 @@
-use crate::ThemeStyled as _;
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollbarViewport;
 use crate::tooltip::label_with_overflow_tooltip;
-use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
-use crate::{Side, Size, kbd::Kbd};
+use crate::ThemeStyled as _;
+use crate::{h_flex, v_flex, ActiveTheme, ElementExt, Icon, IconName, Sizable as _};
+use crate::{kbd::Kbd, Side, Size};
 use gpui::{
-    Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
-    prelude::FluentBuilder, px, rems,
+    anchored, deferred, div, prelude::FluentBuilder, px, rems, Action, Anchor, AnyElement, App,
+    AppContext, Bounds, Context, DismissEvent, Edges, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Rems, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui::{ClickEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription};
 use gpui_base::TestSupportExt as _;
@@ -1335,6 +1334,7 @@ impl PopupMenu {
         checked: bool,
         icon: Option<Icon>,
         size: Size,
+        accent: gpui::Hsla,
     ) -> Option<impl IntoElement> {
         if !has_icon {
             return None;
@@ -1343,7 +1343,7 @@ impl PopupMenu {
         let icon = if let Some(icon) = icon {
             icon.clone()
         } else if checked {
-            Icon::new(IconName::Check)
+            Icon::new(IconName::Check).text_color(accent)
         } else {
             Icon::empty()
         };
@@ -1393,9 +1393,10 @@ impl PopupMenu {
     ) -> MenuItemElement {
         let has_left_icon = options.has_left_icon;
         let icon_size = options.icon_size;
+        let accent = cx.theme().accent;
         let is_left_check = options.check_side.is_left() && item.is_checked();
         let right_check_icon = if options.check_side.is_right() && item.is_checked() {
-            Some(Icon::new(IconName::Check).xsmall())
+            Some(Icon::new(IconName::Check).xsmall().text_color(accent))
         } else {
             None
         };
@@ -1473,7 +1474,13 @@ impl PopupMenu {
                     .cursor_default()
                     .items_center()
                     .gap_x_1()
-                    .children(Self::render_icon(has_left_icon, false, None, icon_size))
+                    .children(Self::render_icon(
+                        has_left_icon,
+                        false,
+                        None,
+                        icon_size,
+                        accent,
+                    ))
                     .child(div().flex_1().child(label.clone())),
             ),
             PopupMenuItem::ElementItem {
@@ -1499,6 +1506,7 @@ impl PopupMenu {
                             is_left_check,
                             icon.clone(),
                             icon_size,
+                            accent,
                         ))
                         .child((render)(window, cx))
                         .children(right_check_icon.map(|icon| icon.ml_3())),
@@ -1528,6 +1536,7 @@ impl PopupMenu {
                     is_left_check,
                     icon.clone(),
                     icon_size,
+                    accent,
                 ))
                 .child(
                     h_flex()
@@ -1585,6 +1594,7 @@ impl PopupMenu {
                             false,
                             icon.clone(),
                             icon_size,
+                            accent,
                         ))
                         .child(
                             h_flex()

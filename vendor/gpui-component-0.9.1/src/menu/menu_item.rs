@@ -1,8 +1,8 @@
-use crate::{ActiveTheme, Disableable, StyledExt, h_flex};
+use crate::{h_flex, ActiveTheme, Disableable, StyledExt};
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Window, accesskit::Toggled, prelude::FluentBuilder as _,
+    accesskit::Toggled, prelude::FluentBuilder as _, AnyElement, App, ClickEvent, ElementId,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
 };
 use gpui_base::TestSupportExt as _;
 use smallvec::SmallVec;
@@ -99,13 +99,30 @@ impl ParentElement for MenuItemElement {
     }
 }
 
+fn menu_item_bg(theme: &crate::Theme, selected: bool, checked: bool) -> Option<gpui::Hsla> {
+    if selected {
+        Some(
+            theme
+                .accent
+                .opacity(if theme.is_dark() { 0.20 } else { 0.15 }),
+        )
+    } else if checked {
+        Some(
+            theme
+                .accent
+                .opacity(if theme.is_dark() { 0.11 } else { 0.08 }),
+        )
+    } else {
+        None
+    }
+}
+
 impl RenderOnce for MenuItemElement {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hover = if cx.theme().is_dark() {
-            gpui::rgb(0x2b2c32)
-        } else {
-            gpui::rgb(0xeceff5)
-        };
+        let theme = cx.theme();
+        let is_checked = self.checked == Some(true);
+        let selected_bg = menu_item_bg(theme, true, false).unwrap();
+        let active_bg = menu_item_bg(theme, self.selected, is_checked);
         h_flex()
             .id(self.id)
             .test_support()
@@ -123,7 +140,7 @@ impl RenderOnce for MenuItemElement {
             .py_1()
             .px_2()
             .text_base()
-            .text_color(cx.theme().foreground)
+            .text_color(theme.foreground)
             .relative()
             .items_center()
             .justify_between()
@@ -135,8 +152,9 @@ impl RenderOnce for MenuItemElement {
                 // Not `group_hover` on the item's own group: GPUI styles an
                 // element before registering its group, and that fallback keeps
                 // the pointer's item lit after a key moves the highlight away.
-                this.hover(|this| this.bg(hover))
-                    .when(self.selected, |this| this.bg(hover))
+                this.when(is_checked, |this| this.font_semibold())
+                    .hover(|this| this.bg(selected_bg))
+                    .when_some(active_bg, |this, bg| this.bg(bg))
                     .when_some(self.on_click, |this, on_click| {
                         this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
@@ -158,5 +176,22 @@ mod tests {
         let item = MenuItemElement::new("open").aria_label("Open");
 
         assert_eq!(item.aria_label, Some("Open".into()));
+    }
+
+    #[gpui::test]
+    fn menu_item_bg_distinguishes_selected_checked_and_idle(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        for mode in [crate::ThemeMode::Light, crate::ThemeMode::Dark] {
+            cx.update(|cx| crate::Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let theme = cx.theme();
+                let sel = menu_item_bg(theme, true, false).unwrap();
+                let chk = menu_item_bg(theme, false, true).unwrap();
+                assert!(menu_item_bg(theme, false, false).is_none());
+                assert!(sel.a > chk.a && chk.a > 0.0);
+                assert_eq!(sel.h, theme.accent.h);
+                assert_eq!(chk.h, theme.accent.h);
+            });
+        }
     }
 }

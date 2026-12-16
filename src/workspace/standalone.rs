@@ -720,12 +720,7 @@ impl Workspace {
             None
         };
         let position = frag.and_then(|fragment| {
-            if docs::is_markdown(&last) {
-                Some(SourcePosition::MarkdownFragment(fragment))
-            } else {
-                docs::line_fragment(&fragment)
-                    .map(|line| SourcePosition::Lsp(lsp_types::Position::new(line, 0)))
-            }
+            Self::fragment_source_position(docs::is_markdown(&last), fragment)
         });
         if self.tabs.index(&last).is_some() {
             self.tabs.open(last.clone(), false);

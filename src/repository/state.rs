@@ -1,11 +1,13 @@
 use std::{fs, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
+#[cfg(feature = "desktop")]
+use rusqlite::OptionalExtension as _;
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::Store;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 impl Store {
     #[cfg(feature = "desktop")]
@@ -26,6 +28,44 @@ impl Store {
                 "INSERT INTO lsp_prompt_dismissals (host, server, explicit) VALUES (?1, ?2, 1)
                  ON CONFLICT (host, server) DO UPDATE SET explicit = 1",
                 (host, server),
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn agent_profile_preferences(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<crate::session::AgentProfilePreferences>> {
+        self.with_state(|db| {
+            let value: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT value FROM agent_profile_preferences WHERE profile_id = ?1",
+                    [profile_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            value
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()
+                .map_err(Into::into)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_agent_profile_preferences(
+        &self,
+        profile_id: &str,
+        prefs: &crate::session::AgentProfilePreferences,
+    ) -> Result<()> {
+        let value = serde_json::to_vec(prefs)?;
+        self.with_state(|db| {
+            db.execute(
+                "INSERT INTO agent_profile_preferences (profile_id, value) VALUES (?1, ?2)
+                 ON CONFLICT(profile_id) DO UPDATE SET value = excluded.value",
+                (profile_id, value),
             )?;
             Ok(())
         })
@@ -138,6 +178,14 @@ impl Store {
                 )",
             )?;
         }
+        if version < 13 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_profile_preferences (
+                    profile_id TEXT PRIMARY KEY NOT NULL,
+                    value BLOB NOT NULL
+                )",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -173,6 +221,60 @@ mod tests {
         assert!(reopened.lsp_prompt_dismissed("local", "tsc")?);
         assert!(!reopened.lsp_prompt_dismissed("another host", "tsc")?);
         assert!(!reopened.lsp_prompt_dismissed("local", "json")?);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v12_to_v13_and_persists_agent_profile_preferences() -> Result<()> {
+        use std::collections::BTreeMap;
+
+        use crate::session::AgentProfilePreferences;
+
+        let temporary = tempfile::tempdir()?;
+        let db = Connection::open(temporary.path().join("state.sqlite3"))?;
+        db.execute_batch(include_str!("state.sql"))?;
+        db.execute_batch("PRAGMA user_version = 12;")?;
+        drop(db);
+
+        let store = Store::new(temporary.path().to_owned())?;
+        let version: i64 = store
+            .with_state(|db| Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?))?;
+        assert_eq!(version, 13);
+        assert_eq!(store.agent_profile_preferences("pi")?, None);
+
+        let initial = AgentProfilePreferences {
+            model_provider: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4".into()),
+            thinking_level: Some("medium".into()),
+            mode_id: Some("code".into()),
+            config_options: BTreeMap::from([("reasoning".into(), "enabled".into())]),
+        };
+        store.set_agent_profile_preferences("pi", &initial)?;
+        assert_eq!(
+            store.agent_profile_preferences("pi")?.as_ref(),
+            Some(&initial)
+        );
+        drop(store);
+
+        let reopened = Store::new(temporary.path().to_owned())?;
+        assert_eq!(
+            reopened.agent_profile_preferences("pi")?.as_ref(),
+            Some(&initial)
+        );
+
+        let updated = AgentProfilePreferences {
+            model_provider: Some("openai".into()),
+            model_id: Some("gpt-5".into()),
+            thinking_level: Some("high".into()),
+            mode_id: None,
+            config_options: BTreeMap::new(),
+        };
+        reopened.set_agent_profile_preferences("pi", &updated)?;
+        assert_eq!(
+            reopened.agent_profile_preferences("pi")?.as_ref(),
+            Some(&updated)
+        );
+        assert_eq!(reopened.agent_profile_preferences("claude")?, None);
         Ok(())
     }
 }

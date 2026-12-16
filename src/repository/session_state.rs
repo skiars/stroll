@@ -72,7 +72,9 @@ macro_rules! session_fields {
             agent_lean_split,
             agent_lean_active_tab,
             agent_session_path,
-            agent_profile
+            agent_profile,
+            agent_session_titles,
+            agent_last_sessions
         )
     };
 }
@@ -793,6 +795,33 @@ mod tests {
             store.editor_draft(Some(&repo), renamed)?.unwrap().text,
             "draft"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_session_titles_and_last_sessions_persist_across_reopen() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let repo = repository(&fixture.path().join("repo"))?;
+        let state = fixture.path().join("state");
+        let store = Store::new(state.clone())?;
+
+        let mut session = WorktreeSession::default();
+        session
+            .agent_session_titles
+            .insert("acp-session-1".into(), "Investigate persistence".into());
+        session
+            .agent_last_sessions
+            .insert("pi".into(), PathBuf::from("/tmp/pi-last.jsonl"));
+        session
+            .agent_last_sessions
+            .insert("claude".into(), PathBuf::from("/tmp/claude-last.jsonl"));
+        store.save_session(&repo, &session)?;
+        drop(store);
+
+        let reopened = Store::new(state)?;
+        let restored = reopened.read_worktree_session(&repo)?;
+        assert_eq!(restored.agent_session_titles, session.agent_session_titles);
+        assert_eq!(restored.agent_last_sessions, session.agent_last_sessions);
         Ok(())
     }
 }

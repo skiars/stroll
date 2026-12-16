@@ -12,11 +12,13 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::AgentSessionSummary,
+    agent::{AgentProtocol, AgentSessionSummary},
     workspace::{
         Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar, quiet_button,
     },
 };
+
+use super::BackgroundSessionIndicator;
 
 struct PartitionedSession<'a> {
     summary: &'a AgentSessionSummary,
@@ -157,6 +159,46 @@ impl Workspace {
         current_project
     }
 
+    fn move_agent_session_picker_selection(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (current_project, other_projects) = self.partitioned_agent_sessions(cx);
+        let current_count = current_project.len();
+        let has_other_projects = !other_projects.is_empty();
+        let show_all = self.agent_panel.sessions_show_all_projects && has_other_projects;
+        let count = if show_all {
+            current_count + other_projects.len()
+        } else {
+            current_count
+        };
+        if count == 0 {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        let current = self.agent_panel.session_picker_selected.min(count - 1);
+        let next = if delta >= 0 {
+            (current + 1) % count
+        } else if current == 0 {
+            count - 1
+        } else {
+            current - 1
+        };
+        self.agent_panel.session_picker_selected = next;
+        let scroll_idx = if show_all && has_other_projects && next >= current_count {
+            next + 1
+        } else {
+            next
+        };
+        self.agent_panel
+            .session_picker_scroll
+            .scroll_to_item(scroll_idx);
+        cx.notify();
+    }
+
     pub(super) fn render_agent_session_picker(
         &self,
         workspace: WeakEntity<Self>,
@@ -166,6 +208,8 @@ impl Workspace {
         colors: Palette,
     ) -> AnyElement {
         let show_worktree_badge = self.agent_panel.picker_worktree_count > 1;
+        let active_profile = self.active_agent_profile();
+        let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
         let active_session_file = self.agent_panel.snapshot.session_file.as_deref();
         let active_session_id = self.agent_panel.snapshot.session_id.as_deref();
         let active_running = self.agent_panel.is_streaming_or_active();
@@ -211,6 +255,31 @@ impl Workspace {
             let summary = item.summary;
             let is_current = active_session_file.is_some_and(|p| p == summary.path.as_path())
                 || active_session_id.is_some_and(|id| id == summary.id);
+            let bg_status = (!is_current)
+                .then(|| self.background_session_status(&active_profile.id, summary))
+                .flatten();
+            let status_dot_color = if is_current {
+                Some(if active_attention {
+                    colors.warning
+                } else if active_running {
+                    colors.accent
+                } else {
+                    cx.theme().success
+                })
+            } else {
+                match bg_status {
+                    Some(BackgroundSessionIndicator::Attention) => Some(colors.warning),
+                    Some(BackgroundSessionIndicator::Running) => Some(colors.accent),
+                    Some(BackgroundSessionIndicator::Unread) => Some(colors.accent.opacity(0.85)),
+                    Some(BackgroundSessionIndicator::Idle) => Some(colors.muted.opacity(0.65)),
+                    None => None,
+                }
+            };
+            let is_streaming_row = (is_current && active_running)
+                || matches!(bg_status, Some(BackgroundSessionIndicator::Running));
+            let can_delete =
+                !is_remote && active_profile.protocol == AgentProtocol::PiRpc && !is_streaming_row;
+            let del_path = summary.path.clone();
             let path = summary.path.clone();
             let session_id = summary.id.clone();
             let title = summary.title.clone();
@@ -254,11 +323,13 @@ impl Workspace {
             };
 
             let is_selected = idx == selected_idx;
+            let group_id = SharedString::from(format!("agent-session-row-group:{idx}"));
             let row_ws = workspace.clone();
             let row_popup = popup.clone();
             h_flex()
                 .id(SharedString::from(format!("agent-session-row:{idx}")))
                 .debug_selector(move || format!("agent-session-row:{session_id}"))
+                .group(group_id.clone())
                 .w_full()
                 .px_2()
                 .py_1p5()
@@ -266,8 +337,11 @@ impl Workspace {
                 .items_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(is_selected || is_current, |row| row.bg(colors.hover))
-                .hover(|s| s.bg(colors.hover))
+                .when(is_selected, |row| row.bg(colors.selection_bg()))
+                .when(!is_selected && is_current, |row| {
+                    row.bg(colors.current_bg())
+                })
+                .when(!is_selected, |row| row.hover(|s| s.bg(colors.hover)))
                 .on_click(move |_, window, cx| {
                     _ = row_ws.update(cx, |this, cx| {
                         this.switch_agent_session(path.clone(), window, cx);
@@ -280,14 +354,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .flex()
                         .justify_center()
-                        .when(is_current, |dot| {
-                            let color = if active_attention {
-                                colors.warning
-                            } else if active_running {
-                                colors.accent
-                            } else {
-                                cx.theme().success
-                            };
+                        .when_some(status_dot_color, |dot, color| {
                             dot.child(div().size(px(6.)).rounded_full().bg(color))
                         }),
                 )
@@ -306,7 +373,8 @@ impl Workspace {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(meta_size)
-                                        .font_medium()
+                                        .when(is_selected || is_current, |t| t.font_semibold())
+                                        .when(!is_selected && !is_current, |t| t.font_medium())
                                         .text_color(colors.ink)
                                         .truncate()
                                         .child(title),
@@ -358,6 +426,28 @@ impl Workspace {
                                 .child(meta_text),
                         ),
                 )
+                .when(can_delete, |row| {
+                    let del_ws = workspace.clone();
+                    row.child(
+                        compact_icon_button(
+                            SharedString::from(format!("agent-session-delete:{idx}")),
+                            IconName::Trash,
+                            t!("agent.delete_session"),
+                        )
+                        .debug_selector(move || format!("agent-session-delete:{idx}"))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .opacity(0.45)
+                        .group_hover(group_id, |b| b.opacity(1.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            _ = del_ws.update(cx, |this, cx| {
+                                this.delete_agent_session_from_picker(del_path.clone(), window, cx);
+                            });
+                        }),
+                    )
+                })
         };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
@@ -390,32 +480,12 @@ impl Workspace {
             .overflow_hidden()
             .capture_action(move |_: &MoveDown, window, cx| {
                 _ = move_down_ws.update(cx, |this, cx| {
-                    let count = this.visible_agent_sessions(cx).len();
-                    if count > 0 {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        let next = (this.agent_panel.session_picker_selected + 1) % count;
-                        this.agent_panel.session_picker_selected = next;
-                        this.agent_panel.session_picker_scroll.scroll_to_item(next);
-                        cx.notify();
-                    }
+                    this.move_agent_session_picker_selection(1, window, cx);
                 });
             })
             .capture_action(move |_: &MoveUp, window, cx| {
                 _ = move_up_ws.update(cx, |this, cx| {
-                    let count = this.visible_agent_sessions(cx).len();
-                    if count > 0 {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        let next = if this.agent_panel.session_picker_selected == 0 {
-                            count - 1
-                        } else {
-                            this.agent_panel.session_picker_selected - 1
-                        };
-                        this.agent_panel.session_picker_selected = next;
-                        this.agent_panel.session_picker_scroll.scroll_to_item(next);
-                        cx.notify();
-                    }
+                    this.move_agent_session_picker_selection(-1, window, cx);
                 });
             })
             .capture_action(move |action: &InputEnter, window, cx| {

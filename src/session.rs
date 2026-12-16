@@ -58,6 +58,21 @@ pub(crate) enum RightInspectorTab {
     Agent,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentProfilePreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_options: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorktreeSession {
@@ -94,6 +109,8 @@ pub(crate) struct WorktreeSession {
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_session_titles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_last_sessions: BTreeMap<String, PathBuf>,
     pub source_history: SourceHistory,
     pub document: Option<PathBuf>,
     pub documents: BTreeMap<PathBuf, DocumentPosition>,
@@ -394,7 +411,9 @@ pub(crate) struct StandaloneSession {
 mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
-    use super::{RightInspectorLayout, RightInspectorTab, WorktreeSession};
+    use super::{
+        AgentProfilePreferences, RightInspectorLayout, RightInspectorTab, WorktreeSession,
+    };
 
     #[test]
     fn worktree_session_lean_infoview_fields_are_optional_and_backward_compatible() {
@@ -434,6 +453,7 @@ mod tests {
         assert_eq!(legacy.agent_session_path, None);
         assert_eq!(legacy.agent_profile, None);
         assert!(legacy.agent_session_titles.is_empty());
+        assert!(legacy.agent_last_sessions.is_empty());
 
         let serialized = serde_json::to_string(&legacy).unwrap();
         for key in [
@@ -446,6 +466,7 @@ mod tests {
             "agent_session_path",
             "agent_profile",
             "agent_session_titles",
+            "agent_last_sessions",
         ] {
             assert!(!serialized.contains(key), "unexpected key {key}");
         }
@@ -460,10 +481,29 @@ mod tests {
             agent_session_path: Some(PathBuf::from("/tmp/session.jsonl")),
             agent_profile: Some("pi".into()),
             agent_session_titles: BTreeMap::from([("acp-session-1".into(), "Saved Title".into())]),
+            agent_last_sessions: BTreeMap::from([("pi".into(), PathBuf::from("/tmp/last.jsonl"))]),
             ..Default::default()
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: WorktreeSession = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, session);
+    }
+
+    #[test]
+    fn agent_profile_preferences_are_optional_and_round_trip() {
+        let empty: AgentProfilePreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, AgentProfilePreferences::default());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        let prefs = AgentProfilePreferences {
+            model_provider: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4".into()),
+            thinking_level: Some("high".into()),
+            mode_id: Some("code".into()),
+            config_options: BTreeMap::from([("reasoning".into(), "enabled".into())]),
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: AgentProfilePreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, prefs);
     }
 }

@@ -254,10 +254,14 @@ impl Workspace {
             self.docs_state.doc_reload_warning = None;
         }
         self.docs_state.doc_open_failed = false;
-        let root = repo.as_ref().map_or_else(
-            || path.parent().unwrap_or(Path::new("")).to_owned(),
-            |repo| repo.root.clone(),
-        );
+        let root = if path.is_absolute() {
+            path.parent().unwrap_or(Path::new("")).to_owned()
+        } else {
+            repo.as_ref().map_or_else(
+                || path.parent().unwrap_or(Path::new("")).to_owned(),
+                |repo| repo.root.clone(),
+            )
+        };
         let mut load = prepared.unwrap_or_else(|| {
             let path = path.clone();
             cx.background_spawn(async move {
@@ -404,32 +408,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let destination =
-            docs::destination(from, target).and_then(|destination| match destination {
-                Destination::Local { path, fragment } if path.is_absolute() => {
-                    Some(Destination::Local {
-                        path: if let Some(repo) = &self.repository {
-                            repo.local_file_key(&path).ok()?
-                        } else {
-                            path.canonicalize().ok()?
-                        },
-                        fragment,
-                    })
-                }
-                destination => Some(destination),
-            });
-        match destination {
+        match docs::link_destination_for_repo(from, self.repository.as_deref(), target) {
             Some(Destination::External(url)) => cx.open_url(url.as_str()),
-            Some(Destination::Local { path, fragment }) if docs::is_markdown(&path) => {
-                self.navigate_document(path, fragment, window, cx);
-                if self.standalone_state.standalone {
-                    self.sync_standalone_title(window, cx);
-                    self.sync_standalone_watcher(window, cx);
-                }
-            }
             Some(Destination::Local { path, fragment }) => {
-                let line = fragment.as_deref().and_then(docs::line_fragment);
-                self.open_document_source_line(path, line, window, cx);
+                let resolved = match self.resolve_local_link_path(path.clone()) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        toast::file_failure(
+                            self,
+                            toast::FileOperation::OpenDocument,
+                            &path,
+                            error,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                if docs::is_markdown(&resolved) {
+                    if let Some(line) = fragment.as_deref().and_then(docs::line_fragment) {
+                        self.open_document_source_line(resolved, Some(line), window, cx);
+                    } else {
+                        self.navigate_document(resolved, fragment, window, cx);
+                        if self.standalone_state.standalone {
+                            self.sync_standalone_title(window, cx);
+                            self.sync_standalone_watcher(window, cx);
+                        }
+                    }
+                } else {
+                    let line = fragment.as_deref().and_then(docs::line_fragment);
+                    self.open_document_source_line(resolved, line, window, cx);
+                }
             }
             None => toast::warning(window, cx, t!("workspace.link_failed")),
         }
@@ -459,7 +468,8 @@ impl Workspace {
                 self.request_file(path, FileOpen::DocumentLink { from, line }, window, cx);
             }
         } else {
-            self.open_document_source_at(path, None, window, cx);
+            let position = line.map(|line| SourcePosition::Lsp(lsp_types::Position::new(line, 0)));
+            self.open_document_source_at(path, position, window, cx);
         }
     }
 

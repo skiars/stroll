@@ -119,7 +119,7 @@ fn write_mock_pi_script(dir: &Path, log_path: &Path, root: &Path) -> Result<Path
     let script_path = dir.join("mock_pi.py");
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, threading, time
 
 LOG_PATH = {log_path:?}
 DEFAULT_ROOT = {root:?}
@@ -139,36 +139,17 @@ def log(entry):
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
+emit_lock = threading.Lock()
+
 def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-messages = []
-if session_path and os.path.isfile(session_path):
-    with open(session_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except Exception:
-                continue
-            if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
-                messages.append(entry["message"])
-
-session_id = "sess-mock-1"
-session_name = "Mock Session"
-model = {{"provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5"}}
-thinking_level = "medium"
-is_streaming = False
-steering_queue = []
-follow_up_queue = []
-turn_counter = 0
+    with emit_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
 
 def load_session_messages(path):
     loaded = []
     loaded_name = None
+    loaded_id = None
     if path and os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
@@ -179,11 +160,23 @@ def load_session_messages(path):
                     entry = json.loads(line)
                 except Exception:
                     continue
+                if entry.get("type") == "session" and entry.get("id"):
+                    loaded_id = entry.get("id")
                 if entry.get("type") == "session_info" and entry.get("name"):
                     loaded_name = entry.get("name")
                 if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
                     loaded.append(entry["message"])
-    return loaded, loaded_name
+    return loaded, loaded_name, loaded_id
+
+messages, loaded_name, loaded_id = load_session_messages(session_path)
+session_id = loaded_id or "sess-mock-1"
+session_name = loaded_name or "Mock Session"
+model = {{"provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5"}}
+thinking_level = "medium"
+is_streaming = False
+steering_queue = []
+follow_up_queue = []
+turn_counter = 0
 
 fork_counter = 0
 
@@ -339,6 +332,37 @@ for raw in sys.stdin:
             emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 0, "delta": "Working..."}}}})
             continue
 
+        if "stream-bg-chunks" in msg:
+            is_streaming = True
+            asst_start = {{"role": "assistant", "content": [], "timestamp": turn_counter * 10 + 1}}
+            emit({{"type": "message_start", "message": asst_start}})
+            emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_start", "contentIndex": 0}}}})
+            emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 0, "delta": "Part1 "}}}})
+            flag_dir = os.path.dirname(LOG_PATH)
+            def _bg_worker(u_msg, t_num):
+                global is_streaming
+                bg_flag = os.path.join(flag_dir, "emit_bg.flag")
+                live_flag = os.path.join(flag_dir, "emit_live.flag")
+                while not os.path.exists(bg_flag):
+                    time.sleep(0.01)
+                emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 0, "delta": "Part2-bg "}}}})
+                while not os.path.exists(live_flag):
+                    time.sleep(0.01)
+                emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 0, "delta": "Part3-live"}}}})
+                emit({{"type": "message_update", "assistantMessageEvent": {{"type": "text_end", "contentIndex": 0, "content": "Part1 Part2-bg Part3-live"}}}})
+                final_asst = {{
+                    "role": "assistant",
+                    "content": [{{"type": "text", "text": "Part1 Part2-bg Part3-live"}}],
+                    "timestamp": t_num * 10 + 2,
+                }}
+                messages.append(final_asst)
+                emit({{"type": "message_end", "message": final_asst}})
+                emit({{"type": "agent_end", "messages": [u_msg, final_asst]}})
+                emit({{"type": "agent_settled", "aborted": False}})
+                is_streaming = False
+            threading.Thread(target=_bg_worker, args=(user_msg, turn_counter), daemon=True).start()
+            continue
+
         if "ask-confirm" in msg:
             emit({{
                 "type": "extension_ui_request",
@@ -472,8 +496,8 @@ for raw in sys.stdin:
     elif ctype == "switch_session":
         target = cmd.get("sessionPath")
         session_path = target
-        session_id = os.path.basename(target) if target else "switched"
-        messages, loaded_name = load_session_messages(target)
+        messages, loaded_name, loaded_id = load_session_messages(target)
+        session_id = loaded_id or (os.path.basename(target) if target else "switched")
         session_name = loaded_name
         emit({{
             "type": "response",
@@ -839,13 +863,28 @@ fn agent_panel_streaming_steer_followup_and_escape_abort_restores_queue() -> Res
             .update(|_, cx| workspace.read(cx).agent_panel.follow_up_queue == vec!["followup msg"])
     })?;
 
-    // Esc while streaming -> clear_queue + abort, restoring queued text into composer
+    // Single Esc while streaming -> sets abort_confirm_until and does NOT abort
+    visual.simulate_keystrokes("escape");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.abort_confirm_until.is_some());
+        assert!(ws.agent_panel.is_streaming_or_active());
+        assert_eq!(ws.agent_panel.steering_queue, vec!["steer msg"]);
+        assert_eq!(ws.agent_panel.follow_up_queue, vec!["followup msg"]);
+    });
+    let logged_after_first_esc = fs::read_to_string(&log_path)?;
+    assert!(!logged_after_first_esc.contains("\"type\": \"clear_queue\""));
+    assert!(!logged_after_first_esc.contains("\"type\": \"abort\""));
+
+    // Second Esc within 2s -> clear_queue + abort, restoring queued text into composer
     visual.simulate_keystrokes("escape");
 
     wait(visual, "aborted and queue restored", |visual| {
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
             !ws.agent_panel.is_streaming_or_active()
+                && ws.agent_panel.abort_confirm_until.is_none()
                 && ws.agent_panel.steering_queue.is_empty()
                 && ws.agent_panel.follow_up_queue.is_empty()
                 && ws.agent_panel.composer_input.read(cx).value().as_str()
@@ -3709,8 +3748,8 @@ def make_config(model_val="claude-sonnet", think_val="low"):
             "type": "select",
             "currentValue": think_val,
             "options": [
-                {{"value": "low", "name": "low"}},
-                {{"value": "high", "name": "high"}},
+                {{"value": "low", "name": "Low effort"}},
+                {{"value": "high", "name": "High effort"}},
             ],
         }},
     ]
@@ -4071,7 +4110,21 @@ fn agent_panel_acp_profile_streaming_permission_model_and_session_switch() -> Re
 }
 
 fn write_mock_acp_full_script(dir: &Path, log_path: &Path, root: &Path) -> Result<PathBuf> {
+    write_mock_acp_full_script_with_caps(dir, log_path, root, true)
+}
+
+fn write_mock_acp_full_script_with_caps(
+    dir: &Path,
+    log_path: &Path,
+    root: &Path,
+    supports_title: bool,
+) -> Result<PathBuf> {
     let script_path = dir.join("mock_acp_full.py");
+    let session_caps_json = if supports_title {
+        r#"{"list": {}, "fork": {}, "title": {}}"#
+    } else {
+        r#"{"list": {}, "fork": {}}"#
+    };
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys, time
@@ -4125,8 +4178,8 @@ def make_config(model_val="claude-sonnet", think_val="low", approval_val="ask"):
             "type": "select",
             "currentValue": think_val,
             "options": [
-                {{"value": "low", "name": "low"}},
-                {{"value": "high", "name": "high"}},
+                {{"value": "low", "name": "Low effort"}},
+                {{"value": "high", "name": "High effort"}},
             ],
         }},
         {{
@@ -4211,11 +4264,7 @@ for raw in sys.stdin:
                 "protocolVersion": 1,
                 "agentCapabilities": {{
                     "loadSession": True,
-                    "sessionCapabilities": {{
-                        "list": {{}},
-                        "fork": {{}},
-                        "title": {{}},
-                    }},
+                    "sessionCapabilities": {session_caps_json},
                 }},
             }},
         }})
@@ -5244,6 +5293,2661 @@ fn agent_panel_acp_completions_actions_modes_permission_plan_edit_and_queue() ->
     assert!(log_text.contains("\"session/set_config_option\""));
     assert!(log_text.contains("\"session/fork\""));
     assert!(log_text.contains("\"cursorId\""));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_composer_top_padding_and_click_to_focus() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent ready", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+    frame(visual);
+
+    let composer = visual
+        .debug_bounds("agent-composer")
+        .expect("agent-composer bounds");
+    let textarea = visual
+        .debug_bounds("agent-composer-textarea")
+        .expect("agent-composer-textarea bounds");
+    assert!(
+        textarea.top() - composer.top() >= px(10.),
+        "composer textarea ({textarea:?}) should have >= 10px top inset inside {composer:?}"
+    );
+    assert!(
+        textarea.left() - composer.left() >= px(8.),
+        "composer textarea ({textarea:?}) should have >= 8px left inset inside {composer:?}"
+    );
+
+    // Move focus to the file editor so the composer starts unfocused.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let editor = this.active_file().unwrap().editor.clone();
+            editor.update(cx, |ed, cx| ed.focus(window, cx));
+        });
+    });
+    frame(visual);
+    let unfocused = visual.update(|window, cx| {
+        !workspace
+            .read(cx)
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    });
+    assert!(unfocused, "composer should be unfocused before click");
+
+    // Clicking inside the composer's top padding strip should focus the textarea.
+    let top_padding_click = point(composer.left() + px(24.), composer.top() + px(3.));
+    visual.simulate_click(top_padding_click, Modifiers::none());
+    wait(
+        visual,
+        "composer focused from top padding click",
+        |visual| {
+            visual.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+        },
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_file_url_and_document_links_open_repo_and_outside_files() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    let outside = fixture.path().join("outside");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(&outside)?;
+    init_git_repo(&root)?;
+    let root_canon = root.canonicalize()?;
+    let outside_canon = outside.canonicalize()?;
+
+    let readme_text = "# Readme\nSecond readme line\nThird readme line\n";
+    let lib_text = "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n";
+    let plan_text = "# External Plan\n\n## Details\n\nOutside markdown body.\n";
+    let snippet_text = "fn first() {}\nfn second() {}\nfn third() {}\n";
+
+    let readme_disk = root_canon.join("docs/README.md");
+    let lib_disk = root_canon.join("src/lib.rs");
+    let plan_disk = outside_canon.join("plan.md");
+    let snippet_disk = outside_canon.join("snippet.rs");
+    fs::write(&readme_disk, readme_text)?;
+    fs::write(&lib_disk, lib_text)?;
+    fs::write(&plan_disk, plan_text)?;
+    fs::write(&snippet_disk, snippet_text)?;
+
+    let readme_url = url::Url::from_file_path(&readme_disk).unwrap();
+    let lib_url = url::Url::from_file_path(&lib_disk).unwrap();
+    let plan_url = url::Url::from_file_path(&plan_disk).unwrap();
+    let snippet_url = url::Url::from_file_path(&snippet_disk).unwrap();
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let markdown = format!(
+        "- [README.md]({readme_url}#L2-L3)\n\n- [lib.rs]({lib_url}#L2)\n\n- [plan.md]({plan_url})\n\n- [snippet.rs]({snippet_url}#L2-L3)\n"
+    );
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::Ready {
+                    state: crate::agent::protocol::AgentSessionSnapshot::default(),
+                    models: Vec::new(),
+                    thinking_levels: Vec::new(),
+                    messages: vec![TranscriptItem::Assistant {
+                        id: "asst-links".into(),
+                        blocks: vec![AssistantBlock::Text { text: markdown }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    let transcript_links = |visual: &mut VisualTestContext| -> Vec<gpui::Bounds<Pixels>> {
+        let Some(transcript) = visual.debug_bounds("agent-transcript") else {
+            return Vec::new();
+        };
+        visual.update(|window, _| {
+            let mut links: Vec<_> = window
+                .painted_underlines()
+                .into_iter()
+                .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
+                .filter(|bounds| transcript.contains(&bounds.center()))
+                .collect();
+            links.sort_by(|a, b| a.top().as_f32().total_cmp(&b.top().as_f32()));
+            links
+        })
+    };
+
+    wait(visual, "rendered transcript link underlines", |visual| {
+        transcript_links(visual).len() >= 4
+    })?;
+
+    // 1. Click rendered repo README.md#L2-L3 link in transcript.
+    let links = transcript_links(visual);
+    visual.simulate_click(links[0].center(), Modifiers::none());
+    let readme_line2 = readme_text.find("Second readme line").unwrap();
+    wait(
+        visual,
+        "clicked transcript link opens repo README at line 2",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).active_file().is_some_and(|file| {
+                    file.path == Path::new("docs/README.md")
+                        && file.editor.read(cx).selected_range() == (readme_line2..readme_line2)
+                })
+            })
+        },
+    )?;
+
+    // 2. Click rendered outside snippet.rs#L2-L3 link in transcript.
+    let links = transcript_links(visual);
+    visual.simulate_click(links[3].center(), Modifiers::none());
+    let snippet_line2 = snippet_text.find("fn second()").unwrap();
+    wait(
+        visual,
+        "clicked outside file:// link opens snippet.rs at line 2",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).view == WorkspaceView::Editor
+                    && workspace.read(cx).active_file().is_some_and(|file| {
+                        file.path == snippet_disk
+                            && file.editor.read(cx).selected_range()
+                                == (snippet_line2..snippet_line2)
+                    })
+            })
+        },
+    )?;
+
+    // 3. From Docs view, a file:// link with #L switches to Editor at that line.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+            this.open_agent_link(&format!("{snippet_url}#L2-L3"), window, cx);
+        });
+    });
+    wait(
+        visual,
+        "file://#L link from Docs switches to Editor at line 2",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).view == WorkspaceView::Editor
+                    && workspace.read(cx).active_file().is_some_and(|file| {
+                        file.path == snippet_disk
+                            && file.editor.read(cx).selected_range()
+                                == (snippet_line2..snippet_line2)
+                    })
+            })
+        },
+    )?;
+
+    // 3. In-repo file:// link with #L2 opens repo-relative src/lib.rs at line 2.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_link(&format!("{lib_url}#L2"), window, cx);
+        });
+    });
+    let lib_line2 = lib_text.find("pub fn two()").unwrap();
+    wait(visual, "repo lib.rs opened at line 2", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).active_file().is_some_and(|file| {
+                file.path == Path::new("src/lib.rs")
+                    && file.editor.read(cx).selected_range() == (lib_line2..lib_line2)
+            })
+        })
+    })?;
+
+    // 4. Outside file:// markdown opens in Docs when Docs view is active, and in Editor when Editor view is active.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+            this.open_agent_link(plan_url.as_str(), window, cx);
+        });
+    });
+    wait(visual, "outside plan.md opened in Docs view", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).view == WorkspaceView::Docs
+                && workspace
+                    .read(cx)
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.read(cx).path == plan_disk)
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Editor, window, cx);
+            this.open_agent_link(plan_url.as_str(), window, cx);
+        });
+    });
+    wait(visual, "outside plan.md opened in Editor view", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).view == WorkspaceView::Editor
+                && workspace
+                    .read(cx)
+                    .active_file()
+                    .is_some_and(|file| file.path == plan_disk)
+        })
+    })?;
+
+    // 5. Relative path:line and bare absolute path also open cleanly.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_link("src/lib.rs:2", window, cx);
+        });
+    });
+    wait(visual, "relative src/lib.rs:2 opened at line 2", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).active_file().is_some_and(|file| {
+                file.path == Path::new("src/lib.rs")
+                    && file.editor.read(cx).selected_range() == (lib_line2..lib_line2)
+            })
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_link(plan_disk.to_str().unwrap(), window, cx);
+        });
+    });
+    wait(visual, "bare absolute outside path opened", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|file| file.path == plan_disk)
+        })
+    })?;
+
+    Ok(())
+}
+
+struct MockBatch2Driver {
+    capabilities: crate::agent::protocol::AgentCapabilities,
+    commands: Arc<std::sync::Mutex<Vec<AgentCommand>>>,
+    events_tx: async_channel::Sender<AgentEvent>,
+    events_rx: async_channel::Receiver<AgentEvent>,
+}
+
+impl MockBatch2Driver {
+    fn new(capabilities: crate::agent::protocol::AgentCapabilities) -> Arc<Self> {
+        let (events_tx, events_rx) = async_channel::unbounded();
+        Arc::new(Self {
+            capabilities,
+            commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            events_tx,
+            events_rx,
+        })
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        self.events_tx.try_send(event).unwrap();
+    }
+
+    fn take_commands(&self) -> Vec<AgentCommand> {
+        std::mem::take(&mut *self.commands.lock().unwrap())
+    }
+}
+
+impl crate::agent::protocol::AgentDriver for MockBatch2Driver {
+    fn capabilities(&self) -> crate::agent::protocol::AgentCapabilities {
+        self.capabilities.clone()
+    }
+
+    fn send(&self, command: AgentCommand) -> Result<()> {
+        self.commands.lock().unwrap().push(command);
+        Ok(())
+    }
+
+    fn events(&self) -> async_channel::Receiver<AgentEvent> {
+        self.events_rx.clone()
+    }
+}
+
+#[test]
+fn agent_panel_batch2_background_pool_stashing_pruning_and_events() -> Result<()> {
+    use super::{BackgroundSessionIndicator, ContextAttachment, MAX_IDLE_BACKGROUND_SESSIONS};
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, InteractionRequest, InteractionResponse,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_pi = AgentProfile {
+        id: "pi".into(),
+        label: "Pi".into(),
+        protocol: AgentProtocol::PiRpc,
+        command: "pi".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+
+    let session_a_path = fixture.path().join("session-a.jsonl");
+    let session_b_path = fixture.path().join("session-b.jsonl");
+
+    let driver_a = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        supports_steering: true,
+        ..Default::default()
+    });
+    let handle_a_id = visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                driver_a.clone(),
+            );
+            this.attach_agent_handle(h.clone(), window, cx);
+            h.id
+        })
+    });
+
+    driver_a.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-a".into()),
+            session_file: Some(session_a_path.clone()),
+            is_streaming: true,
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "Hello A".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "session A streaming", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.is_streaming_or_active()
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("sess-a")
+        })
+    })?;
+
+    // Stage a draft on A, then attach B after stashing A into background_sessions.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.push(ContextAttachment::File {
+                path: "README.md".into(),
+            });
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("draft for A", window, cx);
+            });
+            this.stash_active_session(cx);
+            let h_b = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                MockBatch2Driver::new(AgentCapabilities::default()),
+            );
+            this.agent_panel.attachments.clear();
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            this.attach_agent_handle(h_b, window, cx);
+        });
+    });
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            ws.agent_panel
+                .background_sessions
+                .contains_key(&handle_a_id)
+        );
+        assert!(ws.agent_panel.any_session_running());
+        assert!(!ws.agent_panel.any_session_needs_attention());
+        let summary_a = AgentSessionSummary {
+            id: "sess-a".into(),
+            path: session_a_path.clone(),
+            cwd: root.clone(),
+            title: "A".into(),
+            updated_at_ms: 0,
+            message_count: 1,
+            worktree_name: None,
+            is_main_worktree: true,
+        };
+        assert_eq!(
+            ws.background_session_status("pi", &summary_a),
+            Some(BackgroundSessionIndicator::Running)
+        );
+    });
+
+    // Background events update A while B is active.
+    driver_a.emit(AgentEvent::MessageStarted {
+        item: TranscriptItem::Assistant {
+            id: "a1".into(),
+            blocks: vec![AssistantBlock::Text {
+                text: "Start".into(),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: true,
+            timestamp_ms: None,
+        },
+    });
+    // MessageUpdated for unseen id should fallback-insert.
+    driver_a.emit(AgentEvent::MessageUpdated {
+        id: "a2".into(),
+        blocks: vec![AssistantBlock::Text {
+            text: "Fallback chunk".into(),
+        }],
+        usage: None,
+    });
+    driver_a.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Confirm {
+            id: "req-bg".into(),
+            title: "Confirm".into(),
+            message: "Proceed?".into(),
+            timeout_ms: None,
+        },
+    ));
+    driver_a.emit(AgentEvent::AgentSettled { aborted: false });
+
+    wait(visual, "background session A updated", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .background_sessions
+                .get(&handle_a_id)
+                .is_some_and(|bg| {
+                    bg.has_unread_output
+                        && bg.transcript.len() == 3
+                        && bg.pending_interaction.is_some()
+                        && !bg.is_streaming_or_active()
+                })
+                && ws.agent_panel.any_session_needs_attention()
+        })
+    })?;
+
+    // Switching to session A restores it from background_sessions with draft, transcript, and interaction.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_agent_session(session_a_path.clone(), window, cx);
+        });
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert_eq!(
+                this.agent_panel.active_handle.as_ref().map(|h| h.id),
+                Some(handle_a_id)
+            );
+            assert!(
+                !this
+                    .agent_panel
+                    .background_sessions
+                    .contains_key(&handle_a_id)
+            );
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_str(),
+                "draft for A"
+            );
+            assert_eq!(this.agent_panel.attachments.len(), 1);
+            assert_eq!(this.agent_panel.transcript.len(), 3);
+            assert!(this.agent_panel.pending_interaction.is_some());
+            this.respond_agent_interaction(
+                InteractionResponse::Confirm {
+                    id: "req-bg".into(),
+                    confirmed: true,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    // Pruning: stashing > MAX_IDLE_BACKGROUND_SESSIONS idle sessions keeps at most MAX_IDLE_BACKGROUND_SESSIONS.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut drivers = Vec::new();
+            for i in 0..=MAX_IDLE_BACKGROUND_SESSIONS {
+                let d = MockBatch2Driver::new(AgentCapabilities::default());
+                let h = this.agent_panel.hub.insert(
+                    project_key.clone(),
+                    root.clone(),
+                    profile_pi.clone(),
+                    AgentEndpoint::Local,
+                    d.clone(),
+                );
+                this.stash_active_session(cx);
+                this.agent_panel.reset_session_view_state(cx);
+                this.attach_agent_handle(h, window, cx);
+                this.agent_panel.transcript.push(TranscriptItem::User {
+                    id: format!("u-{i}"),
+                    text: format!("msg {i}"),
+                    timestamp_ms: None,
+                });
+                this.agent_panel.active_session_key =
+                    Some(session_b_path.with_file_name(format!("idle-{i}.jsonl")));
+                drivers.push(d);
+            }
+            this.stash_active_session(cx);
+            assert_eq!(
+                this.agent_panel.background_sessions.len(),
+                MAX_IDLE_BACKGROUND_SESSIONS
+            );
+
+            // Clearing repository shuts down and removes all background sessions.
+            this.repository = None;
+            this.on_agent_repository_changed(Some(&project_key), window, cx);
+            assert!(this.agent_panel.background_sessions.is_empty());
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_batch2_preferences_persistence_and_mask_application() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentConfigChoice, AgentConfigOption, AgentModeInfo, AgentModelInfo,
+            AgentSessionSnapshot,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_acp = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let caps = AgentCapabilities {
+        supports_model_selection: true,
+        supports_thinking_level: true,
+        supports_modes: true,
+        ..Default::default()
+    };
+
+    let driver1 = MockBatch2Driver::new(caps.clone());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_profile = Some("acp".into());
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_acp.clone(),
+                AgentEndpoint::Local,
+                driver1.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+            this.agent_panel.models = vec![AgentModelInfo {
+                provider: "openai".into(),
+                id: "gpt-5".into(),
+                name: Some("GPT-5".into()),
+                reasoning: Some(true),
+                context_window: None,
+            }];
+            this.agent_panel.thinking_levels = vec!["low".into(), "high".into()];
+            this.agent_panel.modes = vec![
+                AgentModeInfo {
+                    id: "ask".into(),
+                    name: "Ask".into(),
+                    description: None,
+                },
+                AgentModeInfo {
+                    id: "code".into(),
+                    name: "Code".into(),
+                    description: None,
+                },
+            ];
+            this.agent_panel.config_options = vec![AgentConfigOption {
+                id: "verbosity".into(),
+                name: "Verbosity".into(),
+                category: None,
+                description: None,
+                current_value: "normal".into(),
+                options: vec![
+                    AgentConfigChoice {
+                        value: "normal".into(),
+                        name: "Normal".into(),
+                        description: None,
+                    },
+                    AgentConfigChoice {
+                        value: "verbose".into(),
+                        name: "Verbose".into(),
+                        description: None,
+                    },
+                ],
+            }];
+
+            this.set_agent_model("openai".into(), "gpt-5".into(), window, cx);
+            this.set_agent_thinking_level("high".into(), window, cx);
+            this.set_agent_mode("code".into(), window, cx);
+            this.set_agent_config_option("verbosity".into(), "verbose".into(), window, cx);
+
+            assert_eq!(
+                this.agent_panel
+                    .snapshot
+                    .model
+                    .as_ref()
+                    .map(|m| m.id.as_str()),
+                Some("gpt-5")
+            );
+            assert_eq!(
+                this.agent_panel.snapshot.thinking_level.as_deref(),
+                Some("high")
+            );
+            assert_eq!(this.agent_panel.current_mode_id.as_deref(), Some("code"));
+            assert_eq!(this.agent_panel.config_options[0].current_value, "verbose");
+
+            let stored = this
+                .store
+                .agent_profile_preferences("acp")
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.model_id.as_deref(), Some("gpt-5"));
+            assert_eq!(stored.thinking_level.as_deref(), Some("high"));
+            assert_eq!(stored.mode_id.as_deref(), Some("code"));
+            assert_eq!(
+                stored.config_options.get("verbosity").map(String::as_str),
+                Some("verbose")
+            );
+        });
+    });
+
+    // Attach a new session and emit Ready + ModesUpdated + ConfigOptionsUpdated; saved prefs should apply once.
+    let driver2 = MockBatch2Driver::new(caps);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.reset_session_view_state(cx);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_acp.clone(),
+                AgentEndpoint::Local,
+                driver2.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    let _ = driver2.take_commands();
+
+    driver2.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-2".into()),
+            thinking_level: Some("low".into()),
+            ..Default::default()
+        },
+        models: vec![AgentModelInfo {
+            provider: "openai".into(),
+            id: "gpt-5".into(),
+            name: None,
+            reasoning: None,
+            context_window: None,
+        }],
+        thinking_levels: vec!["low".into(), "high".into()],
+        messages: Vec::new(),
+    });
+    driver2.emit(AgentEvent::ModesUpdated {
+        modes: vec![
+            AgentModeInfo {
+                id: "ask".into(),
+                name: "Ask".into(),
+                description: None,
+            },
+            AgentModeInfo {
+                id: "code".into(),
+                name: "Code".into(),
+                description: None,
+            },
+        ],
+        current_mode_id: Some("ask".into()),
+    });
+    driver2.emit(AgentEvent::ConfigOptionsUpdated(vec![AgentConfigOption {
+        id: "verbosity".into(),
+        name: "Verbosity".into(),
+        category: None,
+        description: None,
+        current_value: "normal".into(),
+        options: vec![
+            AgentConfigChoice {
+                value: "normal".into(),
+                name: "Normal".into(),
+                description: None,
+            },
+            AgentConfigChoice {
+                value: "verbose".into(),
+                name: "Verbose".into(),
+                description: None,
+            },
+        ],
+    }]));
+
+    wait(visual, "saved preferences applied", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.applied_prefs_mask == 0b1111)
+    })?;
+
+    let cmds = driver2.take_commands();
+    assert!(cmds.contains(&AgentCommand::SetModel {
+        provider: "openai".into(),
+        model_id: "gpt-5".into(),
+    }));
+    assert!(cmds.contains(&AgentCommand::SetThinkingLevel {
+        level: "high".into(),
+    }));
+    assert!(cmds.contains(&AgentCommand::SetMode {
+        mode_id: "code".into(),
+    }));
+    assert!(cmds.contains(&AgentCommand::SetConfigOption {
+        config_id: "verbosity".into(),
+        value: "verbose".into(),
+    }));
+
+    // Subsequent ModesUpdated should not re-send SetMode because PREF_MODE bit is set.
+    driver2.emit(AgentEvent::ModesUpdated {
+        modes: vec![AgentModeInfo {
+            id: "code".into(),
+            name: "Code".into(),
+            description: None,
+        }],
+        current_mode_id: Some("ask".into()),
+    });
+    frame(visual);
+    assert!(driver2.take_commands().is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_batch2_interaction_queue_draft_protection_double_esc_and_delete() -> Result<()> {
+    use super::ContextAttachment;
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, DeliveryMode, InteractionRequest,
+            InteractionResponse,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_pi = AgentProfile {
+        id: "pi".into(),
+        label: "Pi".into(),
+        protocol: AgentProtocol::PiRpc,
+        command: "pi".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        supports_steering: true,
+        ..Default::default()
+    });
+    let sess_file = fixture.path().join("sess-1.jsonl");
+    fs::write(&sess_file, "{}\n")?;
+
+    // Open panel and focus editor (NOT agent composer) to verify safe focus.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.agent_panel.run_state = AgentRunState::Starting;
+            this.attach_agent_handle(h, window, cx);
+
+            // Send prompt while Starting -> queued locally, drained on Ready.
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("queued while starting", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            assert_eq!(
+                this.agent_panel.local_queued_prompts,
+                vec!["queued while starting"]
+            );
+        });
+    });
+
+    let _ = driver.take_commands();
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-1".into()),
+            session_file: Some(sess_file.clone()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "hi".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "queued prompt drained on Ready", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .local_queued_prompts
+                .is_empty()
+        })
+    })?;
+    assert!(driver.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::Prompt { text, .. } if text == "queued while starting"
+    )));
+
+    // Safe focus + Interaction queue: blur composer (focus workspace content), then emit 2 interactions.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_workspace_content(None, window, cx);
+            assert!(!this.agent_panel_focused(window, cx));
+        });
+    });
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Confirm {
+            id: "int-1".into(),
+            title: "First".into(),
+            message: "First?".into(),
+            timeout_ms: None,
+        },
+    ));
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Confirm {
+            id: "int-2".into(),
+            title: "Second".into(),
+            message: "Second?".into(),
+            timeout_ms: None,
+        },
+    ));
+    wait(visual, "two interactions queued", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.total_pending_interactions() == 2)
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            // Did not steal focus while composer/agent panel wasn't focused.
+            assert!(!this.agent_panel.interaction_focus.is_focused(window));
+            this.respond_agent_interaction(
+                InteractionResponse::Confirm {
+                    id: "int-1".into(),
+                    confirmed: true,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(this.agent_panel.total_pending_interactions(), 1);
+            assert_eq!(
+                this.agent_panel
+                    .pending_interaction
+                    .as_ref()
+                    .map(|r| match r {
+                        InteractionRequest::Confirm { id, .. } => id.as_str(),
+                        _ => "",
+                    }),
+                Some("int-2")
+            );
+            this.respond_agent_interaction(
+                InteractionResponse::Confirm {
+                    id: "int-2".into(),
+                    confirmed: false,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(this.agent_panel.total_pending_interactions(), 0);
+        });
+    });
+
+    // Draft protection on PromptRejected restores draft + attachments.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.push(ContextAttachment::File {
+                path: "README.md".into(),
+            });
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("rejected prompt", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            assert!(this.agent_panel.composer_input.read(cx).value().is_empty());
+        });
+    });
+    driver.emit(AgentEvent::PromptRejected {
+        message: "[Context File: README.md]\n\nrejected prompt".into(),
+        error: "rejected".into(),
+    });
+    wait(visual, "rejected draft restored", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.composer_input.read(cx).value().as_str() == "rejected prompt"
+                && ws.agent_panel.attachments.len() == 1
+        })
+    })?;
+
+    // Double-Esc abort: first Esc arms 2s window, second Esc sends Abort & sets abort_in_flight.
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.is_streaming_or_active())
+    })?;
+    let _ = driver.take_commands();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.handle_composer_escape(window, cx);
+            assert!(this.agent_panel.abort_confirm_until.is_some());
+            assert!(!this.agent_panel.abort_in_flight);
+        });
+    });
+    assert!(driver.take_commands().is_empty());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.handle_composer_escape(window, cx);
+            assert!(this.agent_panel.abort_in_flight);
+            assert!(this.agent_panel.abort_confirm_until.is_none());
+        });
+    });
+    assert!(driver.take_commands().contains(&AgentCommand::Abort));
+    driver.emit(AgentEvent::AgentSettled { aborted: true });
+    wait(visual, "settled after abort", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && !ws.agent_panel.abort_in_flight
+        })
+    })?;
+
+    // SwitchSessionAborted restores idle_switch_backup cleanly.
+    let bogus_path = fixture.path().join("bogus.jsonl");
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.clear();
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            this.switch_agent_session(bogus_path.clone(), window, cx);
+            assert!(this.agent_panel.session_loading);
+            assert!(this.agent_panel.idle_switch_backup.is_some());
+        });
+    });
+    driver.emit(AgentEvent::SwitchSessionAborted {
+        error: Some("switch aborted".into()),
+    });
+    wait(visual, "switch aborted restored backup", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.session_loading
+                && ws.agent_panel.idle_switch_backup.is_none()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.transcript.len() == 1
+                && ws.agent_panel.last_error.as_deref() == Some("switch aborted")
+        })
+    })?;
+
+    // Closed/Failed state keeps draft intact on send_agent_prompt.
+    driver.emit(AgentEvent::Exited {
+        stderr_tail: String::new(),
+    });
+    wait(visual, "exited", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Closed
+            )
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("keep on closed", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_str(),
+                "keep on closed"
+            );
+        });
+    });
+
+    // Session picker open clears filter & pre-selects current session; delete_agent_session_from_picker deletes idle file.
+    let sessions_dir = fixture.path().join("pi-sessions");
+    fs::create_dir_all(&sessions_dir)?;
+    let idle_file = sessions_dir.join("idle-del.jsonl");
+    fs::write(&idle_file, "{}\n")?;
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.test_sessions_env = Some(test_env);
+            this.agent_panel.sessions = vec![
+                AgentSessionSummary {
+                    id: "other".into(),
+                    path: idle_file.clone(),
+                    cwd: root.clone(),
+                    title: "Other".into(),
+                    updated_at_ms: 1,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+                AgentSessionSummary {
+                    id: "sess-1".into(),
+                    path: sess_file.clone(),
+                    cwd: root.clone(),
+                    title: "Sess 1".into(),
+                    updated_at_ms: 2,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+            ];
+            this.agent_panel.session_filter.update(cx, |input, cx| {
+                input.set_value("stale filter", window, cx);
+            });
+            this.set_agent_session_picker_open(true, window, cx);
+            assert!(this.agent_panel.session_filter.read(cx).value().is_empty());
+            assert_eq!(this.agent_panel.session_picker_selected, 1);
+
+            this.delete_agent_session_from_picker(idle_file.clone(), window, cx);
+        });
+    });
+    wait(visual, "idle session file deleted", |_| !idle_file.exists())?;
+
+    Ok(())
+}
+
+fn session_delete_selector(idx: usize) -> &'static str {
+    match idx {
+        0 => "agent-session-delete:0",
+        1 => "agent-session-delete:1",
+        2 => "agent-session-delete:2",
+        _ => unreachable!("unexpected session delete index {idx}"),
+    }
+}
+
+fn transcript_contains_assistant_text(transcript: &[TranscriptItem], needle: &str) -> bool {
+    transcript.iter().any(|item| match item {
+        TranscriptItem::Assistant { blocks, .. } => blocks.iter().any(|block| match block {
+            AssistantBlock::Text { text } => text.contains(needle),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+#[test]
+fn agent_panel_switching_sessions_while_streaming_preserves_live_output() -> Result<()> {
+    use super::BackgroundSessionIndicator;
+    use crate::agent::AgentSessionSummary;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let sessions_dir = fixture.path().join("pi-sessions");
+    let encoded_dir = sessions_dir.join(crate::agent::discovery::encode_pi_cwd(&root));
+    fs::create_dir_all(&encoded_dir)?;
+    let sess_a_path = encoded_dir.join("2026-01-01T00-00-00_sess-a.jsonl");
+    fs::write(
+        &sess_a_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-a\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"name\":\"Session A\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+    std::thread::sleep(Duration::from_millis(25));
+    let sess_b_path = encoded_dir.join("2026-01-02T00-00-00_sess-b.jsonl");
+    fs::write(
+        &sess_b_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-b\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-02T00:00:01Z\",\"name\":\"Session B\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| {
+            this.agent_panel.test_sessions_env = Some(test_env);
+        });
+    });
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi idle with two sessions", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.active_handle.is_some()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.sessions.len() == 2
+        })
+    })?;
+
+    // Switch to Session A via picker.
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "session A row rendered", |visual| {
+        visual.debug_bounds("agent-session-row:sess-a").is_some()
+    })?;
+    let row_a = visual.debug_bounds("agent-session-row:sess-a").unwrap();
+    visual.simulate_click(row_a.center(), Modifiers::none());
+    wait(visual, "session A active", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.session_picker_open
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("sess-a")
+        })
+    })?;
+    let handle_a_id = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .active_handle
+            .as_ref()
+            .unwrap()
+            .id
+    });
+
+    // Start slow streaming turn in Session A.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("stream-bg-chunks", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "session A streaming initial chunk", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.is_streaming_or_active()
+                && transcript_contains_assistant_text(&ws.agent_panel.transcript, "Part1 ")
+        })
+    })?;
+
+    // Switch to Session B while Session A is still streaming.
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "session B row rendered", |visual| {
+        visual.debug_bounds("agent-session-row:sess-b").is_some()
+    })?;
+    let row_b = visual.debug_bounds("agent-session-row:sess-b").unwrap();
+    visual.simulate_click(row_b.center(), Modifiers::none());
+    wait(
+        visual,
+        "session B active while A runs in background",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                !ws.agent_panel.session_picker_open
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && ws.agent_panel.snapshot.session_id.as_deref() == Some("sess-b")
+                    && ws
+                        .agent_panel
+                        .background_sessions
+                        .contains_key(&handle_a_id)
+            })
+        },
+    )?;
+
+    // Trigger Session A to emit a chunk while in the background.
+    fs::write(fixture.path().join("emit_bg.flag"), b"1")?;
+    wait(
+        visual,
+        "background session A receives chunk and marks unread",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let summary_a = AgentSessionSummary {
+                    id: "sess-a".into(),
+                    path: sess_a_path.clone(),
+                    cwd: root.clone(),
+                    title: "Session A".into(),
+                    updated_at_ms: 0,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                };
+                ws.agent_panel
+                    .background_sessions
+                    .get(&handle_a_id)
+                    .is_some_and(|bg| {
+                        bg.has_unread_output
+                            && bg.is_streaming_or_active()
+                            && transcript_contains_assistant_text(&bg.transcript, "Part1 Part2-bg ")
+                    })
+                    && ws.background_session_status("pi", &summary_a)
+                        == Some(BackgroundSessionIndicator::Running)
+            })
+        },
+    )?;
+
+    // Open session picker -> Session A row shows as streaming (delete disabled) and switch back to A.
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(
+        visual,
+        "session picker open with background session A",
+        |visual| visual.debug_bounds("agent-session-row:sess-a").is_some(),
+    )?;
+    let sess_a_idx = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .sessions
+            .iter()
+            .position(|s| s.id == "sess-a")
+            .unwrap()
+    });
+    assert!(
+        visual
+            .debug_bounds(session_delete_selector(sess_a_idx))
+            .is_none(),
+        "streaming background session must not render delete button"
+    );
+    let row_a = visual.debug_bounds("agent-session-row:sess-a").unwrap();
+    visual.simulate_click(row_a.center(), Modifiers::none());
+
+    // Immediately verify all background output is visible and streaming is still active.
+    wait(visual, "switched back to session A", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.session_picker_open
+                && ws.agent_panel.active_handle.as_ref().map(|h| h.id) == Some(handle_a_id)
+        })
+    })?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.is_streaming_or_active());
+        assert!(transcript_contains_assistant_text(
+            &ws.agent_panel.transcript,
+            "Part1 Part2-bg "
+        ));
+    });
+
+    // Emit the subsequent live chunk and verify it continues rendering until settled.
+    fs::write(fixture.path().join("emit_live.flag"), b"1")?;
+    wait(
+        visual,
+        "session A completes live stream after restore",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                !ws.agent_panel.is_streaming_or_active()
+                    && transcript_contains_assistant_text(
+                        &ws.agent_panel.transcript,
+                        "Part1 Part2-bg Part3-live",
+                    )
+            })
+        },
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_switching_harness_preserves_background_session_and_restores_last_session()
+-> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let sessions_dir = fixture.path().join("pi-sessions");
+    let encoded_dir = sessions_dir.join(crate::agent::discovery::encode_pi_cwd(&root));
+    fs::create_dir_all(&encoded_dir)?;
+    let pi_sess_path = encoded_dir.join("2026-01-01T00-00-00_pi-sess-1.jsonl");
+    fs::write(
+        &pi_sess_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-sess-1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"name\":\"Pi Background Session\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+
+    let pi_log = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+    let acp_log = fixture.path().join("mock_acp_log.jsonl");
+    let mock_acp = write_mock_acp_full_script(fixture.path(), &acp_log, &root)?;
+
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\nargs = [\"acp\"]\n",
+        mock_pi.to_string_lossy(),
+        mock_acp.to_string_lossy(),
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| {
+            this.agent_panel.test_sessions_env = Some(test_env);
+        });
+    });
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi ready with session", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.active_handle.is_some()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.sessions.len() == 1
+        })
+    })?;
+
+    // Switch to pi-sess-1 so Pi has an explicit session file locator.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_agent_session(pi_sess_path.clone(), window, cx);
+        });
+    });
+    wait(visual, "pi-sess-1 active", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("pi-sess-1")
+        })
+    })?;
+    let pi_handle_id = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .active_handle
+            .as_ref()
+            .unwrap()
+            .id
+    });
+
+    // Start streaming in Pi.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("stream-bg-chunks", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "pi streaming initial chunk", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.is_streaming_or_active()
+                && transcript_contains_assistant_text(&ws.agent_panel.transcript, "Part1 ")
+        })
+    })?;
+
+    // Switch harness to ACP -> Pi process must stay alive in background_sessions.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.select_agent_profile("acp".into(), window, cx);
+        });
+    });
+    wait(visual, "acp active while pi runs in background", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.active_agent_profile().id == "acp"
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                && ws
+                    .agent_panel
+                    .background_sessions
+                    .contains_key(&pi_handle_id)
+                && ws.agent_panel.any_session_running()
+                && ws.session.agent_last_sessions.get("pi") == Some(&pi_sess_path)
+        })
+    })?;
+
+    let pi_log_contents = fs::read_to_string(&pi_log)?;
+    assert!(!pi_log_contents.contains("\"type\": \"abort\""));
+    assert!(!pi_log_contents.contains("\"type\": \"shutdown\""));
+
+    // Let Pi emit background chunk and settle while ACP is foregrounded.
+    fs::write(fixture.path().join("emit_bg.flag"), b"1")?;
+    wait(
+        visual,
+        "pi background session receives Part2-bg",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .background_sessions
+                    .get(&pi_handle_id)
+                    .is_some_and(|bg| {
+                        bg.has_unread_output
+                            && transcript_contains_assistant_text(&bg.transcript, "Part1 Part2-bg ")
+                    })
+            })
+        },
+    )?;
+    fs::write(fixture.path().join("emit_live.flag"), b"1")?;
+    wait(
+        visual,
+        "pi background session finishes Part3-live",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .background_sessions
+                    .get(&pi_handle_id)
+                    .is_some_and(|bg| {
+                        !bg.is_streaming_or_active()
+                            && transcript_contains_assistant_text(
+                                &bg.transcript,
+                                "Part1 Part2-bg Part3-live",
+                            )
+                    })
+            })
+        },
+    )?;
+
+    // Switch back to Pi -> automatically restores previous Pi session with all new output intact.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.select_agent_profile("pi".into(), window, cx);
+        });
+    });
+    wait(visual, "pi restored to previous session", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.active_agent_profile().id == "pi"
+                && ws.agent_panel.active_handle.as_ref().map(|h| h.id) == Some(pi_handle_id)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("pi-sess-1")
+                && ws.agent_panel.snapshot.session_file.as_deref() == Some(pi_sess_path.as_path())
+                && transcript_contains_assistant_text(
+                    &ws.agent_panel.transcript,
+                    "Part1 Part2-bg Part3-live",
+                )
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_persists_model_thinking_mode_config_and_titles_across_reopen() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let pi_log = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+    let acp_log = fixture.path().join("mock_acp_log.jsonl");
+    let mock_acp = write_mock_acp_full_script_with_caps(fixture.path(), &acp_log, &root, false)?;
+
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\nargs = [\"acp\"]\n",
+        mock_pi.to_string_lossy(),
+        mock_acp.to_string_lossy(),
+    );
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, &config_toml)?;
+    let state_dir = fixture.path().join("state");
+
+    let open_workspace = || -> Result<(TestAppContext, Entity<Workspace>, AnyWindowHandle)> {
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let store = Arc::new(Store::new(state_dir.clone())?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, mut visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let handle = visual.update(|window, _| window.window_handle());
+        visual.simulate_resize(size(px(1100.), px(720.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        frame(&mut visual);
+        Ok((app, workspace, handle))
+    };
+
+    {
+        let (app, workspace, handle) = open_workspace()?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+        wait(visual, "acp ready with pickers", |visual| {
+            visual.debug_bounds("agent-model-picker").is_some()
+                && visual.debug_bounds("agent-thinking-picker").is_some()
+                && visual.debug_bounds("agent-mode-picker").is_some()
+                && visual
+                    .debug_bounds("agent-config-opt:approval_policy")
+                    .is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                })
+        })?;
+
+        // Verify friendly thinking choice labels were populated.
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                ws.agent_panel
+                    .thinking_level_choices
+                    .iter()
+                    .any(|c| c.value == "high" && c.name == "High effort")
+            );
+        });
+
+        // Select model via UI picker -> gpt-5.
+        let model_btn = visual.debug_bounds("agent-model-picker").unwrap();
+        visual.simulate_click(model_btn.center(), Modifiers::none());
+        wait(visual, "model menu open", |visual| {
+            visual.debug_bounds("popup-menu-surface").is_some()
+        })?;
+        visual.simulate_keystrokes("down down enter");
+        wait(visual, "model updated to gpt-5", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .snapshot
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| m.id == "gpt-5")
+            })
+        })?;
+
+        // Select thinking level via UI picker -> high (displays "High effort").
+        let think_btn = visual.debug_bounds("agent-thinking-picker").unwrap();
+        visual.simulate_click(think_btn.center(), Modifiers::none());
+        wait(visual, "thinking menu open", |visual| {
+            visual.debug_bounds("popup-menu-surface").is_some()
+        })?;
+        visual.simulate_keystrokes("down down enter");
+        wait(visual, "thinking level updated to high", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .snapshot
+                    .thinking_level
+                    .as_deref()
+                    == Some("high")
+            })
+        })?;
+
+        // Select mode via UI picker -> ask.
+        let mode_btn = visual.debug_bounds("agent-mode-picker").unwrap();
+        visual.simulate_click(mode_btn.center(), Modifiers::none());
+        wait(visual, "mode menu open", |visual| {
+            visual.debug_bounds("popup-menu-surface").is_some()
+        })?;
+        visual.simulate_keystrokes("down down enter");
+        wait(visual, "mode updated to ask", |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).agent_panel.current_mode_id.as_deref() == Some("ask")
+            })
+        })?;
+
+        // Select config option via UI picker -> approval_policy = auto.
+        let opt_btn = visual
+            .debug_bounds("agent-config-opt:approval_policy")
+            .unwrap();
+        visual.simulate_click(opt_btn.center(), Modifiers::none());
+        wait(visual, "approval_policy menu open", |visual| {
+            visual.debug_bounds("popup-menu-surface").is_some()
+        })?;
+        visual.simulate_keystrokes("down down enter");
+        wait(visual, "approval_policy updated to auto", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .config_options
+                    .iter()
+                    .any(|o| o.id == "approval_policy" && o.current_value == "auto")
+            })
+        })?;
+
+        // Verify all 4 preferences are persisted in SQLite Store.
+        visual.update(|_, cx| {
+            let stored = workspace
+                .read(cx)
+                .store
+                .agent_profile_preferences("acp")
+                .unwrap()
+                .expect("stored ACP prefs");
+            assert_eq!(stored.model_id.as_deref(), Some("gpt-5"));
+            assert_eq!(stored.thinking_level.as_deref(), Some("high"));
+            assert_eq!(stored.mode_id.as_deref(), Some("ask"));
+            assert_eq!(
+                stored
+                    .config_options
+                    .get("approval_policy")
+                    .map(String::as_str),
+                Some("auto")
+            );
+        });
+
+        // Rename acp-panel-1 inline via session actions menu -> persisted in agent_session_titles.
+        let actions_btn = visual.debug_bounds("agent-session-actions").unwrap();
+        visual.simulate_click(actions_btn.center(), Modifiers::none());
+        wait(visual, "session actions open for rename", |visual| {
+            visual.debug_bounds("popup-menu-surface").is_some()
+        })?;
+        visual.simulate_keystrokes("down enter");
+        wait(visual, "rename input open", |visual| {
+            visual.debug_bounds("agent-session-rename-input").is_some()
+        })?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.agent_panel
+                    .session_rename_input
+                    .update(cx, |input, cx| {
+                        input.set_value("Custom ACP Title", window, cx);
+                    });
+            });
+        });
+        frame(visual);
+        visual.simulate_keystrokes("enter");
+        wait(visual, "custom ACP title applied", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.derived_session_title() == "Custom ACP Title"
+                    && ws
+                        .session
+                        .agent_session_titles
+                        .get("acp-panel-1")
+                        .map(String::as_str)
+                        == Some("Custom ACP Title")
+            })
+        })?;
+
+        // Create a new session -> saved preferences are automatically re-applied via RPC.
+        let new_btn = visual.debug_bounds("agent-new-session").unwrap();
+        visual.simulate_click(new_btn.center(), Modifiers::none());
+        wait(
+            visual,
+            "new ACP session re-applies saved preferences",
+            |visual| {
+                visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-new-2")
+                        && ws.agent_panel.applied_prefs_mask == 0b1111
+                        && ws
+                            .agent_panel
+                            .snapshot
+                            .model
+                            .as_ref()
+                            .is_some_and(|m| m.id == "gpt-5")
+                        && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                        && ws.agent_panel.current_mode_id.as_deref() == Some("ask")
+                        && ws
+                            .agent_panel
+                            .config_options
+                            .iter()
+                            .any(|o| o.id == "approval_policy" && o.current_value == "auto")
+                })
+            },
+        )?;
+
+        // Switch back to acp-panel-1 and flush session before reopening workspace.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.switch_agent_session(PathBuf::from("acp-panel-1"), window, cx);
+            });
+        });
+        wait(visual, "switched back to acp-panel-1", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+            })
+        })?;
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.flush_session(cx).unwrap();
+            });
+        });
+    }
+
+    // Reopen workspace on the same Store -> preferences re-applied via RPC and custom title survives!
+    let acp_log_len_before = fs::read_to_string(&acp_log)?.lines().count();
+    {
+        let (app, workspace, handle) = open_workspace()?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        wait(
+            visual,
+            "reopened workspace restored preferences and custom ACP title",
+            |visual| {
+                visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.active_agent_profile().id == "acp"
+                        && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
+                        && ws.agent_panel.applied_prefs_mask == 0b1111
+                        && ws
+                            .agent_panel
+                            .snapshot
+                            .model
+                            .as_ref()
+                            .is_some_and(|m| m.id == "gpt-5")
+                        && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                        && ws.agent_panel.current_mode_id.as_deref() == Some("ask")
+                        && ws
+                            .agent_panel
+                            .config_options
+                            .iter()
+                            .any(|o| o.id == "approval_policy" && o.current_value == "auto")
+                        && ws.derived_session_title() == "Custom ACP Title"
+                })
+            },
+        )?;
+
+        let new_acp_lines: String = fs::read_to_string(&acp_log)?
+            .lines()
+            .skip(acp_log_len_before)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(new_acp_lines.contains("\"method\": \"session/set_mode\""));
+        assert!(new_acp_lines.contains("\"modeId\": \"ask\""));
+        assert!(new_acp_lines.contains("\"method\": \"session/set_config_option\""));
+        assert!(new_acp_lines.contains("\"value\": \"gpt-5\""));
+        assert!(new_acp_lines.contains("\"value\": \"high\""));
+        assert!(new_acp_lines.contains("\"value\": \"auto\""));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_usage_ring_supports_click_popover_and_hover() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    // Run one turn so transcript is non-empty and Compact button is enabled in usage popover.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("hello", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "turn settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && !ws.agent_panel.transcript.is_empty()
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 1200,
+                    output: 300,
+                    cache_read: 400,
+                    cache_write: 100,
+                    total_tokens: 2000,
+                    cost_total: 0.012,
+                    context_tokens: Some(45_000),
+                    context_window: Some(200_000),
+                    context_percent: Some(22.5),
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let usage_ring = visual
+        .debug_bounds("agent-usage-pill")
+        .expect("usage ring rendered");
+
+    // 1. Hover opens usage card while usage_popover_open == false, and closes on mouse leave.
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(usage_ring.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(50));
+    wait(visual, "hover usage popover visible", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+    })?;
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.usage_popover_open);
+    });
+    visual.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+    visual.executor().advance_clock(Duration::from_secs(1));
+    wait(visual, "hover usage popover dismissed", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_none()
+    })?;
+
+    // 2. Click pins popover open even after moving mouse away, then compact button triggers compact and closes.
+    let usage_ring = visual.debug_bounds("agent-usage-pill").unwrap();
+    visual.simulate_click(usage_ring.center(), Modifiers::none());
+    wait(visual, "click-pinned usage popover open", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+            && visual.debug_bounds("agent-compact-button").is_some()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+    visual.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+    visual.executor().advance_clock(Duration::from_secs(1));
+    frame(visual);
+    assert!(
+        visual.debug_bounds("agent-usage-popover").is_some(),
+        "click-pinned popover must stay open without hover"
+    );
+    visual.update(|_, cx| {
+        assert!(workspace.read(cx).agent_panel.usage_popover_open);
+    });
+
+    let compact_btn = visual.debug_bounds("agent-compact-button").unwrap();
+    visual.simulate_click(compact_btn.center(), Modifiers::none());
+    wait(visual, "compact closes click-pinned popover", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_none()
+            && visual.update(|_, cx| !workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+    let logged = fs::read_to_string(&log_path)?;
+    assert!(logged.contains("\"type\": \"compact\""));
+
+    // 3. Re-open click-pinned popover and verify Escape closes it.
+    let usage_ring = visual.debug_bounds("agent-usage-pill").unwrap();
+    visual.simulate_click(usage_ring.center(), Modifiers::none());
+    wait(visual, "popover reopened for escape", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait(visual, "popover dismissed on escape", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_none()
+            && visual.update(|_, cx| !workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+
+    // 4. Re-open click-pinned popover and verify click-outside closes it.
+    let usage_ring = visual.debug_bounds("agent-usage-pill").unwrap();
+    visual.simulate_click(usage_ring.center(), Modifiers::none());
+    wait(visual, "popover reopened for click-outside", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+    visual.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+    wait(visual, "popover dismissed on click-outside", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_none()
+            && visual.update(|_, cx| !workspace.read(cx).agent_panel.usage_popover_open)
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_interaction_queue_and_no_editor_focus_theft() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, InteractionRequest, InteractionResponse,
+            PermissionOption, PermissionOptionKind,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) =
+        setup_workspace(&root, "[lsp]\nenabled = false\n", Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_acp = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile_acp,
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-int-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "agent panel open and idle", |visual| {
+        visual.debug_bounds("agent-panel").is_some()
+            && visual.update(|_, cx| {
+                matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+            })
+    })?;
+
+    // Open and focus the repository editor (src/lib.rs).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_workspace_content(None, window, cx);
+        });
+    });
+    wait(visual, "editor focused", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+
+    // Deliver two concurrent Permission requests.
+    let make_perm = |id: &str, title: &str| InteractionRequest::Permission {
+        id: id.into(),
+        title: title.into(),
+        detail: Some(format!("detail for {id}")),
+        locations: vec!["src/lib.rs:1".into()],
+        options: vec![
+            PermissionOption {
+                id: "allow_once".into(),
+                label: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                id: "reject_once".into(),
+                label: "Reject".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+    };
+    driver.emit(AgentEvent::InteractionRequested(make_perm(
+        "perm-1",
+        "Approve first edit",
+    )));
+    driver.emit(AgentEvent::InteractionRequested(make_perm(
+        "perm-2",
+        "Approve second edit",
+    )));
+
+    wait(
+        visual,
+        "permission queue badge and options visible",
+        |visual| {
+            visual.debug_bounds("agent-interaction-bar").is_some()
+                && visual
+                    .debug_bounds("agent-interaction-queue-count")
+                    .is_some()
+                && visual.debug_bounds("agent-interaction-option:0").is_some()
+                && visual.update(|_, cx| {
+                    workspace.read(cx).agent_panel.total_pending_interactions() == 2
+                })
+        },
+    )?;
+
+    // Editor must keep focus (interaction_focus must NOT steal focus from editor).
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            ws.active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window)),
+            "editor must retain focus when permission request arrives"
+        );
+        assert!(!ws.agent_panel.interaction_focus.is_focused(window));
+    });
+
+    // Click Allow once for #1 -> #2 appears immediately.
+    let _ = driver.take_commands();
+    let allow_btn = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    visual.simulate_click(allow_btn.center(), Modifiers::none());
+    wait(visual, "second permission request surfaced", |visual| {
+        visual
+            .debug_bounds("agent-interaction-queue-count")
+            .is_none()
+            && visual.debug_bounds("agent-interaction-option:1").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.total_pending_interactions() == 1
+                    && matches!(
+                        &ws.agent_panel.pending_interaction,
+                        Some(InteractionRequest::Permission { id, .. }) if id == "perm-2"
+                    )
+            })
+    })?;
+    assert!(
+        driver
+            .take_commands()
+            .contains(&AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: "perm-1".into(),
+                    value: "allow_once".into(),
+                }
+            ))
+    );
+
+    // Click Reject for #2 -> interaction bar clears cleanly.
+    let reject_btn = visual.debug_bounds("agent-interaction-option:1").unwrap();
+    visual.simulate_click(reject_btn.center(), Modifiers::none());
+    wait(visual, "all permission requests cleared", |visual| {
+        visual.debug_bounds("agent-interaction-bar").is_none()
+            && visual
+                .update(|_, cx| workspace.read(cx).agent_panel.total_pending_interactions() == 0)
+    })?;
+    assert!(
+        driver
+            .take_commands()
+            .contains(&AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: "perm-2".into(),
+                    value: "reject_once".into(),
+                }
+            ))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_preserves_draft_on_starting_and_rejected_prompt_plus_ui_polish() -> Result<()> {
+    use super::{BackgroundSessionIndicator, ContextAttachment};
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src/workspace/agent_panel"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/workspace/agent_panel/mod.rs"), "// mod\n")?;
+    init_git_repo(&root)?;
+
+    let sessions_dir = fixture.path().join("pi-sessions");
+    let encoded_dir = sessions_dir.join(crate::agent::discovery::encode_pi_cwd(&root));
+    fs::create_dir_all(&encoded_dir)?;
+    let idle_file = encoded_dir.join("2026-01-01T00-00-00_idle-del.jsonl");
+    fs::write(
+        &idle_file,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"idle-del\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"name\":\"Idle Delete Me\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+    std::thread::sleep(Duration::from_millis(25));
+    let bg_file = encoded_dir.join("2026-01-02T00-00-00_sess-bg.jsonl");
+    fs::write(
+        &bg_file,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-bg\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-02T00:00:01Z\",\"name\":\"Background Running\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+    std::thread::sleep(Duration::from_millis(25));
+    let fg_file = encoded_dir.join("2026-01-03T00-00-00_sess-fg.jsonl");
+    fs::write(
+        &fg_file,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"sess-fg\",\"timestamp\":\"2026-01-03T00:00:00Z\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-03T00:00:01Z\",\"name\":\"Foreground\"}}\n",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_pi = AgentProfile {
+        id: "pi".into(),
+        label: "Pi".into(),
+        protocol: AgentProtocol::PiRpc,
+        command: "pi".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let caps = AgentCapabilities {
+        supports_session_switching: true,
+        supports_steering: true,
+        ..Default::default()
+    };
+
+    let bg_driver = MockBatch2Driver::new(caps.clone());
+    let fg_driver = MockBatch2Driver::new(caps);
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+
+    // 1. Attach background session (streaming) and stash it, then attach foreground in Starting state.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            this.agent_panel.test_sessions_env = Some(test_env);
+            this.refresh_agent_repo_files(window, cx);
+            let h_bg = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                bg_driver.clone(),
+            );
+            this.attach_agent_handle(h_bg, window, cx);
+        });
+    });
+    bg_driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-bg".into()),
+            session_file: Some(bg_file.clone()),
+            is_streaming: true,
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "bg session streaming", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("sess-bg")
+                && workspace.read(cx).agent_panel.is_streaming_or_active()
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.stash_active_session(cx);
+            this.agent_panel.reset_session_view_state(cx);
+            this.agent_panel.run_state = AgentRunState::Starting;
+            let h_fg = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                fg_driver.clone(),
+            );
+            this.attach_agent_handle(h_fg, window, cx);
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("queued while starting", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(
+        visual,
+        "prompt queued in local_queued_prompts while Starting",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace.read(cx).agent_panel.local_queued_prompts == vec!["queued while starting"]
+            })
+        },
+    )?;
+
+    let _ = fg_driver.take_commands();
+    fg_driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-fg".into()),
+            session_file: Some(fg_file.clone()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "hi".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "local_queued_prompts flushed on Ready", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.local_queued_prompts.is_empty()
+        })
+    })?;
+    assert!(fg_driver.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::Prompt { text, .. } if text == "queued while starting"
+    )));
+
+    // 2. PromptRejected restores draft + attachments and renders ErrorBanner with agent-error-dismiss.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.push(ContextAttachment::File {
+                path: "README.md".into(),
+            });
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("rejected draft", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    let send_btn = visual
+        .debug_bounds("agent-send-button")
+        .expect("send button rendered");
+    visual.simulate_click(send_btn.center(), Modifiers::none());
+    frame(visual);
+
+    fg_driver.emit(AgentEvent::PromptRejected {
+        message: "[Context File: README.md]\n\nrejected draft".into(),
+        error: "Prompt rejected by mock".into(),
+    });
+    wait(
+        visual,
+        "rejected draft restored and ErrorBanner shown",
+        |visual| {
+            visual.debug_bounds("agent-error-banner").is_some()
+                && visual.debug_bounds("agent-error-dismiss").is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.composer_input.read(cx).value().as_str() == "rejected draft"
+                        && ws.agent_panel.attachments.len() == 1
+                })
+        },
+    )?;
+    let dismiss_btn = visual.debug_bounds("agent-error-dismiss").unwrap();
+    visual.simulate_click(dismiss_btn.center(), Modifiers::none());
+    wait(visual, "error banner dismissed", |visual| {
+        visual.debug_bounds("agent-error-banner").is_none()
+            && visual.update(|_, cx| workspace.read(cx).agent_panel.last_error.is_none())
+    })?;
+
+    // 3. @file fuzzy matching: @apmod matches src/workspace/agent_panel/mod.rs.
+    wait(visual, "repo_files_cache indexed mod.rs", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .repo_files_cache
+                .iter()
+                .any(|p| p == "src/workspace/agent_panel/mod.rs")
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.clear();
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_input("@apmod");
+    wait(visual, "@apmod completion popup opens", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("tab");
+    wait(
+        visual,
+        "@apmod accepted src/workspace/agent_panel/mod.rs",
+        |visual| {
+            visual.debug_bounds("agent-at-completion-popup").is_none()
+                && visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .value()
+                        .as_str()
+                        == "@src/workspace/agent_panel/mod.rs "
+                })
+        },
+    )?;
+
+    // 4. Session picker clears stale filter on open, shows background status, and delete button deletes idle Pi session.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.sessions = vec![
+                AgentSessionSummary {
+                    id: "sess-fg".into(),
+                    path: fg_file.clone(),
+                    cwd: root.clone(),
+                    title: "Foreground".into(),
+                    updated_at_ms: 300,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+                AgentSessionSummary {
+                    id: "sess-bg".into(),
+                    path: bg_file.clone(),
+                    cwd: root.clone(),
+                    title: "Background Running".into(),
+                    updated_at_ms: 200,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+                AgentSessionSummary {
+                    id: "idle-del".into(),
+                    path: idle_file.clone(),
+                    cwd: root.clone(),
+                    title: "Idle Delete Me".into(),
+                    updated_at_ms: 100,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+            ];
+            this.agent_panel.session_filter.update(cx, |input, cx| {
+                input.set_value("stale filter", window, cx);
+            });
+            assert_eq!(
+                this.background_session_status("pi", &this.agent_panel.sessions[1]),
+                Some(BackgroundSessionIndicator::Running)
+            );
+            this.set_agent_session_picker_open(true, window, cx);
+        });
+    });
+    wait(
+        visual,
+        "session picker open with cleared filter and delete button",
+        |visual| {
+            visual.debug_bounds("agent-session-picker").is_some()
+                && visual.debug_bounds("agent-session-row:sess-bg").is_some()
+                && visual.debug_bounds("agent-session-row:idle-del").is_some()
+                && visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .agent_panel
+                        .session_filter
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                })
+        },
+    )?;
+    let bg_idx = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .sessions
+            .iter()
+            .position(|s| s.id == "sess-bg")
+            .unwrap()
+    });
+    let del_idx = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .sessions
+            .iter()
+            .position(|s| s.id == "idle-del")
+            .unwrap()
+    });
+    assert!(
+        visual
+            .debug_bounds(session_delete_selector(bg_idx))
+            .is_none(),
+        "streaming background session must not expose delete button"
+    );
+    let del_btn = visual
+        .debug_bounds(session_delete_selector(del_idx))
+        .expect("idle session delete button rendered");
+    visual.simulate_click(del_btn.center(), Modifiers::none());
+    wait(visual, "idle session deleted via picker button", |visual| {
+        !idle_file.exists()
+            && visual.update(|_, cx| {
+                !workspace
+                    .read(cx)
+                    .agent_panel
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == "idle-del")
+            })
+    })?;
 
     Ok(())
 }

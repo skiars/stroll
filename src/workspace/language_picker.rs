@@ -387,8 +387,14 @@ impl Workspace {
                                                 } else {
                                                     colors.ink
                                                 })
-                                                .when(selected, |el| el.bg(colors.hover))
-                                                .hover(|style| style.bg(colors.hover))
+                                                .when(selected || active, |el| el.font_semibold())
+                                                .when(selected, |el| el.bg(colors.selection_bg()))
+                                                .when(!selected && active, |el| {
+                                                    el.bg(colors.current_bg())
+                                                })
+                                                .when(!selected, |el| {
+                                                    el.hover(|style| style.bg(colors.hover))
+                                                })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     move |_, window, cx| {

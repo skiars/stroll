@@ -223,12 +223,16 @@ impl BranchNameCompletion {
                             } else {
                                 IconName::GitBranch
                             };
+                            let selected = self.cursor == Some(index);
                             quiet_button((option_prefix, index))
                                 .debug_selector(move || selector.clone())
                                 .h(px(27.))
                                 .w_full()
                                 .px_2()
-                                .selected(self.cursor == Some(index))
+                                .selected(selected)
+                                .when(selected, |button| {
+                                    button.bg(colors.selection_bg()).font_semibold()
+                                })
                                 .tab_stop(false)
                                 .role(Role::ListBoxOption)
                                 .accessibility_label(label.clone())
@@ -236,7 +240,15 @@ impl BranchNameCompletion {
                                     h_flex()
                                         .w_full()
                                         .gap_2()
-                                        .child(icon(glyph, colors.muted, 13.))
+                                        .child(icon(
+                                            glyph,
+                                            if selected {
+                                                colors.accent
+                                            } else {
+                                                colors.muted
+                                            },
+                                            13.,
+                                        ))
                                         .child(
                                             div()
                                                 .flex_1()

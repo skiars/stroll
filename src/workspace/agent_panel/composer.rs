@@ -6,12 +6,14 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable, Sizable as _, StyledExt as _,
     ThemeStyled as _,
     button::ButtonVariants as _,
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, IndentInline, MoveDown, MoveUp, Textarea},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::{Popover, PopoverState},
+    spinner::Spinner,
     tooltip::{ManagedTooltipExt as _, TooltipRequest},
     v_flex,
 };
@@ -19,7 +21,7 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::protocol::{AgentCommand, DeliveryMode},
+    agent::protocol::DeliveryMode,
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, hover_info::ArrowHover, icon,
         quiet_button,
@@ -257,29 +259,30 @@ impl Workspace {
 
         let active_path = self.active_file().map(|f| self.agent_display_path(&f.path));
         let query_lower = query.trim().to_ascii_lowercase();
-        let mut matches: Vec<String> = unique
+        let mut matches: Vec<(u8, String)> = unique
             .into_iter()
-            .filter(|path| {
-                query_lower.is_empty() || path.to_ascii_lowercase().contains(&query_lower)
-            })
+            .filter_map(|path| fuzzy_match_score(&path, &query_lower).map(|score| (score, path)))
             .collect();
 
-        matches.sort_by(|a, b| {
+        matches.sort_by(|(score_a, a), (score_b, b)| {
             let a_active = active_path.as_deref() == Some(a.as_str());
             let b_active = active_path.as_deref() == Some(b.as_str());
-            b_active.cmp(&a_active).then_with(|| {
-                let a_prefix =
-                    !query_lower.is_empty() && a.to_ascii_lowercase().starts_with(&query_lower);
-                let b_prefix =
-                    !query_lower.is_empty() && b.to_ascii_lowercase().starts_with(&query_lower);
-                b_prefix
-                    .cmp(&a_prefix)
-                    .then_with(|| a.len().cmp(&b.len()))
-                    .then_with(|| a.cmp(b))
-            })
+            b_active
+                .cmp(&a_active)
+                .then_with(|| score_b.cmp(score_a))
+                .then_with(|| {
+                    let a_prefix =
+                        !query_lower.is_empty() && a.to_ascii_lowercase().starts_with(&query_lower);
+                    let b_prefix =
+                        !query_lower.is_empty() && b.to_ascii_lowercase().starts_with(&query_lower);
+                    b_prefix
+                        .cmp(&a_prefix)
+                        .then_with(|| a.len().cmp(&b.len()))
+                        .then_with(|| a.cmp(b))
+                })
         });
         matches.truncate(limit);
-        matches
+        matches.into_iter().map(|(_, path)| path).collect()
     }
 
     fn accept_selected_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -375,9 +378,16 @@ impl Workspace {
         cx.notify();
     }
 
+    fn composer_handles_escape(&self) -> bool {
+        self.agent_panel.completion.is_some()
+            || self.agent_panel.usage_popover_open
+            || self.agent_panel.is_streaming_or_active()
+            || self.agent_panel.pending_edit.is_some()
+    }
+
     pub(super) fn render_agent_composer(
         &self,
-        _window: &Window,
+        window: &Window,
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
@@ -407,7 +417,15 @@ impl Workspace {
             .agent_panel
             .snapshot
             .thinking_level
-            .clone()
+            .as_deref()
+            .map(|level| {
+                self.agent_panel
+                    .thinking_level_choices
+                    .iter()
+                    .find(|c| c.value == level && !c.name.trim().is_empty())
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| level.to_owned())
+            })
             .unwrap_or_else(|| t!("agent.thinking_level").into_owned());
         let current_mode_label = self
             .agent_panel
@@ -422,7 +440,8 @@ impl Workspace {
         let can_select_model = self.agent_panel.capabilities.supports_model_selection
             && !self.agent_panel.models.is_empty();
         let can_select_thinking = self.agent_panel.capabilities.supports_thinking_level
-            && !self.agent_panel.thinking_levels.is_empty();
+            && (!self.agent_panel.thinking_levels.is_empty()
+                || !self.agent_panel.thinking_level_choices.is_empty());
         let visible_config_options: Vec<_> = self
             .agent_panel
             .config_options
@@ -502,18 +521,27 @@ impl Workspace {
                         .items_center()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .when(selected, |row| row.bg(colors.hover))
-                        .hover(|s| s.bg(colors.hover))
+                        .when(selected, |row| row.bg(colors.selection_bg()))
+                        .when(!selected, |row| row.hover(|s| s.bg(colors.hover)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.accept_completion_candidate(chosen.clone(), window, cx);
                         }))
-                        .child(icon(row_icon, colors.muted, 12.))
+                        .child(icon(
+                            row_icon,
+                            if selected {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            },
+                            12.,
+                        ))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .font_medium()
+                                .when(selected, |l| l.font_semibold())
+                                .when(!selected, |l| l.font_medium())
                                 .text_color(colors.ink)
                                 .child(primary),
                         )
@@ -553,6 +581,18 @@ impl Workspace {
             && self.agent_panel.capabilities.supports_compaction
             && !self.agent_panel.transcript.is_empty();
         let is_editing = self.agent_panel.pending_edit.is_some();
+        let awaiting_fork = self
+            .agent_panel
+            .pending_edit
+            .as_ref()
+            .is_some_and(|e| e.awaiting_fork);
+        let abort_in_flight = self.agent_panel.abort_in_flight;
+        let is_focused = self
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let usage_info = self.agent_panel.usage.as_ref().and_then(|u| {
             let total = if u.total_tokens > 0 {
                 u.total_tokens
@@ -588,6 +628,7 @@ impl Workspace {
                 cache_write: u.cache_write,
                 cost_total: u.cost_total,
                 can_compact,
+                usage_popover_open: self.agent_panel.usage_popover_open,
                 workspace: workspace.clone(),
             })
         });
@@ -634,10 +675,29 @@ impl Workspace {
             .border_1()
             .border_color(if is_editing {
                 colors.accent.opacity(0.55)
+            } else if is_focused {
+                colors.accent.opacity(0.45)
             } else {
                 colors.border.opacity(0.65)
             })
             .shadow(composer_shadow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        if !this
+                            .agent_panel
+                            .composer_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            this.focus_agent_composer(window, cx);
+                        }
+                        window.prevent_default();
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
@@ -679,17 +739,15 @@ impl Workspace {
                     };
                     this.send_agent_prompt(delivery, window, cx);
                 } else if key == "escape" && !mods.modified() {
-                    if this.agent_panel.pending_interaction.is_some() {
+                    if this.agent_panel.pending_interaction.is_some()
+                        && !this.composer_handles_escape()
+                    {
                         return;
                     }
-                    if this.agent_panel.is_streaming_or_active() {
+                    if this.composer_handles_escape() {
                         window.prevent_default();
                         cx.stop_propagation();
-                        this.abort_agent_run(window, cx);
-                    } else if this.agent_panel.pending_edit.is_some() {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        this.cancel_pending_message_edit(window, cx);
+                        this.handle_composer_escape(window, cx);
                     }
                 }
             }))
@@ -714,19 +772,14 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.agent_panel.completion.is_some() {
+                if this.agent_panel.pending_interaction.is_some() && !this.composer_handles_escape()
+                {
+                    return;
+                }
+                if this.composer_handles_escape() {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.agent_panel.completion = None;
-                    cx.notify();
-                } else if this.agent_panel.is_streaming_or_active() {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.abort_agent_run(window, cx);
-                } else if this.agent_panel.pending_edit.is_some() {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.cancel_pending_message_edit(window, cx);
+                    this.handle_composer_escape(window, cx);
                 }
             }))
             .when_some(completion_popup, |composer, popup| composer.child(popup))
@@ -749,7 +802,14 @@ impl Workspace {
                                 .min_w_0()
                                 .gap_1p5()
                                 .items_center()
-                                .child(icon(IconName::Pencil, colors.accent, 11.))
+                                .child(if awaiting_fork {
+                                    Spinner::new()
+                                        .with_size(gpui_component::Size::XSmall)
+                                        .color(colors.accent)
+                                        .into_any_element()
+                                } else {
+                                    icon(IconName::Pencil, colors.accent, 11.).into_any_element()
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -757,7 +817,11 @@ impl Workspace {
                                         .truncate()
                                         .text_size(micro_size)
                                         .text_color(colors.ink)
-                                        .child(t!("agent.editing_message_banner")),
+                                        .child(if awaiting_fork {
+                                            t!("agent.editing_preparing")
+                                        } else {
+                                            t!("agent.editing_message_banner")
+                                        }),
                                 ),
                         )
                         .child(
@@ -847,14 +911,21 @@ impl Workspace {
                                                 t!("common.close"),
                                             )
                                             .size(px(14.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if idx < this.agent_panel.local_queued_prompts.len() {
-                                                    this.agent_panel
-                                                        .local_queued_prompts
-                                                        .remove(idx);
-                                                    cx.notify();
-                                                }
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if idx
+                                                        < this
+                                                            .agent_panel
+                                                            .local_queued_prompts
+                                                            .len()
+                                                    {
+                                                        this.agent_panel
+                                                            .local_queued_prompts
+                                                            .remove(idx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
                                         )
                                 }),
                         ),
@@ -868,80 +939,89 @@ impl Workspace {
                         .flex_wrap()
                         .gap_1()
                         .items_center()
-                        .children(
-                            self.agent_panel
-                                .attachments
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, att)| {
-                                    let icon_name = match att {
-                                        ContextAttachment::File { .. } => IconName::FileText,
-                                        ContextAttachment::Selection { .. } => IconName::Code,
-                                        ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
-                                    };
-                                    let label = att.chip_label();
-                                    let jump_path = att.path().to_owned();
-                                    let jump_line = att.line();
-                                    h_flex()
-                                        .id(SharedString::from(format!("agent-att-chip:{idx}")))
-                                        .debug_selector(move || format!("agent-att-chip:{idx}"))
-                                        .h(px(22.))
-                                        .pl_1p5()
-                                        .pr_1()
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded(px(6.))
-                                        .bg(colors.soft)
-                                        .child(
-                                            h_flex()
-                                                .id(SharedString::from(format!(
-                                                    "agent-att-jump:{idx}"
-                                                )))
-                                                .gap_1()
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.open_agent_repo_path(
-                                                        &jump_path, jump_line, window, cx,
-                                                    );
-                                                }))
-                                                .child(icon(icon_name, colors.accent, 11.))
-                                                .child(
-                                                    div()
-                                                        .text_size(meta_size)
-                                                        .text_color(colors.ink)
-                                                        .child(label),
-                                                ),
+                        .children(self.agent_panel.attachments.iter().enumerate().map(
+                            |(idx, att)| {
+                                let icon_name = match att {
+                                    ContextAttachment::File { .. } => IconName::FileText,
+                                    ContextAttachment::Selection { .. } => IconName::Code,
+                                    ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
+                                };
+                                let label = att.chip_label();
+                                let jump_path = att.path().to_owned();
+                                let jump_line = att.line();
+                                h_flex()
+                                    .id(SharedString::from(format!("agent-att-chip:{idx}")))
+                                    .debug_selector(move || format!("agent-att-chip:{idx}"))
+                                    .h(px(22.))
+                                    .pl_1p5()
+                                    .pr_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(colors.soft)
+                                    .child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("agent-att-jump:{idx}")))
+                                            .gap_1()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_agent_repo_path(
+                                                    &jump_path, jump_line, window, cx,
+                                                );
+                                            }))
+                                            .child(icon(icon_name, colors.accent, 11.))
+                                            .child(
+                                                div()
+                                                    .text_size(meta_size)
+                                                    .text_color(colors.ink)
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .child(
+                                        compact_icon_button(
+                                            SharedString::from(format!("agent-att-remove:{idx}")),
+                                            IconName::X,
+                                            t!("common.close"),
                                         )
-                                        .child(
-                                            compact_icon_button(
-                                                SharedString::from(format!(
-                                                    "agent-att-remove:{idx}"
-                                                )),
-                                                IconName::X,
-                                                t!("common.close"),
-                                            )
-                                            .size(px(16.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        .size(px(16.))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
                                                 if idx < this.agent_panel.attachments.len() {
                                                     this.agent_panel.attachments.remove(idx);
                                                     cx.notify();
                                                 }
-                                            })),
-                                        )
-                                }),
-                        ),
+                                            }),
+                                        ),
+                                    )
+                            },
+                        )),
                 )
             })
             .child(
-                div().w_full().min_w_0().child(
-                    Textarea::new(&self.agent_panel.composer_input)
-                        .appearance(false)
-                        .bordered(false)
-                        .xsmall()
-                        .text_size(body_size)
-                        .aria_label(t!("agent.title")),
-                ),
+                div()
+                    .debug_selector(|| "agent-composer-input".into())
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(5.))
+                    .px(px(2.))
+                    .child(
+                        div()
+                            .debug_selector(|| "agent-composer-textarea".into())
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&self.agent_panel.composer_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .xsmall()
+                                    .text_size(body_size)
+                                    .aria_label(t!("agent.title")),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
@@ -973,7 +1053,10 @@ impl Workspace {
                                         menu = menu.max_h(px(200.));
                                         let repo_files = workspace
                                             .read_with(cx, |this, _| {
-                                                this.collect_agent_repo_files("", MAX_FILE_MENU_ITEMS)
+                                                this.collect_agent_repo_files(
+                                                    "",
+                                                    MAX_FILE_MENU_ITEMS,
+                                                )
                                             })
                                             .unwrap_or_default();
                                         if repo_files.is_empty() {
@@ -1022,9 +1105,13 @@ impl Workspace {
                                     .debug_selector(|| "agent-attach-selection".into())
                                     .size(px(22.))
                                     .flex_shrink_0()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.attach_active_selection_to_agent(false, window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.attach_active_selection_to_agent(
+                                                false, window, cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
                             .when(can_select_mode, |row| {
@@ -1043,12 +1130,14 @@ impl Workspace {
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
                                             move |mut menu, _, cx| {
-                                                menu = menu.max_h(px(220.));
-                                                let Some((modes, handle, current_id)) = workspace
+                                                menu = menu
+                                                    .max_h(px(220.))
+                                                    .max_w(px(300.))
+                                                    .label_tooltips_on_overflow();
+                                                let Some((modes, current_id)) = workspace
                                                     .read_with(cx, |this, _| {
                                                         (
                                                             this.agent_panel.modes.clone(),
-                                                            this.agent_panel.active_handle.clone(),
                                                             this.agent_panel
                                                                 .current_mode_id
                                                                 .clone(),
@@ -1059,22 +1148,32 @@ impl Workspace {
                                                     return menu;
                                                 };
                                                 for mode in &modes {
-                                                    let handle = handle.clone();
+                                                    let ws = workspace.clone();
                                                     let mode_id = mode.id.clone();
-                                                    let checked =
-                                                        current_id.as_deref() == Some(mode.id.as_str());
+                                                    let checked = current_id.as_deref()
+                                                        == Some(mode.id.as_str());
+                                                    let item_label = match mode
+                                                        .description
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        Some(desc) => {
+                                                            format!("{} — {desc}", mode.name)
+                                                        }
+                                                        None => mode.name.clone(),
+                                                    };
                                                     menu = menu.item(
-                                                        PopupMenuItem::new(mode.name.clone())
+                                                        PopupMenuItem::new(item_label)
                                                             .checked(checked)
-                                                            .on_click(move |_, _, _| {
-                                                                if let Some(h) = &handle {
-                                                                    _ = h.driver.send(
-                                                                        AgentCommand::SetMode {
-                                                                            mode_id: mode_id
-                                                                                .clone(),
-                                                                        },
+                                                            .on_click(move |_, window, cx| {
+                                                                _ = ws.update(cx, |this, cx| {
+                                                                    this.set_agent_mode(
+                                                                        mode_id.clone(),
+                                                                        window,
+                                                                        cx,
                                                                     );
-                                                                }
+                                                                });
                                                             }),
                                                     );
                                                 }
@@ -1099,46 +1198,78 @@ impl Workspace {
                                             .dropdown_menu_with_anchor(
                                                 Anchor::BottomLeft,
                                                 move |mut menu, _, cx| {
-                                                    let Some((models, handle, current_id)) = workspace
+                                                    menu = menu
+                                                        .max_h(px(220.))
+                                                        .max_w(px(300.))
+                                                        .label_tooltips_on_overflow();
+                                                    let Some((models, current_model)) = workspace
                                                         .read_with(cx, |this, _| {
                                                             (
                                                                 this.agent_panel.models.clone(),
-                                                                this.agent_panel.active_handle.clone(),
                                                                 this.agent_panel
                                                                     .snapshot
                                                                     .model
                                                                     .as_ref()
-                                                                    .map(|m| m.id.clone()),
+                                                                    .map(|m| {
+                                                                        (
+                                                                            m.provider.clone(),
+                                                                            m.id.clone(),
+                                                                        )
+                                                                    }),
                                                             )
                                                         })
                                                         .ok()
                                                     else {
                                                         return menu;
                                                     };
+                                                    let providers: BTreeSet<&str> = models
+                                                        .iter()
+                                                        .filter(|m| !m.provider.is_empty())
+                                                        .map(|m| m.provider.as_str())
+                                                        .collect();
+                                                    let show_provider = providers.len() > 1;
                                                     for model in &models {
-                                                        let handle = handle.clone();
+                                                        let ws = workspace.clone();
                                                         let provider = model.provider.clone();
                                                         let model_id = model.id.clone();
                                                         let title = model
                                                             .name
                                                             .clone()
                                                             .unwrap_or_else(|| model.id.clone());
-                                                        let checked = current_id.as_deref()
-                                                            == Some(model.id.as_str());
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(title)
-                                                                .checked(checked)
-                                                                .on_click(move |_, _, _| {
-                                                                    if let Some(h) = &handle {
-                                                                        _ = h.driver.send(
-                                                                            AgentCommand::SetModel {
-                                                                                provider: provider
-                                                                                    .clone(),
-                                                                                model_id: model_id
-                                                                                    .clone(),
-                                                                            },
-                                                                        );
+                                                        let label = if show_provider
+                                                            && !model.provider.is_empty()
+                                                        {
+                                                            format!("{title} · {}", model.provider)
+                                                        } else {
+                                                            title
+                                                        };
+                                                        let checked =
+                                                            current_model.as_ref().is_some_and(
+                                                                |(cur_provider, cur_id)| {
+                                                                    if !cur_provider.is_empty() {
+                                                                        model.provider
+                                                                            == *cur_provider
+                                                                            && model.id == *cur_id
+                                                                    } else {
+                                                                        model.id == *cur_id
                                                                     }
+                                                                },
+                                                            );
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(label)
+                                                                .checked(checked)
+                                                                .on_click(move |_, window, cx| {
+                                                                    _ = ws.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.set_agent_model(
+                                                                                provider.clone(),
+                                                                                model_id.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
                                                                 }),
                                                         );
                                                     }
@@ -1157,15 +1288,18 @@ impl Workspace {
                                         .px_1p5()
                                         .flex_shrink_0()
                                         .min_w_0()
-                                        .max_w(px(64.))
+                                        .max_w(px(96.))
                                         .label_size(meta_size)
                                         .label_tooltip_on_overflow()
                                         .label(current_thinking)
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
                                             move |mut menu, _, cx| {
-                                                menu = menu.max_h(px(220.));
-                                                let Some((levels, handle, current_level)) =
+                                                menu = menu
+                                                    .max_h(px(220.))
+                                                    .max_w(px(300.))
+                                                    .label_tooltips_on_overflow();
+                                                let Some((levels, choices, current_level)) =
                                                     workspace
                                                         .read_with(cx, |this, _| {
                                                             (
@@ -1173,7 +1307,7 @@ impl Workspace {
                                                                     .thinking_levels
                                                                     .clone(),
                                                                 this.agent_panel
-                                                                    .active_handle
+                                                                    .thinking_level_choices
                                                                     .clone(),
                                                                 this.agent_panel
                                                                     .snapshot
@@ -1185,22 +1319,68 @@ impl Workspace {
                                                 else {
                                                     return menu;
                                                 };
-                                                for level in &levels {
-                                                    let handle = handle.clone();
-                                                    let lvl = level.clone();
-                                                    let checked =
-                                                        current_level.as_deref() == Some(level.as_str());
+                                                let items: Vec<(String, String, Option<String>)> =
+                                                    if !levels.is_empty() {
+                                                        levels
+                                                            .iter()
+                                                            .map(|level| {
+                                                                let choice = choices
+                                                                    .iter()
+                                                                    .find(|c| c.value == *level);
+                                                                let name = choice
+                                                                    .map(|c| c.name.as_str())
+                                                                    .filter(|s| {
+                                                                        !s.trim().is_empty()
+                                                                    })
+                                                                    .unwrap_or(level.as_str())
+                                                                    .to_owned();
+                                                                let desc = choice.and_then(|c| {
+                                                                    c.description.clone()
+                                                                });
+                                                                (level.clone(), name, desc)
+                                                            })
+                                                            .collect()
+                                                    } else {
+                                                        choices
+                                                            .iter()
+                                                            .map(|c| {
+                                                                let name =
+                                                                    if c.name.trim().is_empty() {
+                                                                        c.value.clone()
+                                                                    } else {
+                                                                        c.name.clone()
+                                                                    };
+                                                                (
+                                                                    c.value.clone(),
+                                                                    name,
+                                                                    c.description.clone(),
+                                                                )
+                                                            })
+                                                            .collect()
+                                                    };
+                                                for (lvl, name, desc) in items {
+                                                    let ws = workspace.clone();
+                                                    let checked = current_level.as_deref()
+                                                        == Some(lvl.as_str());
+                                                    let item_label = match desc
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        Some(d) => format!("{name} — {d}"),
+                                                        None => name,
+                                                    };
                                                     menu = menu.item(
-                                                        PopupMenuItem::new(level.clone())
+                                                        PopupMenuItem::new(item_label)
                                                             .checked(checked)
-                                                            .on_click(move |_, _, _| {
-                                                                if let Some(h) = &handle {
-                                                                    _ = h.driver.send(
-                                                                        AgentCommand::SetThinkingLevel {
-                                                                            level: lvl.clone(),
-                                                                        },
+                                                            .on_click(move |_, window, cx| {
+                                                                _ = ws.update(cx, |this, cx| {
+                                                                    this.set_agent_thinking_level(
+                                                                        lvl.clone(),
+                                                                        window,
+                                                                        cx,
                                                                     );
-                                                                }
+                                                                });
                                                             }),
                                                     );
                                                 }
@@ -1243,8 +1423,11 @@ impl Workspace {
                                 .dropdown_menu_with_anchor(
                                     Anchor::BottomLeft,
                                     move |mut menu, _, cx| {
-                                        menu = menu.max_h(px(220.));
-                                        let Some((choices, current_val, handle)) = workspace
+                                        menu = menu
+                                            .max_h(px(220.))
+                                            .max_w(px(300.))
+                                            .label_tooltips_on_overflow();
+                                        let Some((choices, current_val)) = workspace
                                             .read_with(cx, |this, _| {
                                                 let current = this
                                                     .agent_panel
@@ -1258,7 +1441,6 @@ impl Workspace {
                                                     current
                                                         .map(|o| o.current_value.clone())
                                                         .unwrap_or_default(),
-                                                    this.agent_panel.active_handle.clone(),
                                                 )
                                             })
                                             .ok()
@@ -1266,22 +1448,36 @@ impl Workspace {
                                             return menu;
                                         };
                                         for choice in choices {
-                                            let handle = handle.clone();
+                                            let ws = workspace.clone();
                                             let config_id = opt_id.clone();
                                             let value = choice.value.clone();
                                             let checked = current_val == choice.value;
+                                            let base_name = if choice.name.trim().is_empty() {
+                                                choice.value
+                                            } else {
+                                                choice.name
+                                            };
+                                            let item_label = match choice
+                                                .description
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                Some(desc) => format!("{base_name} — {desc}"),
+                                                None => base_name,
+                                            };
                                             menu = menu.item(
-                                                PopupMenuItem::new(choice.name)
+                                                PopupMenuItem::new(item_label)
                                                     .checked(checked)
-                                                    .on_click(move |_, _, _| {
-                                                        if let Some(h) = &handle {
-                                                            _ = h.driver.send(
-                                                                AgentCommand::SetConfigOption {
-                                                                    config_id: config_id.clone(),
-                                                                    value: value.clone(),
-                                                                },
+                                                    .on_click(move |_, window, cx| {
+                                                        _ = ws.update(cx, |this, cx| {
+                                                            this.set_agent_config_option(
+                                                                config_id.clone(),
+                                                                value.clone(),
+                                                                window,
+                                                                cx,
                                                             );
-                                                        }
+                                                        });
                                                     }),
                                             );
                                         }
@@ -1364,8 +1560,18 @@ impl Workspace {
                                         .xsmall()
                                         .size(px(22.))
                                         .rounded(px(6.))
-                                        .icon(Icon::new(IconName::Square).size(px(10.)))
-                                        .tooltip(t!("agent.abort"))
+                                        .disabled(abort_in_flight)
+                                        .when(abort_in_flight, |btn| {
+                                            btn.icon(
+                                                Spinner::new()
+                                                    .with_size(gpui_component::Size::XSmall),
+                                            )
+                                            .tooltip(t!("agent.stopping"))
+                                        })
+                                        .when(!abort_in_flight, |btn| {
+                                            btn.icon(Icon::new(IconName::Square).size(px(10.)))
+                                                .tooltip(t!("agent.abort"))
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.abort_agent_run(window, cx);
                                         })),
@@ -1379,7 +1585,7 @@ impl Workspace {
                                         .xsmall()
                                         .size(px(22.))
                                         .rounded(px(6.))
-                                        .disabled(!can_send)
+                                        .disabled(!can_send || awaiting_fork)
                                         .icon(Icon::new(IconName::Send).size(px(12.)))
                                         .tooltip(t!("agent.send"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1409,7 +1615,39 @@ struct ContextUsageInfo {
     cache_write: u64,
     cost_total: f64,
     can_compact: bool,
+    usage_popover_open: bool,
     workspace: WeakEntity<Workspace>,
+}
+
+#[derive(IntoElement)]
+struct UsagePillTrigger {
+    inner: Stateful<Div>,
+    open: bool,
+}
+
+impl Selectable for UsagePillTrigger {
+    fn selected(self, _selected: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for UsagePillTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.inner
+    }
 }
 
 fn usage_ring_color(ratio: Option<f32>, colors: Palette) -> Hsla {
@@ -1424,8 +1662,12 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
     let ratio = info.ratio;
     let ring_color = usage_ring_color(ratio, colors);
     let track_color = colors.border.opacity(0.75);
+    let usage_popover_open = info.usage_popover_open;
+    let workspace = info.workspace.clone();
+    let hover_info = info.clone();
+    let popover_info = info;
 
-    div()
+    let trigger = div()
         .id("agent-usage-pill")
         .debug_selector(|| "agent-usage-pill".into())
         .size(px(22.))
@@ -1433,8 +1675,13 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .cursor_pointer()
+        .when(usage_popover_open, |s| s.bg(colors.hover))
         .hover(|s| s.bg(colors.hover))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            // Prevent default focus/text-selection without stopping propagation so Popover handles toggle.
+            window.prevent_default();
+        })
         .child(
             canvas(
                 |_, _, _| {},
@@ -1499,15 +1746,18 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
             .size(px(16.)),
         )
         .managed_tooltip_request(false, move |bounds, window, _| {
+            if hover_info.usage_popover_open {
+                return None;
+            }
             let arrow = ArrowHover::new(bounds, Placement::Top, window);
-            let info = info.clone();
+            let info = hover_info.clone();
             let view = OnceCell::new();
             Some(
                 TooltipRequest::new(bounds, move |_, cx| {
                     view.get_or_init(|| {
                         cx.new(|_| ContextUsagePopoverCard {
                             info: info.clone(),
-                            arrow,
+                            arrow: Some(arrow),
                         })
                     })
                     .clone()
@@ -1516,111 +1766,150 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
                 .with_positioner(move || arrow.positioner())
                 .interactive(),
             )
+        });
+
+    Popover::new("agent-usage-popover")
+        .dropdown_motion()
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.))
+        .p_0()
+        .scrollable(false)
+        .open(usage_popover_open)
+        .on_open_change(move |&open, _, cx| {
+            _ = workspace.update(cx, |this, cx| {
+                this.agent_panel.usage_popover_open = open;
+                cx.notify();
+            });
+        })
+        .trigger(UsagePillTrigger {
+            inner: trigger,
+            open: usage_popover_open,
+        })
+        .content(move |_: &mut PopoverState, window, cx| {
+            let popup = cx.weak_entity();
+            render_context_usage_card(&popover_info, Some(popup), None, window, cx)
         })
         .into_any_element()
 }
 
 struct ContextUsagePopoverCard {
     info: ContextUsageInfo,
-    arrow: ArrowHover,
+    arrow: Option<ArrowHover>,
 }
 
 impl Render for ContextUsagePopoverCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Palette::for_mode(cx.theme().mode);
-        let body_size = cx.theme().font_size;
-        let meta_size = (body_size - px(1.)).max(px(11.));
-        let ring_color = usage_ring_color(self.info.ratio, colors);
-        let header_badge = match self.info.percent {
-            Some(pct) => format!("{pct:.0}%"),
-            None => format_token_count(self.info.used_tokens),
-        };
-        let cache_total = self.info.cache_read + self.info.cache_write;
+        render_context_usage_card(&self.info, None, self.arrow, window, cx)
+    }
+}
 
-        let mut rows: Vec<(SharedString, SharedString)> = vec![
-            (
-                t!("agent.usage_input").into(),
-                format_token_count(self.info.input).into(),
-            ),
-            (
-                t!("agent.usage_output").into(),
-                format_token_count(self.info.output).into(),
-            ),
-            (
-                t!("agent.usage_cache").into(),
-                format_token_count(cache_total).into(),
-            ),
-        ];
-        if self.info.cost_total > 0.0 {
-            rows.push((
-                t!("agent.usage_cost").into(),
-                format!("${:.4}", self.info.cost_total).into(),
-            ));
-        }
+fn render_context_usage_card(
+    info: &ContextUsageInfo,
+    popup: Option<WeakEntity<PopoverState>>,
+    arrow: Option<ArrowHover>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let colors = Palette::for_mode(cx.theme().mode);
+    let body_size = cx.theme().font_size;
+    let meta_size = (body_size - px(1.)).max(px(11.));
+    let ring_color = usage_ring_color(info.ratio, colors);
+    let header_badge = match info.percent {
+        Some(pct) => format!("{pct:.0}%"),
+        None => format_token_count(info.used_tokens),
+    };
+    let cache_total = info.cache_read + info.cache_write;
 
-        let workspace = self.info.workspace.clone();
-        self.arrow
-            .surface(window, cx)
-            .id("agent-usage-popover")
-            .debug_selector(|| "agent-usage-popover".into())
-            .w(px(236.))
-            .p_3()
-            .gap(px(8.))
-            .child(
-                h_flex()
+    let mut rows: Vec<(SharedString, SharedString)> = vec![
+        (
+            t!("agent.usage_input").into(),
+            format_token_count(info.input).into(),
+        ),
+        (
+            t!("agent.usage_output").into(),
+            format_token_count(info.output).into(),
+        ),
+        (
+            t!("agent.usage_cache").into(),
+            format_token_count(cache_total).into(),
+        ),
+    ];
+    if info.cost_total > 0.0 {
+        rows.push((
+            t!("agent.usage_cost").into(),
+            format!("${:.4}", info.cost_total).into(),
+        ));
+    }
+
+    let workspace = info.workspace.clone();
+    let surface = match arrow {
+        Some(arrow) => arrow.surface(window, cx),
+        None => v_flex(),
+    };
+    surface
+        .id("agent-usage-popover")
+        .debug_selector(|| "agent-usage-popover".into())
+        .w(px(236.))
+        .p_3()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(meta_size)
+                        .font_semibold()
+                        .text_color(colors.ink)
+                        .child(t!("agent.context_usage")),
+                )
+                .child(
+                    div()
+                        .text_size(meta_size)
+                        .font_semibold()
+                        .text_color(ring_color)
+                        .child(header_badge),
+                ),
+        )
+        .when_some(info.window_tokens, |card, win_tokens| {
+            let fill_ratio = info.ratio.unwrap_or(0.0);
+            card.child(
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .text_size(meta_size)
-                            .font_semibold()
-                            .text_color(colors.ink)
-                            .child(t!("agent.context_usage")),
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(colors.soft)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(ring_color)
+                                    .w(relative(fill_ratio)),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(meta_size)
-                            .font_semibold()
-                            .text_color(ring_color)
-                            .child(header_badge),
+                            .text_color(colors.muted)
+                            .child(format!(
+                                "{} / {} tokens",
+                                format_token_count(info.used_tokens),
+                                format_token_count(win_tokens)
+                            )),
                     ),
             )
-            .when_some(self.info.window_tokens, |card, win_tokens| {
-                let fill_ratio = self.info.ratio.unwrap_or(0.0);
-                card.child(
-                    v_flex()
-                        .w_full()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .h(px(4.))
-                                .w_full()
-                                .rounded_full()
-                                .bg(colors.soft)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(ring_color)
-                                        .w(relative(fill_ratio)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(meta_size)
-                                .text_color(colors.muted)
-                                .child(format!(
-                                    "{} / {} tokens",
-                                    format_token_count(self.info.used_tokens),
-                                    format_token_count(win_tokens)
-                                )),
-                        ),
-                )
-            })
-            .child(v_flex().w_full().gap(px(3.)).children(rows.into_iter().map(
-                |(label, value)| {
+        })
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(3.))
+                .children(rows.into_iter().map(|(label, value)| {
                     h_flex()
                         .w_full()
                         .items_center()
@@ -1628,25 +1917,31 @@ impl Render for ContextUsagePopoverCard {
                         .text_size(meta_size)
                         .child(div().text_color(colors.muted).child(label))
                         .child(div().text_color(colors.ink).child(value))
-                },
-            )))
-            .when(self.info.can_compact, |card| {
-                card.child(
-                    action_button("agent-compact-button")
-                        .debug_selector(|| "agent-compact-button".into())
-                        .secondary()
-                        .xsmall()
-                        .w_full()
-                        .icon(Icon::new(IconName::Minimize2).size(px(12.)))
-                        .label(t!("agent.compact_context"))
-                        .on_click(move |_, window, cx| {
-                            _ = workspace.update(cx, |this, cx| {
-                                this.compact_agent_context(window, cx);
+                })),
+        )
+        .when(info.can_compact, |card| {
+            card.child(
+                action_button("agent-compact-button")
+                    .debug_selector(|| "agent-compact-button".into())
+                    .secondary()
+                    .xsmall()
+                    .w_full()
+                    .icon(Icon::new(IconName::Minimize2).size(px(12.)))
+                    .label(t!("agent.compact_context"))
+                    .on_click(move |_, window, cx| {
+                        _ = workspace.update(cx, |this, cx| {
+                            this.compact_agent_context(window, cx);
+                            this.agent_panel.usage_popover_open = false;
+                            cx.notify();
+                        });
+                        if let Some(popup) = &popup {
+                            _ = popup.update(cx, |state, cx| {
+                                state.dismiss(window, cx);
                             });
-                        }),
-                )
-            })
-    }
+                        }
+                    }),
+            )
+        })
 }
 
 fn format_token_count(tokens: u64) -> String {

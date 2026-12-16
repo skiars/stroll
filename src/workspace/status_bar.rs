@@ -609,8 +609,8 @@ impl Workspace {
             return None;
         }
         let open = self.agent_panel_open();
-        let running = self.agent_panel.is_streaming_or_active();
-        let attention = self.agent_panel.needs_attention();
+        let running = self.agent_panel.any_session_running();
+        let attention = self.agent_panel.any_session_needs_attention();
         let tooltip = shortcuts::hint(
             t!("shortcut.command.workspace.toggle_agent").as_ref(),
             "workspace.toggle_agent",

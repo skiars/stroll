@@ -7,8 +7,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rust_i18n::t;
 
 use super::{
-    Destination, DocReader, Heading, PreparedDocument, destination, is_markdown, online_images,
-    single_line_fragment,
+    Destination, DocReader, Heading, PreparedDocument, destination, is_markdown, line_fragment,
+    link_destination, online_images, single_line_fragment,
 };
 
 #[derive(Default)]
@@ -131,7 +131,7 @@ impl DocReader {
         link: SharedString,
         reader: &WeakEntity<Self>,
     ) -> PopupMenu {
-        let open = match destination(&self.path, &link) {
+        let open = match link_destination(&self.path, &link) {
             Some(Destination::Local { path, fragment }) => {
                 let label = if path == self.path && fragment.is_some() {
                     t!("docs.jump_to_section")
@@ -139,7 +139,9 @@ impl DocReader {
                     t!("docs.open_in_workspace")
                 } else if self.standalone && path != self.path {
                     t!("docs.open_in_window")
-                } else if is_markdown(&path) {
+                } else if is_markdown(&path)
+                    && fragment.as_deref().and_then(line_fragment).is_none()
+                {
                     t!("docs.open_in_reader")
                 } else {
                     t!("docs.open_in_workspace")

@@ -143,6 +143,7 @@ pub(super) enum TranscriptRow {
         id: SharedString,
         message: SharedString,
     },
+    WaitingIndicator,
     ErrorBanner {
         message: SharedString,
     },
@@ -195,8 +196,10 @@ pub(in crate::workspace) struct AgentTranscriptView {
     rows: Vec<TranscriptRow>,
     item_row_ranges: Vec<Range<usize>>,
     turns: Vec<TurnEntry>,
+    has_waiting_indicator: bool,
     has_error_banner: bool,
     active_streaming: bool,
+    tail_has_visible_assistant: bool,
     can_fork: bool,
     fork_entry_ids: HashMap<usize, SharedString>,
     expanded_turns: HashSet<SharedString>,
@@ -234,8 +237,10 @@ impl AgentTranscriptView {
             rows: Vec::new(),
             item_row_ranges: Vec::new(),
             turns: Vec::new(),
+            has_waiting_indicator: false,
             has_error_banner: false,
             active_streaming: false,
+            tail_has_visible_assistant: false,
             can_fork: false,
             fork_entry_ids: HashMap::new(),
             expanded_turns: HashSet::new(),
@@ -272,7 +277,9 @@ impl AgentTranscriptView {
     }
 
     pub(in crate::workspace) fn set_streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
-        if self.active_streaming != streaming {
+        let should_wait = streaming && !self.tail_has_visible_assistant;
+        let waiting_changed = self.reconcile_waiting_indicator(should_wait);
+        if self.active_streaming != streaming || waiting_changed {
             self.active_streaming = streaming;
             cx.notify();
         }
@@ -328,7 +335,9 @@ impl AgentTranscriptView {
         self.expanded_tools.clear();
         self.expanded_tool_cache.clear();
         self.text_view_cache.clear();
+        self.has_waiting_indicator = false;
         self.has_error_banner = false;
+        self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
 
         let turn_ranges = partition_turns(items);
         let turn_count = turn_ranges.len();
@@ -358,6 +367,11 @@ impl AgentTranscriptView {
             });
         }
 
+        if should_show_waiting_indicator(self.active_streaming, items) {
+            self.rows.push(TranscriptRow::WaitingIndicator);
+            self.has_waiting_indicator = true;
+        }
+
         if let Some(error) = last_error {
             self.rows.push(TranscriptRow::ErrorBanner {
                 message: SharedString::from(error.to_owned()),
@@ -384,6 +398,8 @@ impl AgentTranscriptView {
         cx: &mut Context<Self>,
     ) {
         self.active_streaming = false;
+        self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
+        self.reconcile_waiting_indicator(false);
         if let Some(last_turn) = self.turns.last() {
             let turn_idx = self.turns.len() - 1;
             if aborted {
@@ -435,9 +451,14 @@ impl AgentTranscriptView {
                 });
                 self.list_state
                     .splice_with_height_hints(insert_at..insert_at, hints);
-                if insert_at > 0 && new_len > 0 && !self.has_error_banner {
+                if insert_at > 0
+                    && new_len > 0
+                    && !self.has_error_banner
+                    && !self.has_waiting_indicator
+                {
                     self.list_state.remeasure_items(insert_at - 1..insert_at);
                 }
+                self.sync_waiting_indicator_for_items(items);
                 cx.notify();
                 return;
             }
@@ -448,6 +469,7 @@ impl AgentTranscriptView {
 
             if self.turns[last_turn_idx].collapsed {
                 self.rebuild_turn(last_turn_idx, items, cx);
+                self.sync_waiting_indicator_for_items(items);
                 return;
             }
 
@@ -469,9 +491,11 @@ impl AgentTranscriptView {
             self.turns[last_turn_idx].row_range.end += new_len;
             self.list_state
                 .splice_with_height_hints(insert_at..insert_at, hints);
-            if insert_at > 0 && new_len > 0 && !self.has_error_banner {
+            if insert_at > 0 && new_len > 0 && !self.has_error_banner && !self.has_waiting_indicator
+            {
                 self.list_state.remeasure_items(insert_at - 1..insert_at);
             }
+            self.sync_waiting_indicator_for_items(items);
             cx.notify();
             return;
         }
@@ -486,6 +510,7 @@ impl AgentTranscriptView {
 
         if self.turns[turn_idx].collapsed {
             self.rebuild_turn(turn_idx, items, cx);
+            self.sync_waiting_indicator_for_items(items);
             return;
         }
 
@@ -512,7 +537,8 @@ impl AgentTranscriptView {
                     changed_any = true;
                 }
             }
-            if changed_any {
+            let waiting_changed = self.sync_waiting_indicator_for_items(items);
+            if changed_any || waiting_changed {
                 cx.notify();
             }
             return;
@@ -563,6 +589,7 @@ impl AgentTranscriptView {
             self.list_state
                 .remeasure_items(splice_start - 1..splice_start);
         }
+        self.sync_waiting_indicator_for_items(items);
         cx.notify();
     }
 
@@ -809,10 +836,45 @@ impl AgentTranscriptView {
     }
 
     fn content_row_end(&self) -> usize {
-        if self.has_error_banner {
-            self.rows.len().saturating_sub(1)
-        } else {
-            self.rows.len()
+        let trailing = (self.has_waiting_indicator as usize) + (self.has_error_banner as usize);
+        self.rows.len().saturating_sub(trailing)
+    }
+
+    fn sync_waiting_indicator_for_items(&mut self, items: &[TranscriptItem]) -> bool {
+        self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
+        let should_show = should_show_waiting_indicator(self.active_streaming, items);
+        self.reconcile_waiting_indicator(should_show)
+    }
+
+    fn reconcile_waiting_indicator(&mut self, should_show: bool) -> bool {
+        match (self.has_waiting_indicator, should_show) {
+            (false, false) | (true, true) => false,
+            (false, true) => {
+                let idx = self.content_row_end();
+                let row = TranscriptRow::WaitingIndicator;
+                let hint = estimate_row_height(&row, false);
+                self.rows.splice(idx..idx, [row]);
+                self.has_waiting_indicator = true;
+                self.list_state.splice_with_height_hints(idx..idx, [hint]);
+                if idx > 0 {
+                    self.list_state.remeasure_items(idx - 1..idx);
+                }
+                true
+            }
+            (true, false) => {
+                let idx = self.content_row_end();
+                debug_assert!(matches!(
+                    self.rows.get(idx),
+                    Some(TranscriptRow::WaitingIndicator)
+                ));
+                self.rows.remove(idx);
+                self.has_waiting_indicator = false;
+                self.list_state.splice(idx..idx + 1, 0);
+                if idx > 0 {
+                    self.list_state.remeasure_items(idx - 1..idx);
+                }
+                true
+            }
         }
     }
 
@@ -1226,24 +1288,53 @@ impl AgentTranscriptView {
                 .text_color(colors.muted)
                 .child(message.clone())
                 .into_any_element(),
-            TranscriptRow::ErrorBanner { message } => h_flex()
-                .debug_selector(|| "agent-error-banner".into())
-                .px_2p5()
-                .py_2()
+            TranscriptRow::WaitingIndicator => h_flex()
+                .id("agent-waiting-indicator")
+                .debug_selector(|| "agent-waiting-indicator".into())
+                .px_2()
+                .py_1p5()
                 .gap_2()
-                .items_start()
-                .rounded(px(8.))
-                .bg(colors.danger.opacity(0.09))
-                .child(icon(IconName::CircleAlert, colors.danger, 14.))
+                .items_center()
+                .child(Spinner::new().with_size(Size::XSmall).color(colors.accent))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .text_size(meta_size)
-                        .text_color(colors.danger)
-                        .child(message.clone()),
+                        .text_color(colors.muted)
+                        .child(t!("agent.waiting_for_response")),
                 )
                 .into_any_element(),
+            TranscriptRow::ErrorBanner { message } => {
+                let dismiss_ws = self.workspace.clone();
+                h_flex()
+                    .debug_selector(|| "agent-error-banner".into())
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
+                    .items_start()
+                    .rounded(px(8.))
+                    .bg(colors.danger.opacity(0.09))
+                    .child(icon(IconName::CircleAlert, colors.danger, 14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(meta_size)
+                            .text_color(colors.danger)
+                            .child(message.clone()),
+                    )
+                    .child(
+                        compact_icon_button("agent-error-dismiss", IconName::X, t!("common.close"))
+                            .debug_selector(|| "agent-error-dismiss".into())
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .on_click(move |_, _, cx| {
+                                _ = dismiss_ws.update(cx, |this, cx| {
+                                    this.set_agent_last_error(None, cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
         };
 
         div()
@@ -1569,16 +1660,20 @@ impl AgentTranscriptView {
                             cx,
                         )
                     })
-                    .on_link_click(move |href, _, window, cx| {
-                        let href = href.as_ref();
-                        if href.starts_with("http://") || href.starts_with("https://") {
-                            cx.open_url(href);
-                        } else {
-                            let (path, line) = split_path_and_line(href);
-                            _ = workspace.update(cx, |this, cx| {
-                                this.open_agent_repo_path(path, line, window, cx);
-                            });
+                    .on_link_click(move |href, event, window, cx| {
+                        if event.is_right_click()
+                            || matches!(
+                                event,
+                                ClickEvent::Mouse(click)
+                                    if matches!(click.up.button, MouseButton::Navigate(_))
+                            )
+                        {
+                            return;
                         }
+                        let href = href.as_ref();
+                        _ = workspace.update(cx, |this, cx| {
+                            this.open_agent_link(href, window, cx);
+                        });
                     }),
             )
             .when(show_copy && !text.trim().is_empty(), |col| {
@@ -2980,7 +3075,23 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
             let lines = estimate_wrapped_lines(message, 48).clamp(1, 4) as f32;
             px(16. + lines * 15.)
         }
+        TranscriptRow::WaitingIndicator => px(32.),
     }
+}
+
+fn last_item_has_visible_assistant(items: &[TranscriptItem]) -> bool {
+    let Some(TranscriptItem::Assistant { blocks, .. }) = items.last() else {
+        return false;
+    };
+    blocks.iter().any(|block| match block {
+        AssistantBlock::Text { text } => !text.trim().is_empty(),
+        AssistantBlock::Thinking { thinking, redacted } => *redacted || !thinking.trim().is_empty(),
+        AssistantBlock::ToolCall { .. } => true,
+    })
+}
+
+fn should_show_waiting_indicator(active_streaming: bool, items: &[TranscriptItem]) -> bool {
+    active_streaming && !last_item_has_visible_assistant(items)
 }
 
 fn estimate_wrapped_lines(text: &str, chars_per_line: usize) -> usize {
@@ -3212,6 +3323,8 @@ fn tool_target_line(arguments: &Value) -> Option<u32> {
     arguments
         .get("offset")
         .or_else(|| arguments.get("line"))
+        .or_else(|| arguments.get("StartLine"))
+        .or_else(|| arguments.get("start_line"))
         .and_then(Value::as_u64)
         .map(|n| n.max(1) as u32)
 }
@@ -3231,6 +3344,38 @@ pub(super) fn split_path_and_line(raw: &str) -> (&str, Option<u32>) {
         && !path.is_empty()
     {
         return (path, Some(line));
+    }
+    (raw, None)
+}
+
+pub(super) fn split_path_and_line_spec(raw: &str) -> (&str, Option<u32>) {
+    let has_drive = matches!(
+        raw.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    let path_start = if has_drive { 2 } else { 0 };
+    if let Some((path, suffix)) = raw.rsplit_once(':')
+        && path.len() > path_start
+    {
+        if let Some((start_str, end_str)) = suffix.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_str.parse::<u32>(), end_str.parse::<u32>())
+            && start > 0
+            && start <= end
+        {
+            return (path, Some(start));
+        }
+        if let Ok(num) = suffix.parse::<u32>()
+            && num > 0
+        {
+            if let Some((inner_path, line_str)) = path.rsplit_once(':')
+                && inner_path.len() > path_start
+                && let Ok(line) = line_str.parse::<u32>()
+                && line > 0
+            {
+                return (inner_path, Some(line));
+            }
+            return (path, Some(num));
+        }
     }
     (raw, None)
 }
@@ -3440,5 +3585,94 @@ mod unit_tests {
             super::thinking_preview("1. First step `foo_bar`\n2. Second"),
             Some("First step foo_bar".to_owned())
         );
+    }
+
+    #[test]
+    fn waiting_indicator_predicate_tracks_streaming_and_visible_assistant_blocks() {
+        use crate::agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem};
+        use serde_json::json;
+
+        let assistant = |id: &str, blocks: Vec<AssistantBlock>| TranscriptItem::Assistant {
+            id: id.into(),
+            blocks,
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: true,
+            timestamp_ms: None,
+        };
+
+        assert!(!super::should_show_waiting_indicator(false, &[]));
+        assert!(super::should_show_waiting_indicator(true, &[]));
+
+        let user_item = TranscriptItem::User {
+            id: "u1".into(),
+            text: "hi".into(),
+            timestamp_ms: None,
+        };
+        assert!(super::should_show_waiting_indicator(
+            true,
+            std::slice::from_ref(&user_item)
+        ));
+
+        let empty_assistant = assistant(
+            "a1",
+            vec![
+                AssistantBlock::Text { text: "  ".into() },
+                AssistantBlock::Thinking {
+                    thinking: "".into(),
+                    redacted: false,
+                },
+            ],
+        );
+        assert!(super::should_show_waiting_indicator(
+            true,
+            &[user_item.clone(), empty_assistant]
+        ));
+
+        let text_assistant = assistant(
+            "a2",
+            vec![AssistantBlock::Text {
+                text: "Hello".into(),
+            }],
+        );
+        assert!(!super::should_show_waiting_indicator(
+            true,
+            &[user_item.clone(), text_assistant]
+        ));
+
+        let redacted_thinking_assistant = assistant(
+            "a3",
+            vec![AssistantBlock::Thinking {
+                thinking: String::new(),
+                redacted: true,
+            }],
+        );
+        assert!(!super::should_show_waiting_indicator(
+            true,
+            &[user_item.clone(), redacted_thinking_assistant]
+        ));
+
+        let tool_assistant = assistant(
+            "a4",
+            vec![AssistantBlock::ToolCall {
+                id: "tc1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                arguments_raw: String::new(),
+                status: ToolCallStatus::Running,
+                partial_output: None,
+                output: None,
+                is_error: false,
+                duration_ms: None,
+                repo_paths: vec![],
+            }],
+        );
+        assert!(!super::should_show_waiting_indicator(
+            true,
+            &[user_item, tool_assistant]
+        ));
     }
 }

@@ -164,6 +164,32 @@ impl FileBuffer {
 }
 
 impl Workspace {
+    pub(super) fn resolve_local_link_path(&self, path: PathBuf) -> Result<PathBuf> {
+        if !path.is_absolute() {
+            Ok(path)
+        } else if let Some(repo) = &self.repository {
+            repo.local_file_key(&path)
+        } else {
+            crate::repository::canonical_local_file(&path)
+        }
+    }
+
+    pub(super) fn fragment_source_position(
+        is_markdown: bool,
+        fragment: String,
+    ) -> Option<SourcePosition> {
+        if let Some((line_str, col_str)) = fragment.split_once(',')
+            && let Some(line) = docs::single_line_fragment(line_str)
+            && let Some(column) = col_str.parse::<u32>().ok().and_then(|c| c.checked_sub(1))
+        {
+            return Some(SourcePosition::Lsp(lsp_types::Position::new(line, column)));
+        }
+        if let Some(line) = docs::line_fragment(&fragment) {
+            return Some(SourcePosition::Lsp(lsp_types::Position::new(line, 0)));
+        }
+        is_markdown.then_some(SourcePosition::MarkdownFragment(fragment))
+    }
+
     pub(super) fn open_file(
         &mut self,
         path: PathBuf,
@@ -1483,18 +1509,7 @@ impl Workspace {
 
         let position = fragment
             .and_then(|fragment| {
-                if docs::is_markdown(&path) {
-                    Some(SourcePosition::MarkdownFragment(fragment.into_owned()))
-                } else {
-                    let (line, column) = match fragment.split_once(',') {
-                        Some((line, column)) => (
-                            docs::single_line_fragment(line)?,
-                            column.parse::<u32>().ok()?.checked_sub(1)?,
-                        ),
-                        None => (docs::line_fragment(&fragment)?, 0),
-                    };
-                    Some(SourcePosition::Lsp(lsp_types::Position::new(line, column)))
-                }
+                Self::fragment_source_position(docs::is_markdown(&path), fragment.into_owned())
             })
             .or_else(|| {
                 params

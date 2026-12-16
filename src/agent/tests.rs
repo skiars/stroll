@@ -371,9 +371,9 @@ mod desktop_tests {
         launch_args,
         pi::normalize_repo_path,
         protocol::{
-            AgentCommand, AgentEvent, AgentRunState, AssistantBlock, DeliveryMode,
-            InteractionRequest, InteractionResponse, NotifyLevel, PermissionOptionKind,
-            ToolCallStatus, TranscriptItem, WidgetPlacement,
+            AgentCommand, AgentConfigChoice, AgentEvent, AgentRunState, AssistantBlock,
+            DeliveryMode, InteractionRequest, InteractionResponse, NotifyLevel,
+            PermissionOptionKind, ToolCallStatus, TranscriptItem, WidgetPlacement,
         },
         transport::read_lf_record,
     };
@@ -419,6 +419,21 @@ mod desktop_tests {
         assert_eq!(
             normalize_repo_path("/srv/repos/project/docs/guide.md", remote_root).as_deref(),
             Some("docs/guide.md")
+        );
+    }
+
+    #[test]
+    fn acp_extracts_pascal_case_path_input() {
+        let root = Path::new("/home/dev/work/app");
+        let update = json!({
+            "rawInput": {
+                "Path": "/home/dev/work/app/docs/plan.md",
+                "StartLine": 12
+            }
+        });
+        assert_eq!(
+            crate::agent::acp::extract_acp_repo_paths(&update, root),
+            vec!["docs/plan.md"]
         );
     }
 
@@ -3249,5 +3264,1048 @@ for raw in sys.stdin.buffer:
                 r["method"] == "_session/rewind" && r["params"]["messageId"] == "umsg-2"
             })
         );
+    }
+
+    fn write_python_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let script_path = dir.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&script_path, script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    #[test]
+    fn acp_refresh_state_preserves_streaming_assistant_and_last_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_refresh.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending_prompt_id = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "acp-refresh-1"},
+        })
+    elif method == "session/prompt":
+        pending_prompt_id = req_id
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-refresh-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Partial reply"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-refresh-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 500,
+                    "size": 10000,
+                    "cost": {"amount": 0.01, "currency": "USD"},
+                },
+            },
+        })
+    elif method == "session/cancel" and pending_prompt_id is not None:
+        pid = pending_prompt_id
+        pending_prompt_id = None
+        emit({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "cancelled"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-refresh".into(),
+                    label: "ACP Refresh".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "hello".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let streaming_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageStarted {
+                item:
+                    TranscriptItem::Assistant {
+                        id,
+                        streaming: true,
+                        ..
+                    },
+            } => Some(id.clone()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::UsageUpdated(u) if u.context_tokens == Some(500) => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let refreshed_messages = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state, messages, ..
+            } => {
+                assert!(state.is_streaming);
+                Some(messages.clone())
+            }
+            _ => None,
+        });
+        match refreshed_messages.last() {
+            Some(TranscriptItem::Assistant {
+                id,
+                blocks,
+                usage,
+                streaming,
+                ..
+            }) => {
+                assert_eq!(id, &streaming_id);
+                assert!(*streaming);
+                assert!(matches!(
+                    blocks.as_slice(),
+                    [AssistantBlock::Text { text }] if text == "Partial reply"
+                ));
+                assert_eq!(usage.as_ref().and_then(|u| u.context_tokens), Some(500));
+            }
+            other => panic!("Expected streaming assistant item, got {other:?}"),
+        }
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::UsageUpdated(u) if u.context_tokens == Some(500) => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::Abort).unwrap();
+        let ended_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { id, .. },
+            } => Some(id.clone()),
+            _ => None,
+        });
+        assert_eq!(ended_id, streaming_id);
+    }
+
+    #[test]
+    fn acp_session_load_replay_drops_foreign_session_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_replay_filter.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-init"}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-foreign",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Foreign user"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-foreign",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Foreign assistant"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Target user"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Target assistant"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-replay".into(),
+                    label: "ACP Replay".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("acp-target"),
+            })
+            .unwrap();
+        let messages = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state, messages, ..
+            } if state.session_id.as_deref() == Some("acp-target") => Some(messages.clone()),
+            _ => None,
+        });
+
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            TranscriptItem::User { text, .. } if text == "Target user"
+        ));
+        assert!(matches!(
+            &messages[1],
+            TranscriptItem::Assistant { blocks, .. }
+                if matches!(blocks.as_slice(), [AssistantBlock::Text { text }] if text == "Target assistant")
+        ));
+    }
+
+    #[test]
+    fn acp_stale_prompt_response_ignored_after_session_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_stale_prompt.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+stale_prompt_id = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-s1"}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        if sid == "acp-s1":
+            stale_prompt_id = req_id
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "s1 partial"},
+                    },
+                },
+            })
+        elif sid == "acp-s2":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-s2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "s2 part1 "},
+                    },
+                },
+            })
+            if stale_prompt_id is not None:
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": stale_prompt_id,
+                    "result": {"stopReason": "end_turn"},
+                })
+                stale_prompt_id = None
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-s2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "s2 part2"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-stale".into(),
+                    label: "ACP Stale".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("acp-s1") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "first".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageUpdated { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("acp-s2"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("acp-s2") => {
+                Some(())
+            }
+            _ => None,
+        });
+        // Drain RunStateChanged(Idle) from finish_session_start before sending s2 prompt.
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::RunStateChanged(AgentRunState::Idle) => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "second".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut settled_count = 0usize;
+        let mut ended_text = None;
+        let mut saw_idle_before_ended = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Idle) if ended_text.is_none() => {
+                    saw_idle_before_ended = true;
+                }
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant { blocks, .. },
+                } => {
+                    if let [AssistantBlock::Text { text }] = blocks.as_slice() {
+                        ended_text = Some(text.clone());
+                    }
+                }
+                AgentEvent::AgentSettled { .. } => {
+                    settled_count += 1;
+                    break;
+                }
+                AgentEvent::Error(err) => panic!("unexpected error: {err}"),
+                _ => {}
+            }
+        }
+        assert!(!saw_idle_before_ended);
+        assert_eq!(settled_count, 1);
+        assert_eq!(ended_text.as_deref(), Some("s2 part1 s2 part2"));
+    }
+
+    #[test]
+    fn acp_thinking_level_choices_preserves_name_and_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_thinking_choices.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "acp-tc-1",
+                "configOptions": [
+                    {
+                        "id": "thought_level",
+                        "name": "Thinking",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "low",
+                        "options": [
+                            {"value": "low", "name": "Low Effort", "description": "Fast responses"},
+                            {"value": "high", "name": "Deep Reasoning", "description": "Thorough thinking"},
+                        ],
+                    }
+                ],
+            },
+        })
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-choices".into(),
+                    label: "ACP Choices".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let levels = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                thinking_levels, ..
+            } => Some(thinking_levels.clone()),
+            _ => None,
+        });
+        assert_eq!(levels, vec!["low", "high"]);
+
+        let expected = vec![
+            AgentConfigChoice {
+                value: "low".into(),
+                name: "Low Effort".into(),
+                description: Some("Fast responses".into()),
+            },
+            AgentConfigChoice {
+                value: "high".into(),
+                name: "Deep Reasoning".into(),
+                description: Some("Thorough thinking".into()),
+            },
+        ];
+        let choices = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChoicesUpdated(choices) => Some(choices.clone()),
+            _ => None,
+        });
+        assert_eq!(choices, expected);
+
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let refreshed_choices = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChoicesUpdated(choices) => Some(choices.clone()),
+            _ => None,
+        });
+        assert_eq!(refreshed_choices, expected);
+    }
+
+    #[test]
+    fn pi_refresh_messages_while_streaming_preserves_id_and_deduplicates_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-refresh.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_refresh.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_PI_REFRESH_LOG"]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+is_streaming = False
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    log(cmd)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {"isStreaming": is_streaming, "isCompacting": False},
+        })
+    elif ctype == "get_messages":
+        messages = []
+        if is_streaming:
+            messages = [
+                {"role": "user", "content": "stay-streaming", "timestamp": 1},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hello "}], "timestamp": 2},
+            ]
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_messages",
+            "success": True,
+            "data": {"messages": messages},
+        })
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {"tokens": {"input": 1, "output": 1, "total": 2}}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": "get_fork_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+    elif ctype == "prompt":
+        is_streaming = True
+        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+        emit({"type": "agent_start"})
+        emit({"type": "message_start", "message": {"role": "user", "content": "stay-streaming", "timestamp": 1}})
+        emit({"type": "message_end", "message": {"role": "user", "content": "stay-streaming", "timestamp": 1}})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 2}})
+        emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello "}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_REFRESH_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-refresh".into(),
+                    label: "Pi Refresh".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "stay-streaming".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let streaming_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageStarted {
+                item:
+                    TranscriptItem::Assistant {
+                        id,
+                        streaming: true,
+                        ..
+                    },
+            } => Some(id.clone()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageUpdated { id, .. } if id == &streaming_id => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let messages = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::TranscriptReplaced(messages) => Some(messages.clone()),
+            _ => None,
+        });
+        match messages.last() {
+            Some(TranscriptItem::Assistant { id, streaming, .. }) => {
+                assert_eq!(id, &streaming_id);
+                assert!(*streaming);
+            }
+            other => panic!("Expected trailing streaming assistant, got {other:?}"),
+        }
+        // Wait for RefreshStats / ForkMessages to flush to mock script log.
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(_) => Some(()),
+            _ => None,
+        });
+
+        drop(driver);
+        thread::sleep(Duration::from_millis(50));
+
+        let stats_count = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["type"] == "get_session_stats")
+            .count();
+        // 1 at startup + 1 at RefreshState (deduplicated).
+        assert_eq!(stats_count, 2);
+    }
+
+    #[test]
+    fn pi_switch_session_cancelled_and_failed_emit_aborted_and_refresh_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_switch.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {"sessionId": "pi-s1", "isStreaming": False, "isCompacting": False},
+        })
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": "get_fork_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+    elif ctype == "switch_session":
+        path = cmd.get("sessionPath", "")
+        if "cancel" in path:
+            emit({"id": cid, "type": "response", "command": "switch_session", "success": True, "data": {"cancelled": True}})
+        else:
+            emit({"id": cid, "type": "response", "command": "switch_session", "success": False, "error": "session locked"})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-switch".into(),
+                    label: "Pi Switch".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("cancel.jsonl"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SwitchSessionAborted { error: None } => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionInfoChanged {
+                session_id: Some(id),
+                ..
+            } if id == "pi-s1" => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("fail.jsonl"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SwitchSessionAborted { error: Some(err) } if err == "session locked" => {
+                Some(())
+            }
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Error(err) if err == "session locked" => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionInfoChanged {
+                session_id: Some(id),
+                ..
+            } if id == "pi-s1" => Some(()),
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn prompt_rejected_emitted_on_pi_and_acp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let pi_script = write_python_script(
+            dir.path(),
+            "mock_pi_reject.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({"id": cid, "type": "response", "command": "get_state", "success": True, "data": {"isStreaming": False, "isCompacting": False}})
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+    elif ctype == "prompt":
+        emit({"id": cid, "type": "response", "command": "prompt", "success": False, "error": "queue full"})
+"#,
+        );
+
+        let pi_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "pi-reject".into(),
+                    label: "Pi Reject".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: pi_script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let pi_events = pi_driver.events();
+        recv_until(&pi_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        pi_driver
+            .send(AgentCommand::Prompt {
+                text: "reject-pi".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&pi_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptRejected { message, error }
+                if message == "reject-pi" && error == "queue full" =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        drop(pi_driver);
+
+        let acp_script = write_python_script(
+            dir.path(),
+            "mock_acp_reject.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+import time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        time.sleep(0.15)
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-rej-1"}})
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid prompt"},
+        })
+"#,
+        );
+
+        let acp_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-reject".into(),
+                    label: "ACP Reject".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: acp_script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let acp_events = acp_driver.events();
+
+        // Send before initialize finishes so session_id is still None.
+        acp_driver
+            .send(AgentCommand::Prompt {
+                text: "too-early".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptRejected { message, error }
+                if message == "too-early" && error.contains("not initialized") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+
+        recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        acp_driver
+            .send(AgentCommand::Prompt {
+                text: "reject-acp".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptRejected { message, error }
+                if message == "reject-acp" && error.contains("Invalid prompt") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+        recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::RunStateChanged(AgentRunState::Idle) => Some(()),
+            _ => None,
+        });
     }
 }

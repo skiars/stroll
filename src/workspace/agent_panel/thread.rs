@@ -75,8 +75,8 @@ impl Workspace {
         colors: Palette,
     ) -> AnyElement {
         let session_title = self.derived_session_title();
-        let running = self.agent_panel.is_streaming_or_active();
-        let attention = self.agent_panel.needs_attention();
+        let running = self.agent_panel.any_session_running();
+        let attention = self.agent_panel.any_session_needs_attention();
         let active_profile = self.active_agent_profile();
         let profiles = self.config.current().agent.effective_profiles();
         let workspace = cx.weak_entity();
@@ -1146,6 +1146,25 @@ impl Workspace {
         colors: Palette,
     ) -> Option<AnyElement> {
         let req = self.agent_panel.pending_interaction.as_ref()?;
+        let queue_total = self.agent_panel.total_pending_interactions();
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let render_queue_pill = || {
+            div()
+                .debug_selector(|| "agent-interaction-queue-count".into())
+                .flex_shrink_0()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(5.))
+                .bg(colors.accent.opacity(0.14))
+                .text_size(micro_size)
+                .font_medium()
+                .text_color(colors.accent)
+                .child(t!(
+                    "agent.interaction_queue_count",
+                    current = 1,
+                    total = queue_total
+                ))
+        };
         let cancel_id = match req {
             InteractionRequest::Select { id, .. }
             | InteractionRequest::Confirm { id, .. }
@@ -1197,11 +1216,20 @@ impl Workspace {
                     .border_1()
                     .border_color(colors.accent.opacity(0.35))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(colors.ink)
-                            .child(title.clone()),
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(colors.ink)
+                                    .child(title.clone()),
+                            )
+                            .when(queue_total > 1, |hdr| hdr.child(render_queue_pill())),
                     )
                     .when(!message.is_empty(), |bar| {
                         bar.child(
@@ -1326,13 +1354,17 @@ impl Workspace {
                         h_flex()
                             .items_center()
                             .justify_between()
+                            .gap_1p5()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(colors.ink)
                                     .child(title.clone()),
                             )
+                            .when(queue_total > 1, |hdr| hdr.child(render_queue_pill()))
                             .child(
                                 compact_icon_button(
                                     "agent-interaction-dismiss",
@@ -1402,7 +1434,6 @@ impl Workspace {
                     .interaction_selected
                     .min(options.len().saturating_sub(1));
                 let code_font = ui_code_font(cx);
-                let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
                 v_flex()
                     .id("agent-interaction-bar")
                     .debug_selector(|| "agent-interaction-bar".into())
@@ -1477,6 +1508,7 @@ impl Workspace {
                                     .text_color(colors.ink)
                                     .child(title.clone()),
                             )
+                            .when(queue_total > 1, |hdr| hdr.child(render_queue_pill()))
                             .child(
                                 compact_icon_button(
                                     "agent-interaction-dismiss",
@@ -1575,19 +1607,27 @@ impl Workspace {
                                     PermissionOptionKind::AllowAlways
                                     | PermissionOptionKind::Other => btn.secondary(),
                                 };
-                                btn.small()
-                                    .when(is_selected, |b| b.border_1().border_color(colors.accent))
-                                    .label(option.label.clone())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.respond_agent_interaction(
-                                            InteractionResponse::Value {
-                                                id: opt_id.clone(),
-                                                value: value.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }))
+                                div()
+                                    .p(px(1.5))
+                                    .rounded(px(7.))
+                                    .border_2()
+                                    .border_color(if is_selected {
+                                        colors.accent
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .child(btn.small().label(option.label.clone()).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.respond_agent_interaction(
+                                                InteractionResponse::Value {
+                                                    id: opt_id.clone(),
+                                                    value: value.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
                             })),
                     )
                     .into_any_element()
@@ -1637,11 +1677,20 @@ impl Workspace {
                     .border_1()
                     .border_color(colors.accent.opacity(0.35))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(colors.ink)
-                            .child(title.clone()),
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(colors.ink)
+                                    .child(title.clone()),
+                            )
+                            .when(queue_total > 1, |hdr| hdr.child(render_queue_pill())),
                     )
                     .when_some(input_entity, |bar, input| {
                         bar.child(

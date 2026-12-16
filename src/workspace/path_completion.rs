@@ -364,9 +364,7 @@ impl PathCompletion {
                                 .px_2()
                                 .selected(active)
                                 .when(active, |button| {
-                                    button
-                                        .bg(colors.accent.opacity(0.14))
-                                        .text_color(colors.accent)
+                                    button.bg(colors.selection_bg()).text_color(colors.accent)
                                 })
                                 .role(Role::ListBoxOption)
                                 .tab_stop(false)

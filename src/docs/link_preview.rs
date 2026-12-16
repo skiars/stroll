@@ -35,6 +35,7 @@ use crate::{
 
 use super::{
     Destination, destination, heading_index, headings, html_anchors, is_markdown, line_fragment,
+    link_destination_for_repo,
     online_images::{DisplayedImages, DocumentImages},
     parse_markdown, prepared_markdown_extensions, single_line_fragment, visit,
 };
@@ -149,7 +150,7 @@ impl LinkPreviewSource {
                 }
             }?)
         };
-        if is_markdown(&path) {
+        if is_markdown(&path) && fragment.and_then(line_fragment).is_none() {
             let text = if path == self.path {
                 current.to_owned()
             } else {
@@ -235,42 +236,11 @@ impl LinkPreviewSource {
     }
 
     fn destination(&self, target: &str) -> Option<Destination> {
-        let Ok(uri) = url::Url::parse(target) else {
-            return destination(&self.path, target);
-        };
-        if uri.scheme() != "file" {
-            return destination(&self.path, target);
-        }
-        let path = self
-            .repository
-            .as_ref()
-            .filter(|_| !self.path.is_absolute())
-            .and_then(|repository| repository.source_path(target))
-            .or_else(|| uri.to_file_path().ok())?;
-        let fragment = uri
-            .fragment()
-            .and_then(|fragment| {
-                percent_encoding::percent_decode_str(fragment)
-                    .decode_utf8()
-                    .ok()
-            })
-            .filter(|fragment| !fragment.is_empty())
-            .map(|fragment| fragment.into_owned());
-        Some(Destination::Local { path, fragment })
+        link_destination_for_repo(&self.path, self.repository.as_deref(), target)
     }
 
     fn local_target(&self, path: &Path) -> Result<PathBuf, PreviewError> {
-        let root = self
-            .path
-            .parent()
-            .ok_or(PreviewError::Unavailable)?
-            .canonicalize()
-            .map_err(anyhow::Error::from)?;
-        let target = canonical_local_file(path)?;
-        target
-            .strip_prefix(root)
-            .map_err(|_| PreviewError::Unavailable)?;
-        Ok(target)
+        canonical_local_file(path).map_err(PreviewError::from)
     }
 
     pub(crate) fn preview(
@@ -310,7 +280,7 @@ impl LinkPreviewSource {
             }
             LinkContent::Markdown { path: target, text } => {
                 let root = if target.is_absolute() {
-                    self.path.parent().unwrap_or(&self.path).to_owned()
+                    target.parent().unwrap_or(&target).to_owned()
                 } else {
                     self.repository
                         .as_ref()
@@ -386,7 +356,7 @@ impl LinkPreviewSource {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<AnyView>> {
-        let Some(Destination::Local { path, fragment }) = destination(&self.path, target) else {
+        let Some(Destination::Local { path, fragment }) = self.destination(target) else {
             let target = target.clone();
             let address = Tooltip::element(move |_, _| {
                 div()

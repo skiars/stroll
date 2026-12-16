@@ -28,6 +28,7 @@ pub(crate) struct Palette {
     pub(crate) danger: Hsla,
     /// Border color for unchecked custom controls such as checkboxes, which have transparent backgrounds.
     pub(crate) control: Hsla,
+    dark: bool,
 }
 
 impl Palette {
@@ -94,7 +95,16 @@ impl Palette {
             warning,
             danger,
             control,
+            dark: mode.is_dark(),
         }
+    }
+
+    pub(crate) fn selection_bg(self) -> Hsla {
+        self.accent.opacity(if self.dark { 0.20 } else { 0.15 })
+    }
+
+    pub(crate) fn current_bg(self) -> Hsla {
+        self.accent.opacity(if self.dark { 0.11 } else { 0.08 })
     }
 }
 
@@ -244,4 +254,25 @@ fn kde_monospace() -> Option<String> {
                     .to_owned()
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_selection_tiers_track_mode_and_accent() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut palette = Palette::for_mode(mode);
+            let sel = palette.selection_bg();
+            let cur = palette.current_bg();
+            assert!(sel.a > cur.a && cur.a > 0.0);
+            assert_eq!(sel.h, palette.accent.h);
+            assert_eq!(cur.h, palette.accent.h);
+
+            palette.accent = rgb(0x228844).into();
+            assert_eq!(palette.selection_bg().h, palette.accent.h);
+            assert_eq!(palette.current_bg().h, palette.accent.h);
+        }
+    }
 }

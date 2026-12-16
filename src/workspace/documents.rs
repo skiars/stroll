@@ -463,6 +463,7 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let path = document.path.clone();
         let active = self.session.document.as_ref() == Some(&path);
+        let selected = index == self.docs_state.document_list_selection;
         let path_text = paths::display(&path);
         let title = document
             .title
@@ -477,11 +478,9 @@ impl Workspace {
             .px_2()
             .gap(px(4.))
             .rounded(px(6.))
-            .hover(|row| row.bg(colors.hover))
-            .when(index == self.docs_state.document_list_selection, |row| {
-                row.bg(colors.hover)
-            })
-            .when(active, |row| row.bg(colors.accent.opacity(0.15)))
+            .when(selected, |row| row.bg(colors.selection_bg()))
+            .when(!selected && active, |row| row.bg(colors.current_bg()))
+            .when(!selected, |row| row.hover(|row| row.bg(colors.hover)))
             .child(
                 v_flex()
                     .id("select-open-document")
@@ -497,7 +496,7 @@ impl Workspace {
                         div()
                             .truncate()
                             .text_size(px(13.))
-                            .when(active, |title| title.font_semibold())
+                            .when(selected || active, |title| title.font_semibold())
                             .child(title),
                     )
                     .child(

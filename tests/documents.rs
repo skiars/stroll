@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use stroll::docs::{Destination, destination};
+use stroll::docs::{Destination, destination, file_url_destination, link_destination};
 
 #[cfg(target_os = "linux")]
 #[gpui::test]
@@ -534,6 +534,45 @@ fn resolves_repository_paths_and_rejects_escapes() {
     assert!(destination(path, "../../outside.md").is_none());
     assert!(destination(path, "file:///etc/passwd").is_none());
     assert!(destination(path, "javascript:alert(1)").is_none());
+}
+
+#[test]
+fn resolves_file_url_links_for_local_and_outside_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("notes.md");
+    let spaced = dir.path().join("guide space.md");
+    let plain_url = url::Url::from_file_path(&plain).unwrap();
+    let spaced_url = url::Url::from_file_path(&spaced).unwrap();
+
+    assert_eq!(
+        file_url_destination(plain_url.as_str()),
+        Some(Destination::Local {
+            path: plain.clone(),
+            fragment: None,
+        })
+    );
+    let mut with_fragment = spaced_url.clone();
+    with_fragment.set_fragment(Some("%E5%BC%80%E5%A7%8B"));
+    assert_eq!(
+        link_destination(Path::new("docs/intro.md"), with_fragment.as_str()),
+        Some(Destination::Local {
+            path: spaced.clone(),
+            fragment: Some("开始".into()),
+        })
+    );
+    let localhost = format!("file://localhost{}#L10-L20", plain_url.path());
+    assert_eq!(
+        link_destination(Path::new("docs/intro.md"), &localhost),
+        Some(Destination::Local {
+            path: plain,
+            fragment: Some("L10-L20".into()),
+        })
+    );
+
+    assert!(file_url_destination("file://evil.example/etc/passwd").is_none());
+    let git_url = url::Url::from_file_path(dir.path().join(".git/config")).unwrap();
+    assert!(file_url_destination(git_url.as_str()).is_none());
+    assert!(link_destination(Path::new("docs/intro.md"), "javascript:alert(1)").is_none());
 }
 
 #[test]

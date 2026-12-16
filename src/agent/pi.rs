@@ -509,10 +509,6 @@ impl PiSession {
                     PendingKind::ForkMessages,
                     json!({ "type": "get_fork_messages" }),
                 );
-                self.send_rpc(
-                    PendingKind::RefreshStats,
-                    json!({ "type": "get_session_stats" }),
-                );
             }
             AgentCommand::ListSessions
             | AgentCommand::ListSessionsMore { .. }
@@ -556,10 +552,6 @@ impl PiSession {
                 self.send_rpc(
                     PendingKind::ForkMessages,
                     json!({ "type": "get_fork_messages" }),
-                );
-                self.send_rpc(
-                    PendingKind::RefreshStats,
-                    json!({ "type": "get_session_stats" }),
                 );
             }
             "message_start" => self.handle_message_start(&record),
@@ -815,7 +807,42 @@ impl PiSession {
                     return;
                 }
                 if let Some(data) = data {
-                    let messages = self.parse_messages_response(data);
+                    let mut messages = self.parse_messages_response(data);
+                    if self.is_streaming
+                        && let Some(streaming) = &self.streaming_assistant
+                    {
+                        match messages.last_mut() {
+                            Some(TranscriptItem::Assistant {
+                                id,
+                                blocks,
+                                usage,
+                                streaming: item_streaming,
+                                ..
+                            }) => {
+                                *id = streaming.id.clone();
+                                *item_streaming = true;
+                                if blocks.is_empty() && !streaming.blocks.is_empty() {
+                                    *blocks = streaming.blocks.clone();
+                                }
+                                if usage.is_none() {
+                                    *usage = streaming.usage.clone();
+                                }
+                            }
+                            _ => {
+                                messages.push(TranscriptItem::Assistant {
+                                    id: streaming.id.clone(),
+                                    blocks: streaming.blocks.clone(),
+                                    model: None,
+                                    provider: None,
+                                    usage: streaming.usage.clone(),
+                                    stop_reason: None,
+                                    error_message: None,
+                                    streaming: true,
+                                    timestamp_ms: None,
+                                });
+                            }
+                        }
+                    }
                     self.emit(AgentEvent::TranscriptReplaced(messages));
                 }
             }
@@ -838,6 +865,10 @@ impl PiSession {
             }
             PendingKind::Prompt { message } => {
                 if !success {
+                    self.emit(AgentEvent::PromptRejected {
+                        message,
+                        error: error.to_owned(),
+                    });
                     self.emit(AgentEvent::Error(error.to_owned()));
                     return;
                 }
@@ -875,16 +906,21 @@ impl PiSession {
             }
             PendingKind::SwitchSession => {
                 if !success {
+                    self.emit(AgentEvent::SwitchSessionAborted {
+                        error: Some(error.to_owned()),
+                    });
                     self.emit(AgentEvent::Error(error.to_owned()));
+                    self.handle_command(AgentCommand::RefreshState);
                     return;
                 }
                 let cancelled = data
                     .and_then(|d| d.get("cancelled"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !cancelled {
-                    self.handle_command(AgentCommand::RefreshState);
+                if cancelled {
+                    self.emit(AgentEvent::SwitchSessionAborted { error: None });
                 }
+                self.handle_command(AgentCommand::RefreshState);
             }
             PendingKind::NewSession => {
                 if !success {
