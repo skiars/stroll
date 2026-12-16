@@ -789,7 +789,7 @@ pub(crate) fn worktree_paths(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut command = crate::process::background("git");
+    let mut command = crate::process::background_in_shell("git");
     command
         .env("LC_ALL", "C")
         .arg("-C")

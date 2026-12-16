@@ -92,7 +92,7 @@ fn build_command(
 ) -> Command {
     #[cfg(test)]
     GIT_SPAWNS.with(|count| count.set(count.get() + 1));
-    let mut command = crate::process::background("git");
+    let mut command = crate::process::background_in_shell("git");
     command
         .args(["--no-pager", "--no-optional-locks"])
         .args(literal_pathspecs.then_some("--literal-pathspecs"))

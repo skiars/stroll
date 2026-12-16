@@ -1594,14 +1594,12 @@ pub fn serve_lsp(options: &str) -> Result<()> {
         super::LspTarget::External { id } => {
             let server = external_server(&id)?;
             let mut command = server.command();
-            if let Some(environment) = &environment {
-                command
-                    .env_clear()
-                    .envs(environment)
-                    .envs(&server.server.env);
-            }
             command.current_dir(&options.project);
-            command
+            crate::process::apply_environment(
+                command,
+                environment.as_ref(),
+                Some(&server.server.env),
+            )
         }
         super::LspTarget::Builtin(server) => {
             let mut command = if let Some(executable) = server
@@ -1619,9 +1617,8 @@ pub fn serve_lsp(options: &str) -> Result<()> {
                 server.default_command_for_root(&options.project)
             };
             command.current_dir(&options.project);
-            if let Some(environment) = &environment {
-                command.env_clear().envs(environment);
-            }
+            let mut command =
+                crate::process::apply_environment(command, environment.as_ref(), None);
             #[cfg(target_os = "linux")]
             if server == LanguageServer::Rust
                 && !environment

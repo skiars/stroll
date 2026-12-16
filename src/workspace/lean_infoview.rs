@@ -2051,7 +2051,7 @@ impl Workspace {
                                         this.request_file(
                                             jump_path.clone(),
                                             FileOpen::Select {
-                                                preview: false,
+                                                preview: true,
                                                 position: Some(SourcePosition::Lsp(Position::new(
                                                     jump_line, jump_col,
                                                 ))),

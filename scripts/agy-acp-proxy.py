@@ -1313,10 +1313,18 @@ class ProxyDaemon:
             try:
                 attached_worker = await self._get_or_start_worker(cwd)
             except OSError as exc:
+                log_daemon(f"Failed to start {self.agy_cmd} for cwd={cwd!r}: {exc}")
+                hint = ""
+                requested_cmd = ctrl.get("agy_cmd")
+                if isinstance(requested_cmd, str) and requested_cmd and requested_cmd != self.agy_cmd:
+                    hint = (
+                        f" (running daemon pid={os.getpid()} uses --agy-cmd {self.agy_cmd!r}; "
+                        f"run 'agy-acp-proxy.py stop' to restart it)"
+                    )
                 await conn.send_obj(
                     {
                         "type": "error",
-                        "message": f"Failed to start {self.agy_cmd}: {exc}",
+                        "message": f"Failed to start {self.agy_cmd}: {exc}{hint}",
                     }
                 )
                 await conn.close()
@@ -1493,7 +1501,14 @@ async def run_attach(args: argparse.Namespace) -> int:
         sys.stderr.write(f"{exc}\n")
         return 1
 
-    handshake = encode_jsonl({"type": "attach", "cwd": cwd, "pid": os.getpid()})
+    handshake = encode_jsonl(
+        {
+            "type": "attach",
+            "cwd": cwd,
+            "pid": os.getpid(),
+            "agy_cmd": args.agy_cmd,
+        }
+    )
     writer.write(handshake)
     await writer.drain()
 
@@ -1774,6 +1789,12 @@ def run_configure(args: argparse.Namespace) -> int:
     )
     if args.set_default:
         sys.stdout.write(f"  default : {profile_id}\n")
+    active_socket = Path(args.socket) if args.socket else default_socket_path()
+    if active_socket.exists():
+        sys.stdout.write(
+            f"Note: {active_socket} exists; if a keepalive daemon is already running, "
+            "run 'agy-acp-proxy.py stop' to apply the updated configuration.\n"
+        )
     sys.stdout.write(
         "Restart or reload Stroll to use the keepalive Antigravity profile.\n"
     )

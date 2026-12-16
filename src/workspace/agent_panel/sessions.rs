@@ -1,8 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt, h_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt,
+    button::ButtonVariants as _,
+    h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
     popover::PopoverState,
     spinner::Spinner,
@@ -14,7 +19,8 @@ use rust_i18n::t;
 use crate::{
     agent::{AgentProtocol, AgentSessionSummary},
     workspace::{
-        Palette, Workspace, compact_icon_button, git_time, icon, pane_scrollbar, quiet_button,
+        Palette, Workspace, action_button, compact_icon_button, git_time, icon, pane_scrollbar,
+        quiet_button,
     },
 };
 
@@ -277,9 +283,15 @@ impl Workspace {
             };
             let is_streaming_row = (is_current && active_running)
                 || matches!(bg_status, Some(BackgroundSessionIndicator::Running));
-            let can_delete =
-                !is_remote && active_profile.protocol == AgentProtocol::PiRpc && !is_streaming_row;
+            let supports_delete = (!is_remote && active_profile.protocol == AgentProtocol::PiRpc)
+                || self.agent_panel.capabilities.supports_session_delete;
+            let can_delete = supports_delete && !is_streaming_row;
             let del_path = summary.path.clone();
+            let is_confirm_delete = self
+                .agent_panel
+                .pending_delete_session
+                .as_ref()
+                .is_some_and(|(p, exp)| *p == del_path && *exp > Instant::now());
             let path = summary.path.clone();
             let session_id = summary.id.clone();
             let title = summary.title.clone();
@@ -428,25 +440,55 @@ impl Workspace {
                 )
                 .when(can_delete, |row| {
                     let del_ws = workspace.clone();
-                    row.child(
-                        compact_icon_button(
-                            SharedString::from(format!("agent-session-delete:{idx}")),
-                            IconName::Trash,
-                            t!("agent.delete_session"),
+                    if is_confirm_delete {
+                        row.child(
+                            action_button(SharedString::from(format!(
+                                "agent-session-delete-confirm:{idx}"
+                            )))
+                            .debug_selector(move || format!("agent-session-delete-confirm:{idx}"))
+                            .danger()
+                            .xsmall()
+                            .h(px(20.))
+                            .px_1p5()
+                            .flex_shrink_0()
+                            .label(t!("agent.confirm_delete"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                _ = del_ws.update(cx, |this, cx| {
+                                    this.request_delete_agent_session_from_picker(
+                                        del_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
                         )
-                        .debug_selector(move || format!("agent-session-delete:{idx}"))
-                        .size(px(18.))
-                        .flex_shrink_0()
-                        .opacity(0.45)
-                        .group_hover(group_id, |b| b.opacity(1.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            _ = del_ws.update(cx, |this, cx| {
-                                this.delete_agent_session_from_picker(del_path.clone(), window, cx);
-                            });
-                        }),
-                    )
+                    } else {
+                        row.child(
+                            compact_icon_button(
+                                SharedString::from(format!("agent-session-delete:{idx}")),
+                                IconName::Trash,
+                                t!("agent.delete_session"),
+                            )
+                            .debug_selector(move || format!("agent-session-delete:{idx}"))
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .opacity(0.45)
+                            .group_hover(group_id, |b| b.opacity(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                _ = del_ws.update(cx, |this, cx| {
+                                    this.request_delete_agent_session_from_picker(
+                                        del_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                    }
                 })
         };
 

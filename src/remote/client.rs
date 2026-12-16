@@ -190,7 +190,7 @@ pub(crate) fn helper_command(target: &SshTarget, arguments: &str) -> Command {
     let remote_command = format!(
         "if command -v stroll-remote >/dev/null 2>&1; then exec stroll-remote {arguments}; else exec \"$HOME/.local/bin/stroll-remote\" {arguments}; fi"
     );
-    let mut command = crate::process::background("ssh");
+    let mut command = crate::process::background_in_shell("ssh");
     command.args([
         "-T",
         "-o",

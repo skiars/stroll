@@ -1729,4 +1729,223 @@ mod tests {
         }
         Ok(())
     }
+
+    fn with_preview_tab_workspace(
+        files: &[(&str, &str)],
+        run: impl FnOnce(
+            &tempfile::TempDir,
+            &Entity<Workspace>,
+            &mut VisualTestContext,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root)?;
+        for (rel, contents) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(full, contents)?;
+        }
+        let git = |args: &[&str]| -> anyhow::Result<()> {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "."])?;
+        git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "init",
+        ])?;
+
+        let repo = Repository::open(&root)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        cx.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1000.), px(420.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repo, Default::default(), None, None, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        draw(visual);
+        run(&fixture, &workspace, visual)
+    }
+
+    fn wait_for_loaded_file(
+        visual: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+        path: &Path,
+    ) {
+        for _ in 0..100 {
+            visual.run_until_parked();
+            draw(visual);
+            if visual.update(|_, cx| workspace.read(cx).files.contains_key(path)) {
+                return;
+            }
+        }
+        panic!("timed out waiting for {} to load", path.display());
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_repo_links_open_as_preview_tabs_and_reuse_preview_slot() -> anyhow::Result<()> {
+        with_preview_tab_workspace(
+            &[
+                ("alpha.rs", "fn alpha() {}\n"),
+                ("beta.rs", "fn beta() {}\n"),
+            ],
+            |_, workspace, visual| {
+                let alpha = PathBuf::from("alpha.rs");
+                let beta = PathBuf::from("beta.rs");
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_agent_repo_path("alpha.rs", Some(1), window, cx);
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &alpha);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert_eq!(view.tabs.paths(), std::slice::from_ref(&alpha));
+                    assert_eq!(view.tabs.active(), Some(alpha.as_path()));
+                    assert!(view.tabs.is_preview(&alpha));
+                });
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_agent_repo_path("beta.rs", Some(1), window, cx);
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &beta);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert_eq!(view.tabs.paths(), std::slice::from_ref(&beta));
+                    assert_eq!(view.tabs.active(), Some(beta.as_path()));
+                    assert!(view.tabs.is_preview(&beta));
+                    assert!(!view.files.contains_key(&alpha));
+                });
+                Ok(())
+            },
+        )
+    }
+
+    #[::core::prelude::v1::test]
+    fn external_absolute_files_in_repo_open_as_preview_tabs_and_reuse_preview_slot()
+    -> anyhow::Result<()> {
+        with_preview_tab_workspace(
+            &[("repo.rs", "fn repo() {}\n")],
+            |fixture, workspace, visual| {
+                let outside_a = fixture.path().join("outside-a.rs");
+                let outside_b = fixture.path().join("outside-b.rs");
+                fs::write(&outside_a, "fn outside_a() {}\n")?;
+                fs::write(&outside_b, "fn outside_b() {}\n")?;
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_file(outside_a.clone(), true, window, cx);
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &outside_a);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert_eq!(view.tabs.paths(), std::slice::from_ref(&outside_a));
+                    assert_eq!(view.tabs.active(), Some(outside_a.as_path()));
+                    assert!(view.tabs.is_preview(&outside_a));
+                });
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_file(outside_b.clone(), true, window, cx);
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &outside_b);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert_eq!(view.tabs.paths(), std::slice::from_ref(&outside_b));
+                    assert_eq!(view.tabs.active(), Some(outside_b.as_path()));
+                    assert!(view.tabs.is_preview(&outside_b));
+                    assert!(!view.files.contains_key(&outside_a));
+                });
+                Ok(())
+            },
+        )
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_open_locate_opens_as_preview_and_replaces_existing_preview() -> anyhow::Result<()> {
+        with_preview_tab_workspace(
+            &[
+                ("alpha.rs", "fn alpha() {}\n"),
+                ("beta.rs", "fn beta() {}\n"),
+            ],
+            |_, workspace, visual| {
+                let alpha = PathBuf::from("alpha.rs");
+                let beta = PathBuf::from("beta.rs");
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_file(alpha.clone(), true, window, cx);
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &alpha);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert!(view.tabs.is_preview(&alpha));
+                });
+
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.request_file(
+                            beta.clone(),
+                            crate::workspace::file_open::FileOpen::Locate {
+                                position: None,
+                                paged_line: None,
+                                from: None,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                wait_for_loaded_file(visual, workspace, &beta);
+                visual.update(|_, cx| {
+                    let view = workspace.read(cx);
+                    assert_eq!(view.tabs.paths(), std::slice::from_ref(&beta));
+                    assert_eq!(view.tabs.active(), Some(beta.as_path()));
+                    assert!(view.tabs.is_preview(&beta));
+                    assert!(!view.files.contains_key(&alpha));
+                });
+                Ok(())
+            },
+        )
+    }
 }

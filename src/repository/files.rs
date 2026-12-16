@@ -759,7 +759,7 @@ pub(crate) fn check_ignored_paths(
         input.write_all(&[0])?;
     }
     input.rewind()?;
-    let output = crate::process::background("git")
+    let output = crate::process::background_in_shell("git")
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(root)

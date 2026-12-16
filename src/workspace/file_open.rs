@@ -533,7 +533,7 @@ impl Workspace {
                 None,
                 None,
             ),
-            FileOpen::Locate { position, .. } => (false, None, position, None),
+            FileOpen::Locate { position, .. } => (true, None, position, None),
             FileOpen::History {
                 index,
                 position,
@@ -790,7 +790,7 @@ impl Workspace {
     ) {
         self.capture_active_file_position(cx);
         let previous = self.tabs.active().map(Path::to_owned);
-        let preview = preview && !path.is_absolute() && !self.tab_is_dirty(path);
+        let preview = preview && !self.standalone_state.standalone && !self.tab_is_dirty(path);
         if let Some(replaced) = self.tabs.open(path.to_owned(), preview) {
             if let Some(mut old) = self.files.remove(&replaced) {
                 Self::detach_open_file_lsp(&mut old, cx);
@@ -1532,7 +1532,7 @@ impl Workspace {
         self.request_file(
             path,
             FileOpen::Select {
-                preview: false,
+                preview: true,
                 position,
             },
             window,

@@ -49,6 +49,7 @@ enum PendingKind {
     SetThinkingLevel { level: String },
     ForkMessages,
     Fork,
+    Compact,
     Commands,
     Generic { command: &'static str },
 }
@@ -91,18 +92,24 @@ impl PiDriver {
             supports_session_fork: false,
             supports_session_rename: true,
             supports_modes: false,
+            supports_session_delete: true,
+            supports_session_close: false,
+            supports_session_read: false,
+            supports_in_place_rewind: false,
         }
     }
 
     pub(crate) fn start(endpoint: AgentEndpoint, launch: AgentLaunch) -> Result<Self> {
         let mut command = match &endpoint {
             AgentEndpoint::Local => {
-                let mut cmd = crate::process::background(&launch.profile.command);
+                let env = crate::process::shell_environment();
+                let mut cmd = crate::process::background_with_env(
+                    &launch.profile.command,
+                    env.as_deref(),
+                    Some(&launch.profile.env),
+                );
                 cmd.args(super::launch_args(&launch));
                 cmd.current_dir(&launch.cwd);
-                if !launch.profile.env.is_empty() {
-                    cmd.envs(&launch.profile.env);
-                }
                 cmd
             }
             AgentEndpoint::Remote(ssh) => ssh.agent_command(&launch)?,
@@ -183,6 +190,7 @@ struct PiSession {
     next_message_seq: u64,
     startup: Option<StartupAccumulator>,
     is_streaming: bool,
+    is_compacting: bool,
     streaming_assistant: Option<StreamingAssistant>,
     pending_non_assistant_ids: VecDeque<(String, String)>,
 }
@@ -205,6 +213,7 @@ impl PiSession {
                 ..Default::default()
             }),
             is_streaming: false,
+            is_compacting: false,
             streaming_assistant: None,
             pending_non_assistant_ids: VecDeque::new(),
         }
@@ -432,10 +441,7 @@ impl PiSession {
                 if let Some(instructions) = custom_instructions {
                     payload.insert("customInstructions".into(), json!(instructions));
                 }
-                self.send_rpc(
-                    PendingKind::Generic { command: "compact" },
-                    Value::Object(payload),
-                );
+                self.send_rpc(PendingKind::Compact, Value::Object(payload));
             }
             AgentCommand::SetAutoCompaction { enabled } => {
                 self.send_rpc(
@@ -512,6 +518,9 @@ impl PiSession {
             }
             AgentCommand::ListSessions
             | AgentCommand::ListSessionsMore { .. }
+            | AgentCommand::DeleteSession { .. }
+            | AgentCommand::CloseSession { .. }
+            | AgentCommand::ReadSession { .. }
             | AgentCommand::SetMode { .. }
             | AgentCommand::SetConfigOption { .. }
             | AgentCommand::ForkSession
@@ -540,13 +549,22 @@ impl PiSession {
                 self.is_streaming = true;
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
             }
-            "agent_end" => {}
+            "agent_end" => {
+                let will_retry = record
+                    .get("willRetry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !will_retry {
+                    self.flush_unfinished_streaming_assistant(false);
+                }
+            }
             "agent_settled" => {
                 self.is_streaming = false;
                 let aborted = record
                     .get("aborted")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.flush_unfinished_streaming_assistant(aborted);
                 self.emit(AgentEvent::AgentSettled { aborted });
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
                 self.send_rpc(
@@ -587,6 +605,7 @@ impl PiSession {
                 }
             }
             "compaction_start" => {
+                self.is_compacting = true;
                 let reason = record
                     .get("reason")
                     .and_then(Value::as_str)
@@ -596,6 +615,7 @@ impl PiSession {
                 self.emit(AgentEvent::CompactionStarted { reason });
             }
             "compaction_end" => {
+                self.is_compacting = false;
                 let reason = record
                     .get("reason")
                     .and_then(Value::as_str)
@@ -719,6 +739,7 @@ impl PiSession {
                     AgentSessionSnapshot::default()
                 };
                 self.is_streaming = snapshot.is_streaming;
+                self.is_compacting = snapshot.is_compacting;
                 if let Some(startup) = &mut self.startup {
                     startup.state = Some(snapshot);
                     startup.remaining = startup.remaining.saturating_sub(1);
@@ -784,6 +805,7 @@ impl PiSession {
                 if let Some(data) = data {
                     let snapshot = parse_state_snapshot(data);
                     self.is_streaming = snapshot.is_streaming;
+                    self.is_compacting = snapshot.is_compacting;
                     self.emit(AgentEvent::SessionInfoChanged {
                         name: snapshot.session_name,
                         session_id: snapshot.session_id,
@@ -963,6 +985,9 @@ impl PiSession {
             }
             PendingKind::Fork => {
                 if !success {
+                    self.emit(AgentEvent::ForkFailed {
+                        error: error.to_owned(),
+                    });
                     self.emit(AgentEvent::Error(error.to_owned()));
                     return;
                 }
@@ -970,13 +995,38 @@ impl PiSession {
                     .and_then(|d| d.get("cancelled"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !cancelled {
+                if cancelled {
+                    self.emit(AgentEvent::ForkFailed {
+                        error: String::new(),
+                    });
+                } else {
                     let restored_text = data
                         .and_then(|d| d.get("text").and_then(Value::as_str).or_else(|| d.as_str()))
                         .unwrap_or_default()
                         .to_owned();
                     self.emit(AgentEvent::Forked { restored_text });
                     self.handle_command(AgentCommand::RefreshState);
+                }
+            }
+            PendingKind::Compact => {
+                if !success {
+                    self.emit(AgentEvent::Error(error.to_owned()));
+                    if self.is_compacting {
+                        self.is_compacting = false;
+                        self.emit(AgentEvent::CompactionEnded {
+                            reason: "manual".into(),
+                            summary: None,
+                            aborted: error.to_ascii_lowercase().contains("cancel"),
+                            will_retry: false,
+                            error_message: Some(error.to_owned()),
+                        });
+                        let next_state = if self.is_streaming {
+                            AgentRunState::Streaming
+                        } else {
+                            AgentRunState::Idle
+                        };
+                        self.emit(AgentEvent::RunStateChanged(next_state));
+                    }
                 }
             }
             PendingKind::Generic { command } => {
@@ -1231,32 +1281,102 @@ impl PiSession {
         self.emit(event);
     }
 
+    fn flush_unfinished_streaming_assistant(&mut self, aborted: bool) {
+        let Some(mut assistant) = self.streaming_assistant.take() else {
+            return;
+        };
+        settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
+        self.emit(AgentEvent::MessageUpdated {
+            id: assistant.id.clone(),
+            blocks: assistant.blocks.clone(),
+            usage: assistant.usage.clone(),
+        });
+        self.emit(AgentEvent::MessageEnded {
+            item: TranscriptItem::Assistant {
+                id: assistant.id,
+                blocks: assistant.blocks,
+                model: None,
+                provider: None,
+                usage: assistant.usage,
+                stop_reason: aborted.then(|| "aborted".to_owned()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+        });
+    }
+
     fn handle_message_end(&mut self, record: &Value) {
         let Some(message) = record.get("message") else {
             return;
         };
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let id = if role == "assistant" {
-            self.streaming_assistant
-                .take()
-                .map(|assistant| assistant.id)
-                .unwrap_or_else(|| self.next_msg_id())
-        } else if let Some(pos) = self
-            .pending_non_assistant_ids
-            .iter()
-            .position(|(pending_role, _)| pending_role == role)
-        {
-            self.pending_non_assistant_ids.remove(pos).unwrap().1
+        let prev_streaming = if role == "assistant" {
+            self.streaming_assistant.take()
         } else {
-            self.next_msg_id()
+            None
         };
-        if let Some(item) = parse_agent_message(message, &id, false, &self.repo_root) {
+        let id = prev_streaming
+            .as_ref()
+            .map(|assistant| assistant.id.clone())
+            .unwrap_or_else(|| {
+                if role != "assistant"
+                    && let Some(pos) = self
+                        .pending_non_assistant_ids
+                        .iter()
+                        .position(|(pending_role, _)| pending_role == role)
+                {
+                    self.pending_non_assistant_ids.remove(pos).unwrap().1
+                } else {
+                    self.next_msg_id()
+                }
+            });
+        if let Some(mut item) = parse_agent_message(message, &id, false, &self.repo_root) {
             if let TranscriptItem::Assistant {
-                usage: Some(ref usage),
+                ref mut blocks,
+                ref stop_reason,
+                ref usage,
                 ..
             } = item
             {
-                self.emit(AgentEvent::UsageUpdated(usage.clone()));
+                let aborted = matches!(
+                    stop_reason.as_deref(),
+                    Some("aborted" | "cancelled" | "error")
+                );
+                if let Some(prev) = prev_streaming {
+                    for block in blocks.iter_mut() {
+                        if let AssistantBlock::ToolCall {
+                            id: call_id,
+                            status,
+                            partial_output,
+                            output,
+                            is_error,
+                            duration_ms,
+                            ..
+                        } = block
+                            && let Some(AssistantBlock::ToolCall {
+                                status: prev_status,
+                                partial_output: prev_partial,
+                                output: prev_output,
+                                is_error: prev_err,
+                                duration_ms: prev_dur,
+                                ..
+                            }) = prev.blocks.iter().find(|b| {
+                                matches!(b, AssistantBlock::ToolCall { id: prev_id, .. } if prev_id == call_id)
+                            })
+                        {
+                            *status = *prev_status;
+                            *partial_output = prev_partial.clone();
+                            *output = prev_output.clone();
+                            *is_error = *prev_err;
+                            *duration_ms = *prev_dur;
+                        }
+                    }
+                }
+                settle_unfinished_tool_calls(blocks, aborted);
+                if let Some(usage) = usage {
+                    self.emit(AgentEvent::UsageUpdated(usage.clone()));
+                }
             }
             self.emit(AgentEvent::MessageEnded { item });
         }
@@ -2098,4 +2218,30 @@ pub(crate) fn extract_repo_paths(args: &Value, repo_root: &Path) -> Vec<String> 
         }
     }
     out
+}
+
+fn settle_unfinished_tool_calls(blocks: &mut [AssistantBlock], aborted: bool) {
+    for block in blocks {
+        if let AssistantBlock::ToolCall {
+            status,
+            output,
+            is_error,
+            ..
+        } = block
+            && matches!(
+                status,
+                ToolCallStatus::Running | ToolCallStatus::StreamingArgs
+            )
+        {
+            if aborted {
+                *status = ToolCallStatus::Error;
+                *is_error = true;
+                if output.is_none() {
+                    *output = Some("Cancelled".into());
+                }
+            } else {
+                *status = ToolCallStatus::Completed;
+            }
+        }
+    }
 }

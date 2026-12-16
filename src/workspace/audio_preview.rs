@@ -121,7 +121,7 @@ impl Drop for Player {
 }
 
 fn playback_command(path: &Path, format: AudioFormat) -> Command {
-    let mut command = crate::process::background("mpv");
+    let mut command = crate::process::background_in_shell("mpv");
     command
         .args([
             "--no-config",

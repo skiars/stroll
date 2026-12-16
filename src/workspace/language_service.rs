@@ -1336,10 +1336,24 @@ impl Workspace {
                         Client::start_with_command(
                             move || {
                                 wait_for_exit();
-                                let mut command = match source {
+                                let env = crate::process::shell_environment();
+                                let command = match source {
                                     CommandSource::Path => {
-                                        if let Some((tools, installed)) = installed {
-                                            tools.command(server, &installed, None, None)?
+                                        if let Some(value) =
+                                            server.executable_variable().and_then(|name| {
+                                                env.as_deref().and_then(|env| {
+                                                    env.get(std::ffi::OsStr::new(name)).cloned()
+                                                })
+                                            })
+                                        {
+                                            server.environment_command(value)
+                                        } else if let Some((tools, installed)) = installed {
+                                            tools.command(
+                                                server,
+                                                &installed,
+                                                None,
+                                                env.as_deref(),
+                                            )?
                                         } else {
                                             anyhow::ensure!(
                                                 server.bundle().is_none(),
@@ -1353,8 +1367,16 @@ impl Workspace {
                                         std::process::Command::new(""),
                                     ),
                                 };
+                                let mut command = crate::process::apply_environment(
+                                    command,
+                                    env.as_deref(),
+                                    None,
+                                );
                                 if tune_rust_malloc
                                     && command.get_envs().all(|(k, _)| k != "MALLOC_ARENA_MAX")
+                                    && !env.as_deref().is_some_and(|env| {
+                                        env.contains_key(std::ffi::OsStr::new("MALLOC_ARENA_MAX"))
+                                    })
                                     && std::env::var_os("MALLOC_ARENA_MAX").is_none()
                                 {
                                     command.env("MALLOC_ARENA_MAX", "2");
@@ -1370,7 +1392,12 @@ impl Workspace {
                         Client::start_with_command(
                             move || {
                                 wait_for_exit();
-                                Ok(command)
+                                let env = crate::process::shell_environment();
+                                Ok(crate::process::apply_environment(
+                                    command,
+                                    env.as_deref(),
+                                    None,
+                                ))
                             },
                             project,
                             options,
@@ -1382,9 +1409,10 @@ impl Workspace {
                         Client::start_with_command(
                             move || {
                                 wait_for_exit();
+                                let env = crate::process::shell_environment();
                                 server.command(
                                     &directory,
-                                    None,
+                                    env.as_deref(),
                                     installed
                                         .as_ref()
                                         .map(|(tools, installed)| (tools, installed)),

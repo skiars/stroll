@@ -37,6 +37,7 @@ const MAX_FILE_MENU_ITEMS: usize = 20;
 enum BuiltinSlashCommand {
     New,
     Fork,
+    Compact,
 }
 
 #[derive(Clone)]
@@ -159,6 +160,9 @@ impl Workspace {
                         "fork" if self.agent_panel.capabilities.supports_session_fork => {
                             Some(BuiltinSlashCommand::Fork)
                         }
+                        "compact" if self.agent_panel.capabilities.supports_compaction => {
+                            Some(BuiltinSlashCommand::Compact)
+                        }
                         _ => None,
                     };
                     push_cmd(
@@ -181,6 +185,14 @@ impl Workspace {
                         t!("agent.fork_session_desc").into_owned(),
                         None,
                         Some(BuiltinSlashCommand::Fork),
+                    );
+                }
+                if self.agent_panel.capabilities.supports_compaction {
+                    push_cmd(
+                        "compact".into(),
+                        t!("agent.compact_context_desc").into_owned(),
+                        None,
+                        Some(BuiltinSlashCommand::Compact),
                     );
                 }
 
@@ -338,6 +350,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agent_panel.read_only_session.is_some() {
+            self.agent_panel.completion = None;
+            cx.notify();
+            return;
+        }
         let Some(state) = self.agent_panel.completion.take() else {
             return;
         };
@@ -352,12 +369,29 @@ impl Workspace {
         {
             let next = format!("{}{}", &current[..start], &current[end..]);
             let trimmed = next.trim().to_owned();
-            self.agent_panel.composer_input.update(cx, |input, cx| {
-                input.set_value(trimmed, window, cx);
-            });
             match builtin {
-                BuiltinSlashCommand::New => self.start_new_agent_session(window, cx),
-                BuiltinSlashCommand::Fork => self.fork_current_agent_session(window, cx),
+                BuiltinSlashCommand::New => {
+                    self.agent_panel.composer_input.update(cx, |input, cx| {
+                        input.set_value(trimmed, window, cx);
+                    });
+                    self.start_new_agent_session(window, cx);
+                }
+                BuiltinSlashCommand::Fork => {
+                    self.agent_panel.composer_input.update(cx, |input, cx| {
+                        input.set_value(trimmed, window, cx);
+                    });
+                    self.fork_current_agent_session(window, cx);
+                }
+                BuiltinSlashCommand::Compact => {
+                    self.agent_panel.composer_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    if trimmed.is_empty() {
+                        self.compact_agent_context(window, cx);
+                    } else {
+                        self.compact_agent_context_with_instructions(Some(trimmed), window, cx);
+                    }
+                }
             }
             cx.notify();
             return;
@@ -576,16 +610,18 @@ impl Workspace {
             .value()
             .trim()
             .is_empty();
+        let is_read_only = self.agent_panel.read_only_session.is_some();
         let can_send = has_prompt_text || !self.agent_panel.attachments.is_empty();
-        let can_compact = !streaming
+        let can_compact = !is_read_only
+            && !streaming
             && self.agent_panel.capabilities.supports_compaction
             && !self.agent_panel.transcript.is_empty();
         let is_editing = self.agent_panel.pending_edit.is_some();
-        let awaiting_fork = self
+        let applying_edit = self
             .agent_panel
             .pending_edit
             .as_ref()
-            .is_some_and(|e| e.awaiting_fork);
+            .is_some_and(|e| e.submitting.is_some());
         let abort_in_flight = self.agent_panel.abort_in_flight;
         let is_focused = self
             .agent_panel
@@ -673,24 +709,28 @@ impl Workspace {
             .rounded(px(12.))
             .bg(colors.elevated)
             .border_1()
-            .border_color(if is_editing {
+            .border_color(if is_read_only {
+                colors.border.opacity(0.45)
+            } else if is_editing {
                 colors.accent.opacity(0.55)
             } else if is_focused {
                 colors.accent.opacity(0.45)
             } else {
                 colors.border.opacity(0.65)
             })
+            .when(is_read_only, |c| c.opacity(0.75))
             .shadow(composer_shadow)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if !window.default_prevented() {
-                        if !this
-                            .agent_panel
-                            .composer_input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window)
+                        if this.agent_panel.read_only_session.is_none()
+                            && !this
+                                .agent_panel
+                                .composer_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
                         {
                             this.focus_agent_composer(window, cx);
                         }
@@ -713,6 +753,9 @@ impl Workspace {
                             return;
                         }
                         "tab" | "enter" if !mods.modified() => {
+                            if this.agent_panel.read_only_session.is_some() {
+                                return;
+                            }
                             window.prevent_default();
                             cx.stop_propagation();
                             this.accept_selected_completion(window, cx);
@@ -730,6 +773,9 @@ impl Workspace {
                 }
 
                 if key == "enter" && mods.alt && !mods.shift && !mods.control && !mods.platform {
+                    if this.agent_panel.read_only_session.is_some() {
+                        return;
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                     let delivery = if this.agent_panel.is_streaming_or_active() {
@@ -758,14 +804,20 @@ impl Workspace {
                 this.move_completion_selection(false, window, cx);
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.agent_panel.completion.is_some() {
+                if this.agent_panel.completion.is_some()
+                    && this.agent_panel.read_only_session.is_none()
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.accept_selected_completion(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
-                if !action.secondary && !action.shift && this.agent_panel.completion.is_some() {
+                if !action.secondary
+                    && !action.shift
+                    && this.agent_panel.completion.is_some()
+                    && this.agent_panel.read_only_session.is_none()
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.accept_selected_completion(window, cx);
@@ -802,7 +854,7 @@ impl Workspace {
                                 .min_w_0()
                                 .gap_1p5()
                                 .items_center()
-                                .child(if awaiting_fork {
+                                .child(if applying_edit {
                                     Spinner::new()
                                         .with_size(gpui_component::Size::XSmall)
                                         .color(colors.accent)
@@ -817,10 +869,17 @@ impl Workspace {
                                         .truncate()
                                         .text_size(micro_size)
                                         .text_color(colors.ink)
-                                        .child(if awaiting_fork {
-                                            t!("agent.editing_preparing")
+                                        .child(if applying_edit {
+                                            t!("agent.editing_applying")
+                                        } else if self
+                                            .agent_panel
+                                            .capabilities
+                                            .supports_in_place_rewind
+                                            || self.agent_panel.capabilities.supports_session_delete
+                                        {
+                                            t!("agent.editing_in_place_banner")
                                         } else {
-                                            t!("agent.editing_message_banner")
+                                            t!("agent.editing_branch_banner")
                                         }),
                                 ),
                         )
@@ -830,6 +889,7 @@ impl Workspace {
                                 .h(px(20.))
                                 .px_1p5()
                                 .label_size(micro_size)
+                                .disabled(applying_edit)
                                 .label(t!("agent.cancel_edit"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_pending_message_edit(window, cx);
@@ -1018,6 +1078,7 @@ impl Workspace {
                                     .appearance(false)
                                     .bordered(false)
                                     .xsmall()
+                                    .disabled(is_read_only)
                                     .text_size(body_size)
                                     .aria_label(t!("agent.title")),
                             ),
@@ -1047,6 +1108,7 @@ impl Workspace {
                                 .debug_selector(|| "agent-attach-file".into())
                                 .size(px(22.))
                                 .flex_shrink_0()
+                                .disabled(is_read_only)
                                 .dropdown_menu_with_anchor(
                                     Anchor::BottomLeft,
                                     move |mut menu, _, cx| {
@@ -1105,6 +1167,7 @@ impl Workspace {
                                     .debug_selector(|| "agent-attach-selection".into())
                                     .size(px(22.))
                                     .flex_shrink_0()
+                                    .disabled(is_read_only)
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             this.attach_active_selection_to_agent(
@@ -1126,6 +1189,7 @@ impl Workspace {
                                         .max_w(px(110.))
                                         .label_size(meta_size)
                                         .label_tooltip_on_overflow()
+                                        .disabled(is_read_only)
                                         .label(current_mode_label)
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
@@ -1194,6 +1258,7 @@ impl Workspace {
                                             .max_w(px(130.))
                                             .label_size(meta_size)
                                             .label_tooltip_on_overflow()
+                                            .disabled(is_read_only)
                                             .label(current_model_label)
                                             .dropdown_menu_with_anchor(
                                                 Anchor::BottomLeft,
@@ -1291,6 +1356,7 @@ impl Workspace {
                                         .max_w(px(96.))
                                         .label_size(meta_size)
                                         .label_tooltip_on_overflow()
+                                        .disabled(is_read_only)
                                         .label(current_thinking)
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
@@ -1418,6 +1484,7 @@ impl Workspace {
                                 .max_w(px(120.))
                                 .label_size(meta_size)
                                 .label_tooltip_on_overflow()
+                                .disabled(is_read_only)
                                 .tooltip(opt.name.clone())
                                 .label(current_label)
                                 .dropdown_menu_with_anchor(
@@ -1585,7 +1652,7 @@ impl Workspace {
                                         .xsmall()
                                         .size(px(22.))
                                         .rounded(px(6.))
-                                        .disabled(!can_send || awaiting_fork)
+                                        .disabled(!can_send || applying_edit || is_read_only)
                                         .icon(Icon::new(IconName::Send).size(px(12.)))
                                         .tooltip(t!("agent.send"))
                                         .on_click(cx.listener(|this, _, window, cx| {

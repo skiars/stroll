@@ -109,64 +109,7 @@ pub(crate) fn resolve_executable(
     env: Option<&HashMap<OsString, OsString>>,
     profile_env: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let candidate = Path::new(command);
-    let has_separator = command.contains(['/', '\\']) || candidate.components().count() > 1;
-    if has_separator {
-        return is_executable_file(candidate).then(|| candidate.to_path_buf());
-    }
-
-    let path_var = profile_env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| env_var("PATH", env))?;
-
-    for directory in std::env::split_paths(&path_var) {
-        if directory.as_os_str().is_empty() {
-            continue;
-        }
-        let joined = directory.join(command);
-        if is_executable_file(&joined) {
-            return Some(joined);
-        }
-        #[cfg(windows)]
-        if candidate.extension().is_none() {
-            let pathext = profile_env
-                .get("PATHEXT")
-                .map(OsString::from)
-                .or_else(|| env_var("PATHEXT", env))
-                .unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"));
-            for ext in pathext.to_string_lossy().split(';') {
-                let ext = ext.trim();
-                if ext.is_empty() {
-                    continue;
-                }
-                let with_ext = directory.join(format!("{command}{ext}"));
-                if is_executable_file(&with_ext) {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::process::resolve_executable_in_env(OsStr::new(command), env, Some(profile_env))
 }
 
 enum ProbeFailure {
@@ -740,4 +683,612 @@ fn strip_yaml_quotes(value: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+#[cfg(feature = "desktop")]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CodexReadOnlySession {
+    pub title: Option<String>,
+    pub messages: Vec<super::protocol::TranscriptItem>,
+    pub usage: Option<super::protocol::AgentUsage>,
+}
+
+/// Reads a persisted Codex rollout `.jsonl` file from `$CODEX_HOME/{sessions,archived_sessions}`
+/// and converts it into normalized transcript items and usage for read-only viewing.
+#[cfg(feature = "desktop")]
+#[allow(dead_code)]
+pub(crate) fn read_codex_session_rollout(
+    session_id: &str,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> anyhow::Result<Option<CodexReadOnlySession>> {
+    let trimmed_id = session_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(codex_home) = codex_home_dir(env) else {
+        return Ok(None);
+    };
+    let Some(path) = find_codex_rollout_file(&codex_home, trimmed_id) else {
+        return Ok(None);
+    };
+
+    let file = File::open(&path)?;
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+
+    let mut title: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut usage: Option<super::protocol::AgentUsage> = None;
+    let mut messages: Vec<super::protocol::TranscriptItem> = Vec::new();
+    let mut pending_blocks: Vec<super::protocol::AssistantBlock> = Vec::new();
+    let mut pending_ts: Option<u64> = None;
+    let mut seq: u64 = 1;
+
+    loop {
+        line_buf.clear();
+        let bytes = reader.read_until(b'\n', &mut line_buf)?;
+        if bytes == 0 {
+            break;
+        }
+        trim_crlf(&mut line_buf);
+        if line_buf.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line_buf) else {
+            continue;
+        };
+
+        let timestamp_ms = parse_codex_timestamp_ms(entry.get("timestamp"));
+        let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = entry.get("payload").unwrap_or(&Value::Null);
+
+        match entry_type {
+            "session_meta" => {
+                if cwd.is_none() {
+                    cwd = payload
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                }
+                let _git_branch = payload
+                    .get("git")
+                    .and_then(|g| g.get("branch"))
+                    .and_then(Value::as_str);
+                if title.is_none() {
+                    title = payload
+                        .get("title")
+                        .or_else(|| payload.get("thread_name"))
+                        .or_else(|| payload.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+            }
+            "response_item" => {
+                let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match payload_type {
+                    "message" => {
+                        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                        let text = payload
+                            .get("content")
+                            .map(extract_codex_message_text)
+                            .unwrap_or_default();
+                        if role == "user" {
+                            flush_codex_assistant(
+                                &mut messages,
+                                &mut pending_blocks,
+                                &mut pending_ts,
+                                &mut seq,
+                            );
+                            if !text.is_empty() {
+                                messages.push(super::protocol::TranscriptItem::User {
+                                    id: alloc_codex_msg_id(&mut seq),
+                                    text,
+                                    timestamp_ms,
+                                });
+                            }
+                        } else if matches!(role, "assistant" | "agent_message") && !text.is_empty()
+                        {
+                            if pending_ts.is_none() {
+                                pending_ts = timestamp_ms;
+                            }
+                            if let Some(super::protocol::AssistantBlock::Text { text: existing }) =
+                                pending_blocks.last_mut()
+                            {
+                                if !existing.is_empty() {
+                                    existing.push('\n');
+                                }
+                                existing.push_str(&text);
+                            } else {
+                                pending_blocks.push(super::protocol::AssistantBlock::Text { text });
+                            }
+                        }
+                    }
+                    "reasoning" => {
+                        let thinking = extract_codex_reasoning_text(payload);
+                        if !thinking.is_empty() {
+                            if pending_ts.is_none() {
+                                pending_ts = timestamp_ms;
+                            }
+                            pending_blocks.push(super::protocol::AssistantBlock::Thinking {
+                                thinking,
+                                redacted: false,
+                            });
+                        }
+                    }
+                    "function_call" | "custom_tool_call" => {
+                        let call_id = payload
+                            .get("call_id")
+                            .or_else(|| payload.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let raw_arg_val = payload.get("arguments").or_else(|| payload.get("input"));
+                        let (arguments, arguments_raw) = match raw_arg_val {
+                            Some(Value::String(s)) => {
+                                let parsed = serde_json::from_str::<Value>(s)
+                                    .unwrap_or_else(|_| Value::String(s.clone()));
+                                (parsed, s.clone())
+                            }
+                            Some(v) if !v.is_null() => {
+                                (v.clone(), serde_json::to_string(v).unwrap_or_default())
+                            }
+                            _ => (Value::Null, String::new()),
+                        };
+                        let repo_paths = cwd
+                            .as_deref()
+                            .map(|root| super::pi::extract_repo_paths(&arguments, root))
+                            .unwrap_or_default();
+                        if pending_ts.is_none() {
+                            pending_ts = timestamp_ms;
+                        }
+                        pending_blocks.push(super::protocol::AssistantBlock::ToolCall {
+                            id: call_id,
+                            name,
+                            arguments,
+                            arguments_raw,
+                            status: super::protocol::ToolCallStatus::Completed,
+                            partial_output: None,
+                            output: None,
+                            is_error: false,
+                            duration_ms: None,
+                            repo_paths,
+                        });
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let call_id = payload
+                            .get("call_id")
+                            .or_else(|| payload.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !call_id.is_empty() {
+                            let (output_text, is_err) = parse_codex_tool_output(payload);
+                            apply_codex_tool_output(
+                                &mut pending_blocks,
+                                &mut messages,
+                                call_id,
+                                output_text,
+                                is_err,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "event_msg" => {
+                let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match payload_type {
+                    "token_count" => {
+                        if let Some(parsed) = parse_codex_token_count(payload) {
+                            usage = Some(parsed);
+                        }
+                    }
+                    "context_compacted" => {
+                        flush_codex_assistant(
+                            &mut messages,
+                            &mut pending_blocks,
+                            &mut pending_ts,
+                            &mut seq,
+                        );
+                        let summary = payload
+                            .get("summary")
+                            .or_else(|| payload.get("message"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Context compacted")
+                            .to_owned();
+                        messages.push(super::protocol::TranscriptItem::CompactionSummary {
+                            id: alloc_codex_msg_id(&mut seq),
+                            summary,
+                            tokens_before: 0,
+                            timestamp_ms,
+                        });
+                    }
+                    "item_completed"
+                        if payload
+                            .get("item")
+                            .and_then(|item| item.get("type"))
+                            .and_then(Value::as_str)
+                            == Some("contextCompaction") =>
+                    {
+                        flush_codex_assistant(
+                            &mut messages,
+                            &mut pending_blocks,
+                            &mut pending_ts,
+                            &mut seq,
+                        );
+                        let summary = payload
+                            .get("item")
+                            .and_then(|item| item.get("summary").or_else(|| item.get("text")))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Context compacted")
+                            .to_owned();
+                        messages.push(super::protocol::TranscriptItem::CompactionSummary {
+                            id: alloc_codex_msg_id(&mut seq),
+                            summary,
+                            tokens_before: 0,
+                            timestamp_ms,
+                        });
+                    }
+                    "thread_name_updated" => {
+                        if let Some(next_title) = payload
+                            .get("thread_name")
+                            .or_else(|| payload.get("title"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            title = Some(next_title.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_codex_assistant(
+        &mut messages,
+        &mut pending_blocks,
+        &mut pending_ts,
+        &mut seq,
+    );
+
+    Ok(Some(CodexReadOnlySession {
+        title,
+        messages,
+        usage,
+    }))
+}
+
+#[cfg(feature = "desktop")]
+fn codex_home_dir(env: Option<&HashMap<OsString, OsString>>) -> Option<PathBuf> {
+    if let Some(codex_home) = env_var("CODEX_HOME", env) {
+        return Some(PathBuf::from(codex_home));
+    }
+    let home = env_var("HOME", env)
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                env_var("USERPROFILE", env).map(PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .or_else(dirs::home_dir)?;
+    Some(home.join(".codex"))
+}
+
+#[cfg(feature = "desktop")]
+fn find_codex_rollout_file(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
+    let exact_name = format!("{session_id}.jsonl");
+    let suffix = format!("-{session_id}.jsonl");
+    for subdir in ["sessions", "archived_sessions"] {
+        let root = codex_home.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file()
+                    && let Some(name) = path.file_name().and_then(OsStr::to_str)
+                    && (name == exact_name || name.ends_with(&suffix))
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "desktop")]
+fn alloc_codex_msg_id(seq: &mut u64) -> String {
+    let id = format!("codex-msg-{}", *seq);
+    *seq += 1;
+    id
+}
+
+#[cfg(feature = "desktop")]
+fn parse_codex_timestamp_ms(val: Option<&Value>) -> Option<u64> {
+    let val = val?;
+    if let Some(ms) = val.as_u64() {
+        return Some(ms);
+    }
+    val.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+}
+
+#[cfg(feature = "desktop")]
+fn flush_codex_assistant(
+    messages: &mut Vec<super::protocol::TranscriptItem>,
+    pending_blocks: &mut Vec<super::protocol::AssistantBlock>,
+    pending_ts: &mut Option<u64>,
+    seq: &mut u64,
+) {
+    if pending_blocks.is_empty() {
+        *pending_ts = None;
+        return;
+    }
+    let blocks = std::mem::take(pending_blocks);
+    let timestamp_ms = pending_ts.take();
+    messages.push(super::protocol::TranscriptItem::Assistant {
+        id: alloc_codex_msg_id(seq),
+        blocks,
+        model: None,
+        provider: None,
+        usage: None,
+        stop_reason: None,
+        error_message: None,
+        streaming: false,
+        timestamp_ms,
+    });
+}
+
+#[cfg(feature = "desktop")]
+fn extract_codex_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str() {
+                    return (!s.is_empty()).then(|| s.to_owned());
+                }
+                let kind = item.get("type").and_then(Value::as_str);
+                if matches!(kind, None | Some("input_text" | "output_text" | "text")) {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn extract_codex_reasoning_text(payload: &Value) -> String {
+    if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
+        let parts: Vec<String> = summary
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[cfg(feature = "desktop")]
+fn parse_codex_tool_output(payload: &Value) -> (Option<String>, bool) {
+    let mut is_error = payload.get("is_error").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            payload.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+        || payload
+            .get("metadata")
+            .and_then(|m| m.get("exit_code"))
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0);
+
+    let Some(output_val) = payload.get("output") else {
+        return (None, is_error);
+    };
+    let text = match output_val {
+        Value::Null => None,
+        Value::String(s) => {
+            if s.trim_start().starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(s)
+                && let Some(obj) = parsed.as_object()
+            {
+                if obj
+                    .get("metadata")
+                    .and_then(|m| m.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| code != 0)
+                    || obj
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+                    || obj.get("error").is_some_and(|e| !e.is_null())
+                {
+                    is_error = true;
+                }
+                obj.get("output")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some(s.clone()))
+            } else {
+                if let Some(rest) = s.trim_start().strip_prefix("Exit code:")
+                    && let Some(code_str) = rest.split_whitespace().next()
+                    && let Ok(code) = code_str.parse::<i64>()
+                    && code != 0
+                {
+                    is_error = true;
+                }
+                (!s.is_empty()).then(|| s.clone())
+            }
+        }
+        Value::Array(_) => {
+            let joined = extract_codex_message_text(output_val);
+            (!joined.is_empty()).then_some(joined)
+        }
+        Value::Object(obj) => {
+            if obj
+                .get("metadata")
+                .and_then(|m| m.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+                || obj
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| code != 0)
+                || obj.get("error").is_some_and(|e| !e.is_null())
+            {
+                is_error = true;
+            }
+            obj.get("output")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| serde_json::to_string_pretty(output_val).ok())
+        }
+        other => Some(other.to_string()),
+    };
+
+    (text, is_error)
+}
+
+#[cfg(feature = "desktop")]
+fn apply_codex_tool_output(
+    pending_blocks: &mut [super::protocol::AssistantBlock],
+    messages: &mut [super::protocol::TranscriptItem],
+    call_id: &str,
+    output_text: Option<String>,
+    is_err: bool,
+) {
+    let apply = |blocks: &mut [super::protocol::AssistantBlock]| -> bool {
+        for block in blocks.iter_mut().rev() {
+            if let super::protocol::AssistantBlock::ToolCall {
+                id,
+                status,
+                output,
+                is_error,
+                ..
+            } = block
+                && id == call_id
+            {
+                *output = output_text.clone();
+                *is_error = is_err;
+                *status = if is_err {
+                    super::protocol::ToolCallStatus::Error
+                } else {
+                    super::protocol::ToolCallStatus::Completed
+                };
+                return true;
+            }
+        }
+        false
+    };
+
+    if apply(pending_blocks) {
+        return;
+    }
+    for msg in messages.iter_mut().rev() {
+        if let super::protocol::TranscriptItem::Assistant { blocks, .. } = msg
+            && apply(blocks)
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn parse_codex_token_count(payload: &Value) -> Option<super::protocol::AgentUsage> {
+    let info = payload.get("info")?;
+    let total = info.get("total_token_usage")?;
+    let input = total
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = total
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = total
+        .get("cached_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = total
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input + output);
+    let context_window = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0);
+    let context_tokens = info
+        .get("last_token_usage")
+        .and_then(|u| u.get("total_tokens").or_else(|| u.get("input_tokens")))
+        .and_then(Value::as_u64)
+        .or_else(|| (total_tokens > 0).then_some(total_tokens));
+    let context_percent = match (context_tokens, context_window) {
+        (Some(c), Some(w)) if w > 0 => Some((c as f64 / w as f64) * 100.0),
+        _ => None,
+    };
+
+    Some(super::protocol::AgentUsage {
+        input,
+        output,
+        cache_read,
+        cache_write: 0,
+        total_tokens,
+        cost_total: 0.0,
+        context_tokens,
+        context_window,
+        context_percent,
+    })
 }

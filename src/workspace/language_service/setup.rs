@@ -19,7 +19,10 @@ enum Source {
 impl Source {
     fn install(&self, bundle: Bundle, progress: impl FnMut(Progress)) -> anyhow::Result<Installed> {
         match self {
-            Self::Local(tools) => tools.install(bundle, None, progress),
+            Self::Local(tools) => {
+                let env = crate::process::shell_environment();
+                tools.install(bundle, env.as_deref(), progress)
+            }
             Self::Remote(ssh, options) => ssh.install_language_tools(options, progress),
         }
     }
@@ -256,7 +259,8 @@ impl Workspace {
             let home = crate::language::language_home()
                 .ok_or_else(|| anyhow::anyhow!("Could not determine the Stroll directory"))?;
             let tools = Tools::new(home)?;
-            let installed = tools.lookup(bundle, None)?;
+            let env = crate::process::shell_environment();
+            let installed = tools.lookup(bundle, env.as_deref())?;
             Ok::<_, anyhow::Error>(Some(Probe {
                 host: "local".into(),
                 source: Source::Local(tools),

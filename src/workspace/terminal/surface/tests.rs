@@ -2215,7 +2215,7 @@ fn terminal_file_links_open_and_position_the_workspace_editor() -> anyhow::Resul
         let view = workspace.read(cx);
         assert!(!view.terminal_maximized());
         assert_eq!(view.tabs.active(), Some(path));
-        assert!(!view.tabs.is_preview(path));
+        assert!(view.tabs.is_preview(path));
         let editor = view.files[path].editor.read(cx);
         assert_eq!(editor.cursor(), source.find('😀').unwrap());
         assert!(editor.focus_handle(cx).is_focused(window));

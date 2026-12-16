@@ -27,7 +27,7 @@ mod network;
 #[cfg(feature = "desktop")]
 pub mod panic_log;
 mod paths;
-mod process;
+pub mod process;
 mod process_memory;
 #[path = "terminal/pty.rs"]
 mod pty;

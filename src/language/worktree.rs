@@ -324,10 +324,16 @@ impl WorktreeServer {
             self.entry.command()
         };
         command.current_dir(project);
-        if let Some(environment) = environment {
-            command.env_clear().envs(environment);
-        }
-        command.envs(&self.entry.server.env);
+        let command = if let Some(environment) = environment {
+            crate::process::apply_environment(
+                command,
+                Some(environment),
+                Some(&self.entry.server.env),
+            )
+        } else {
+            command.envs(&self.entry.server.env);
+            command
+        };
         Ok(command)
     }
 }

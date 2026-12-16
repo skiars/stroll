@@ -239,7 +239,10 @@ impl AgentEndpoint {
         profiles: &[AgentProfile],
     ) -> Result<Vec<AgentProbeResult>> {
         match self {
-            Self::Local => Ok(discovery::probe_profiles(profiles, None)),
+            Self::Local => {
+                let env = crate::process::shell_environment();
+                Ok(discovery::probe_profiles(profiles, env.as_deref()))
+            }
             Self::Remote(ssh) => ssh.probe_agents(profiles),
         }
     }
@@ -249,7 +252,10 @@ impl AgentEndpoint {
         worktree_roots: &[(PathBuf, Option<String>, bool)],
     ) -> Result<Vec<AgentSessionSummary>> {
         match self {
-            Self::Local => Ok(discovery::list_pi_sessions(worktree_roots, None)),
+            Self::Local => {
+                let env = crate::process::shell_environment();
+                Ok(discovery::list_pi_sessions(worktree_roots, env.as_deref()))
+            }
             Self::Remote(ssh) => {
                 let remote_roots: Vec<(PathBuf, Option<String>, bool)> = worktree_roots
                     .iter()
@@ -268,7 +274,10 @@ impl AgentEndpoint {
 
     pub(crate) fn delete_session(&self, path: &Path) -> Result<()> {
         match self {
-            Self::Local => discovery::delete_pi_session_file(path, None),
+            Self::Local => {
+                let env = crate::process::shell_environment();
+                discovery::delete_pi_session_file(path, env.as_deref())
+            }
             // Remote SSH helper deletion is omitted to preserve stroll-remote wire compatibility.
             Self::Remote(_) => Ok(()),
         }

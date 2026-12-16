@@ -41,6 +41,7 @@ fn launch() -> Result<()> {
         PrimaryOrForwarded::Forwarded => return Ok(()),
         PrimaryOrForwarded::Primary(server) => server,
     };
+    stroll::process::warm_shell_environment();
 
     let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
     let (url_tx, url_rx) = async_channel::unbounded::<Vec<String>>();

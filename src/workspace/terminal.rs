@@ -585,7 +585,7 @@ impl Workspace {
                         Ok((path, false)) => this.request_file(
                             path,
                             FileOpen::Select {
-                                preview: false,
+                                preview: true,
                                 position: Some(SourcePosition::Terminal(*position)),
                             },
                             window,

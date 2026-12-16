@@ -1,16 +1,13 @@
 use std::{
-    env,
-    ffi::{CStr, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs::File,
     io,
-    mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, process::CommandExt},
     },
     path::Path,
     process::{Child, Command, Stdio},
-    ptr,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -24,31 +21,7 @@ pub(super) struct Pty {
 }
 
 pub(crate) fn shell() -> OsString {
-    if let Some(shell) = env::var_os("SHELL").filter(|value| !value.is_empty()) {
-        return shell;
-    }
-    // getpwuid_r writes only to this thread's buffers.
-    let mut account = MaybeUninit::uninit();
-    let mut result = ptr::null_mut();
-    let mut buffer = vec![0; 16 * 1024];
-    unsafe {
-        if libc::getpwuid_r(
-            libc::getuid(),
-            account.as_mut_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        ) == 0
-            && !result.is_null()
-            && !(*result).pw_shell.is_null()
-        {
-            let shell = CStr::from_ptr((*result).pw_shell).to_bytes();
-            if !shell.is_empty() {
-                return OsStr::from_bytes(shell).to_owned();
-            }
-        }
-    }
-    "/bin/sh".into()
+    crate::process::user_shell()
 }
 
 #[cfg(feature = "desktop")]
@@ -56,40 +29,14 @@ fn login_environment(
     shell: &OsStr,
     directory: &Path,
     stopping: &AtomicBool,
-) -> Option<std::collections::HashMap<OsString, OsString>> {
-    use std::io::{Read as _, Seek as _};
-
-    let mut output = tempfile::tempfile().ok()?;
-    let mut child = crate::process::login_shell(shell, directory, "-lc")
-        .stdout(output.try_clone().ok()?)
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if !stopping.load(Ordering::Relaxed) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                // The probe owns its process group, including startup commands it spawns.
-                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                _ = child.wait();
-                return None;
-            }
-        }
-    }
-    output.rewind().ok()?;
-    let mut bytes = Vec::new();
-    output.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
-    let mut environment = crate::process::parse_login_environment(&bytes).ok()?;
-    for name in ["PWD", "OLDPWD", "SHLVL", "_"] {
-        environment.remove(OsStr::new(name));
-    }
-    Some(environment)
+) -> Option<crate::process::Environment> {
+    crate::process::probe_shell_environment(
+        shell,
+        directory,
+        "-lc",
+        Duration::from_secs(5),
+        Some(stopping),
+    )
 }
 
 #[cfg(target_os = "linux")]

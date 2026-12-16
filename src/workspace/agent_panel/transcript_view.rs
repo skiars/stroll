@@ -144,9 +144,6 @@ pub(super) enum TranscriptRow {
         message: SharedString,
     },
     WaitingIndicator,
-    ErrorBanner {
-        message: SharedString,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,9 +194,9 @@ pub(in crate::workspace) struct AgentTranscriptView {
     item_row_ranges: Vec<Range<usize>>,
     turns: Vec<TurnEntry>,
     has_waiting_indicator: bool,
-    has_error_banner: bool,
     active_streaming: bool,
     tail_has_visible_assistant: bool,
+    editing_from_item: Option<usize>,
     can_fork: bool,
     fork_entry_ids: HashMap<usize, SharedString>,
     expanded_turns: HashSet<SharedString>,
@@ -238,9 +235,9 @@ impl AgentTranscriptView {
             item_row_ranges: Vec::new(),
             turns: Vec::new(),
             has_waiting_indicator: false,
-            has_error_banner: false,
             active_streaming: false,
             tail_has_visible_assistant: false,
+            editing_from_item: None,
             can_fork: false,
             fork_entry_ids: HashMap::new(),
             expanded_turns: HashSet::new(),
@@ -285,6 +282,17 @@ impl AgentTranscriptView {
         }
     }
 
+    pub(in crate::workspace) fn set_editing_from(
+        &mut self,
+        item_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_from_item != item_idx {
+            self.editing_from_item = item_idx;
+            cx.notify();
+        }
+    }
+
     pub(in crate::workspace) fn sync_fork_state(
         &mut self,
         items: &[TranscriptItem],
@@ -323,7 +331,7 @@ impl AgentTranscriptView {
     pub(in crate::workspace) fn reset_all(
         &mut self,
         items: &[TranscriptItem],
-        last_error: Option<&str>,
+        _last_error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         self.rows.clear();
@@ -336,7 +344,7 @@ impl AgentTranscriptView {
         self.expanded_tool_cache.clear();
         self.text_view_cache.clear();
         self.has_waiting_indicator = false;
-        self.has_error_banner = false;
+        self.editing_from_item = None;
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
 
         let turn_ranges = partition_turns(items);
@@ -370,13 +378,6 @@ impl AgentTranscriptView {
         if should_show_waiting_indicator(self.active_streaming, items) {
             self.rows.push(TranscriptRow::WaitingIndicator);
             self.has_waiting_indicator = true;
-        }
-
-        if let Some(error) = last_error {
-            self.rows.push(TranscriptRow::ErrorBanner {
-                message: SharedString::from(error.to_owned()),
-            });
-            self.has_error_banner = true;
         }
 
         let hints: Vec<Pixels> = self
@@ -451,11 +452,7 @@ impl AgentTranscriptView {
                 });
                 self.list_state
                     .splice_with_height_hints(insert_at..insert_at, hints);
-                if insert_at > 0
-                    && new_len > 0
-                    && !self.has_error_banner
-                    && !self.has_waiting_indicator
-                {
+                if insert_at > 0 && new_len > 0 && !self.has_waiting_indicator {
                     self.list_state.remeasure_items(insert_at - 1..insert_at);
                 }
                 self.sync_waiting_indicator_for_items(items);
@@ -491,8 +488,7 @@ impl AgentTranscriptView {
             self.turns[last_turn_idx].row_range.end += new_len;
             self.list_state
                 .splice_with_height_hints(insert_at..insert_at, hints);
-            if insert_at > 0 && new_len > 0 && !self.has_error_banner && !self.has_waiting_indicator
-            {
+            if insert_at > 0 && new_len > 0 && !self.has_waiting_indicator {
                 self.list_state.remeasure_items(insert_at - 1..insert_at);
             }
             self.sync_waiting_indicator_for_items(items);
@@ -757,46 +753,9 @@ impl AgentTranscriptView {
 
     pub(in crate::workspace) fn set_last_error(
         &mut self,
-        error: Option<&str>,
-        cx: &mut Context<Self>,
+        _error: Option<&str>,
+        _cx: &mut Context<Self>,
     ) {
-        match (self.has_error_banner, error) {
-            (false, None) => {}
-            (true, Some(message)) => {
-                if let Some(TranscriptRow::ErrorBanner { message: existing }) = self.rows.last_mut()
-                    && existing.as_ref() != message
-                {
-                    *existing = SharedString::from(message.to_owned());
-                    let idx = self.rows.len() - 1;
-                    self.list_state.remeasure_items(idx..idx + 1);
-                    cx.notify();
-                }
-            }
-            (false, Some(message)) => {
-                let idx = self.rows.len();
-                let row = TranscriptRow::ErrorBanner {
-                    message: SharedString::from(message.to_owned()),
-                };
-                let hint = estimate_row_height(&row, false);
-                self.rows.push(row);
-                self.has_error_banner = true;
-                self.list_state.splice_with_height_hints(idx..idx, [hint]);
-                if idx > 0 {
-                    self.list_state.remeasure_items(idx - 1..idx);
-                }
-                cx.notify();
-            }
-            (true, None) => {
-                let idx = self.rows.len() - 1;
-                self.rows.pop();
-                self.has_error_banner = false;
-                self.list_state.splice(idx..idx + 1, 0);
-                if idx > 0 {
-                    self.list_state.remeasure_items(idx - 1..idx);
-                }
-                cx.notify();
-            }
-        }
     }
 
     pub(in crate::workspace) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -836,7 +795,7 @@ impl AgentTranscriptView {
     }
 
     fn content_row_end(&self) -> usize {
-        let trailing = (self.has_waiting_indicator as usize) + (self.has_error_banner as usize);
+        let trailing = self.has_waiting_indicator as usize;
         self.rows.len().saturating_sub(trailing)
     }
 
@@ -1039,6 +998,29 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
+    fn row_item_index(&self, index: usize, row: &TranscriptRow) -> Option<usize> {
+        match row {
+            TranscriptRow::User { item_idx, .. }
+            | TranscriptRow::AssistantTextChunk { item_idx, .. }
+            | TranscriptRow::AssistantThinking { item_idx, .. }
+            | TranscriptRow::AssistantError { item_idx, .. }
+            | TranscriptRow::Compaction { item_idx, .. }
+            | TranscriptRow::BranchSummary { item_idx, .. }
+            | TranscriptRow::BashExecution { item_idx, .. }
+            | TranscriptRow::Custom { item_idx, .. }
+            | TranscriptRow::SystemNotice { item_idx, .. } => Some(*item_idx),
+            TranscriptRow::AssistantToolCall { .. } => {
+                self.item_row_ranges.iter().position(|r| r.contains(&index))
+            }
+            TranscriptRow::TurnStepsSummary { .. } => self
+                .turns
+                .iter()
+                .find(|t| t.row_range.contains(&index))
+                .map(|t| t.item_range.start),
+            TranscriptRow::WaitingIndicator => None,
+        }
+    }
+
     fn render_row(&mut self, index: usize, row_count: usize, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         self.last_frame_rendered_rows
@@ -1101,6 +1083,7 @@ impl AgentTranscriptView {
                 body,
                 raw_text,
                 fork_entry_id.as_ref(),
+                self.editing_from_item == Some(*item_idx),
                 cx,
                 colors,
             ),
@@ -1303,39 +1286,23 @@ impl AgentTranscriptView {
                         .child(t!("agent.waiting_for_response")),
                 )
                 .into_any_element(),
-            TranscriptRow::ErrorBanner { message } => {
-                let dismiss_ws = self.workspace.clone();
-                h_flex()
-                    .debug_selector(|| "agent-error-banner".into())
-                    .px_2p5()
-                    .py_2()
-                    .gap_2()
-                    .items_start()
-                    .rounded(px(8.))
-                    .bg(colors.danger.opacity(0.09))
-                    .child(icon(IconName::CircleAlert, colors.danger, 14.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(meta_size)
-                            .text_color(colors.danger)
-                            .child(message.clone()),
-                    )
-                    .child(
-                        compact_icon_button("agent-error-dismiss", IconName::X, t!("common.close"))
-                            .debug_selector(|| "agent-error-dismiss".into())
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .on_click(move |_, _, cx| {
-                                _ = dismiss_ws.update(cx, |this, cx| {
-                                    this.set_agent_last_error(None, cx);
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            }
         };
+
+        let dim_for_edit = self.editing_from_item.is_some_and(|edit_target| {
+            if matches!(row, TranscriptRow::TurnStepsSummary { .. }) {
+                self.turns
+                    .iter()
+                    .find(|t| t.row_range.contains(&index))
+                    .is_some_and(|t| {
+                        t.item_range.start > edit_target
+                            || (t.item_range.start == edit_target
+                                && t.item_range.end > edit_target + 1)
+                    })
+            } else {
+                self.row_item_index(index, &row)
+                    .is_some_and(|idx| idx > edit_target)
+            }
+        });
 
         div()
             .w_full()
@@ -1343,6 +1310,7 @@ impl AgentTranscriptView {
             .px_3()
             .when(index == 0, |row| row.pt_3())
             .pb(bottom_pad)
+            .when(dim_for_edit, |row| row.opacity(0.45))
             .child(inner)
             .into_any_element()
     }
@@ -1356,6 +1324,7 @@ impl AgentTranscriptView {
         body: &SharedString,
         raw_text: &SharedString,
         fork_entry_id: Option<&SharedString>,
+        is_edit_target: bool,
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
@@ -1389,6 +1358,9 @@ impl AgentTranscriptView {
                     .gap_1p5()
                     .rounded(px(10.))
                     .bg(colors.soft)
+                    .when(is_edit_target, |card| {
+                        card.border_1().border_color(colors.accent.opacity(0.65))
+                    })
                     .when(has_chips, |card| {
                         card.child(h_flex().w_full().flex_wrap().gap_1().children(
                             chips.iter().enumerate().map(|(cidx, chip)| {
@@ -1472,6 +1444,7 @@ impl AgentTranscriptView {
                                     _ = edit_ws.update(cx, |this, cx| {
                                         this.edit_agent_from_entry(
                                             entry_id_edit.to_string(),
+                                            item_idx,
                                             window,
                                             cx,
                                         );
@@ -3058,7 +3031,7 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
                 px(52. + lines * 15.)
             }
         }
-        TranscriptRow::AssistantError { message, .. } | TranscriptRow::ErrorBanner { message } => {
+        TranscriptRow::AssistantError { message, .. } => {
             let lines = estimate_wrapped_lines(message, 44).clamp(1, 8) as f32;
             px(24. + lines * 16.)
         }

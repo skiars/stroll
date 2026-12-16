@@ -933,7 +933,11 @@ impl SettingsPage {
         let profiles = self.draft.read(cx).agent.effective_profiles();
         self.agent_probing = true;
         self.agent_probe_task = cx.spawn_in(window, async move |this, cx| {
-            let results = blocking::unblock(move || probe_profiles(&profiles, None)).await;
+            let results = blocking::unblock(move || {
+                let env = crate::process::shell_environment();
+                probe_profiles(&profiles, env.as_deref())
+            })
+            .await;
             _ = this.update(cx, |page, cx| {
                 page.agent_probing = false;
                 page.agent_probes = results;

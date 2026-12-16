@@ -21,6 +21,10 @@ pub(crate) struct AgentCapabilities {
     pub supports_session_fork: bool,
     pub supports_session_rename: bool,
     pub supports_modes: bool,
+    pub supports_session_delete: bool,
+    pub supports_session_close: bool,
+    pub supports_session_read: bool,
+    pub supports_in_place_rewind: bool,
 }
 
 /// Slash command or skill advertised by an agent or discovered locally.
@@ -391,6 +395,15 @@ pub(crate) enum AgentCommand {
     ListSessionsMore {
         cursor: String,
     },
+    DeleteSession {
+        path: PathBuf,
+    },
+    CloseSession {
+        session_id: String,
+    },
+    ReadSession {
+        session_id: String,
+    },
     RefreshState,
     Shutdown,
 }
@@ -527,6 +540,24 @@ pub(crate) enum AgentEvent {
         sessions: Vec<super::AgentSessionSummary>,
         next_cursor: Option<String>,
         append: bool,
+    },
+    SessionOccupied {
+        session_id: String,
+        message: String,
+        can_read: bool,
+    },
+    SessionReadOnlyLoaded {
+        session_id: String,
+        title: Option<String>,
+        messages: Vec<TranscriptItem>,
+        usage: Option<AgentUsage>,
+    },
+    SessionDeleted {
+        session_id: String,
+        error: Option<String>,
+    },
+    ForkFailed {
+        error: String,
     },
     Error(String),
     Exited {

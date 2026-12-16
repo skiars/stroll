@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt,
     button::ButtonVariants as _,
     h_flex,
     input::{Escape as InputEscape, Input},
@@ -39,6 +39,8 @@ impl Workspace {
         let header = self.render_agent_header(lean_coexisting, cx, colors);
         let body = self.render_agent_body(cx, colors);
         let composer = self.render_agent_composer(window, cx, colors);
+        let error_banner = self.render_agent_error_banner(cx, colors);
+        let readonly_banner = self.render_agent_read_only_banner(cx, colors);
         let plan_strip = self.render_agent_plan_strip(cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
@@ -60,6 +62,8 @@ impl Workspace {
             .child(body)
             .when_some(status_strip, |panel, strip| panel.child(strip))
             .when_some(above_widgets, |panel, w| panel.child(w))
+            .when_some(error_banner, |panel, banner| panel.child(banner))
+            .when_some(readonly_banner, |panel, banner| panel.child(banner))
             .when_some(run_status_banner, |panel, banner| panel.child(banner))
             .when_some(plan_strip, |panel, strip| panel.child(strip))
             .when_some(interaction, |panel, bar| panel.child(bar))
@@ -499,6 +503,11 @@ impl Workspace {
 
         if self.agent_panel.transcript.is_empty() {
             if self.agent_panel.session_loading
+                || self
+                    .agent_panel
+                    .read_only_session
+                    .as_ref()
+                    .is_some_and(|r| r.refreshing)
                 || (matches!(self.agent_panel.run_state, AgentRunState::Starting)
                     && self.session.agent_session_path.is_some())
             {
@@ -533,6 +542,169 @@ impl Workspace {
             .clone()
             .cached(div().flex_1().min_h_0().min_w_0().w_full().style().clone())
             .into_any_element()
+    }
+
+    fn has_agent_diagnostic(&self) -> bool {
+        if self.agent_panel.remote_disconnected || self.agent_panel.remote_unsupported {
+            return true;
+        }
+        if self.agent_panel.active_handle.is_some() {
+            return false;
+        }
+        let active_profile = self.active_agent_profile();
+        let active_probe_unavailable = self
+            .agent_panel
+            .probes
+            .iter()
+            .find(|p| p.profile_id == active_profile.id)
+            .is_some_and(|p| !p.available);
+        self.agent_panel.probe_error.is_some()
+            || active_probe_unavailable
+            || self.agent_panel.last_error.is_some()
+    }
+
+    fn render_agent_error_banner(&self, cx: &Context<Self>, colors: Palette) -> Option<AnyElement> {
+        if self.has_agent_diagnostic() {
+            return None;
+        }
+        let error = self.agent_panel.last_error.as_ref()?;
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        Some(
+            h_flex()
+                .id("agent-error-banner")
+                .debug_selector(|| "agent-error-banner".into())
+                .mx_2()
+                .mb_1p5()
+                .px_2p5()
+                .py_2()
+                .gap_2()
+                .flex_shrink_0()
+                .items_start()
+                .rounded(px(8.))
+                .bg(colors.danger.opacity(0.09))
+                .child(icon(IconName::CircleAlert, colors.danger, 14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(meta_size)
+                        .text_color(colors.danger)
+                        .child(error.clone()),
+                )
+                .child(
+                    compact_icon_button(
+                        "agent-error-dismiss",
+                        IconName::X,
+                        t!("agent.dismiss_error"),
+                    )
+                    .debug_selector(|| "agent-error-dismiss".into())
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_agent_last_error(None, cx);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_agent_read_only_banner(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let ro = self.agent_panel.read_only_session.as_ref()?;
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
+        let reason = ro.reason.trim();
+
+        Some(
+            v_flex()
+                .id("agent-readonly-banner")
+                .debug_selector(|| "agent-readonly-banner".into())
+                .mx_2()
+                .mb_1p5()
+                .px_2p5()
+                .py_2()
+                .gap_1p5()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .bg(colors.warning.opacity(0.10))
+                .border_1()
+                .border_color(colors.warning.opacity(0.28))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(icon(IconName::Lock, colors.warning, 13.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(meta_size)
+                                        .font_semibold()
+                                        .text_color(colors.ink)
+                                        .child(t!("agent.readonly_occupied_title")),
+                                ),
+                        )
+                        .when(!reason.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(reason.to_owned()),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            action_button("agent-readonly-retry")
+                                .debug_selector(|| "agent-readonly-retry".into())
+                                .secondary()
+                                .xsmall()
+                                .label(t!("agent.readonly_retry"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.retry_takeover_read_only_session(window, cx);
+                                })),
+                        )
+                        .child(
+                            action_button("agent-readonly-refresh")
+                                .debug_selector(|| "agent-readonly-refresh".into())
+                                .secondary()
+                                .xsmall()
+                                .disabled(ro.refreshing)
+                                .when(ro.refreshing, |btn| {
+                                    btn.icon(Spinner::new().with_size(gpui_component::Size::XSmall))
+                                })
+                                .label(t!("agent.readonly_refresh"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.refresh_read_only_session(window, cx);
+                                })),
+                        )
+                        .when(ro.can_fork, |row| {
+                            row.child(
+                                action_button("agent-readonly-fork")
+                                    .debug_selector(|| "agent-readonly-fork".into())
+                                    .secondary()
+                                    .xsmall()
+                                    .label(t!("agent.readonly_fork"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.fork_read_only_session(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_agent_diagnostic_card(
@@ -1745,7 +1917,10 @@ fn auth_login_command(profile: &crate::agent::AgentProfile, detail: &str) -> Opt
     let lower = detail.to_ascii_lowercase();
     let mentions_auth = lower.contains("authentication")
         || lower.contains("login")
-        || lower.contains("agy")
+        || lower.contains("unauthorized")
+        || lower.contains("credential")
+        || lower.contains("not logged in")
+        || lower.contains("sign in")
         || lower.contains("codex login");
     if !mentions_auth {
         return None;
@@ -1762,5 +1937,31 @@ fn auth_login_command(profile: &crate::agent::AgentProfile, detail: &str) -> Opt
         Some("codex login")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auth_login_command;
+
+    #[test]
+    fn auth_login_command_ignores_non_auth_agy_startup_errors() {
+        let mut profile = crate::agent::AgentProfile::preset_antigravity();
+        profile.command = "/home/badshun/stroll/scripts/agy-acp-proxy.py".into();
+
+        assert_eq!(
+            auth_login_command(
+                &profile,
+                "Failed to start agy: [Errno 2] No such file or directory: 'agy'",
+            ),
+            None
+        );
+        assert_eq!(
+            auth_login_command(
+                &profile,
+                "ACP session/new requires authentication. (Authentication required)",
+            ),
+            Some("agy")
+        );
     }
 }

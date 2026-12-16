@@ -365,8 +365,8 @@ mod desktop_tests {
     use crate::agent::{
         AgentEndpoint, AgentLaunch, ProjectAgentHub,
         acp::{
-            AcpClientCapabilities, AcpDriver, AcpFsCapabilities, AcpInitializeParams,
-            JsonRpcRequest,
+            AcpClientCapabilities, AcpClientSessionCapabilities, AcpDriver, AcpFsCapabilities,
+            AcpInitializeParams, JsonRpcRequest,
         },
         launch_args,
         pi::normalize_repo_path,
@@ -463,6 +463,11 @@ mod desktop_tests {
                             write_text_file: false,
                         },
                         terminal: false,
+                        session: Some(AcpClientSessionCapabilities {
+                            cursors: json!({}),
+                            compaction: json!({}),
+                            notices: json!({}),
+                        }),
                     },
                     client_info: None,
                 })
@@ -1573,20 +1578,25 @@ for raw in sys.stdin.buffer:
     ) -> T {
         let deadline = Instant::now() + timeout;
         let mut seen = Vec::new();
-        while Instant::now() < deadline {
-            match rx.recv_blocking() {
+        loop {
+            match rx.try_recv() {
                 Ok(event) => {
                     if let Some(found) = matcher(&event) {
                         return found;
                     }
                     seen.push(event);
                 }
-                Err(error) => {
-                    panic!("Channel closed before expected event: {error}; seen={seen:?}")
+                Err(async_channel::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        panic!("Timed out waiting for agent event; seen={seen:?}");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    panic!("Channel closed before expected event; seen={seen:?}")
                 }
             }
         }
-        panic!("Timed out waiting for agent event; seen={seen:?}");
     }
 
     #[test]
@@ -4307,5 +4317,1315 @@ for raw in sys.stdin.buffer:
             AgentEvent::RunStateChanged(AgentRunState::Idle) => Some(()),
             _ => None,
         });
+    }
+
+    #[test]
+    fn acp_available_commands_enables_compaction_and_handles_compaction_lifecycle_and_cancel_without_stuck_tool()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-compact-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_compact.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+turn = 0
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-c1"}})
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-c1",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "/compact", "description": "Compact context"}
+                    ],
+                },
+            },
+        })
+    elif method == "session/prompt":
+        turn += 1
+        prompt_text = params["prompt"][0]["text"]
+        if turn == 1:
+            assert prompt_text == "/compact focus on rust", prompt_text
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-c1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-c1",
+                    "update": {
+                        "sessionUpdate": "compaction_summary_chunk",
+                        "compactionId": "cmp-1",
+                        "content": {"type": "text", "text": "Summary part 1. "},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-c1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": "completed",
+                        "summary": "Summary part 1. Summary part 2.",
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-c1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-cmp-2",
+                        "title": "Compact conversation",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-c1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-2",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-compact".into(),
+                    label: "ACP Compact".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_compaction => Some(()),
+            AgentEvent::Error(err) => panic!("unexpected ACP error: {err}"),
+            _ => None,
+        });
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        let init_msg: Value = logged
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v.get("method").and_then(Value::as_str) == Some("initialize"))
+            .unwrap();
+        assert!(
+            init_msg["params"]["clientCapabilities"]["session"]["cursors"].is_object(),
+            "expected client session cursors capability: {init_msg}"
+        );
+        assert!(
+            init_msg["params"]["clientCapabilities"]["session"]["compaction"].is_object(),
+            "expected client session compaction capability: {init_msg}"
+        );
+        assert!(
+            init_msg["params"]["clientCapabilities"]["session"]["notices"].is_object(),
+            "expected client session notices capability: {init_msg}"
+        );
+
+        driver
+            .send(AgentCommand::Compact {
+                custom_instructions: Some("  focus on rust  ".into()),
+            })
+            .unwrap();
+
+        let mut saw_compacting = false;
+        let mut saw_summary_item = false;
+        let mut saw_compaction_ended = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Compacting) => saw_compacting = true,
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::CompactionSummary { summary, .. },
+                } if summary == "Summary part 1. Summary part 2." => {
+                    saw_summary_item = true;
+                }
+                AgentEvent::CompactionEnded {
+                    aborted: false,
+                    summary: Some(summary),
+                    ..
+                } if summary == "Summary part 1. Summary part 2." => {
+                    saw_compaction_ended = true;
+                }
+                AgentEvent::RunStateChanged(AgentRunState::Idle) if saw_compaction_ended => break,
+                AgentEvent::Error(err) => panic!("unexpected ACP error: {err}"),
+                _ => {}
+            }
+        }
+        assert!(saw_compacting);
+        assert!(saw_summary_item);
+        assert!(saw_compaction_ended);
+
+        // Second compaction gets cancelled while tool call is still in_progress.
+        driver
+            .send(AgentCommand::Compact {
+                custom_instructions: None,
+            })
+            .unwrap();
+        let mut saw_settled_tool = false;
+        let mut saw_aborted_compaction = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant { blocks, .. },
+                } => {
+                    if let [
+                        AssistantBlock::ToolCall {
+                            id,
+                            status,
+                            is_error,
+                            output,
+                            ..
+                        },
+                    ] = blocks.as_slice()
+                    {
+                        assert_eq!(id, "tc-cmp-2");
+                        assert_eq!(*status, ToolCallStatus::Error);
+                        assert!(*is_error);
+                        assert_eq!(output.as_deref(), Some("Cancelled"));
+                        saw_settled_tool = true;
+                    }
+                }
+                AgentEvent::CompactionEnded { aborted: true, .. } => {
+                    saw_aborted_compaction = true;
+                }
+                AgentEvent::RunStateChanged(AgentRunState::Idle)
+                    if saw_settled_tool && saw_aborted_compaction =>
+                {
+                    break;
+                }
+                AgentEvent::Error(err) => panic!("unexpected ACP error: {err}"),
+                _ => {}
+            }
+        }
+        assert!(saw_settled_tool);
+        assert!(saw_aborted_compaction);
+    }
+
+    #[test]
+    fn acp_occupied_session_emits_session_occupied_and_reads_via_session_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_occupied.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {
+                        "fork": {},
+                        "_meta": {"sessionRead": {"supported": True}},
+                    },
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-initial"}})
+    elif method == "session/load":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": "Thread already has an active writer",
+                "data": {"reason": "thread_active_writer"},
+            },
+        })
+    elif method == "_session/read":
+        sid = params.get("sessionId")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "session_info_update", "title": "Occupied Title"},
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Hello from occupied"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ro-1",
+                    "title": "Compact conversation",
+                    "status": "in_progress",
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Read-only reply"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "inputTokens": 100,
+                    "outputTokens": 25,
+                    "totalTokens": 125,
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/fork":
+        sid = params.get("sessionId")
+        assert sid == "occupied-s1", sid
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "forked-from-ro"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-occ".into(),
+                    label: "ACP Occupied".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_read => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("occupied-s1"),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err)) => {
+                    panic!("occupied session must not fail driver: {err}");
+                }
+                AgentEvent::SessionOccupied {
+                    session_id,
+                    can_read,
+                    message,
+                } => {
+                    assert_eq!(session_id, "occupied-s1");
+                    assert!(can_read);
+                    assert!(message.contains("active writer"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        driver
+            .send(AgentCommand::ReadSession {
+                session_id: "occupied-s1".into(),
+            })
+            .unwrap();
+
+        let (sid, title, messages, usage) =
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::SessionReadOnlyLoaded {
+                    session_id,
+                    title,
+                    messages,
+                    usage,
+                } => Some((
+                    session_id.clone(),
+                    title.clone(),
+                    messages.clone(),
+                    usage.clone(),
+                )),
+                AgentEvent::Error(err) => panic!("unexpected read error: {err}"),
+                _ => None,
+            });
+        assert_eq!(sid, "occupied-s1");
+        assert_eq!(title.as_deref(), Some("Occupied Title"));
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            TranscriptItem::User { text, .. } if text == "Hello from occupied"
+        ));
+        assert!(matches!(
+            &messages[1],
+            TranscriptItem::Assistant {
+                blocks,
+                streaming: false,
+                ..
+            } if matches!(
+                blocks.as_slice(),
+                [
+                    AssistantBlock::ToolCall {
+                        id,
+                        status: ToolCallStatus::Completed,
+                        ..
+                    },
+                    AssistantBlock::Text { text }
+                ] if id == "tc-ro-1" && text == "Read-only reply"
+            )
+        ));
+        assert_eq!(usage.as_ref().map(|u| u.total_tokens), Some(125));
+
+        driver.send(AgentCommand::ForkSession).unwrap();
+        let forked_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionForked { session_id, .. } => Some(session_id.clone()),
+            AgentEvent::Error(err) => panic!("unexpected fork error: {err}"),
+            _ => None,
+        });
+        assert_eq!(forked_id, "forked-from-ro");
+    }
+
+    #[test]
+    fn acp_switch_session_error_does_not_fail_previous_session_and_closes_old_session_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-switch-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_switch.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"close": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s1"}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "bad-s2":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32002, "message": "corrupt session file"},
+            })
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-switch".into(),
+                    label: "ACP Switch".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("s1") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("bad-s2"),
+            })
+            .unwrap();
+        let mut saw_aborted = false;
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err)) => {
+                    panic!("switch error must not emit RunStateChanged(Failed): {err}");
+                }
+                AgentEvent::SwitchSessionAborted { error: Some(err) }
+                    if err.contains("corrupt session file") =>
+                {
+                    saw_aborted = true;
+                }
+                AgentEvent::Error(err) if err.contains("corrupt session file") => {
+                    saw_error = true;
+                }
+                _ => {}
+            }
+            if saw_aborted && saw_error {
+                break;
+            }
+        }
+        assert!(saw_aborted);
+        assert!(saw_error);
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("good-s3"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("good-s3") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // Wait briefly for session/close("s1") to be written to the mock log.
+        let close_deadline = Instant::now() + Duration::from_secs(2);
+        let mut closed_s1 = false;
+        while Instant::now() < close_deadline {
+            let logged = fs::read_to_string(&log_path).unwrap_or_default();
+            if logged.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                    v.get("method").and_then(Value::as_str) == Some("session/close")
+                        && v["params"]["sessionId"].as_str() == Some("s1")
+                })
+            }) {
+                closed_s1 = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(closed_s1, "expected session/close for s1 after switch");
+    }
+
+    #[test]
+    fn acp_cursor_update_before_turn_enables_fork_even_after_interrupted_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-cursor-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_cursor.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"rewind": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-cur"}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "first prompt":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cur",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "first reply"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif text == "second prompt":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cur",
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "messageId": "u2",
+                        "content": {"type": "text", "text": "second prompt"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cur",
+                    "update": {
+                        "sessionUpdate": "cursor_update",
+                        "cursorId": "before:u2",
+                        "anchor": {"position": "before", "messageId": "u2"},
+                        "capabilities": {"rewind": {}},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cur",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "second reply"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif text == "/compact":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+    elif method == "_session/rewind":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-cur".into(),
+                    label: "ACP Cursor".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_in_place_rewind => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::RunStateChanged(AgentRunState::Idle) => Some(()),
+            _ => None,
+        });
+
+        for prompt in ["first prompt", "second prompt"] {
+            driver
+                .send(AgentCommand::Prompt {
+                    text: prompt.into(),
+                    delivery: DeliveryMode::Normal,
+                    images: Vec::new(),
+                })
+                .unwrap();
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::AgentSettled { .. } => Some(()),
+                _ => None,
+            });
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::RunStateChanged(AgentRunState::Idle) => Some(()),
+                _ => None,
+            });
+        }
+
+        driver
+            .send(AgentCommand::Compact {
+                custom_instructions: None,
+            })
+            .unwrap();
+        let fork_msgs = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs)
+                if msgs.iter().any(|m| m.entry_id == "acp-turn-1") =>
+            {
+                Some(msgs.clone())
+            }
+            _ => None,
+        });
+        assert!(fork_msgs.iter().any(|m| m.text == "second prompt"));
+
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-1".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "second prompt" => Some(()),
+            AgentEvent::Error(err) => panic!("unexpected rewind error: {err}"),
+            _ => None,
+        });
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                    v.get("method").and_then(Value::as_str) == Some("_session/rewind")
+                        && v["params"]["cursorId"].as_str() == Some("before:u2")
+                })
+            }),
+            "expected _session/rewind with before:u2 cursorId, got: {logged}"
+        );
+
+        // Unknown entry_id emits ForkFailed alongside Error.
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-999".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkFailed { error } if error.contains("unknown message") => Some(()),
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn acp_delete_session_and_close_session_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-del-close-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_del_close.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"delete": {}, "close": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-del-main"}})
+    elif method == "session/delete":
+        sid = params.get("sessionId")
+        if sid == "del-fail":
+            emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "busy"}})
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-del".into(),
+                    label: "ACP Delete".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let caps = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_delete => {
+                Some(caps.clone())
+            }
+            _ => None,
+        });
+        assert!(caps.supports_session_delete);
+        assert!(caps.supports_session_close);
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("del-ok"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "del-ok" => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("del-fail"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: Some(err),
+            } if session_id == "del-fail" && err.contains("busy") => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::CloseSession {
+                session_id: "s-del-main".into(),
+            })
+            .unwrap();
+        let close_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_close = false;
+        while Instant::now() < close_deadline {
+            let logged = fs::read_to_string(&log_path).unwrap_or_default();
+            if logged.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                    v.get("method").and_then(Value::as_str) == Some("session/close")
+                        && v["params"]["sessionId"].as_str() == Some("s-del-main")
+                })
+            }) {
+                saw_close = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_close);
+    }
+
+    #[test]
+    fn pi_compact_error_clears_compacting_state_and_emits_compaction_ended() {
+        let caps = crate::agent::pi::PiDriver::capabilities_spec();
+        assert!(caps.supports_session_delete);
+        assert!(!caps.supports_session_close);
+        assert!(!caps.supports_session_read);
+        assert!(!caps.supports_in_place_rewind);
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_compact_err.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({"id": cid, "type": "response", "command": "get_state", "success": True, "data": {"isStreaming": False, "isCompacting": False}})
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": "get_fork_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+    elif ctype == "compact":
+        emit({"type": "compaction_start", "reason": "manual"})
+        emit({"id": cid, "type": "response", "command": "compact", "success": False, "error": "compact cancelled by user"})
+    elif ctype == "fork":
+        emit({"id": cid, "type": "response", "command": "fork", "success": False, "error": "entry missing"})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-cmp-err".into(),
+                    label: "Pi Compact Err".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Compact {
+                custom_instructions: None,
+            })
+            .unwrap();
+        let mut saw_error = false;
+        let mut saw_compaction_ended = false;
+        let mut saw_idle = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::Error(err) if err == "compact cancelled by user" => saw_error = true,
+                AgentEvent::CompactionEnded {
+                    aborted: true,
+                    error_message: Some(err),
+                    ..
+                } if err == "compact cancelled by user" => saw_compaction_ended = true,
+                AgentEvent::RunStateChanged(AgentRunState::Idle) if saw_compaction_ended => {
+                    saw_idle = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_error);
+        assert!(saw_compaction_ended);
+        assert!(saw_idle);
+
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "missing".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkFailed { error } if error == "entry missing" => Some(()),
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn codex_rollout_reader_parses_messages_reasoning_tool_calls_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex-home");
+        let sess_dir = codex_home.join("sessions/2026/05/01");
+        let arch_dir = codex_home.join("archived_sessions");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::create_dir_all(&arch_dir).unwrap();
+
+        let rollout_path = sess_dir.join("rollout-2026-05-01T10-00-00-sess-123.jsonl");
+        let lines = [
+            json!({
+                "timestamp": "2026-05-01T10:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "cwd": "/tmp/codex-repo",
+                    "title": "Fix Codex Rollout",
+                    "git": {"branch": "main"}
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Inspect Cargo.toml"}]
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Check package dependencies"}]
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "call-1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"/tmp/codex-repo/Cargo.toml\"}"
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:04Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-1",
+                    "output": "[package]\nname = \"stroll\""
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:05Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "call_id": "call-2",
+                    "name": "shell",
+                    "input": "cargo check"
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:06Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call-2",
+                    "output": "{\"output\":\"build failed\",\"metadata\":{\"exit_code\":1}}"
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:07Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Build failed on check."}]
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:08Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "context_compacted",
+                    "summary": "Compacted earlier turns"
+                }
+            }),
+            json!({
+                "timestamp": "2026-05-01T10:00:09Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 800,
+                            "output_tokens": 200,
+                            "cached_input_tokens": 300,
+                            "total_tokens": 1000
+                        },
+                        "model_context_window": 4000
+                    }
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&rollout_path, body).unwrap();
+
+        let arch_path = arch_dir.join("arch-456.jsonl");
+        fs::write(
+            &arch_path,
+            serde_json::to_string(&json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": "archived hello"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("CODEX_HOME"), codex_home.into_os_string());
+
+        let loaded = discovery::read_codex_session_rollout("sess-123", Some(&env))
+            .unwrap()
+            .expect("expected rollout session");
+        assert_eq!(loaded.title.as_deref(), Some("Fix Codex Rollout"));
+        assert_eq!(loaded.messages.len(), 3);
+        assert!(matches!(
+            &loaded.messages[0],
+            TranscriptItem::User { text, .. } if text == "Inspect Cargo.toml"
+        ));
+        match &loaded.messages[1] {
+            TranscriptItem::Assistant {
+                blocks, streaming, ..
+            } => {
+                assert!(!streaming);
+                assert_eq!(blocks.len(), 4);
+                assert!(matches!(
+                    &blocks[0],
+                    AssistantBlock::Thinking { thinking, .. } if thinking == "Check package dependencies"
+                ));
+                assert!(matches!(
+                    &blocks[1],
+                    AssistantBlock::ToolCall {
+                        id,
+                        name,
+                        status: ToolCallStatus::Completed,
+                        output: Some(out),
+                        is_error: false,
+                        repo_paths,
+                        ..
+                    } if id == "call-1" && name == "read_file" && out.contains("stroll") && repo_paths == &vec!["Cargo.toml".to_owned()]
+                ));
+                assert!(matches!(
+                    &blocks[2],
+                    AssistantBlock::ToolCall {
+                        id,
+                        name,
+                        status: ToolCallStatus::Error,
+                        output: Some(out),
+                        is_error: true,
+                        ..
+                    } if id == "call-2" && name == "shell" && out == "build failed"
+                ));
+                assert!(matches!(
+                    &blocks[3],
+                    AssistantBlock::Text { text } if text == "Build failed on check."
+                ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+        assert!(matches!(
+            &loaded.messages[2],
+            TranscriptItem::CompactionSummary { summary, .. } if summary == "Compacted earlier turns"
+        ));
+
+        let usage = loaded.usage.expect("expected usage");
+        assert_eq!(usage.input, 800);
+        assert_eq!(usage.output, 200);
+        assert_eq!(usage.cache_read, 300);
+        assert_eq!(usage.total_tokens, 1000);
+        assert_eq!(usage.context_window, Some(4000));
+        assert_eq!(usage.context_percent, Some(25.0));
+
+        let archived = discovery::read_codex_session_rollout("arch-456", Some(&env))
+            .unwrap()
+            .expect("expected archived rollout");
+        assert_eq!(archived.messages.len(), 1);
+        assert!(
+            discovery::read_codex_session_rollout("missing-id", Some(&env))
+                .unwrap()
+                .is_none()
+        );
     }
 }

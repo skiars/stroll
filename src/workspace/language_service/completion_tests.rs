@@ -825,8 +825,10 @@ fn hover_source_links_use_workspace_navigation() -> Result<()> {
         &configuration,
         source,
         caret,
-        |visual, workspace, editor| {
+        |visual, workspace, _editor| {
             let hover_link = |visual: &mut VisualTestContext, url: &str| -> Result<_> {
+                let editor =
+                    visual.update(|_, cx| workspace.read(cx).active_file().unwrap().editor.clone());
                 fs::write(
                     script.with_extension("md"),
                     format!("[Definition](<{url}>)"),
@@ -899,10 +901,18 @@ fn hover_source_links_use_workspace_navigation() -> Result<()> {
                 wait(visual, "return to hover source", |visual| {
                     visual.update(|_, cx| {
                         workspace.read(cx).active_file().is_some_and(|file| {
-                            file.path == main && file.editor.read(cx).cursor() == caret
+                            file.path == main
+                                && file.editor.read(cx).cursor() == caret
+                                && file.language_server.is_some()
+                                && file
+                                    .editor
+                                    .read(cx)
+                                    .range_to_bounds(&(caret..caret + "inspect".len()))
+                                    .is_some()
                         })
                     })
                 })?;
+                frame(visual);
             }
 
             hover_link(visual, "https://example.com/reference")?;
