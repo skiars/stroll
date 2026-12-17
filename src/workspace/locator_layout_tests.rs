@@ -294,8 +294,10 @@ fn locator_projects_switch_tabs_focus_and_worktrees_from_the_keyboard() -> Resul
         assert_eq!(divider.size.width, px(1.));
         let repository_badge = bounds(visual, "locator-project-repository-current-badge");
         let worktree_badge = bounds(visual, "locator-project-worktree-current-badge");
+        let worktree_marker = bounds(visual, "locator-project-worktree-marker:0");
         assert!((repository_row.right() - repository_badge.right() - px(10.)).abs() <= px(1.));
-        assert!((worktree_row.right() - worktree_badge.right() - px(10.)).abs() <= px(1.));
+        assert!((worktree_row.right() - worktree_marker.right() - px(10.)).abs() <= px(1.));
+        assert!(worktree_badge.right() < worktree_marker.left());
     }
     let initial_worktree = visual.update(|_, cx| {
         workspace

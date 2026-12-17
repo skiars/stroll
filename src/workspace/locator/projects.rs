@@ -1,5 +1,6 @@
 use super::*;
 use crate::repository::{Location, Worktree, local_worktrees, project_name};
+use crate::workspace::worktree_marker;
 
 const WORKTREE_CACHE_AGE: Duration = Duration::from_secs(15);
 const WORKTREE_LOOKUP_DELAY: Duration = Duration::from_millis(100);
@@ -27,6 +28,7 @@ struct ProjectRepository {
 struct ProjectWorktree {
     root: PathBuf,
     title: String,
+    main: bool,
     current: bool,
     available: bool,
     remembered: bool,
@@ -224,6 +226,7 @@ impl Workspace {
                         .map(|tree| ProjectWorktree {
                             root: tree.root.clone(),
                             title: tree.reference.clone(),
+                            main: tree.main,
                             current: repository.current && tree.root == repository.root,
                             available: tree.available,
                             remembered: false,
@@ -253,6 +256,7 @@ impl Workspace {
                             } else {
                                 branch.to_owned()
                             },
+                            main: false,
                             current: true,
                             available: true,
                             remembered: false,
@@ -270,6 +274,7 @@ impl Workspace {
                     ProjectWorktree {
                         root: repository.root.clone(),
                         title: t!("locator.last_worktree").into_owned(),
+                        main: false,
                         current: false,
                         available: true,
                         remembered: true,
@@ -606,6 +611,7 @@ impl Workspace {
                                         projects.repository == Some(index),
                                         true,
                                         repo.current.then_some(ProjectRowBadge::Current),
+                                        None,
                                     )
                                     .on_click(
                                         move |event: &ClickEvent, window, cx| {
@@ -676,6 +682,7 @@ impl Workspace {
                                         projects.worktree == Some(index),
                                         available,
                                         badge,
+                                        Some(tree.main),
                                     )
                                     .when(available, |row| {
                                         row.on_click(move |_, window, cx| {
@@ -794,12 +801,26 @@ fn project_row(
     selected: bool,
     available: bool,
     badge: Option<ProjectRowBadge>,
+    worktree_main: Option<bool>,
 ) -> Stateful<Div> {
     let badge_text = badge.map(ProjectRowBadge::label);
-    let label = badge_text.as_ref().map_or_else(
-        || format!("{title} · {path}"),
-        |badge| format!("{title} · {path} · {badge}"),
-    );
+    let kind_text = worktree_main.map(|main| {
+        if main {
+            t!("repository.main_worktree")
+        } else {
+            t!("git.worktree_badge")
+        }
+        .into_owned()
+    });
+    let mut parts = vec![title.as_str()];
+    if let Some(kind) = kind_text.as_deref() {
+        parts.push(kind);
+    }
+    parts.push(path.as_str());
+    if let Some(badge) = badge_text.as_deref() {
+        parts.push(badge);
+    }
+    let label = parts.join(" · ");
     h_flex()
         .id(id)
         .debug_selector(move || format!("{}:{}", id.0, id.1))
@@ -871,4 +892,10 @@ fn project_row(
                         .child(path),
                 ),
         )
+        .when_some(worktree_main, |row, starred| {
+            row.child(
+                worktree_marker(starred, colors)
+                    .debug_selector(move || format!("{}-marker:{}", id.0, id.1)),
+            )
+        })
 }
