@@ -1,6 +1,8 @@
+#[cfg(target_os = "linux")]
+use gpui::AppContext as _;
 use gpui::{
-    AppContext as _, Context, Modifiers, Render, Styled, TestAppContext, TestDispatcher, Window,
-    div, point, prelude::*, px, rgb, size,
+    Context, Modifiers, Render, Styled, TestAppContext, TestDispatcher, Window, div, point,
+    prelude::*, px, rgb, size,
 };
 
 struct ZoomProbe {

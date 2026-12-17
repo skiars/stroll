@@ -1617,8 +1617,9 @@ pub fn serve_lsp(options: &str) -> Result<()> {
                 server.default_command_for_root(&options.project)
             };
             command.current_dir(&options.project);
-            let mut command =
-                crate::process::apply_environment(command, environment.as_ref(), None);
+            let command = crate::process::apply_environment(command, environment.as_ref(), None);
+            #[cfg(target_os = "linux")]
+            let mut command = command;
             #[cfg(target_os = "linux")]
             if server == LanguageServer::Rust
                 && !environment

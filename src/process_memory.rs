@@ -416,6 +416,10 @@ pub(crate) fn host_memory() -> Option<HostMemory> {
     let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
+    #[expect(
+        deprecated,
+        reason = "libc::mach_host_self is deprecated in favor of mach2, which is not a direct dependency"
+    )]
     let ret = unsafe {
         libc::host_statistics64(
             libc::mach_host_self(),

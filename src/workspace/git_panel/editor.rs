@@ -3562,7 +3562,7 @@ impl GitPanel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn review_test_source_offset(&self, offset: usize) -> Option<(PathBuf, usize)> {
         self.editor
             .modified
@@ -3572,7 +3572,7 @@ impl GitPanel {
             .map(|(path, range)| (path, range.start))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn review_test_hidden_selections(
         &self,
         cx: &App,
@@ -3591,7 +3591,7 @@ impl GitPanel {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn review_source_bounds(
         &self,
         position: &DiffLinePosition,

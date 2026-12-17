@@ -2235,17 +2235,18 @@ mod layout_tests {
             });
         });
 
-        // LSP popover includes the Inlay Hints toggle row.
+        // LSP popover no longer includes the Inlay Hints toggle row.
         draw(visual);
         let lsp_trigger = visual
             .debug_bounds("status-language-service")
             .expect("LSP status button");
         visual.simulate_click(lsp_trigger.center(), Modifiers::none());
         draw(visual);
+        assert!(visual.debug_bounds("language-service-memory-bar").is_some());
         assert!(
             visual
                 .debug_bounds("language-service-inlay-hints-row")
-                .is_some()
+                .is_none()
         );
         Ok(())
     }

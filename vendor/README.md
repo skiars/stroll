@@ -72,6 +72,7 @@ The patched crates under `vendor/` correspond to the crates.io releases selected
 - To verify presentation feedback in a native Wayland session, set `STROLL_FRAME_TIMINGS=1` and check `wayland_submit`, `wayland_present_return`, `wayland_callback`, and the compositor's `wayland_presentation` entries.
 - Wayland IME edits retain the last submitted candidate rectangle until GPUI lays out the updated text. The platform tests cover deferred updates and protocol rectangle deduplication. For native verification, compose across a wrap boundary near the end of a long file and check that the rectangle does not alternate between rows in a `WAYLAND_DEBUG=client` trace.
 - macOS AppKit menus use the highest-precedence key binding that matches the menu context, consistent with in-app menus. This keeps the primary shortcut visible when a command has multiple alternatives. Menu bar refreshes wait for the default run-loop mode so replacing the menu cannot interrupt AppKit menu tracking. Run `cargo test --release --locked -p gpui-pre-macos --lib native_menu` on macOS.
+- **`gpui-pre-macos-0.3.12` (`src/window.rs`)**: Scoped `#[expect(deprecated)]` to the `NSFilenamesPboardType` drop-type vector and removed the redundant nested `unsafe` block around `NSPasteboardTypeFileURL` inside the outer `autoreleasepool` `unsafe` block.
 
 ### Scrolling Physics and Wheel Input
 

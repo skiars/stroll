@@ -12,7 +12,9 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Palette, Workspace, app_menu};
+#[cfg(not(target_os = "macos"))]
+use super::app_menu;
+use super::{Palette, Workspace};
 
 #[derive(Clone)]
 pub(crate) struct PaneDrag {

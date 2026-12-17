@@ -1090,12 +1090,12 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
+            let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
             #[expect(
                 deprecated,
                 reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
             )]
-            let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
-            let mut drop_types = vec![NSFilenamesPboardType, unsafe { NSPasteboardTypeFileURL }];
+            let mut drop_types = vec![NSFilenamesPboardType, NSPasteboardTypeFileURL];
             let promise_types = promise_types.to_vec();
             drop_types.extend(promise_types.iter().map(|ty| &**ty));
             let () = msg_send![
