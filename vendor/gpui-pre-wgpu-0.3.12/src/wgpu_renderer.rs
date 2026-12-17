@@ -1788,10 +1788,16 @@ impl WgpuRendererCore {
         let surface = frame_view;
         let can_blur = !scene.backdrop_blurs.is_empty();
         let mut key = std::mem::take(&mut self.resources.retained_key);
+        let mut retained = self.resources.retained.take();
         let region = self
             .resources
             .partial_repaint
-            .then(|| scene.partial_frame(&mut key.scene))
+            .then(|| {
+                scene.partial_frame_with_previous(
+                    retained.as_ref().map(RetainedFrame::partial_frame),
+                    &mut key.scene,
+                )
+            })
             .flatten()
             .and_then(|(bounds, order, overlay)| {
                 Some((
@@ -1838,11 +1844,17 @@ impl WgpuRendererCore {
                 surface,
             ));
         }
-        let mut retained = self.resources.retained.take();
         let mut reuse = false;
         if let Some((rect, _, _)) = region {
+            let tile_source = if key.scene.outside_reused() {
+                retained
+                    .as_ref()
+                    .map_or(&key.scene, RetainedFrame::partial_frame)
+            } else {
+                &key.scene
+            };
             self.atlas
-                .tile_generations(key.scene.atlas_tiles(), &mut key.tiles);
+                .tile_generations(tile_source.atlas_tiles(), &mut key.tiles);
             key.clear = clear_color;
             key.premultiplied_alpha = premultiplied_alpha;
             key.is_bgr = self.is_bgr;
@@ -1851,6 +1863,11 @@ impl WgpuRendererCore {
                     reuse = frame.reuse(&key)
                 }
                 _ => {
+                    if key.scene.outside_reused()
+                        && let Some(old) = retained.as_mut()
+                    {
+                        old.take_outside_into(&mut key.scene);
+                    }
                     retained = Some(RetainedFrame::new(
                         &self.resources.device,
                         frame_view.texture(),
@@ -1868,6 +1885,9 @@ impl WgpuRendererCore {
                 .unwrap()
                 .update_scroll(&mut key, &self.atlas)
         } else {
+            if reuse && let Some(frame) = retained.as_mut() {
+                frame.update_summaries(&mut key);
+            }
             None
         };
         if let Some(([_x, _y, width, height], _, _)) = region

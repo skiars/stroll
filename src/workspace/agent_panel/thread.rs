@@ -21,22 +21,44 @@ use crate::{
     },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
-        Palette, Workspace, action_button, compact_icon_button, file_name, file_tabs::TabDrag,
-        icon, quiet_button, shortcuts, toast, tree_transfer::TreeDrag, ui_code_font,
+        Palette, Workspace, WorkspaceView, action_button, compact_icon_button, file_name,
+        file_tabs::TabDrag, icon, quiet_button, shortcuts, toast, tree_transfer::TreeDrag,
+        ui_code_font,
     },
 };
 
 use super::{attach_agent_path_hover, transcript_view::split_path_and_line};
 
+pub(in crate::workspace) struct AgentHeaderView(pub(super) WeakEntity<Workspace>);
+
+impl Render for AgentHeaderView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_mode(cx.theme().mode);
+        self.0
+            .update(cx, |this, cx| {
+                let lean_coexisting = this.view == WorkspaceView::Editor
+                    && this
+                        .active_file()
+                        .is_some_and(|file| this.lean_infoview_visible(&file.path, cx));
+                this.render_agent_header(lean_coexisting, cx, colors)
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 impl Workspace {
     pub(super) fn render_agent_panel(
         &self,
-        lean_coexisting: bool,
+        _lean_coexisting: bool,
         window: &Window,
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
-        let header = self.render_agent_header(lean_coexisting, cx, colors);
+        let header = self
+            .agent_panel
+            .header_view
+            .clone()
+            .cached(div().w_full().h(px(36.)).flex_shrink_0().style().clone());
         let body = self.render_agent_body(cx, colors);
         let composer = self.render_agent_composer(window, cx, colors);
         let error_banner = self.render_agent_error_banner(cx, colors);
@@ -144,6 +166,8 @@ impl Workspace {
         h_flex()
             .id("agent-header")
             .debug_selector(|| "agent-header".into())
+            .w_full()
+            .min_w_0()
             .h(px(36.))
             .px_2p5()
             .gap_1p5()

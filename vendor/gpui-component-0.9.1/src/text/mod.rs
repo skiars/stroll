@@ -6,13 +6,14 @@ mod style;
 
 pub use compat::{
     Text, TextView, TextViewLayoutState, TextViewPlugin, TextViewPrepaintState, html, markdown,
+    resolve_component_style,
 };
 pub use frontmatter::FrontmatterPlugin;
 pub use gpui_base::text::{
     InlineElement, InlineRenderContext, MarkdownBlockParserFn, MarkdownBlockRenderFn,
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, RangeHighlight,
     RangeHighlightError, RenderedText, SelectionFormat, TableData, TaskToggleEvent, TextViewMotion,
-    TextViewState, data_url_image, markdown_ast,
+    TextViewState, TextViewStyle as BaseTextViewStyle, data_url_image, markdown_ast,
 };
 pub use style::TextViewStyle;
 

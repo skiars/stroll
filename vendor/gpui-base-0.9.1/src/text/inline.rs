@@ -1058,7 +1058,12 @@ impl Inline {
         links.iter().find(|(range, _)| range.contains(&offset))
     }
 
-    fn link_row_bounds(
+    fn live_hitbox_shift(hitbox: &Hitbox, window: &Window) -> Point<Pixels> {
+        let live_bounds = window.hitbox_bounds(hitbox.id).unwrap_or(hitbox.bounds);
+        live_bounds.origin - hitbox.bounds.origin
+    }
+
+    fn link_row_bounds_unclipped(
         layout: &TextLayout,
         hitbox: &Hitbox,
         flow_row: Option<Bounds<Pixels>>,
@@ -1074,6 +1079,15 @@ impl Inline {
             |row| (row.top(), row.size.height),
         );
         Bounds::new(point(hitbox.left(), top), size(hitbox.size.width, height))
+    }
+
+    fn link_row_bounds(
+        layout: &TextLayout,
+        hitbox: &Hitbox,
+        flow_row: Option<Bounds<Pixels>>,
+        position: Point<Pixels>,
+    ) -> Bounds<Pixels> {
+        Self::link_row_bounds_unclipped(layout, hitbox, flow_row, position)
             .intersect(&hitbox.content_mask.bounds)
     }
 
@@ -1529,6 +1543,8 @@ impl Element for Inline {
                     if event.click_count == 3
                         && let Some(line_bounds) = line_bounds
                     {
+                        let shift = Self::live_hitbox_shift(&hitbox, window);
+                        let line_bounds = Bounds::new(line_bounds.origin + shift, line_bounds.size);
                         GlobalState::suppress_text_selection(cx);
                         if let Some(view) = &text_view_state {
                             view.update(cx, |state, cx| {
@@ -1554,20 +1570,24 @@ impl Element for Inline {
                         _ => return,
                     };
 
+                    let shift = Self::live_hitbox_shift(&hitbox, window);
+                    let local_pos = event.position - shift;
                     let Some(range) = selection_for_multi_click(
                         &text,
                         &text_layout,
                         hitbox.bounds,
-                        event.position,
+                        local_pos,
                         kind,
                         align,
                     ) else {
                         return;
                     };
-                    let Some(carets) = range_carets(&text_layout, &range, line_bounds, align)
+                    let Some(mut carets) = range_carets(&text_layout, &range, line_bounds, align)
                     else {
                         return;
                     };
+                    carets.0.origin = carets.0.origin + shift;
+                    carets.1.origin = carets.1.origin + shift;
 
                     let selected_text = text[range.clone()].to_string();
 
@@ -1605,9 +1625,11 @@ impl Element for Inline {
                     if !phase.bubble() {
                         return;
                     }
+                    let shift = Self::live_hitbox_shift(&hitbox, window);
+                    let local_pos = event.position - shift;
                     let link = hitbox
                         .is_hovered(window)
-                        .then(|| Self::link_at(&text_layout, &links, event.position, align))
+                        .then(|| Self::link_at(&text_layout, &links, local_pos, align))
                         .flatten();
                     let updated = link.map(|(range, _)| range.clone());
                     if hovered_link != updated {
@@ -1619,18 +1641,21 @@ impl Element for Inline {
                     if let Some((_, link)) =
                         link.filter(|_| window.is_pointer_motion() && !event.dragging())
                     {
+                        let mut row_bounds = Self::link_row_bounds_unclipped(
+                            &text_layout,
+                            &hitbox,
+                            flow_row,
+                            local_pos,
+                        );
+                        row_bounds.origin = row_bounds.origin + shift;
+                        let bounds = row_bounds.intersect(&hitbox.content_mask.bounds);
                         view.update(cx, |state, cx| {
                             state.show_link_tooltip(
                                 LinkTooltipTarget {
                                     owner,
                                     url: link.url.clone(),
                                     position: event.position,
-                                    bounds: Self::link_row_bounds(
-                                        &text_layout,
-                                        &hitbox,
-                                        flow_row,
-                                        event.position,
-                                    ),
+                                    bounds,
                                 },
                                 window,
                                 cx,
@@ -1670,9 +1695,8 @@ impl Element for Inline {
                         return;
                     }
 
-                    if let Some((_, link)) =
-                        Self::link_at(&text_layout, &links, event.position, align)
-                    {
+                    let local_pos = event.position - Self::live_hitbox_shift(&hitbox, window);
+                    if let Some((_, link)) = Self::link_at(&text_layout, &links, local_pos, align) {
                         TextSelection::end(window, cx);
                         cx.stop_propagation();
                         let click = ClickEvent::Mouse(MouseClickEvent {

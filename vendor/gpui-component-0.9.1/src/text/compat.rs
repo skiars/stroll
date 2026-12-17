@@ -4,7 +4,7 @@ use gpui::{
     SharedString, StyleRefinement, Styled, Task, Window,
 };
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat,
@@ -41,6 +41,7 @@ pub struct TextView {
     id: ElementId,
     inner: gpui_base::TextView,
     text_style: Option<TextViewStyle>,
+    base_style: Option<gpui_base::TextViewStyle>,
     motion: Option<TextViewMotion>,
     code_languages: Option<super::CodeLanguages>,
     compact_preview: bool,
@@ -81,6 +82,7 @@ impl TextView {
             id: ElementId::Name(state.entity_id().to_string().into()),
             inner: gpui_base::TextView::new(state),
             text_style: None,
+            base_style: None,
             motion: None,
             stream_fade: None,
             code_languages: None,
@@ -96,6 +98,7 @@ impl TextView {
             id: id.clone(),
             inner: gpui_base::TextView::markdown(id, text),
             text_style: None,
+            base_style: None,
             motion: None,
             stream_fade: None,
             code_languages: None,
@@ -111,6 +114,7 @@ impl TextView {
             id: id.clone(),
             inner: gpui_base::TextView::html(id, text),
             text_style: None,
+            base_style: None,
             motion: None,
             stream_fade: None,
             code_languages: None,
@@ -139,9 +143,24 @@ impl TextView {
         self.inner = self.inner.image_source_with_block(resolver);
         self
     }
+    /// Like [`Self::image_source_with_block`], with a shared resolver.
+    #[doc(hidden)]
+    pub fn shared_image_source(
+        mut self,
+        resolver: Arc<dyn Fn(&gpui::SharedUri, Option<usize>) -> gpui::ImageSource + Send + Sync>,
+    ) -> Self {
+        self.inner = self.inner.shared_image_source(resolver);
+        self
+    }
     /// Sets the style, folded onto the one derived from the active theme.
     pub fn style(mut self, style: TextViewStyle) -> Self {
         self.text_style = Some(style);
+        self
+    }
+    /// Sets a pre-resolved [`gpui_base::TextViewStyle`] directly, bypassing
+    /// per-frame theme resolution.
+    pub fn base_style(mut self, style: gpui_base::TextViewStyle) -> Self {
+        self.base_style = Some(style);
         self
     }
     /// Sets whether the text can be selected with the mouse.
@@ -214,6 +233,15 @@ impl TextView {
         self.inner = self.inner.code_block_actions(f);
         self
     }
+    /// Like [`Self::code_block_actions`], with a shared builder.
+    #[doc(hidden)]
+    pub fn shared_code_block_actions(
+        mut self,
+        f: Arc<dyn Fn(&CodeBlock, &mut Window, &mut App) -> AnyElement + Send + Sync>,
+    ) -> Self {
+        self.inner = self.inner.shared_code_block_actions(f);
+        self
+    }
     /// Renders an element in the corner of every table.
     pub fn table_actions<F, E>(mut self, f: F) -> Self
     where
@@ -231,12 +259,30 @@ impl TextView {
         self.inner = self.inner.on_link_click(f);
         self
     }
+    /// Like [`Self::on_link_click`], with a shared handler.
+    #[doc(hidden)]
+    pub fn shared_link_click_handler(
+        mut self,
+        f: Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>,
+    ) -> Self {
+        self.inner = self.inner.shared_link_click_handler(f);
+        self
+    }
     /// Handles clicks on rendered images instead of following an image link.
     pub fn on_image_click<F>(mut self, f: F) -> Self
     where
         F: Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.inner = self.inner.on_image_click(f);
+        self
+    }
+    /// Like [`Self::on_image_click`], with a shared handler.
+    #[doc(hidden)]
+    pub fn shared_image_click_handler(
+        mut self,
+        f: Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>,
+    ) -> Self {
+        self.inner = self.inner.shared_image_click_handler(f);
         self
     }
     /// Handles right clicks on rendered images with their optional enclosing link.
@@ -268,6 +314,20 @@ impl TextView {
         P: Fn(&SharedString) -> bool + Send + Sync + 'static,
     {
         self.inner = self.inner.interactive_link_tooltip(builder, interactive);
+        self
+    }
+    /// Like [`Self::interactive_link_tooltip`], with shared handlers.
+    #[doc(hidden)]
+    pub fn shared_interactive_link_tooltip(
+        mut self,
+        builder: Arc<
+            dyn Fn(&SharedString, &mut Window, &mut App) -> Task<Option<AnyView>> + Send + Sync,
+        >,
+        interactive: Arc<dyn Fn(&SharedString) -> bool + Send + Sync>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .shared_interactive_link_tooltip(builder, interactive);
         self
     }
 
@@ -369,7 +429,22 @@ impl Element for TextView {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut inner = self.inner.clone();
-        if let Some(style) = self.text_style.clone() {
+        if let Some(style) = self.base_style.clone() {
+            let style = if self.compact_preview {
+                style
+                    .with_compact_tables()
+                    .with_code_line_start(self.code_lines.map(|(start, _)| start))
+                    .with_code_highlight_line(self.code_lines.and_then(|(_, line)| line))
+            } else {
+                style
+            };
+            let style = if self.first_block_right_inset != gpui::Pixels::ZERO {
+                style.with_first_block_right_inset(self.first_block_right_inset)
+            } else {
+                style
+            };
+            inner = inner.style(style);
+        } else if let Some(style) = self.text_style.clone() {
             // `request_layout` runs every frame, so this asks whether the
             // caller ever replaced the theme -- a pointer comparison against
             // the shared default -- rather than comparing two whole themes
@@ -463,7 +538,7 @@ impl Element for TextView {
 /// partially, so each one is refined onto the themed value rather than
 /// replacing it -- a caller who set only `white_space` keeps the themed
 /// padding and colors.
-pub(super) fn resolve_component_style(
+pub fn resolve_component_style(
     theme: &crate::Theme,
     legacy: TextViewStyle,
 ) -> gpui_base::TextViewStyle {

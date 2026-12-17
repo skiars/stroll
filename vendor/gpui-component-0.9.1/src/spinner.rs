@@ -5,6 +5,8 @@ use gpui::{
 };
 use instant::Duration;
 
+const SPINNER_MAX_FPS: f32 = 20.0;
+
 /// A cycling loading spinner.
 #[derive(IntoElement)]
 pub struct Spinner {
@@ -66,7 +68,10 @@ impl RenderOnce for Spinner {
                     .when_some(self.color, |this, color| this.text_color(color))
                     .with_animation(
                         "circle",
-                        Animation::new(self.speed).repeat().with_easing(self.easing),
+                        Animation::new(self.speed)
+                            .repeat()
+                            .with_easing(self.easing)
+                            .with_max_fps(SPINNER_MAX_FPS),
                         |this, delta| this.transform(Transformation::rotate(percentage(delta))),
                     ),
             )
@@ -93,6 +98,20 @@ mod tests {
         let window = cx.open_window(size(px(100.), px(100.)), |_, _| SpinnerHost);
         cx.run_until_parked();
 
+        assert_eq!(
+            window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn spinner_throttles_frames_to_20_fps(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| SpinnerHost);
+        cx.run_until_parked();
+
+        // Throttled to 20 FPS via timer, so no per-vsync animation frame is scheduled.
         assert_eq!(
             window
                 .update(cx, |_, window, cx| window.simulate_next_frame(cx))

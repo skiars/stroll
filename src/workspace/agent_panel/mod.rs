@@ -505,6 +505,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) interaction_selected: usize,
 
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
+    pub(crate) header_view: Entity<thread::AgentHeaderView>,
     pub(crate) transcript_view: Entity<AgentTranscriptView>,
     pub(crate) repo_files_cache: Vec<String>,
     pub(crate) repo_dirs_cache: Vec<String>,
@@ -629,6 +630,7 @@ impl AgentPanelState {
         let transcript_list = ListState::new(0, ListAlignment::Top, TRANSCRIPT_OVERDRAW)
             .with_width_independent_heights();
         let workspace_weak = cx.weak_entity();
+        let header_view = cx.new(|_| thread::AgentHeaderView(workspace_weak.clone()));
         let transcript_view =
             cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, cx));
 
@@ -701,6 +703,7 @@ impl AgentPanelState {
             completion_scroll: ScrollHandle::new(),
             interaction_selected: 0,
             tool_repo_paths: HashMap::new(),
+            header_view,
             transcript_view,
             repo_files_cache: Vec::new(),
             repo_dirs_cache: Vec::new(),

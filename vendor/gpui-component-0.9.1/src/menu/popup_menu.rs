@@ -857,11 +857,9 @@ impl PopupMenu {
         I: Into<OwnedMenuItem>,
     {
         let items: Vec<OwnedMenuItem> = items.into_iter().map(Into::into).collect();
-        let has_icons = items.iter().any(|item| {
-            item.icon()
-                .and_then(|icon| icon.asset.as_ref())
-                .is_some()
-        });
+        let has_icons = items
+            .iter()
+            .any(|item| item.icon().and_then(|icon| icon.asset.as_ref()).is_some());
         if has_icons {
             self = self.check_side(Side::Right);
         }
@@ -903,9 +901,7 @@ impl PopupMenu {
                         submenu.name,
                         window,
                         cx,
-                        move |menu, window, cx| {
-                            menu.with_menu_items(sub_items.clone(), window, cx)
-                        },
+                        move |menu, window, cx| menu.with_menu_items(sub_items.clone(), window, cx),
                     )
                 }
                 OwnedMenuItem::SystemMenu(_) => {}
@@ -1747,8 +1743,8 @@ impl Render for PopupMenu {
             .menu_items
             .iter()
             .any(|item| item.has_left_icon(self.check_side));
-        let has_right_check = self.check_side.is_right()
-            && self.menu_items.iter().any(|item| item.is_checked());
+        let has_right_check =
+            self.check_side.is_right() && self.menu_items.iter().any(|item| item.is_checked());
 
         let options = RenderOptions {
             has_left_icon,
@@ -1919,7 +1915,11 @@ mod tests {
             assert_eq!(menu.check_side, Side::Right);
             assert!(matches!(
                 &menu.menu_items[0],
-                PopupMenuItem::Item { icon: Some(_), checked: true, .. }
+                PopupMenuItem::Item {
+                    icon: Some(_),
+                    checked: true,
+                    ..
+                }
             ));
             assert!(matches!(
                 &menu.menu_items[1],

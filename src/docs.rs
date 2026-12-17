@@ -400,18 +400,67 @@ fn prepared_markdown_extensions(
     (extensions, graphics)
 }
 
-pub(crate) fn hover_markdown_extensions(
+pub(crate) fn needs_rich_markdown_extensions(source: &str) -> bool {
+    if source.contains('$') || source.contains("\\[") || source.contains("\\(") {
+        return true;
+    }
+    if (source.contains("```") && (source.contains("mermaid") || source.contains("svg")))
+        || source.contains("~~~")
+    {
+        return true;
+    }
+    if source.contains("[!NOTE]")
+        || source.contains("[!TIP]")
+        || source.contains("[!IMPORTANT]")
+        || source.contains("[!WARNING]")
+        || source.contains("[!CAUTION]")
+    {
+        return true;
+    }
+    (source.contains("[ ]") || source.contains("[x]") || source.contains("[X]"))
+        && source.contains('|')
+}
+
+fn rich_hover_markdown_parts(
     source: &str,
     text: WeakEntity<TextViewState>,
-) -> MarkdownExtensions {
-    let Ok(ast) = parse_markdown(source) else {
-        return MarkdownExtensions::default();
-    };
+) -> Option<(Node, MarkdownExtensions)> {
+    if !needs_rich_markdown_extensions(source) {
+        return None;
+    }
+    let ast = parse_markdown(source).ok()?;
     let (extensions, graphics) = prepared_markdown_extensions(&ast, source, true);
     graphics.observe(move |_, cx| {
         _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
     });
-    extensions
+    Some((ast, extensions))
+}
+
+pub(crate) fn hover_markdown_extensions(
+    source: &str,
+    text: WeakEntity<TextViewState>,
+) -> MarkdownExtensions {
+    rich_hover_markdown_parts(source, text)
+        .map(|(_, extensions)| extensions)
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_hover_text_view(
+    source: impl Into<SharedString>,
+    cx: &mut Context<TextViewState>,
+) -> (TextViewState, MarkdownExtensions) {
+    let source = source.into();
+    if let Some((ast, extensions)) = rich_hover_markdown_parts(source.as_ref(), cx.weak_entity()) {
+        let prepared = PreparedMarkdown::from_mdast(source, ast, extensions.clone());
+        return (
+            TextViewState::from_prepared_markdown(prepared, cx),
+            extensions,
+        );
+    }
+    (
+        TextViewState::markdown(source.as_ref(), cx),
+        MarkdownExtensions::default(),
+    )
 }
 
 // Only follow text whose display order comes directly from its source.
@@ -2148,6 +2197,7 @@ impl Render for DocReader {
         let colors = Palette::for_mode(theme.mode);
         let DocumentMarkdownStyle {
             style,
+            base_style: _,
             inline_code_style: inline_code,
             body_foreground,
             quote_border,
@@ -2509,6 +2559,7 @@ pub(crate) fn code_block_overlay(
 #[derive(Clone)]
 pub(crate) struct DocumentMarkdownStyle {
     pub(crate) style: TextViewStyle,
+    pub(crate) base_style: gpui_component::text::BaseTextViewStyle,
     pub(crate) inline_code_style: StyleRefinement,
     pub(crate) body_foreground: Hsla,
     pub(crate) quote_border: Hsla,
@@ -2578,8 +2629,10 @@ pub(crate) fn document_markdown_style(
     .table_cell(StyleRefinement::default().border_color(theme.transparent))
     .code_block(code_block);
 
+    let base_style = gpui_component::text::resolve_component_style(theme, style.clone());
     DocumentMarkdownStyle {
         style,
+        base_style,
         inline_code_style,
         body_foreground,
         quote_border,

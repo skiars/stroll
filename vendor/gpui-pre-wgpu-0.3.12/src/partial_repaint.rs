@@ -79,6 +79,18 @@ impl RetainedFrame {
         self.target == *target && self.rect == rect
     }
 
+    pub fn partial_frame(&self) -> &PartialFrame {
+        &self.key.scene
+    }
+
+    pub fn update_summaries(&mut self, key: &mut RetainedFrameKey) {
+        self.key.scene.swap_region_summaries(&mut key.scene);
+    }
+
+    pub fn take_outside_into(&mut self, dst: &mut PartialFrame) {
+        dst.restore_reused_outside(&mut self.key.scene);
+    }
+
     pub fn reuse(&self, key: &RetainedFrameKey) -> bool {
         &self.key == key
             && self.scroll_opaque == key.scene.opaque_scroll_background(device_rect(self.rect))
@@ -212,7 +224,11 @@ impl RetainedFrame {
             self.base.as_image_copy(),
             Self::extent(self.rect),
         );
+        let outside_reused = key.scene.outside_reused();
         std::mem::swap(&mut self.key, key);
+        if outside_reused {
+            self.key.scene.restore_reused_outside(&mut key.scene);
+        }
     }
 
     pub fn restore(&self, encoder: &mut wgpu::CommandEncoder) {

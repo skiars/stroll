@@ -8,7 +8,8 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Placement, Sizable as _, Size, StyledExt, Theme, h_flex,
+    ActiveTheme as _, Disableable as _, Placement, Sizable as _, Size, StyledExt, Theme, ThemeMode,
+    h_flex,
     spinner::Spinner,
     text::{CodeLanguages, MarkdownExtensions, TextView, TextViewState},
     v_flex,
@@ -20,23 +21,25 @@ use serde_json::Value;
 use crate::{
     agent::protocol::{AssistantBlock, ForkMessage, ToolCallStatus, TranscriptItem},
     docs::{
-        DocumentMarkdownStyle, document_markdown_style, hover_markdown_extensions,
+        DocumentMarkdownStyle, build_hover_text_view, document_markdown_style,
         link_preview::{LinkPreviewSource, resolve_agent_destination},
+        needs_rich_markdown_extensions,
         online_images::{DisplayedImages, DocumentImages, is_data_url},
     },
     language::resources::LanguageResources,
     lsp::fenced_markdown,
     repository::Repository,
     workspace::{
-        Palette, Workspace, compact_icon_button, file_name, icon, pane_scrollbar, toast,
-        ui_code_font,
+        Palette, Workspace, compact_icon_button, file_name, icon, pane_scrollbar,
+        scroll_viewport_background, toast, ui_code_font,
     },
 };
 
 use super::attach_agent_path_hover;
 
 pub(super) const TRANSCRIPT_OVERDRAW: Pixels = px(240.);
-pub(super) const MAX_TEXT_VIEW_CACHE: usize = 160;
+pub(super) const MAX_TEXT_VIEW_CACHE: usize = 512;
+pub(super) const MAX_ROW_VIEW_POOL: usize = 96;
 pub(super) const LARGE_MARKDOWN_SPLIT_THRESHOLD: usize = 4_096;
 pub(super) const LARGE_MARKDOWN_CHUNK_TARGET: usize = 3_072;
 pub(super) const MAX_INLINE_OUTPUT_BYTES: usize = 16 * 1024;
@@ -162,11 +165,44 @@ pub(in crate::workspace) struct ToolExpandedContent {
     pub(super) is_error: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum CachedRawText {
+    Single(SharedString),
+    Pair(SharedString, SharedString),
+}
+
+impl CachedRawText {
+    fn matches(&self, raw: &RawTextRef<'_>) -> bool {
+        match (self, raw) {
+            (Self::Single(a), RawTextRef::Single(b)) => a.as_ref() == b.as_ref(),
+            (Self::Pair(a1, a2), RawTextRef::Pair(b1, b2)) => {
+                a1.as_ref() == b1.as_ref() && a2.as_ref() == b2.as_ref()
+            }
+            _ => false,
+        }
+    }
+}
+
+enum RawTextRef<'a> {
+    Single(&'a SharedString),
+    Pair(&'a SharedString, &'a SharedString),
+}
+
+impl RawTextRef<'_> {
+    fn into_cached(&self) -> CachedRawText {
+        match self {
+            Self::Single(text) => CachedRawText::Single((*text).clone()),
+            Self::Pair(first, second) => CachedRawText::Pair((*first).clone(), (*second).clone()),
+        }
+    }
+}
+
 struct CachedTextView {
     state: Entity<TextViewState>,
     extensions: MarkdownExtensions,
     has_rich_extensions: bool,
     text: SharedString,
+    raw_text: CachedRawText,
     last_used: u64,
 }
 
@@ -175,9 +211,37 @@ struct StyleCacheKey {
     is_dark: bool,
     body_size_bits: u32,
     code_font: SharedString,
+    bg: Hsla,
     soft_bg: Hsla,
     fg: Hsla,
     highlight_ptr: usize,
+}
+
+type CodeBlockActionsArc =
+    Arc<dyn Fn(&gpui_base::text::CodeBlock, &mut Window, &mut App) -> AnyElement + Send + Sync>;
+type LinkClickArc = Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>;
+type LinkTooltipArc =
+    Arc<dyn Fn(&SharedString, &mut Window, &mut App) -> Task<Option<AnyView>> + Send + Sync>;
+type InteractiveLinkArc = Arc<dyn Fn(&SharedString) -> bool + Send + Sync>;
+type ImageSourceArc = Arc<dyn Fn(&SharedUri, Option<usize>) -> ImageSource + Send + Sync>;
+type ImageClickArc = Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HandlerCacheKey {
+    repository_ptr: usize,
+    code_languages_ptr: usize,
+    theme_mode: ThemeMode,
+}
+
+#[derive(Clone)]
+struct CachedTextViewHandlers {
+    key: HandlerCacheKey,
+    code_block_actions: CodeBlockActionsArc,
+    link_click: LinkClickArc,
+    link_tooltip: LinkTooltipArc,
+    interactive_link: InteractiveLinkArc,
+    image_source: Option<ImageSourceArc>,
+    image_click: Option<ImageClickArc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +251,142 @@ struct TurnEntry {
     item_range: Range<usize>,
     row_range: Range<usize>,
     collapsed: bool,
+}
+
+struct PooledRowView {
+    entity: Entity<TranscriptRowView>,
+    snapshot: CachedRowSnapshot,
+    last_used: u64,
+    notified_generation: u64,
+}
+
+#[derive(Clone)]
+struct CachedRowSnapshot {
+    row: TranscriptRow,
+    is_first: bool,
+    bottom_pad: Pixels,
+    dim_for_edit: bool,
+    colors: Palette,
+    success_color: Hsla,
+    body_size: Pixels,
+    meta_size: Pixels,
+    micro_size: Pixels,
+    code_font: SharedString,
+    style_epoch: u64,
+    handlers_epoch: u64,
+    md_style: DocumentMarkdownStyle,
+    handlers: CachedTextViewHandlers,
+    code_languages: Option<CodeLanguages>,
+    repository: Option<Arc<Repository>>,
+    workspace: WeakEntity<Workspace>,
+    transcript: WeakEntity<AgentTranscriptView>,
+    expanded_thinking: bool,
+    expanded_tool: bool,
+    expanded_tool_content: Option<ToolExpandedContent>,
+    active_streaming: bool,
+    can_fork: bool,
+    is_edit_target: bool,
+    assistant_text_view: Option<(Entity<TextViewState>, MarkdownExtensions)>,
+    user_body_view: Option<Entity<TextViewState>>,
+    thinking_view: Option<Entity<TextViewState>>,
+    tool_views: Option<(
+        Option<Entity<TextViewState>>,
+        Option<Entity<TextViewState>>,
+        Option<(SharedString, Entity<TextViewState>)>,
+    )>,
+    bash_output_view: Option<Entity<TextViewState>>,
+}
+
+impl CachedRowSnapshot {
+    fn same_visual(&self, other: &Self) -> bool {
+        self.row == other.row
+            && self.is_first == other.is_first
+            && self.bottom_pad == other.bottom_pad
+            && self.dim_for_edit == other.dim_for_edit
+            && (
+                self.colors.bg,
+                self.colors.soft,
+                self.colors.hover,
+                self.colors.border,
+                self.colors.ink,
+                self.colors.muted,
+                self.colors.accent,
+                self.colors.danger,
+                self.colors.warning,
+            ) == (
+                other.colors.bg,
+                other.colors.soft,
+                other.colors.hover,
+                other.colors.border,
+                other.colors.ink,
+                other.colors.muted,
+                other.colors.accent,
+                other.colors.danger,
+                other.colors.warning,
+            )
+            && self.success_color == other.success_color
+            && self.body_size == other.body_size
+            && self.meta_size == other.meta_size
+            && self.micro_size == other.micro_size
+            && self.code_font == other.code_font
+            && self.style_epoch == other.style_epoch
+            && self.handlers_epoch == other.handlers_epoch
+            && option_arc_ptr_eq(&self.code_languages, &other.code_languages)
+            && option_arc_ptr_eq(&self.repository, &other.repository)
+            && self.expanded_thinking == other.expanded_thinking
+            && self.expanded_tool == other.expanded_tool
+            && self.expanded_tool_content == other.expanded_tool_content
+            && self.active_streaming == other.active_streaming
+            && self.can_fork == other.can_fork
+            && self.is_edit_target == other.is_edit_target
+            && self
+                .assistant_text_view
+                .as_ref()
+                .map(|(s, _)| s.entity_id())
+                == other
+                    .assistant_text_view
+                    .as_ref()
+                    .map(|(s, _)| s.entity_id())
+            && self.user_body_view.as_ref().map(Entity::entity_id)
+                == other.user_body_view.as_ref().map(Entity::entity_id)
+            && self.thinking_view.as_ref().map(Entity::entity_id)
+                == other.thinking_view.as_ref().map(Entity::entity_id)
+            && match (&self.tool_views, &other.tool_views) {
+                (Some((ad, aa, ao)), Some((bd, ba, bo))) => {
+                    ad.as_ref().map(Entity::entity_id) == bd.as_ref().map(Entity::entity_id)
+                        && aa.as_ref().map(Entity::entity_id) == ba.as_ref().map(Entity::entity_id)
+                        && ao.as_ref().map(|(t, s)| (t, s.entity_id()))
+                            == bo.as_ref().map(|(t, s)| (t, s.entity_id()))
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && self.bash_output_view.as_ref().map(Entity::entity_id)
+                == other.bash_output_view.as_ref().map(Entity::entity_id)
+    }
+}
+
+fn option_arc_ptr_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct TranscriptRowView {
+    snapshot: CachedRowSnapshot,
+    #[cfg(test)]
+    row_render_count: Rc<Cell<usize>>,
+}
+
+impl Render for TranscriptRowView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.row_render_count.set(self.row_render_count.get() + 1);
+
+        self.snapshot.render()
+    }
 }
 
 /// Isolated, virtualized transcript view rendered via `gpui::list(ListState)`.
@@ -212,12 +412,17 @@ pub(in crate::workspace) struct AgentTranscriptView {
     expanded_tools: HashSet<SharedString>,
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
     text_view_cache: HashMap<SharedString, CachedTextView>,
+    row_pool: HashMap<SharedString, PooledRowView>,
     lru_clock: u64,
+    style_epoch: u64,
+    handlers_epoch: u64,
+    notify_generation: u64,
     code_languages: Option<CodeLanguages>,
     repository: Option<Arc<Repository>>,
     displayed_images: Entity<DisplayedImages>,
     image_thumbnails: Entity<ImageThumbnails>,
     cached_md_style: Option<(StyleCacheKey, DocumentMarkdownStyle)>,
+    cached_handlers: Option<CachedTextViewHandlers>,
     last_viewport_width: Rc<Cell<Option<Pixels>>>,
     _theme_subscription: Subscription,
     _image_subscription: Subscription,
@@ -225,6 +430,8 @@ pub(in crate::workspace) struct AgentTranscriptView {
     pub(crate) render_count: Cell<usize>,
     #[cfg(test)]
     pub(crate) last_frame_rendered_rows: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) row_render_count: Rc<Cell<usize>>,
 }
 
 impl AgentTranscriptView {
@@ -237,6 +444,10 @@ impl AgentTranscriptView {
         list_state.set_pixel_aligned_scroll(true);
         let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
             this.cached_md_style = None;
+            this.cached_handlers = None;
+            this.style_epoch += 1;
+            this.handlers_epoch += 1;
+            this.invalidate_all_pooled_rows(cx);
             this.list_state.remeasure();
             cx.notify();
         });
@@ -260,12 +471,17 @@ impl AgentTranscriptView {
             expanded_tools: HashSet::new(),
             expanded_tool_cache: HashMap::new(),
             text_view_cache: HashMap::new(),
+            row_pool: HashMap::new(),
             lru_clock: 0,
+            style_epoch: 0,
+            handlers_epoch: 0,
+            notify_generation: 1,
             code_languages: LanguageResources::installed().code_languages(),
             repository: None,
             displayed_images,
             image_thumbnails,
             cached_md_style: None,
+            cached_handlers: None,
             last_viewport_width: Rc::new(Cell::new(None)),
             _theme_subscription: theme_subscription,
             _image_subscription,
@@ -273,6 +489,8 @@ impl AgentTranscriptView {
             render_count: Cell::new(0),
             #[cfg(test)]
             last_frame_rendered_rows: Cell::new(0),
+            #[cfg(test)]
+            row_render_count: Rc::new(Cell::new(0)),
         }
     }
 
@@ -306,6 +524,9 @@ impl AgentTranscriptView {
         };
         if !same {
             self.code_languages = code_languages;
+            self.cached_handlers = None;
+            self.handlers_epoch += 1;
+            self.invalidate_all_pooled_rows(cx);
             cx.notify();
         }
     }
@@ -325,6 +546,9 @@ impl AgentTranscriptView {
             self.displayed_images = DisplayedImages::new(cx);
             self.image_thumbnails = ImageThumbnails::new(cx);
             self._image_subscription = Self::subscribe_displayed_images(&self.displayed_images, cx);
+            self.cached_handlers = None;
+            self.handlers_epoch += 1;
+            self.invalidate_all_pooled_rows(cx);
             cx.notify();
         }
     }
@@ -333,6 +557,9 @@ impl AgentTranscriptView {
         let should_wait = streaming && !self.tail_has_visible_assistant;
         let waiting_changed = self.reconcile_waiting_indicator(should_wait);
         if self.active_streaming != streaming || waiting_changed {
+            if self.active_streaming != streaming {
+                self.invalidate_all_pooled_rows(cx);
+            }
             self.active_streaming = streaming;
             cx.notify();
         }
@@ -345,6 +572,7 @@ impl AgentTranscriptView {
     ) {
         if self.editing_from_item != item_idx {
             self.editing_from_item = item_idx;
+            self.invalidate_all_pooled_rows(cx);
             cx.notify();
         }
     }
@@ -360,6 +588,7 @@ impl AgentTranscriptView {
         if self.can_fork == can_fork && self.fork_entry_ids == next_map {
             return;
         }
+        let can_fork_changed = self.can_fork != can_fork;
         self.can_fork = can_fork;
         self.fork_entry_ids = next_map;
 
@@ -375,6 +604,15 @@ impl AgentTranscriptView {
                 if *fork_entry_id != next_entry {
                     *fork_entry_id = next_entry;
                     changed_rows.push(row_idx);
+                }
+            }
+        }
+        if can_fork_changed {
+            self.invalidate_all_pooled_rows(cx);
+        } else {
+            for &row_idx in &changed_rows {
+                if let Some(key) = self.rows.get(row_idx).and_then(row_pool_key) {
+                    self.invalidate_pooled_row(&key, cx);
                 }
             }
         }
@@ -399,6 +637,7 @@ impl AgentTranscriptView {
         self.expanded_tools.clear();
         self.expanded_tool_cache.clear();
         self.text_view_cache.clear();
+        self.row_pool.clear();
         self.has_waiting_indicator = false;
         self.editing_from_item = None;
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
@@ -509,6 +748,9 @@ impl AgentTranscriptView {
                 self.list_state
                     .splice_with_height_hints(insert_at..insert_at, hints);
                 if insert_at > 0 && new_len > 0 && !self.has_waiting_indicator {
+                    if let Some(key) = self.rows.get(insert_at - 1).and_then(row_pool_key) {
+                        self.invalidate_pooled_row(&key, cx);
+                    }
                     self.list_state.remeasure_items(insert_at - 1..insert_at);
                 }
                 self.sync_waiting_indicator_for_items(items);
@@ -583,6 +825,12 @@ impl AgentTranscriptView {
             for (offset, new_row) in new_rows.into_iter().enumerate() {
                 let row_idx = old_range.start + offset;
                 if self.rows[row_idx] != new_row {
+                    if let Some(key) = row_pool_key(&self.rows[row_idx]) {
+                        self.invalidate_pooled_row(&key, cx);
+                    }
+                    if let Some(key) = row_pool_key(&new_row) {
+                        self.invalidate_pooled_row(&key, cx);
+                    }
                     self.sync_cached_text_for_row(&new_row, cx);
                     self.rows[row_idx] = new_row;
                     self.list_state.remeasure_items(row_idx..row_idx + 1);
@@ -607,6 +855,14 @@ impl AgentTranscriptView {
         let tail_new: Vec<TranscriptRow> = new_rows.into_iter().skip(common_prefix).collect();
         for row in &tail_new {
             self.sync_cached_text_for_row(row, cx);
+            if let Some(key) = row_pool_key(row) {
+                self.invalidate_pooled_row(&key, cx);
+            }
+        }
+        for idx in splice_start..splice_end {
+            if let Some(key) = row_pool_key(&self.rows[idx]) {
+                self.invalidate_pooled_row(&key, cx);
+            }
         }
         let hints: Vec<Pixels> = tail_new
             .iter()
@@ -638,6 +894,9 @@ impl AgentTranscriptView {
         self.list_state
             .splice_with_height_hints(splice_start..splice_end, hints);
         if old_len == 0 && new_len > 0 && splice_start > 0 {
+            if let Some(key) = self.rows.get(splice_start - 1).and_then(row_pool_key) {
+                self.invalidate_pooled_row(&key, cx);
+            }
             self.list_state
                 .remeasure_items(splice_start - 1..splice_start);
         }
@@ -687,6 +946,7 @@ impl AgentTranscriptView {
                 }
             }
             if let Some(row_idx) = self.find_tool_row_index(call_id) {
+                self.invalidate_pooled_row(&key, cx);
                 self.list_state.remeasure_items(row_idx..row_idx + 1);
                 cx.notify();
             }
@@ -749,6 +1009,14 @@ impl AgentTranscriptView {
         );
         for row in &built.rows {
             self.sync_cached_text_for_row(row, cx);
+            if let Some(key) = row_pool_key(row) {
+                self.invalidate_pooled_row(&key, cx);
+            }
+        }
+        for idx in old_range.clone() {
+            if let Some(key) = row_pool_key(&self.rows[idx]) {
+                self.invalidate_pooled_row(&key, cx);
+            }
         }
         let new_len = built.rows.len();
         let old_len = old_range.len();
@@ -846,6 +1114,21 @@ impl AgentTranscriptView {
     }
 
     #[cfg(test)]
+    pub(crate) fn row_index_of_assistant_text_containing(&self, needle: &str) -> Option<usize> {
+        self.rows.iter().rposition(|row| {
+            matches!(
+                row,
+                TranscriptRow::AssistantTextChunk { text, .. } if text.contains(needle)
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_pool_len(&self) -> usize {
+        self.row_pool.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn list_state(&self) -> &ListState {
         &self.list_state
     }
@@ -930,6 +1213,7 @@ impl AgentTranscriptView {
             && entry.text.as_ref() != text.as_ref()
         {
             entry.text = text.clone();
+            entry.raw_text = CachedRawText::Single(text.clone());
             let text_clone = text.clone();
             entry.state.update(cx, |state, cx| {
                 state.set_text(text_clone.as_ref(), cx);
@@ -950,25 +1234,45 @@ impl AgentTranscriptView {
         if let Some(entry) = self.text_view_cache.get_mut(cache_key) {
             entry.last_used = clock;
             if !streaming && !entry.has_rich_extensions {
-                let mut next_extensions = MarkdownExtensions::default();
-                let next_state = cx.new(|cx| {
-                    next_extensions = hover_markdown_extensions(text.as_ref(), cx.weak_entity());
-                    TextViewState::markdown_with_extensions(
-                        text.as_ref(),
-                        next_extensions.clone(),
-                        cx,
-                    )
-                });
-                entry.state = next_state;
-                entry.extensions = next_extensions;
+                if needs_rich_markdown_extensions(text.as_ref()) {
+                    let mut next_extensions = MarkdownExtensions::default();
+                    let next_state = cx.new(|cx| {
+                        let (state, extensions) = build_hover_text_view(text.clone(), cx);
+                        next_extensions = extensions;
+                        state
+                    });
+                    entry.state = next_state;
+                    entry.extensions = next_extensions;
+                } else if entry.text.as_ref() != text.as_ref() {
+                    let next_text = text.clone();
+                    entry.state.update(cx, |state, cx| {
+                        state.set_text(next_text.as_ref(), cx);
+                    });
+                }
                 entry.has_rich_extensions = true;
                 entry.text = text.clone();
+                entry.raw_text = CachedRawText::Single(text.clone());
             } else if entry.text.as_ref() != text.as_ref() {
+                if !streaming
+                    && entry.has_rich_extensions
+                    && needs_rich_markdown_extensions(text.as_ref())
+                {
+                    let mut next_extensions = MarkdownExtensions::default();
+                    let next_state = cx.new(|cx| {
+                        let (state, extensions) = build_hover_text_view(text.clone(), cx);
+                        next_extensions = extensions;
+                        state
+                    });
+                    entry.state = next_state;
+                    entry.extensions = next_extensions;
+                } else {
+                    let next_text = text.clone();
+                    entry.state.update(cx, |state, cx| {
+                        state.set_text(next_text.as_ref(), cx);
+                    });
+                }
                 entry.text = text.clone();
-                let next_text = text.clone();
-                entry.state.update(cx, |state, cx| {
-                    state.set_text(next_text.as_ref(), cx);
-                });
+                entry.raw_text = CachedRawText::Single(text.clone());
             }
             return (entry.state.clone(), entry.extensions.clone());
         }
@@ -976,9 +1280,12 @@ impl AgentTranscriptView {
         let mut extensions = MarkdownExtensions::default();
         let state = cx.new(|cx| {
             if !streaming {
-                extensions = hover_markdown_extensions(text.as_ref(), cx.weak_entity());
+                let (state, ext) = build_hover_text_view(text.clone(), cx);
+                extensions = ext;
+                state
+            } else {
+                TextViewState::markdown(text.as_ref(), cx)
             }
-            TextViewState::markdown_with_extensions(text.as_ref(), extensions.clone(), cx)
         });
         self.text_view_cache.insert(
             cache_key.clone(),
@@ -987,6 +1294,7 @@ impl AgentTranscriptView {
                 extensions: extensions.clone(),
                 has_rich_extensions: !streaming,
                 text: text.clone(),
+                raw_text: CachedRawText::Single(text.clone()),
                 last_used: clock,
             },
         );
@@ -997,7 +1305,8 @@ impl AgentTranscriptView {
     fn get_or_create_static_text_view(
         &mut self,
         cache_key: &SharedString,
-        markdown: &str,
+        raw_source: RawTextRef<'_>,
+        format_markdown: impl FnOnce() -> String,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
         self.lru_clock += 1;
@@ -1005,24 +1314,27 @@ impl AgentTranscriptView {
 
         if let Some(entry) = self.text_view_cache.get_mut(cache_key) {
             entry.last_used = clock;
-            if entry.text.as_ref() != markdown {
-                let next_text: SharedString = markdown.to_owned().into();
-                entry.text = next_text;
+            if !entry.raw_text.matches(&raw_source) {
+                let markdown: SharedString = format_markdown().into();
+                entry.raw_text = raw_source.into_cached();
+                entry.text = markdown.clone();
                 entry.state.update(cx, |state, cx| {
-                    state.set_text(markdown, cx);
+                    state.set_text(markdown.as_ref(), cx);
                 });
             }
             return entry.state.clone();
         }
 
-        let state = cx.new(|cx| TextViewState::markdown(markdown, cx));
+        let markdown: SharedString = format_markdown().into();
+        let state = cx.new(|cx| TextViewState::markdown(markdown.as_ref(), cx));
         self.text_view_cache.insert(
             cache_key.clone(),
             CachedTextView {
                 state: state.clone(),
                 extensions: MarkdownExtensions::default(),
                 has_rich_extensions: false,
-                text: SharedString::from(markdown.to_owned()),
+                text: markdown,
+                raw_text: raw_source.into_cached(),
                 last_used: clock,
             },
         );
@@ -1043,6 +1355,36 @@ impl AgentTranscriptView {
         }
     }
 
+    fn evict_lru_row_view(&mut self, keep: &SharedString) {
+        while self.row_pool.len() > MAX_ROW_VIEW_POOL {
+            let Some(evict_key) = self
+                .row_pool
+                .iter()
+                .filter(|(k, _)| *k != keep)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.row_pool.remove(&evict_key);
+        }
+    }
+
+    fn invalidate_pooled_row(&mut self, key: &SharedString, cx: &mut Context<Self>) {
+        if let Some(entry) = self.row_pool.get_mut(key) {
+            entry.notified_generation = self.notify_generation;
+            entry.entity.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn invalidate_all_pooled_rows(&mut self, cx: &mut Context<Self>) {
+        let generation = self.notify_generation;
+        for entry in self.row_pool.values_mut() {
+            entry.notified_generation = generation;
+            entry.entity.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     fn markdown_style(&mut self, colors: Palette, cx: &App) -> (Pixels, DocumentMarkdownStyle) {
         let theme = cx.theme();
         let body_size = theme.font_size;
@@ -1052,6 +1394,7 @@ impl AgentTranscriptView {
             is_dark: theme.is_dark(),
             body_size_bits: f32::from(body_size).to_bits(),
             code_font,
+            bg: colors.bg,
             soft_bg: colors.soft,
             fg: colors.ink,
             highlight_ptr: Arc::as_ptr(&theme.highlight_theme) as usize,
@@ -1064,13 +1407,125 @@ impl AgentTranscriptView {
 
         let style = document_markdown_style(body_size, code_size, rems(0.65), true, cx);
         self.cached_md_style = Some((key, style.clone()));
+        self.style_epoch += 1;
         (body_size, style)
+    }
+
+    fn text_view_handlers(&mut self, cx: &App) -> CachedTextViewHandlers {
+        let key = HandlerCacheKey {
+            repository_ptr: self
+                .repository
+                .as_ref()
+                .map_or(0, |r| Arc::as_ptr(r) as usize),
+            code_languages_ptr: self
+                .code_languages
+                .as_ref()
+                .map_or(0, |langs| Arc::as_ptr(langs) as usize),
+            theme_mode: cx.theme().mode,
+        };
+        if let Some(cached) = &self.cached_handlers
+            && cached.key == key
+        {
+            return cached.clone();
+        }
+
+        let code_block_actions: CodeBlockActionsArc = Arc::new(|code, _, cx| {
+            crate::docs::code_block_overlay(
+                code.lang().filter(|l| !l.is_empty()),
+                code.code(),
+                "agent-code-lang",
+                "agent-code-copy",
+                true,
+                cx,
+            )
+        });
+        let workspace = self.workspace.clone();
+        let link_click: LinkClickArc = Arc::new(move |href, event, window, cx| {
+            if event.is_right_click()
+                || matches!(
+                    event,
+                    ClickEvent::Mouse(click)
+                        if matches!(click.up.button, MouseButton::Navigate(_))
+                )
+            {
+                return;
+            }
+            let href = href.as_ref();
+            _ = workspace.update(cx, |this, cx| {
+                this.open_agent_link(href, window, cx);
+            });
+        });
+        let link_source =
+            LinkPreviewSource::for_agent(self.repository.clone(), self.workspace.clone());
+        let link_tooltip: LinkTooltipArc =
+            Arc::new(move |target, window, cx| link_source.agent_link_tooltip(target, window, cx));
+        let repo = self.repository.clone();
+        let interactive_link: InteractiveLinkArc = Arc::new(move |target| {
+            matches!(
+                resolve_agent_destination(repo.as_deref(), target),
+                Some(crate::docs::Destination::Local { .. })
+            )
+        });
+        let (image_source, image_click) = if let Some(repo) = self.repository.as_ref() {
+            let doc_images = DocumentImages {
+                root: repo.root.clone(),
+                document: repo.root.join("AGENTS.md"),
+                remote: None,
+                allow_embedded: false,
+                confined: true,
+                display: self.displayed_images.clone(),
+            };
+            let thumbnails = self.image_thumbnails.clone();
+            let preview_images = doc_images.clone();
+            let preview_ws = self.workspace.clone();
+            let source: ImageSourceArc = Arc::new(move |uri, block| {
+                doc_images
+                    .source(uri, block)
+                    .map(|source| source.fit_to_display(&thumbnails))
+                    .unwrap_or_else(|| {
+                        ImageSource::Custom(Arc::new(|_, _| {
+                            Some(Err(anyhow::anyhow!("Unsupported agent image source").into()))
+                        }))
+                    })
+            });
+            let click: ImageClickArc = Arc::new(move |uri, _, window, cx| {
+                let Some(source) = preview_images.preview_source(uri, cx) else {
+                    return;
+                };
+                let title: SharedString = if is_data_url(uri) {
+                    t!("image.embedded").into_owned().into()
+                } else {
+                    uri.clone()
+                };
+                _ = preview_ws.update(cx, |this, cx| {
+                    this.open_image_preview(source, title, window, cx);
+                });
+            });
+            (Some(source), Some(click))
+        } else {
+            (None, None)
+        };
+
+        let handlers = CachedTextViewHandlers {
+            key,
+            code_block_actions,
+            link_click,
+            link_tooltip,
+            interactive_link,
+            image_source,
+            image_click,
+        };
+        self.cached_handlers = Some(handlers.clone());
+        self.handlers_epoch += 1;
+        handlers
     }
 
     fn toggle_thinking(&mut self, key: SharedString, cx: &mut Context<Self>) {
         if !self.expanded_thinking.remove(&key) {
             self.expanded_thinking.insert(key.clone());
         }
+        let pool_key = SharedString::from(format!("think:{key}"));
+        self.invalidate_pooled_row(&pool_key, cx);
         if let Some(row_idx) = self.find_thinking_row_index(&key) {
             self.list_state.remeasure_items(row_idx..row_idx + 1);
         }
@@ -1088,6 +1543,8 @@ impl AgentTranscriptView {
                 self.expanded_tool_cache.insert(call_id.clone(), expanded);
             }
         }
+        let pool_key = SharedString::from(format!("tool:{call_id}"));
+        self.invalidate_pooled_row(&pool_key, cx);
         if let Some(row_idx) = self.find_tool_row_index(&call_id) {
             self.list_state.remeasure_items(row_idx..row_idx + 1);
         }
@@ -1122,49 +1579,364 @@ impl AgentTranscriptView {
         self.last_frame_rendered_rows
             .set(self.last_frame_rendered_rows.get() + 1);
 
-        let colors = Palette::for_mode(cx.theme().mode);
-        let body_size = cx.theme().font_size;
-        let meta_size = (body_size - px(1.)).max(px(11.));
-        let micro_size = (body_size - px(1.5)).max(px(10.5));
         let Some(row) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
 
-        let bottom_pad = if index + 1 == row_count {
-            px(12.)
-        } else {
-            match &row {
-                TranscriptRow::AssistantTextChunk {
-                    is_last_chunk_of_block,
-                    is_last_in_turn,
-                    ..
-                } => {
-                    if !is_last_chunk_of_block {
-                        px(6.)
-                    } else if *is_last_in_turn {
-                        px(12.)
-                    } else {
-                        px(8.)
-                    }
-                }
-                TranscriptRow::AssistantThinking {
-                    is_last_in_turn, ..
-                }
-                | TranscriptRow::AssistantToolCall {
-                    is_last_in_turn, ..
-                } => {
-                    if *is_last_in_turn {
-                        px(12.)
-                    } else {
-                        px(8.)
-                    }
-                }
-                TranscriptRow::TurnStepsSummary { .. } => px(8.),
-                _ => px(12.),
-            }
+        let colors = Palette::for_mode(cx.theme().mode);
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let bottom_pad = compute_row_bottom_pad(index, row_count, &row);
+
+        let Some(key) = row_pool_key(&row) else {
+            // Skip pooling for the animated WaitingIndicator.
+            let dim_for_edit = self.compute_dim_for_edit(index, &row);
+            let inner = h_flex()
+                .id("agent-waiting-indicator")
+                .debug_selector(|| "agent-waiting-indicator".into())
+                .px_2()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .child(Spinner::new().with_size(Size::XSmall).color(colors.accent))
+                .child(
+                    div()
+                        .text_size(meta_size)
+                        .text_color(colors.muted)
+                        .child(t!("agent.waiting_for_response")),
+                )
+                .into_any_element();
+            return div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .when(index == 0, |row| row.pt_3())
+                .pb(bottom_pad)
+                .when(dim_for_edit, |row| row.opacity(0.45))
+                .child(inner)
+                .into_any_element();
         };
 
-        let inner = match &row {
+        let snapshot = self.prepare_row_snapshot(index, row_count, row, colors, cx);
+        self.lru_clock += 1;
+        let clock = self.lru_clock;
+        let current_gen = self.notify_generation;
+
+        let row_entity = if let Some(entry) = self.row_pool.get_mut(&key) {
+            entry.last_used = clock;
+            if !snapshot.same_visual(&entry.snapshot) {
+                let already_notified_this_frame = entry.notified_generation + 1 == current_gen;
+                entry.snapshot = snapshot.clone();
+                entry.entity.update(cx, |view, cx| {
+                    view.snapshot = snapshot;
+                    if !already_notified_this_frame {
+                        cx.notify();
+                    }
+                });
+            }
+            entry.entity.clone()
+        } else {
+            #[cfg(test)]
+            let row_render_count = self.row_render_count.clone();
+            let snapshot_for_view = snapshot.clone();
+            let entity = cx.new(|_| TranscriptRowView {
+                snapshot: snapshot_for_view,
+                #[cfg(test)]
+                row_render_count,
+            });
+            self.row_pool.insert(
+                key.clone(),
+                PooledRowView {
+                    entity: entity.clone(),
+                    snapshot,
+                    last_used: clock,
+                    notified_generation: 0,
+                },
+            );
+            self.evict_lru_row_view(&key);
+            entity
+        };
+
+        let viewport_w = self.last_viewport_width.get().unwrap_or(px(0.));
+        let row_style = if viewport_w > px(0.) {
+            div().w(viewport_w).style().clone()
+        } else {
+            div().w_full().style().clone()
+        };
+        row_entity.cached_movable(row_style)
+    }
+
+    fn compute_dim_for_edit(&self, index: usize, row: &TranscriptRow) -> bool {
+        self.editing_from_item.is_some_and(|edit_target| {
+            if matches!(row, TranscriptRow::TurnStepsSummary { .. }) {
+                self.turns
+                    .iter()
+                    .find(|t| t.row_range.contains(&index))
+                    .is_some_and(|t| {
+                        t.item_range.start > edit_target
+                            || (t.item_range.start == edit_target
+                                && t.item_range.end > edit_target + 1)
+                    })
+            } else {
+                self.row_item_index(index, row)
+                    .is_some_and(|idx| idx > edit_target)
+            }
+        })
+    }
+
+    fn prepare_row_snapshot(
+        &mut self,
+        index: usize,
+        row_count: usize,
+        row: TranscriptRow,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> CachedRowSnapshot {
+        let bottom_pad = compute_row_bottom_pad(index, row_count, &row);
+        let dim_for_edit = self.compute_dim_for_edit(index, &row);
+        let success_color = cx.theme().success;
+        let (body_size, md_style) = self.markdown_style(colors, cx);
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
+        let code_font = ui_code_font(cx);
+        let handlers = self.text_view_handlers(cx);
+
+        let mut is_edit_target = false;
+        let mut expanded_thinking = false;
+        let mut expanded_tool = false;
+        let mut expanded_tool_content = None;
+        let mut assistant_text_view = None;
+        let mut user_body_view = None;
+        let mut thinking_view = None;
+        let mut tool_views = None;
+        let mut bash_output_view = None;
+
+        match &row {
+            TranscriptRow::User {
+                item_idx, id, body, ..
+            } => {
+                is_edit_target = self.editing_from_item == Some(*item_idx);
+                if !body.trim().is_empty() {
+                    let cache_key = SharedString::from(format!("agent-user-body:{id}:{item_idx}"));
+                    user_body_view = Some(self.get_or_create_static_text_view(
+                        &cache_key,
+                        RawTextRef::Single(body),
+                        || escape_literal_markdown(body.as_ref()),
+                        cx,
+                    ));
+                }
+            }
+            TranscriptRow::AssistantTextChunk {
+                cache_key,
+                text,
+                streaming,
+                ..
+            } => {
+                assistant_text_view =
+                    Some(self.get_or_create_text_view(cache_key, text, *streaming, cx));
+            }
+            TranscriptRow::AssistantThinking {
+                key,
+                thinking,
+                redacted,
+                ..
+            } => {
+                expanded_thinking = !redacted && self.expanded_thinking.contains(key);
+                if expanded_thinking && !redacted && !thinking.is_empty() {
+                    let cache_key = SharedString::from(format!("agent-thinking-body:{key}"));
+                    thinking_view = Some(self.get_or_create_static_text_view(
+                        &cache_key,
+                        RawTextRef::Single(thinking),
+                        || escape_literal_markdown(thinking.as_ref()),
+                        cx,
+                    ));
+                }
+            }
+            TranscriptRow::AssistantToolCall { call_id, .. } => {
+                expanded_tool = self.expanded_tools.contains(call_id);
+                if expanded_tool {
+                    expanded_tool_content = self.expanded_tool_cache.get(call_id).cloned();
+                    if let Some(detail) = &expanded_tool_content {
+                        let diff_state =
+                            detail.edit_diff.as_ref().and_then(|(old_text, new_text)| {
+                                if old_text.is_empty() && new_text.is_empty() {
+                                    return None;
+                                }
+                                let key = SharedString::from(format!("agent-tool-diff:{call_id}"));
+                                Some(self.get_or_create_static_text_view(
+                                    &key,
+                                    RawTextRef::Pair(old_text, new_text),
+                                    || {
+                                        let mut diff_lines = Vec::new();
+                                        for line in old_text.lines() {
+                                            diff_lines.push(format!("- {line}"));
+                                        }
+                                        for line in new_text.lines() {
+                                            diff_lines.push(format!("+ {line}"));
+                                        }
+                                        fenced_markdown("diff", &diff_lines.join("\n"))
+                                    },
+                                    cx,
+                                ))
+                            });
+                        let args_state = detail.args_pretty.as_ref().map(|args| {
+                            let key = SharedString::from(format!("agent-tool-args:{call_id}"));
+                            self.get_or_create_static_text_view(
+                                &key,
+                                RawTextRef::Single(args),
+                                || fenced_markdown("json", args.as_ref()),
+                                cx,
+                            )
+                        });
+                        let output_state = detail.output.as_ref().map(|out| {
+                            let key = SharedString::from(format!("agent-tool-output:{call_id}"));
+                            (
+                                out.clone(),
+                                self.get_or_create_static_text_view(
+                                    &key,
+                                    RawTextRef::Single(out),
+                                    || fenced_markdown("", out.as_ref()),
+                                    cx,
+                                ),
+                            )
+                        });
+                        tool_views = Some((diff_state, args_state, output_state));
+                    }
+                }
+            }
+            TranscriptRow::BashExecution {
+                item_idx,
+                id,
+                output,
+                ..
+            } => {
+                if !output.trim().is_empty() {
+                    let key = SharedString::from(format!("agent-bash-output:{id}:{item_idx}"));
+                    bash_output_view = Some(self.get_or_create_static_text_view(
+                        &key,
+                        RawTextRef::Single(output),
+                        || fenced_markdown("", output.as_ref()),
+                        cx,
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        CachedRowSnapshot {
+            row,
+            is_first: index == 0,
+            bottom_pad,
+            dim_for_edit,
+            colors,
+            success_color,
+            body_size,
+            meta_size,
+            micro_size,
+            code_font,
+            style_epoch: self.style_epoch,
+            handlers_epoch: self.handlers_epoch,
+            md_style,
+            handlers,
+            code_languages: self.code_languages.clone(),
+            repository: self.repository.clone(),
+            workspace: self.workspace.clone(),
+            transcript: cx.weak_entity(),
+            expanded_thinking,
+            expanded_tool,
+            expanded_tool_content,
+            active_streaming: self.active_streaming,
+            can_fork: self.can_fork,
+            is_edit_target,
+            assistant_text_view,
+            user_body_view,
+            thinking_view,
+            tool_views,
+            bash_output_view,
+        }
+    }
+}
+
+fn compute_row_bottom_pad(index: usize, row_count: usize, row: &TranscriptRow) -> Pixels {
+    if index + 1 == row_count {
+        px(12.)
+    } else {
+        match row {
+            TranscriptRow::AssistantTextChunk {
+                is_last_chunk_of_block,
+                is_last_in_turn,
+                ..
+            } => {
+                if !is_last_chunk_of_block {
+                    px(6.)
+                } else if *is_last_in_turn {
+                    px(12.)
+                } else {
+                    px(8.)
+                }
+            }
+            TranscriptRow::AssistantThinking {
+                is_last_in_turn, ..
+            }
+            | TranscriptRow::AssistantToolCall {
+                is_last_in_turn, ..
+            } => {
+                if *is_last_in_turn {
+                    px(12.)
+                } else {
+                    px(8.)
+                }
+            }
+            TranscriptRow::TurnStepsSummary { .. } => px(8.),
+            _ => px(12.),
+        }
+    }
+}
+
+fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
+    Some(match row {
+        TranscriptRow::User { item_idx, id, .. } => {
+            SharedString::from(format!("user:{item_idx}:{id}"))
+        }
+        TranscriptRow::TurnStepsSummary { turn_key, .. } => {
+            SharedString::from(format!("steps:{turn_key}"))
+        }
+        TranscriptRow::AssistantTextChunk { cache_key, .. } => {
+            SharedString::from(format!("asst:{cache_key}"))
+        }
+        TranscriptRow::AssistantThinking { key, .. } => SharedString::from(format!("think:{key}")),
+        TranscriptRow::AssistantToolCall { call_id, .. } => {
+            SharedString::from(format!("tool:{call_id}"))
+        }
+        TranscriptRow::AssistantError { item_idx, id, .. } => {
+            SharedString::from(format!("err:{id}:{item_idx}"))
+        }
+        TranscriptRow::Compaction { item_idx, id, .. } => {
+            SharedString::from(format!("compact:{id}:{item_idx}"))
+        }
+        TranscriptRow::BranchSummary { item_idx, id, .. } => {
+            SharedString::from(format!("branch:{id}:{item_idx}"))
+        }
+        TranscriptRow::BashExecution { item_idx, id, .. } => {
+            SharedString::from(format!("bash:{id}:{item_idx}"))
+        }
+        TranscriptRow::Custom { item_idx, id, .. } => {
+            SharedString::from(format!("custom:{id}:{item_idx}"))
+        }
+        TranscriptRow::SystemNotice { item_idx, id, .. } => {
+            SharedString::from(format!("notice:{id}:{item_idx}"))
+        }
+        TranscriptRow::WaitingIndicator => return None,
+    })
+}
+
+impl CachedRowSnapshot {
+    fn render(&self) -> AnyElement {
+        let colors = self.colors;
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
+
+        let inner = match &self.row {
             TranscriptRow::User {
                 item_idx,
                 id,
@@ -1172,17 +1944,7 @@ impl AgentTranscriptView {
                 body,
                 raw_text,
                 fork_entry_id,
-            } => self.render_user_row(
-                *item_idx,
-                id,
-                chips,
-                body,
-                raw_text,
-                fork_entry_id.as_ref(),
-                self.editing_from_item == Some(*item_idx),
-                cx,
-                colors,
-            ),
+            } => self.render_user_row(*item_idx, id, chips, body, raw_text, fork_entry_id.as_ref()),
             TranscriptRow::TurnStepsSummary {
                 turn_key,
                 selector_id,
@@ -1199,8 +1961,6 @@ impl AgentTranscriptView {
                 *tool_count,
                 *error_count,
                 *expanded,
-                cx,
-                colors,
             ),
             TranscriptRow::AssistantTextChunk {
                 item_idx,
@@ -1214,10 +1974,7 @@ impl AgentTranscriptView {
                 *item_idx,
                 cache_key,
                 text,
-                *streaming,
                 !*streaming && *is_last_chunk_of_block && *is_last_in_turn,
-                cx,
-                colors,
             ),
             TranscriptRow::AssistantThinking {
                 item_idx,
@@ -1227,9 +1984,8 @@ impl AgentTranscriptView {
                 redacted,
                 streaming,
                 ..
-            } => self.render_thinking_row(
-                *item_idx, *block_idx, key, thinking, *redacted, *streaming, cx, colors,
-            ),
+            } => self
+                .render_thinking_row(*item_idx, *block_idx, key, thinking, *redacted, *streaming),
             TranscriptRow::AssistantToolCall {
                 call_id,
                 display_name,
@@ -1249,8 +2005,6 @@ impl AgentTranscriptView {
                 *status,
                 *is_error,
                 *duration_ms,
-                cx,
-                colors,
             ),
             TranscriptRow::AssistantError {
                 item_idx,
@@ -1326,9 +2080,7 @@ impl AgentTranscriptView {
                 output,
                 exit_code,
                 cancelled,
-            } => self.render_bash_row(
-                *item_idx, id, command, output, *exit_code, *cancelled, cx, colors,
-            ),
+            } => self.render_bash_row(*item_idx, id, command, output, *exit_code, *cancelled),
             TranscriptRow::Custom {
                 item_idx,
                 id,
@@ -1367,66 +2119,34 @@ impl AgentTranscriptView {
                 .text_color(colors.muted)
                 .child(message.clone())
                 .into_any_element(),
-            TranscriptRow::WaitingIndicator => h_flex()
-                .id("agent-waiting-indicator")
-                .debug_selector(|| "agent-waiting-indicator".into())
-                .px_2()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .child(Spinner::new().with_size(Size::XSmall).color(colors.accent))
-                .child(
-                    div()
-                        .text_size(meta_size)
-                        .text_color(colors.muted)
-                        .child(t!("agent.waiting_for_response")),
-                )
-                .into_any_element(),
+            TranscriptRow::WaitingIndicator => div().into_any_element(),
         };
-
-        let dim_for_edit = self.editing_from_item.is_some_and(|edit_target| {
-            if matches!(row, TranscriptRow::TurnStepsSummary { .. }) {
-                self.turns
-                    .iter()
-                    .find(|t| t.row_range.contains(&index))
-                    .is_some_and(|t| {
-                        t.item_range.start > edit_target
-                            || (t.item_range.start == edit_target
-                                && t.item_range.end > edit_target + 1)
-                    })
-            } else {
-                self.row_item_index(index, &row)
-                    .is_some_and(|idx| idx > edit_target)
-            }
-        });
 
         div()
             .w_full()
             .min_w_0()
             .px_3()
-            .when(index == 0, |row| row.pt_3())
-            .pb(bottom_pad)
-            .when(dim_for_edit, |row| row.opacity(0.45))
+            .when(self.is_first, |row| row.pt_3())
+            .pb(self.bottom_pad)
+            .when(self.dim_for_edit, |row| row.opacity(0.45))
             .child(inner)
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_user_row(
-        &mut self,
+        &self,
         item_idx: usize,
         id: &SharedString,
         chips: &Arc<[ParsedUserChip]>,
         body: &SharedString,
         raw_text: &SharedString,
         fork_entry_id: Option<&SharedString>,
-        is_edit_target: bool,
-        cx: &mut Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
+        let colors = self.colors;
         let workspace = self.workspace.clone();
-        let body_size = cx.theme().font_size;
-        let meta_size = (body_size - px(1.)).max(px(11.));
+        let body_size = self.body_size;
+        let meta_size = self.meta_size;
         let copy_text = if body.trim().is_empty() {
             raw_text.clone()
         } else {
@@ -1438,16 +2158,10 @@ impl AgentTranscriptView {
         let group_id = SharedString::from(format!("agent-user-group:{id}:{item_idx}"));
 
         let has_chips = !chips.is_empty();
-        let has_body = !body.trim().is_empty();
-        let body_view = if has_body {
-            let escaped = escape_literal_markdown(body.as_ref());
-            let cache_key = SharedString::from(format!("agent-user-body:{id}:{item_idx}"));
-            let state = self.get_or_create_static_text_view(&cache_key, &escaped, cx);
-            let (_, md_style) = self.markdown_style(colors, cx);
-            Some((state, md_style.style))
-        } else {
-            None
-        };
+        let body_view = self
+            .user_body_view
+            .as_ref()
+            .map(|state| (state.clone(), self.md_style.base_style.clone()));
 
         v_flex()
             .w_full()
@@ -1463,7 +2177,7 @@ impl AgentTranscriptView {
                     .gap_1p5()
                     .rounded(px(10.))
                     .bg(colors.soft)
-                    .when(is_edit_target, |card| {
+                    .when(self.is_edit_target, |card| {
                         card.border_1().border_color(colors.accent.opacity(0.65))
                     })
                     .when(has_chips, |card| {
@@ -1521,7 +2235,7 @@ impl AgentTranscriptView {
                         card.child(
                             div().w_full().min_w_0().child(
                                 TextView::new(&state)
-                                    .style(style)
+                                    .base_style(style)
                                     .text_size(body_size)
                                     .line_height(relative(1.55))
                                     .text_color(colors.ink),
@@ -1622,9 +2336,8 @@ impl AgentTranscriptView {
         tool_count: usize,
         error_count: usize,
         expanded: bool,
-        cx: &Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
+        let colors = self.colors;
         let mut details = Vec::new();
         if thinking_count > 0 {
             details.push(t!("agent.turn_steps_thinking", count = thinking_count).into_owned());
@@ -1640,8 +2353,9 @@ impl AgentTranscriptView {
         };
         let toggle_key = turn_key.clone();
         let sel_id = selector_id.clone();
-        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
-        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let transcript = self.transcript.clone();
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
 
         h_flex()
             .id(SharedString::from(format!("agent-turn-steps:{turn_key}")))
@@ -1666,9 +2380,11 @@ impl AgentTranscriptView {
                 })
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_turn_steps(toggle_key.clone(), cx);
-            }))
+            .on_click(move |_, _, cx| {
+                _ = transcript.update(cx, |this, cx| {
+                    this.toggle_turn_steps(toggle_key.clone(), cx);
+                });
+            })
             .child(icon(
                 if expanded {
                     IconName::ChevronDown
@@ -1703,111 +2419,43 @@ impl AgentTranscriptView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_assistant_text_chunk(
-        &mut self,
+        &self,
         item_idx: usize,
         cache_key: &SharedString,
         text: &SharedString,
-        streaming: bool,
         show_copy: bool,
-        cx: &mut Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
-        let (state, extensions) = self.get_or_create_text_view(cache_key, text, streaming, cx);
-        let (body_size, md_style) = self.markdown_style(colors, cx);
-        let workspace = self.workspace.clone();
-        let copy_ws = workspace.clone();
+        let Some((state, extensions)) = self.assistant_text_view.clone() else {
+            return div().into_any_element();
+        };
+        let copy_ws = self.workspace.clone();
         let fallback_text = text.clone();
         let group_id = SharedString::from(format!("agent-asst-group:{cache_key}"));
 
         let mut text_view = TextView::new(&state)
             .code_languages(self.code_languages.clone())
             .markdown_extensions(extensions)
-            .style(md_style.style)
-            .inline_code_style(md_style.inline_code_style)
-            .blockquote_style(StyleRefinement::default().border_color(md_style.quote_border))
-            .text_size(body_size)
+            .base_style(self.md_style.base_style.clone())
+            .inline_code_style(self.md_style.inline_code_style.clone())
+            .blockquote_style(StyleRefinement::default().border_color(self.md_style.quote_border))
+            .text_size(self.body_size)
             .line_height(relative(1.6))
-            .text_color(md_style.body_foreground)
-            .code_block_actions(move |code, _, cx| {
-                crate::docs::code_block_overlay(
-                    code.lang().filter(|l| !l.is_empty()),
-                    code.code(),
-                    "agent-code-lang",
-                    "agent-code-copy",
-                    true,
-                    cx,
-                )
-            })
-            .interactive_link_tooltip(
-                {
-                    let link_source =
-                        LinkPreviewSource::for_agent(self.repository.clone(), workspace.clone());
-                    move |target, window, cx| link_source.agent_link_tooltip(target, window, cx)
-                },
-                {
-                    let repo = self.repository.clone();
-                    move |target| {
-                        matches!(
-                            resolve_agent_destination(repo.as_deref(), target),
-                            Some(crate::docs::Destination::Local { .. })
-                        )
-                    }
-                },
+            .text_color(self.md_style.body_foreground)
+            .shared_code_block_actions(self.handlers.code_block_actions.clone())
+            .shared_interactive_link_tooltip(
+                self.handlers.link_tooltip.clone(),
+                self.handlers.interactive_link.clone(),
             )
-            .on_link_click(move |href, event, window, cx| {
-                if event.is_right_click()
-                    || matches!(
-                        event,
-                        ClickEvent::Mouse(click)
-                            if matches!(click.up.button, MouseButton::Navigate(_))
-                    )
-                {
-                    return;
-                }
-                let href = href.as_ref();
-                _ = workspace.update(cx, |this, cx| {
-                    this.open_agent_link(href, window, cx);
-                });
-            });
+            .shared_link_click_handler(self.handlers.link_click.clone());
 
-        if let Some(repo) = self.repository.as_ref() {
-            let doc_images = DocumentImages {
-                root: repo.root.clone(),
-                document: repo.root.join("AGENTS.md"),
-                remote: None,
-                allow_embedded: false,
-                confined: true,
-                display: self.displayed_images.clone(),
-            };
-            let thumbnails = self.image_thumbnails.clone();
-            let preview_images = doc_images.clone();
-            let preview_ws = self.workspace.clone();
+        if let (Some(image_source), Some(image_click)) = (
+            self.handlers.image_source.clone(),
+            self.handlers.image_click.clone(),
+        ) {
             text_view = text_view
-                .image_source_with_block(move |uri, block| {
-                    doc_images
-                        .source(uri, block)
-                        .map(|source| source.fit_to_display(&thumbnails))
-                        .unwrap_or_else(|| {
-                            ImageSource::Custom(Arc::new(|_, _| {
-                                Some(Err(anyhow::anyhow!("Unsupported agent image source").into()))
-                            }))
-                        })
-                })
-                .on_image_click(move |uri, _, window, cx| {
-                    let Some(source) = preview_images.preview_source(uri, cx) else {
-                        return;
-                    };
-                    let title: SharedString = if is_data_url(uri) {
-                        t!("image.embedded").into_owned().into()
-                    } else {
-                        uri.clone()
-                    };
-                    _ = preview_ws.update(cx, |this, cx| {
-                        this.open_image_preview(source, title, window, cx);
-                    });
-                });
+                .shared_image_source(image_source)
+                .shared_image_click_handler(image_click);
         }
 
         v_flex()
@@ -1854,29 +2502,23 @@ impl AgentTranscriptView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_thinking_row(
-        &mut self,
+        &self,
         item_idx: usize,
         block_idx: usize,
         key: &SharedString,
         thinking: &SharedString,
         redacted: bool,
         streaming: bool,
-        cx: &mut Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
-        let expanded = !redacted && self.expanded_thinking.contains(key);
-        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
-        let thinking_view = if expanded && !redacted && !thinking.is_empty() {
-            let escaped = escape_literal_markdown(thinking.as_ref());
-            let cache_key = SharedString::from(format!("agent-thinking-body:{key}"));
-            let state = self.get_or_create_static_text_view(&cache_key, &escaped, cx);
-            let (_, md_style) = self.markdown_style(colors, cx);
-            Some((state, md_style.style))
-        } else {
-            None
-        };
+        let colors = self.colors;
+        let expanded = !redacted && self.expanded_thinking;
+        let meta_size = self.meta_size;
+        let thinking_view = self
+            .thinking_view
+            .as_ref()
+            .filter(|_| expanded && !thinking.is_empty())
+            .map(|state| (state.clone(), self.md_style.base_style.clone()));
         let preview = if redacted {
             None
         } else {
@@ -1895,6 +2537,7 @@ impl AgentTranscriptView {
         };
 
         let toggle_key = key.clone();
+        let transcript = self.transcript.clone();
         let copy_text = thinking.clone();
         let lead_icon = if streaming && !redacted {
             Spinner::new()
@@ -1923,9 +2566,11 @@ impl AgentTranscriptView {
                         hdr.cursor_pointer()
                             .hover(|s| s.bg(colors.hover.opacity(0.45)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thinking(toggle_key.clone(), cx);
-                            }))
+                            .on_click(move |_, _, cx| {
+                                _ = transcript.update(cx, |this, cx| {
+                                    this.toggle_thinking(toggle_key.clone(), cx);
+                                });
+                            })
                     })
                     .when(!redacted, |hdr| {
                         hdr.child(icon(
@@ -1973,7 +2618,7 @@ impl AgentTranscriptView {
                 card.child(
                     div().px_2p5().pb_2().child(
                         TextView::new(&state)
-                            .style(style)
+                            .base_style(style)
                             .text_size(meta_size)
                             .line_height(relative(1.5))
                             .text_color(colors.muted),
@@ -1985,7 +2630,7 @@ impl AgentTranscriptView {
 
     #[allow(clippy::too_many_arguments)]
     fn render_tool_row(
-        &mut self,
+        &self,
         call_id: &SharedString,
         display_name: &SharedString,
         summary: Option<&SharedString>,
@@ -1994,17 +2639,17 @@ impl AgentTranscriptView {
         status: ToolCallStatus,
         is_error: bool,
         duration_ms: Option<u64>,
-        cx: &mut Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
-        let expanded = self.expanded_tools.contains(call_id);
-        let code_font = ui_code_font(cx);
+        let colors = self.colors;
+        let expanded = self.expanded_tool;
+        let code_font = self.code_font.clone();
         let workspace = self.workspace.clone();
-        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
-        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let transcript = self.transcript.clone();
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
         let code_languages = self.code_languages.clone();
-        let md_style = if expanded {
-            Some(self.markdown_style(colors, cx).1.style)
+        let md_style: Option<gpui_component::text::BaseTextViewStyle> = if expanded {
+            Some(self.md_style.base_style.clone())
         } else {
             None
         };
@@ -2015,7 +2660,7 @@ impl AgentTranscriptView {
                 .child(Spinner::new().with_size(Size::XSmall).color(colors.accent))
                 .into_any_element(),
             ToolCallStatus::Completed => {
-                icon(IconName::Check, cx.theme().success, 12.).into_any_element()
+                icon(IconName::Check, self.success_color, 12.).into_any_element()
             }
             ToolCallStatus::Error => {
                 icon(IconName::CircleAlert, colors.danger, 12.).into_any_element()
@@ -2025,39 +2670,16 @@ impl AgentTranscriptView {
         let toggle_id = call_id.clone();
         let debug_call_id = call_id.clone();
         let expanded_content = if expanded {
-            self.expanded_tool_cache
-                .get(call_id)
-                .cloned()
-                .map(|detail| {
-                    let diff_state = detail.edit_diff.as_ref().and_then(|(old_text, new_text)| {
-                        if old_text.is_empty() && new_text.is_empty() {
-                            return None;
-                        }
-                        let mut diff_lines = Vec::new();
-                        for line in old_text.lines() {
-                            diff_lines.push(format!("- {line}"));
-                        }
-                        for line in new_text.lines() {
-                            diff_lines.push(format!("+ {line}"));
-                        }
-                        let md = fenced_markdown("diff", &diff_lines.join("\n"));
-                        let key = SharedString::from(format!("agent-tool-diff:{call_id}"));
-                        Some(self.get_or_create_static_text_view(&key, &md, cx))
-                    });
-                    let args_state = detail.args_pretty.as_ref().map(|args| {
-                        let md = fenced_markdown("json", args.as_ref());
-                        let key = SharedString::from(format!("agent-tool-args:{call_id}"));
-                        self.get_or_create_static_text_view(&key, &md, cx)
-                    });
-                    let output_state = detail.output.as_ref().map(|out| {
-                        let md = fenced_markdown("", out.as_ref());
-                        let key = SharedString::from(format!("agent-tool-output:{call_id}"));
-                        (
-                            out.clone(),
-                            self.get_or_create_static_text_view(&key, &md, cx),
-                        )
-                    });
-                    (diff_state, args_state, output_state, detail.is_error)
+            self.tool_views
+                .as_ref()
+                .zip(self.expanded_tool_content.as_ref())
+                .map(|((diff_state, args_state, output_state), detail)| {
+                    (
+                        diff_state.clone(),
+                        args_state.clone(),
+                        output_state.clone(),
+                        detail.is_error,
+                    )
                 })
         } else {
             None
@@ -2085,9 +2707,11 @@ impl AgentTranscriptView {
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.5)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_tool_call(toggle_id.clone(), cx);
-                    }))
+                    .on_click(move |_, _, cx| {
+                        _ = transcript.update(cx, |this, cx| {
+                            this.toggle_tool_call(toggle_id.clone(), cx);
+                        });
+                    })
                     .child(status_el)
                     .child(
                         div()
@@ -2190,7 +2814,7 @@ impl AgentTranscriptView {
                                 body.child(
                                     TextView::new(&state)
                                         .code_languages(code_languages.clone())
-                                        .style(style.clone())
+                                        .base_style(style.clone())
                                         .text_size(micro_size)
                                         .text_color(colors.ink),
                                 )
@@ -2209,7 +2833,7 @@ impl AgentTranscriptView {
                                         .child(
                                             TextView::new(&state)
                                                 .code_languages(code_languages.clone())
-                                                .style(style.clone())
+                                                .base_style(style.clone())
                                                 .text_size(micro_size)
                                                 .text_color(colors.ink),
                                         ),
@@ -2281,7 +2905,7 @@ impl AgentTranscriptView {
                                         .child(
                                             TextView::new(&state)
                                                 .code_languages(code_languages.clone())
-                                                .style(style.clone())
+                                                .base_style(style.clone())
                                                 .text_size(micro_size)
                                                 .text_color(if detail_is_error {
                                                     colors.danger
@@ -2297,31 +2921,24 @@ impl AgentTranscriptView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_bash_row(
-        &mut self,
+        &self,
         item_idx: usize,
         id: &SharedString,
         command: &SharedString,
         output: &SharedString,
         exit_code: Option<i32>,
         cancelled: bool,
-        cx: &mut Context<Self>,
-        colors: Palette,
     ) -> AnyElement {
-        let code_font = ui_code_font(cx);
-        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
-        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let colors = self.colors;
+        let code_font = self.code_font.clone();
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
         let has_output = !output.trim().is_empty();
-        let output_view = if has_output {
-            let md = fenced_markdown("", output.as_ref());
-            let key = SharedString::from(format!("agent-bash-output:{id}:{item_idx}"));
-            let state = self.get_or_create_static_text_view(&key, &md, cx);
-            let (_, md_style) = self.markdown_style(colors, cx);
-            Some((state, md_style.style))
-        } else {
-            None
-        };
+        let output_view = self
+            .bash_output_view
+            .as_ref()
+            .map(|state| (state.clone(), self.md_style.base_style.clone()));
         let copy_text = if has_output {
             output.clone()
         } else {
@@ -2396,7 +3013,7 @@ impl AgentTranscriptView {
             .when_some(output_view, |card, (state, style)| {
                 card.child(
                     TextView::new(&state)
-                        .style(style)
+                        .base_style(style)
                         .text_size(micro_size)
                         .text_color(colors.muted),
                 )
@@ -2451,6 +3068,7 @@ impl Render for AgentTranscriptView {
             self.render_count.set(self.render_count.get() + 1);
             self.last_frame_rendered_rows.set(0);
         }
+        self.notify_generation += 1;
 
         let view = cx.entity();
         let row_count = self.rows.len();
@@ -2493,6 +3111,18 @@ impl Render for AgentTranscriptView {
         let show_scroll_to_bottom =
             !self.list_state.is_following_tail() && max_y > px(8.) && (offset_y + max_y) > px(12.);
         let streaming = self.active_streaming;
+        let scroll_list = self.list_state.clone();
+        let scroll_viewport = div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .when(colors.bg.is_opaque(), |viewport| {
+                viewport
+                    .partial_scroll(move |_| scroll_list.painted_scroll_offset())
+                    .child(scroll_viewport_background(colors.bg))
+            })
+            .child(list_el);
 
         v_flex()
             .id("agent-transcript-container")
@@ -2502,7 +3132,7 @@ impl Render for AgentTranscriptView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .child(list_el)
+            .child(scroll_viewport)
             .child(width_observer)
             .child(pane_scrollbar(&self.list_state))
             .when(show_scroll_to_bottom, |container| {

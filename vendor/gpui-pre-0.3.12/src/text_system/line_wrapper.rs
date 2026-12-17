@@ -344,6 +344,34 @@ impl LineWrapper {
         Some((front_end_ix, back_start_ix))
     }
 
+    /// Fast conservative check for whether a single-font printable-ASCII string
+    /// exceeds `truncate_width` even under worst-case proportional kerning.
+    pub(crate) fn definitely_overflows_ascii(
+        &mut self,
+        text: &str,
+        truncate_width: Pixels,
+    ) -> bool {
+        if !text.is_ascii() || truncate_width < px(0.) {
+            return false;
+        }
+        let threshold = truncate_width * 2.0;
+        let mut line_width = px(0.);
+        for byte in text.bytes() {
+            if byte == b'\n' {
+                line_width = px(0.);
+                continue;
+            }
+            if byte < 0x20 || byte == 0x7f {
+                return false;
+            }
+            line_width += self.width_for_char(byte as char);
+            if line_width > threshold {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Truncate a line of text to the given width with this wrapper's font and font size.
     pub fn truncate_line<'a>(
         &mut self,

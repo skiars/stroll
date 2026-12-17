@@ -10132,3 +10132,467 @@ fn agent_panel_file_picker_search_history_and_bash_copy() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result<()> {
+    use gpui::{
+        Bounds, HeadlessAppContext, MouseMoveEvent, PlatformInput, ScrollSource, TouchPhase,
+    };
+    use gpui_component::ThemeMode;
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() -> i32 { 42 }\n")?;
+    fs::write(root.join("src/beta.rs"), "pub fn beta() -> i32 { 99 }\n")?;
+    init_git_repo(&root)?;
+
+    let config_path = fixture.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+    )?;
+    let config = ConfigFile::load(Some(config_path));
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+    let mut app = HeadlessAppContext::with_platform(
+        crate::test_support::text_system(true),
+        Arc::new(gpui_kit_assets::AllAssets),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(ThemeMode::Light, cx);
+        cx.set_reduce_motion(false);
+    });
+
+    let mut workspace = None;
+    let window: AnyWindowHandle = app
+        .open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })?
+        .into();
+    let workspace = workspace.unwrap();
+
+    app.update_window(window, |_, window, cx| {
+        window.set_scale_factor(1.);
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: Some(PathBuf::from("README.md")),
+                },
+                window,
+                cx,
+            );
+            this.session.agent_open = Some(true);
+            cx.notify();
+        });
+    })?;
+    for _ in 0..4 {
+        app.run_until_parked();
+        app.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })?;
+    }
+
+    let mut items = Vec::new();
+    for turn in 0..38 {
+        items.push(TranscriptItem::User {
+            id: format!("u-{turn}"),
+            text: format!("Question {turn}: inspect `src/beta.rs`."),
+            timestamp_ms: Some(turn as u64 * 2),
+        });
+        items.push(TranscriptItem::Assistant {
+            id: format!("a-{turn}"),
+            blocks: vec![
+                AssistantBlock::ToolCall {
+                    id: format!("call-{turn}"),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "src/beta.rs", "offset": 1 }),
+                    arguments_raw: String::new(),
+                    status: ToolCallStatus::Completed,
+                    partial_output: None,
+                    output: Some(format!("pub fn beta_{turn}() -> i32 {{ {turn} }}")),
+                    is_error: false,
+                    duration_ms: Some(7),
+                    repo_paths: vec!["src/beta.rs".to_owned()],
+                },
+                AssistantBlock::Text {
+                    text: format!("Turn {turn} summary paragraph with `inline_code`."),
+                },
+            ],
+            model: Some("test-model".to_owned()),
+            provider: Some("test".to_owned()),
+            usage: None,
+            stop_reason: Some("end_turn".to_owned()),
+            error_message: None,
+            streaming: false,
+            timestamp_ms: Some(turn as u64 * 2 + 1),
+        });
+    }
+    // Turn 38 ends with ToolCall so both the link chunk and the tool card stay uncollapsed.
+    items.push(TranscriptItem::User {
+        id: "u-38".to_owned(),
+        text: "Inspect alpha target".to_owned(),
+        timestamp_ms: Some(76),
+    });
+    items.push(TranscriptItem::Assistant {
+        id: "a-38".to_owned(),
+        blocks: vec![
+            AssistantBlock::Text {
+                text: "[Open alpha source file here](src/alpha.rs#L1) — follow-up link.\n\nSpacer paragraph one.\n\nSpacer paragraph two.".to_owned(),
+            },
+            AssistantBlock::ToolCall {
+                id: "call-scroll-target".to_owned(),
+                name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "src/alpha.rs", "offset": 1 }),
+                arguments_raw: String::new(),
+                status: ToolCallStatus::Completed,
+                partial_output: None,
+                output: Some("pub fn alpha() -> i32 { 42 }\n".to_owned()),
+                is_error: false,
+                duration_ms: Some(5),
+                repo_paths: vec!["src/alpha.rs".to_owned()],
+            },
+        ],
+        model: Some("test-model".to_owned()),
+        provider: Some("test".to_owned()),
+        usage: None,
+        stop_reason: Some("end_turn".to_owned()),
+        error_message: None,
+        streaming: false,
+        timestamp_ms: Some(77),
+    });
+    items.push(TranscriptItem::User {
+        id: "u-39".to_owned(),
+        text: "Final turn".to_owned(),
+        timestamp_ms: Some(78),
+    });
+    items.push(TranscriptItem::Assistant {
+        id: "a-39".to_owned(),
+        blocks: vec![AssistantBlock::Text {
+            text: "Tail paragraph 1.\n\nTail paragraph 2.\n\nTail paragraph 3.\n\nTail paragraph 4.\n\nTail paragraph 5."
+                .to_owned(),
+        }],
+        model: Some("test-model".to_owned()),
+        provider: Some("test".to_owned()),
+        usage: None,
+        stop_reason: Some("end_turn".to_owned()),
+        error_message: None,
+        streaming: false,
+        timestamp_ms: Some(79),
+    });
+
+    app.update_window(window, |_, window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            this.apply_agent_event(AgentEvent::TranscriptReplaced(items), window, cx);
+            cx.notify();
+        });
+    })?;
+    for _ in 0..4 {
+        app.run_until_parked();
+        app.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })?;
+    }
+
+    let (tv, tool_row_idx, link_row_idx, viewport_bounds) =
+        app.update_window(window, |_, _, cx| {
+            let tv = workspace.read(cx).agent_panel.transcript_view.clone();
+            let tv_read = tv.read(cx);
+            let tool_idx = tv_read
+                .row_index_of_tool("call-scroll-target")
+                .expect("call-scroll-target row exists");
+            let link_idx = tv_read
+                .row_index_of_assistant_text_containing("Open alpha source file here")
+                .expect("link row exists");
+            let viewport = tv_read.list_state().viewport_bounds();
+            assert!(
+                viewport.size.height > px(200.) && viewport.size.width > px(200.),
+                "transcript viewport should have non-zero size: {viewport:?}"
+            );
+            (tv, tool_idx, link_idx, viewport)
+        })?;
+
+    let scroll_point = viewport_bounds.center();
+    app.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: scroll_point,
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            }),
+            cx,
+        );
+    })?;
+    let wheel_up = |app: &mut HeadlessAppContext, lines: f32| -> Result<()> {
+        app.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: scroll_point,
+                    delta: ScrollDelta::Lines(point(0., lines)),
+                    source: ScrollSource::Pointer,
+                    touch_phase: TouchPhase::Moved,
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        })?;
+        Ok(())
+    };
+    let step_scroll_frame = |app: &mut HeadlessAppContext| -> Result<()> {
+        app.advance_clock(Duration::from_millis(17));
+        app.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })?;
+        Ok(())
+    };
+    let step_frame = |app: &mut HeadlessAppContext| -> Result<()> {
+        step_scroll_frame(app)?;
+        app.run_until_parked();
+        Ok(())
+    };
+
+    // Scroll up enough to leave tail mode and place both the link row and tool card
+    // comfortably inside the upper-middle part of the viewport, then let motion and
+    // the 500ms cursor blink settle before measuring consecutive scroll frames.
+    for _ in 0..4 {
+        wheel_up(&mut app, 2.5)?;
+        step_frame(&mut app)?;
+    }
+    for _ in 0..28 {
+        step_frame(&mut app)?;
+    }
+
+    // Start a smooth scroll and warm one scroll frame so any idle timer draw from
+    // settle does not skew the frame_generation comparison across continuous scroll ticks.
+    wheel_up(&mut app, 2.5)?;
+    step_scroll_frame(&mut app)?;
+
+    let (renders_before, tool_bounds_before, link_bounds_before, visible_rows) = app
+        .update_window(window, |_, _, cx| {
+            let tv_read = tv.read(cx);
+            assert!(
+                !tv_read.list_state().is_following_tail(),
+                "wheel scroll should pause tail following"
+            );
+            assert!(
+                tv_read.row_pool_len() > 0
+                    && tv_read.row_pool_len() <= super::transcript_view::MAX_ROW_VIEW_POOL,
+                "row pool should stay bounded"
+            );
+            let tool_b = tv_read
+                .list_state()
+                .bounds_for_item(tool_row_idx)
+                .expect("tool row should be visible before pure-scroll check");
+            let link_b = tv_read
+                .list_state()
+                .bounds_for_item(link_row_idx)
+                .expect("link row should be visible before pure-scroll check");
+            (
+                tv_read.row_render_count.get(),
+                tool_b,
+                link_b,
+                tv_read.last_frame_rendered_rows.get(),
+            )
+        })?;
+    assert!(
+        visible_rows >= 4,
+        "expected multiple visible rows in viewport, got {visible_rows}"
+    );
+
+    // Step consecutive pure smooth-scroll frames while keeping the target rows in viewport.
+    step_scroll_frame(&mut app)?;
+    step_scroll_frame(&mut app)?;
+
+    let (renders_after, tool_bounds_after, link_bounds_after, scale_factor, img_scrolled, img_full) =
+        app.update_window(
+            window,
+            |_, window, cx| -> Result<(usize, Bounds<Pixels>, Bounds<Pixels>, f32, _, _)> {
+                let tv_read = tv.read(cx);
+                let renders_after = tv_read.row_render_count.get();
+                let tool_b = tv_read
+                    .list_state()
+                    .bounds_for_item(tool_row_idx)
+                    .expect("tool row should remain visible after smooth scroll");
+                let link_b = tv_read
+                    .list_state()
+                    .bounds_for_item(link_row_idx)
+                    .expect("link row should remain visible after smooth scroll");
+                let scale_factor = window.scale_factor();
+                let img_scrolled = window.render_to_image()?;
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let img_full = window.render_to_image()?;
+                Ok((
+                    renders_after,
+                    tool_b,
+                    link_b,
+                    scale_factor,
+                    img_scrolled,
+                    img_full,
+                ))
+            },
+        )??;
+
+    // On pure-scroll frames, pre-populated unclipped rows skip TranscriptRowView::render
+    // (at most 2 edge-clipping/entering boundary rows per frame across 2 frames).
+    let delta_renders = renders_after - renders_before;
+    assert!(
+        delta_renders <= 4 && delta_renders < visible_rows,
+        "expected cached_movable cache hits during smooth scroll (delta_renders={delta_renders}, visible_rows={visible_rows})"
+    );
+    assert_eq!(
+        img_scrolled.dimensions(),
+        img_full.dimensions(),
+        "scrolled cached_movable frame dimensions must match forced full repaint"
+    );
+    if img_scrolled.as_raw() != img_full.as_raw() {
+        let (w, h) = img_scrolled.dimensions();
+        // Exclude the 12 logical-px wall-clock-fading scrollbar strip and areas
+        // outside the transcript viewport (which may advance on wall-clock timers
+        // like Toast/Scrollbar during software Vulkan readback between frames).
+        let x_start = ((f32::from(viewport_bounds.left()) * scale_factor).ceil() as u32).min(w);
+        let x_end =
+            ((f32::from(viewport_bounds.right() - px(12.)) * scale_factor).floor() as u32).min(w);
+        let y_start = ((f32::from(viewport_bounds.top()) * scale_factor).ceil() as u32).min(h);
+        let y_end = ((f32::from(viewport_bounds.bottom()) * scale_factor).floor() as u32).min(h);
+        assert!(
+            x_end > x_start && y_end > y_start,
+            "expected non-empty transcript comparison region"
+        );
+        let mut diff_count = 0usize;
+        let mut max_delta = 0u8;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        let mut samples = Vec::new();
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let p_scrolled = img_scrolled.get_pixel(x, y).0;
+                let p_full = img_full.get_pixel(x, y).0;
+                if p_scrolled != p_full {
+                    diff_count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    for c in 0..4 {
+                        max_delta = max_delta.max(p_scrolled[c].abs_diff(p_full[c]));
+                    }
+                    if samples.len() < 8 {
+                        samples.push((x, y, p_scrolled, p_full));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            diff_count,
+            0,
+            "scrolled cached_movable content pixel mismatch: dims=({w}x{h}) scale={scale_factor} region=({x_start}..{x_end}, {y_start}..{y_end}) diff_count={diff_count} max_channel_delta={max_delta} bbox=({min_x}..={max_x}, {min_y}..={max_y}) logical_bbox=({:.1}..={:.1}, {:.1}..={:.1}) viewport={viewport_bounds:?} tool_after={tool_bounds_after:?} link_after={link_bounds_after:?} samples={samples:?}",
+            min_x as f32 / scale_factor,
+            max_x as f32 / scale_factor,
+            min_y as f32 / scale_factor,
+            max_y as f32 / scale_factor,
+        );
+    }
+    assert!(
+        tool_bounds_after.top() > tool_bounds_before.top() + px(2.),
+        "expected tool card to shift downward on upward scroll: before={tool_bounds_before:?}, after={tool_bounds_after:?}"
+    );
+    assert!(
+        link_bounds_after.top() > link_bounds_before.top() + px(2.),
+        "expected markdown link row to shift downward on upward scroll: before={link_bounds_before:?}, after={link_bounds_after:?}"
+    );
+
+    // Let smooth scroll settle before clicking shifted targets.
+    for _ in 0..24 {
+        step_frame(&mut app)?;
+    }
+
+    let (shifted_tool_bounds, shifted_link_bounds) = app.update_window(window, |_, _, cx| {
+        let tv_read = tv.read(cx);
+        (
+            tv_read
+                .list_state()
+                .bounds_for_item(tool_row_idx)
+                .expect("settled tool row visible"),
+            tv_read
+                .list_state()
+                .bounds_for_item(link_row_idx)
+                .expect("settled link row visible"),
+        )
+    })?;
+
+    let click_at = |app: &mut HeadlessAppContext, pos: Point<Pixels>| -> Result<()> {
+        app.update_window(window, |_, window, cx| {
+            window.simulate_mouse_move(pos, cx);
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })?;
+        app.run_until_parked();
+        app.update_window(window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })?;
+        Ok(())
+    };
+
+    // Click shifted tool card header and confirm it toggles expanded state.
+    let tool_hdr_pt = point(
+        shifted_tool_bounds.center().x,
+        shifted_tool_bounds.top() + px(14.),
+    );
+    click_at(&mut app, tool_hdr_pt)?;
+    app.update_window(window, |_, _, cx| {
+        assert!(
+            tv.read(cx).is_tool_expanded("call-scroll-target"),
+            "clicking shifted tool card header at {tool_hdr_pt:?} must expand tool call"
+        );
+    })?;
+
+    // Click shifted Markdown link in the AssistantTextChunk above the tool card and confirm it opens src/alpha.rs.
+    let link_pt = point(
+        shifted_link_bounds.left() + px(36.),
+        shifted_link_bounds.top() + px(10.),
+    );
+    click_at(&mut app, link_pt)?;
+    app.update_window(window, |_, _, cx| {
+        let active = workspace.read(cx).active_file().map(|f| f.path.clone());
+        assert_eq!(
+            active.as_deref(),
+            Some(Path::new("src/alpha.rs")),
+            "clicking shifted assistant markdown link at {link_pt:?} must open src/alpha.rs"
+        );
+    })?;
+
+    Ok(())
+}

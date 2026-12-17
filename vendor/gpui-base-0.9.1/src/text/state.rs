@@ -149,11 +149,11 @@ pub(super) struct ViewportLine {
 pub struct TextViewState {
     entity_id: EntityId,
     pub(super) focus_handle: FocusHandle,
-    pub(super) list_state: ListState,
+    pub(super) list_state: Option<ListState>,
     pub(super) viewport_line: Option<Cell<Option<ViewportLine>>>,
 
     /// The bounds of the text view
-    bounds: Bounds<Pixels>,
+    bounds: Cell<Bounds<Pixels>>,
 
     pub(super) selectable: bool,
     pub(super) selection_format: SelectionFormat,
@@ -208,9 +208,14 @@ pub struct TextViewState {
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
+    synced_layout_revision: Option<usize>,
     compatible_layout_update: bool,
     layout_text_style: Option<(gpui::TextStyle, Pixels, f32)>,
     parsed_error: Option<SharedString>,
+    parse_pipeline: Option<ParsePipeline>,
+}
+
+struct ParsePipeline {
     tx: Sender<UpdateOptions>,
     _parse_task: Task<()>,
     _receive_task: Task<()>,
@@ -269,43 +274,13 @@ impl TextViewState {
         let focus_handle = cx.focus_handle();
         let selection_adapter = TextViewSelectionAdapter::new(cx.entity().downgrade(), cx);
 
-        let (tx, rx) = unbounded::<UpdateOptions>();
-        let (tx_result, rx_result) = unbounded::<ParsedUpdate>();
-        let _receive_task = cx.spawn({
-            async move |weak_self, cx| {
-                while let Ok(parsed_update) = rx_result.recv().await {
-                    // A result that commits nothing — the background parser
-                    // acknowledging a synchronous parse — leaves the state
-                    // alone: updating it would tell GPUI Fast's retained
-                    // views that read it that it changed.
-                    let Ok(commits) =
-                        weak_self.read_with(cx, |state, _| state.commits(&parsed_update))
-                    else {
-                        break;
-                    };
-                    if !commits {
-                        continue;
-                    }
-                    _ = weak_self.update(cx, |state, cx| {
-                        state.commit_parsed_update(parsed_update, cx);
-                    });
-                }
-            }
-        });
-
         let initial_revision = usize::from(initial_content.is_some());
         let parsed_content = initial_content.unwrap_or_default();
-        let _parse_task = cx.background_spawn(UpdateFuture::new(
-            format,
-            parsed_content.clone(),
-            rx,
-            tx_result,
-        ));
 
         let mut this = Self {
             entity_id: cx.entity_id(),
             focus_handle,
-            bounds: Bounds::default(),
+            bounds: Cell::new(Bounds::default()),
             multi_click_selection: None,
             selected_text_override: None,
             select_all: false,
@@ -317,11 +292,7 @@ impl TextViewState {
             max_lines: None,
             line_spans: Arc::default(),
             clamped: false,
-            // Measure all blocks (not just visible ones) so the scrollbar
-            // thumb size stays stable. Without this, off-screen blocks count
-            // as zero height until scrolled into view, which makes the
-            // scrollbar jitter as more blocks get measured during scrolling.
-            list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
+            list_state: None,
             viewport_line: None,
             text_view_style: Arc::default(),
             code_block_actions: None,
@@ -352,11 +323,10 @@ impl TextViewState {
             range_highlights: None,
             pending_reveal: None,
             selection_revision: initial_revision,
+            synced_layout_revision: None,
             compatible_layout_update: false,
             layout_text_style: None,
-            tx,
-            _parse_task,
-            _receive_task,
+            parse_pipeline: None,
         };
         if initial_revision == 0 {
             this.increment_update(text, false, cx);
@@ -399,6 +369,9 @@ impl TextViewState {
 
     /// Set whether the text view scrolls internally, default false.
     pub fn scrollable(mut self, scrollable: bool) -> Self {
+        if scrollable {
+            self.ensure_list_state();
+        }
         self.scrollable = scrollable;
         self
     }
@@ -424,7 +397,9 @@ impl TextViewState {
 
     /// Set whether the text view scrolls internally, default false.
     pub fn set_scrollable(&mut self, scrollable: bool, cx: &mut Context<Self>) {
-        if !scrollable {
+        if scrollable {
+            self.ensure_list_state();
+        } else {
             self.reset_selection_and_adapter(cx);
         }
         self.scrollable = scrollable;
@@ -466,15 +441,19 @@ impl TextViewState {
         self.increment_update(text, false, cx);
     }
 
+    pub(super) fn has_same_element_text(&self, text: &SharedString) -> bool {
+        self.element_text
+            .as_ref()
+            .is_some_and(|current| current.as_ptr() == text.as_ptr() && current.len() == text.len())
+            && self.text.len() == text.len()
+    }
+
     /// [`Self::set_text`] for the text a `TextView` element hands over every
     /// frame: the string it handed over last time (the same allocation, not
     /// merely equal bytes) is recognized without a comparison, as long as the
     /// state still holds a text of its length.
     pub(super) fn set_element_text(&mut self, text: &SharedString, cx: &mut Context<Self>) {
-        let same_string = self.element_text.as_ref().is_some_and(|current| {
-            current.as_ptr() == text.as_ptr() && current.len() == text.len()
-        });
-        if same_string && self.text.len() == text.len() {
+        if self.has_same_element_text(text) {
             return;
         }
         self.element_text = Some(text.clone());
@@ -613,10 +592,62 @@ impl TextViewState {
     /// `remeasure_items` re-arms the latch and marks the items unmeasured
     /// while keeping their old sizes as hints, so the scrollbar does not
     /// collapse in the frame before the next layout measures the real heights.
+    pub(super) fn ensure_list_state(&mut self) -> &ListState {
+        // Measure all blocks (not just visible ones) so the scrollbar
+        // thumb size stays stable. Without this, off-screen blocks count
+        // as zero height until scrolled into view, which makes the
+        // scrollbar jitter as more blocks get measured during scrolling.
+        self.list_state.get_or_insert_with(|| {
+            ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all()
+        })
+    }
+
+    fn ensure_parse_pipeline(&mut self, cx: &mut Context<Self>) -> &Sender<UpdateOptions> {
+        let pipeline = self.parse_pipeline.get_or_insert_with(|| {
+            let (tx, rx) = unbounded::<UpdateOptions>();
+            let (tx_result, rx_result) = unbounded::<ParsedUpdate>();
+            let _receive_task = cx.spawn({
+                async move |weak_self, cx| {
+                    while let Ok(parsed_update) = rx_result.recv().await {
+                        // A result that commits nothing — the background parser
+                        // acknowledging a synchronous parse — leaves the state
+                        // alone: updating it would tell GPUI Fast's retained
+                        // views that read it that it changed.
+                        let Ok(commits) =
+                            weak_self.read_with(cx, |state, _| state.commits(&parsed_update))
+                        else {
+                            break;
+                        };
+                        if !commits {
+                            continue;
+                        }
+                        _ = weak_self.update(cx, |state, cx| {
+                            state.commit_parsed_update(parsed_update, cx);
+                        });
+                    }
+                }
+            });
+            let _parse_task = cx.background_spawn(UpdateFuture::new(
+                self.format,
+                self.parsed_content.clone(),
+                rx,
+                tx_result,
+            ));
+            ParsePipeline {
+                tx,
+                _parse_task,
+                _receive_task,
+            }
+        });
+        &pipeline.tx
+    }
+
     fn invalidate_measured_heights(&self) {
-        let count = self.list_state.item_count();
-        if count > 0 {
-            self.list_state.remeasure_items(0..count);
+        if let Some(list_state) = &self.list_state {
+            let count = list_state.item_count();
+            if count > 0 {
+                list_state.remeasure_items(0..count);
+            }
         }
     }
 
@@ -638,10 +669,12 @@ impl TextViewState {
     ) {
         self.preserve_inline_selection = true;
         self.compatible_layout_update = true;
-        let count = self.list_state.item_count();
-        for block in blocks {
-            if block < count {
-                self.list_state.remeasure_items(block..block + 1);
+        if let Some(list_state) = &self.list_state {
+            let count = list_state.item_count();
+            for block in blocks {
+                if block < count {
+                    list_state.remeasure_items(block..block + 1);
+                }
             }
         }
         cx.notify();
@@ -702,15 +735,17 @@ impl TextViewState {
                     self.parsed_error = Some(err);
                 }
             }
-            // Keep the background parser's accumulated document in sync so a
-            // later append extends this baseline instead of parsing the delta
-            // as a standalone document.
-            _ = self.tx.try_send(update_options);
+            // Keep the background parser's accumulated document in sync when it
+            // already exists so a later append extends this baseline instead of
+            // parsing the delta as a standalone document.
+            if let Some(pipeline) = &self.parse_pipeline {
+                _ = pipeline.tx.try_send(update_options);
+            }
             cx.notify();
             return;
         }
 
-        _ = self.tx.try_send(update_options);
+        _ = self.ensure_parse_pipeline(cx).try_send(update_options);
     }
 
     /// Whether [`Self::commit_parsed_update`] commits `parsed_update`: it is
@@ -886,7 +921,9 @@ impl TextViewState {
             PendingReveal::html_anchor(document, id, cx.background_executor().now(), inset)?;
         let block = reveal.block_ix(document)?;
         reveal.scroll = Some(animate);
-        self.list_state.cancel_navigation();
+        if let Some(list_state) = &self.list_state {
+            list_state.cancel_navigation();
+        }
         self.pending_reveal = Some(reveal);
         cx.notify();
         Some(block)
@@ -901,7 +938,9 @@ impl TextViewState {
         {
             self.pending_reveal = None;
         }
-        self.list_state.cancel_navigation();
+        if let Some(list_state) = &self.list_state {
+            list_state.cancel_navigation();
+        }
     }
 
     fn reveal_range_with_inset(
@@ -924,8 +963,10 @@ impl TextViewState {
         let mut reveal = PendingReveal::new(&text, &range, now, top_inset)
             .ok_or(RangeHighlightError::InvalidRange(0))?;
         reveal.scroll = scroll;
-        if scroll != Some(true) {
-            self.list_state.cancel_navigation();
+        if scroll != Some(true)
+            && let Some(list_state) = &self.list_state
+        {
+            list_state.cancel_navigation();
         }
         self.pending_reveal = Some(reveal);
         cx.notify();
@@ -974,9 +1015,12 @@ impl TextViewState {
     /// block again on each new block. Only a grown block count is handled
     /// here; anything else is left to that reset.
     fn splice_appended_blocks(&self, new: &ParsedDocument) {
+        let Some(list_state) = &self.list_state else {
+            return;
+        };
         let old = &self.parsed_content.document.blocks;
         let (old_count, new_count) = (old.len(), new.blocks.len());
-        if old_count == 0 || new_count <= old_count || self.list_state.item_count() != old_count {
+        if old_count == 0 || new_count <= old_count || list_state.item_count() != old_count {
             return;
         }
 
@@ -995,14 +1039,13 @@ impl TextViewState {
         // Keeps the replaced blocks' heights as hints and the scroll offset
         // inside them, and has the next layout measure only the blocks that
         // are not measured.
-        self.list_state.remeasure_items(unchanged..old_count);
-        self.list_state
-            .splice(old_count..old_count, new_count - old_count);
+        list_state.remeasure_items(unchanged..old_count);
+        list_state.splice(old_count..old_count, new_count - old_count);
     }
 
     /// Save bounds and unselect if bounds changed.
-    pub(super) fn update_bounds(&mut self, bounds: Bounds<Pixels>, _cx: &mut App) {
-        self.bounds = bounds;
+    pub(super) fn update_bounds(&self, bounds: Bounds<Pixels>) {
+        self.bounds.set(bounds);
     }
 
     /// The index of the top-level block at `content_y`, in this view's content
@@ -1016,12 +1059,13 @@ impl TextViewState {
         if !self.scrollable {
             return None;
         }
+        let list_state = self.list_state.as_ref()?;
 
-        let origin = self.bounds.origin.y + self.scroll_offset().y;
-        let count = self.list_state.item_count();
-        let mut ix = self.list_state.logical_scroll_top().item_ix;
+        let origin = self.bounds.get().origin.y + self.scroll_offset().y;
+        let count = list_state.item_count();
+        let mut ix = list_state.logical_scroll_top().item_ix;
         while ix < count {
-            let bounds = self.list_state.bounds_for_item(ix)?;
+            let bounds = list_state.bounds_for_item(ix)?;
             if content_y < bounds.bottom() - origin {
                 return Some(ix);
             }
@@ -1033,12 +1077,14 @@ impl TextViewState {
 
     #[doc(hidden)]
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds
+        self.bounds.get()
     }
 
     #[doc(hidden)]
     pub fn list_state(&self) -> &ListState {
-        &self.list_state
+        self.list_state
+            .as_ref()
+            .expect("TextViewState::list_state requires scrollable(true)")
     }
 
     /// Track the first painted text line in the scrollable Markdown viewport.
@@ -1051,7 +1097,8 @@ impl TextViewState {
     /// Returns none when the top item has no visible line or awaits a repaint.
     pub fn viewport_line(&self) -> Option<(usize, Pixels)> {
         let line = self.viewport_line.as_ref()?.get()?;
-        let scroll_top = self.list_state.logical_scroll_top();
+        let list_state = self.list_state.as_ref()?;
+        let scroll_top = list_state.logical_scroll_top();
         if line.scroll_top != scroll_top {
             return None;
         }
@@ -1068,18 +1115,19 @@ impl TextViewState {
             .rendered_text()
             .index()
             .source_offset_at(line.leaf, line.offset)?;
-        Some((offset, line.top - self.list_state.viewport_bounds().top()))
+        Some((offset, line.top - list_state.viewport_bounds().top()))
     }
 
     pub(super) fn report_viewport_line(&self, leaf: TextLeafKey, offset: usize, top: Pixels) {
         if let Some(line) = &self.viewport_line
+            && let Some(list_state) = &self.list_state
             && line.get().is_none_or(|first| top < first.top)
         {
             line.set(Some(ViewportLine {
                 leaf,
                 offset,
                 top,
-                scroll_top: self.list_state.logical_scroll_top(),
+                scroll_top: list_state.logical_scroll_top(),
             }));
         }
     }
@@ -1092,14 +1140,15 @@ impl TextViewState {
     /// Restore a block-relative viewport position for the parsed document.
     pub fn scroll_to_block(&mut self, mut position: gpui::ListOffset, animate: bool) {
         let count = self.parsed_content.document.blocks.len();
-        if self.list_state.item_count() != count {
-            self.list_state.reset(count);
+        let list_state = self.ensure_list_state();
+        if list_state.item_count() != count {
+            list_state.reset(count);
         }
         position.item_ix = position.item_ix.min(count.saturating_sub(1));
         if animate {
-            self.list_state.navigate_to(position);
+            list_state.navigate_to(position);
         } else {
-            self.list_state.scroll_to_preserving_position(position);
+            list_state.scroll_to_preserving_position(position);
         }
     }
 
@@ -1174,8 +1223,10 @@ impl TextViewState {
     }
 
     pub(super) fn scroll_offset(&self) -> Point<Pixels> {
-        if self.scrollable {
-            self.list_state.scroll_px_offset_for_scrollbar()
+        if self.scrollable
+            && let Some(list_state) = &self.list_state
+        {
+            list_state.scroll_px_offset_for_scrollbar()
         } else {
             Point::default()
         }
@@ -1205,7 +1256,7 @@ impl TextViewState {
     ) {
         self.preserve_inline_selection = false;
         let scroll_offset = self.scroll_offset();
-        let pos = pos - self.bounds.origin - scroll_offset;
+        let pos = pos - self.bounds.get().origin - scroll_offset;
         self.multi_click_selection = Some(TextViewMultiClickSelection {
             pos,
             kind,
@@ -1245,7 +1296,7 @@ impl TextViewState {
             cx,
         );
         self.selected_text_override = None;
-        let offset = self.bounds.origin + self.scroll_offset();
+        let offset = self.bounds.get().origin + self.scroll_offset();
         if let Some(selection) = self.multi_click_selection.as_mut() {
             selection.line_bounds = Some(Bounds::new(bounds.origin - offset, bounds.size));
         }
@@ -1253,8 +1304,10 @@ impl TextViewState {
 
     pub(super) fn set_auto_scroll(&mut self, delta: Option<Pixels>, cx: &mut Context<Self>) {
         self.auto_scroll.set(delta, cx, |delta, state, cx| {
-            state.list_state.scroll_by(delta);
-            cx.notify();
+            if let Some(list_state) = &state.list_state {
+                list_state.scroll_by(delta);
+                cx.notify();
+            }
         });
     }
 
@@ -1312,14 +1365,12 @@ impl TextViewState {
 
     pub(crate) fn multi_click_selection(&self) -> Option<TextViewMultiClickSelection> {
         let scroll_offset = self.scroll_offset();
+        let origin = self.bounds.get().origin;
         self.multi_click_selection.map(|selection| {
-            let pos = selection.pos + scroll_offset + self.bounds.origin;
-            let line_bounds = selection.line_bounds.map(|bounds| {
-                Bounds::new(
-                    bounds.origin + scroll_offset + self.bounds.origin,
-                    bounds.size,
-                )
-            });
+            let pos = selection.pos + scroll_offset + origin;
+            let line_bounds = selection
+                .line_bounds
+                .map(|bounds| Bounds::new(bounds.origin + scroll_offset + origin, bounds.size));
             TextViewMultiClickSelection {
                 pos,
                 line_bounds,
@@ -1366,8 +1417,11 @@ impl TextViewState {
 
         let block_ix = pending.block_ix(&self.parsed_content.document);
         let block_off_screen = |ix: usize| {
-            let viewport = self.list_state.viewport_bounds();
-            self.list_state.bounds_for_item(ix).is_none_or(|item| {
+            let Some(list_state) = &self.list_state else {
+                return false;
+            };
+            let viewport = list_state.viewport_bounds();
+            list_state.bounds_for_item(ix).is_none_or(|item| {
                 item.bottom() <= viewport.top() || item.top() >= viewport.bottom()
             })
         };
@@ -1559,6 +1613,7 @@ impl Render for TextViewState {
             body_font_size,
         };
 
+        let list_state = self.scrollable.then(|| self.ensure_list_state().clone());
         let content = v_flex()
             .w_full()
             // Clamped content must keep its natural height: stretching it to
@@ -1566,11 +1621,7 @@ impl Render for TextViewState {
             .when(self.max_lines.is_none(), |this| this.h_full())
             .map(|this| match &self.parsed_error {
                 None => this.child(self.parsed_content.document.render_root(
-                    if self.scrollable {
-                        Some(self.list_state.clone())
-                    } else {
-                        None
-                    },
+                    list_state,
                     self.scrollable_content_width,
                     self.adaptive_markdown_tables,
                     &node_cx,
@@ -1592,14 +1643,25 @@ impl Render for TextViewState {
                     is_selecting,
                     compatible_layout_update,
                     preserve_width_selection,
+                    needs_update,
                 ) = {
                     let state = state.read(cx);
+                    let old_bounds = state.bounds.get();
+                    if old_bounds != bounds {
+                        state.update_bounds(bounds);
+                    }
                     let has_selection_snapshot = state.selection_adapter.has_selection_snapshot(cx);
                     let preserve_width_selection = !state.is_selecting
-                        && state.bounds().size.width != bounds.size.width
+                        && old_bounds.size.width != bounds.size.width
                         && (has_selection_snapshot || state.has_view_selection());
+                    let revision_needs_sync = state.synced_layout_revision
+                        != Some(state.selection_revision)
+                        && (state.synced_layout_revision.is_none() || !state.is_selecting);
+                    let needs_update = revision_needs_sync
+                        || preserve_width_selection
+                        || state.compatible_layout_update;
                     (
-                        state.bounds().size != bounds.size,
+                        old_bounds.size != bounds.size,
                         state.selection_adapter.is_part_of_window_selection(cx),
                         has_selection_snapshot,
                         state.is_selecting,
@@ -1609,21 +1671,26 @@ impl Render for TextViewState {
                             || preserve_width_selection
                             || state.preserve_inline_selection,
                         preserve_width_selection,
+                        needs_update,
                     )
                 };
                 let mut revision_changed = false;
-                state.update(cx, |state, cx| {
-                    revision_changed = state
-                        .selection_adapter
-                        .update_layout_revision(state.selection_revision, state.is_selecting);
-                    if preserve_width_selection {
-                        // ListState already remeasures width changes. Arm logical
-                        // retention before inline paint without invalidating rows again.
-                        state.preserve_inline_selection = true;
-                    }
-                    state.update_bounds(bounds, cx);
-                    state.compatible_layout_update = false;
-                });
+                if needs_update {
+                    state.update(cx, |state, _| {
+                        revision_changed = state
+                            .selection_adapter
+                            .update_layout_revision(state.selection_revision, state.is_selecting);
+                        if state.synced_layout_revision.is_none() || !state.is_selecting {
+                            state.synced_layout_revision = Some(state.selection_revision);
+                        }
+                        if preserve_width_selection {
+                            // ListState already remeasures width changes. Arm logical
+                            // retention before inline paint without invalidating rows again.
+                            state.preserve_inline_selection = true;
+                        }
+                        state.compatible_layout_update = false;
+                    });
+                }
                 if !is_selecting
                     && ((size_changed && selection_involves_view && !compatible_layout_update)
                         || (revision_changed && has_selection_snapshot))
@@ -1633,12 +1700,15 @@ impl Render for TextViewState {
             });
         // After `render_root`, which resets the list when the block count
         // changed other than by an append, and with it the scroll position.
-        if let Some(block_ix) = reveal_block {
-            self.list_state.scroll_to_reveal_item(block_ix);
+        if let Some(block_ix) = reveal_block
+            && let Some(list_state) = &self.list_state
+        {
+            list_state.scroll_to_reveal_item(block_ix);
         }
-        if let Some((item, entire_item, animate)) = navigate {
-            self.list_state
-                .navigate_to_reveal_item(item, entire_item, animate);
+        if let Some((item, entire_item, animate)) = navigate
+            && let Some(list_state) = &self.list_state
+        {
+            list_state.navigate_to_reveal_item(item, entire_item, animate);
         }
         content
     }
@@ -3768,7 +3838,7 @@ mod tests {
             state: &Entity<TextViewState>,
             cx: &mut VisualTestContext,
         ) -> gpui::ListOffset {
-            state.read_with(cx, |state, _| state.list_state.logical_scroll_top())
+            state.read_with(cx, |state, _| state.list_state().logical_scroll_top())
         }
 
         fn paragraphs(count: usize) -> String {
@@ -3810,7 +3880,7 @@ mod tests {
             draw(cx);
 
             state.read_with(cx, |state, _| {
-                assert_eq!(state.list_state.item_count(), 201);
+                assert_eq!(state.list_state().item_count(), 201);
             });
             assert_unmoved(&state, top, cx);
         }
@@ -4030,7 +4100,7 @@ mod tests {
             let (state, cx) = window(&markdown, Container::Scrollable, cx);
             reveal(&state, "html", cx);
             // Still in view a little further down.
-            state.update(cx, |state, _| state.list_state.scroll_by(px(30.)));
+            state.update(cx, |state, _| state.list_state().scroll_by(px(30.)));
             draw(cx);
             let top = scroll_top(&state, cx);
             reveal(&state, "html", cx);

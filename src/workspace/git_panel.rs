@@ -2636,6 +2636,7 @@ impl GitPanel {
                 |panel, error| panel.child(message(error, colors.warning)),
             )
             .when(show_commits && count > 0, |panel| {
+                let history_scroll = self.history_scroll.clone();
                 panel.child(
                     div()
                         .relative()
@@ -2649,7 +2650,18 @@ impl GitPanel {
                         .when(self.commits.is_empty(), |panel| {
                             panel.flex_none().h(px(54.))
                         })
-                        .child(list)
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .when(corner == px(0.) && colors.bg.is_opaque(), |viewport| {
+                                    let scroll = history_scroll.clone();
+                                    viewport
+                                        .partial_scroll(move |_| scroll.painted_scroll_offset())
+                                        .child(super::scroll_viewport_background(colors.bg))
+                                })
+                                .child(list),
+                        )
                         .when(page_available, |viewport| {
                             let scroll = self.history_scroll.clone();
                             let panel = cx.weak_entity();

@@ -125,6 +125,24 @@ pub(crate) enum LinkTooltipBuilder {
     Deferred(Arc<LinkTooltipFn<Task<Option<AnyView>>>>),
 }
 
+impl LinkTooltipBuilder {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Immediate(a), Self::Immediate(b)) => Arc::ptr_eq(a, b),
+            (Self::Deferred(a), Self::Deferred(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+fn opt_arc_ptr_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) type InteractiveLinkFn = dyn Fn(&SharedString) -> bool + Send + Sync;
 pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync;
 
@@ -381,6 +399,17 @@ impl TextView {
         self
     }
 
+    /// Like [`Self::image_source_with_block`], with a resolver that can be
+    /// handed to every frame.
+    #[doc(hidden)]
+    pub fn shared_image_source(
+        mut self,
+        resolver: Arc<dyn Fn(&gpui::SharedUri, Option<usize>) -> gpui::ImageSource + Send + Sync>,
+    ) -> Self {
+        self.image_source = Some(resolver);
+        self
+    }
+
     /// Refines inline code typography, background, border, radius, and padding
     /// over the resolved style. See [`TextViewStyle::with_inline_code_style`]
     /// for the supported properties. Unspecified properties are inherited.
@@ -487,6 +516,17 @@ impl TextView {
         self
     }
 
+    /// Like [`Self::code_block_actions`], with a builder that can be handed to
+    /// every frame.
+    #[doc(hidden)]
+    pub fn shared_code_block_actions(
+        mut self,
+        actions: Arc<dyn Fn(&CodeBlock, &mut Window, &mut App) -> AnyElement + Send + Sync>,
+    ) -> Self {
+        self.code_block_actions = Some(actions);
+        self
+    }
+
     /// Adds opt-in syntax highlighting for fenced code blocks.
     ///
     /// Returned byte ranges are relative to [`CodeBlock::code`]. Invalid
@@ -543,6 +583,17 @@ impl TextView {
         self
     }
 
+    /// Like [`Self::on_link_click`], with a handler that can be handed to every
+    /// frame.
+    #[doc(hidden)]
+    pub fn shared_link_click_handler(
+        mut self,
+        handler: Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>,
+    ) -> Self {
+        self.link_click_handler = Some(handler);
+        self
+    }
+
     /// Handle pointer events on rendered images.
     ///
     /// The handler receives the image URL and the original GPUI click event.
@@ -553,6 +604,17 @@ impl TextView {
         F: Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.image_click_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Like [`Self::on_image_click`], with a handler that can be handed to every
+    /// frame.
+    #[doc(hidden)]
+    pub fn shared_image_click_handler(
+        mut self,
+        handler: Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>,
+    ) -> Self {
+        self.image_click_handler = Some(handler);
         self
     }
 
@@ -595,6 +657,21 @@ impl TextView {
     {
         self.link_tooltip = Some(LinkTooltipBuilder::Deferred(Arc::new(builder)));
         self.interactive_link = Some(Arc::new(interactive));
+        self
+    }
+
+    /// Like [`Self::interactive_link_tooltip`], with handlers that can be handed
+    /// to every frame.
+    #[doc(hidden)]
+    pub fn shared_interactive_link_tooltip(
+        mut self,
+        builder: Arc<
+            dyn Fn(&SharedString, &mut Window, &mut App) -> Task<Option<AnyView>> + Send + Sync,
+        >,
+        interactive: Arc<dyn Fn(&SharedString) -> bool + Send + Sync>,
+    ) -> Self {
+        self.link_tooltip = Some(LinkTooltipBuilder::Deferred(builder));
+        self.interactive_link = Some(interactive);
         self
     }
 
@@ -906,87 +983,128 @@ impl Element for TextView {
                 .and_then(|d| d.code_block_highlighter.clone())
         });
 
-        state.update(cx, |state, cx| {
-            if text_view_style.is_some()
-                || match (&state.code_block_highlighter, &code_block_highlighter) {
-                    (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
+        let needs_state_update = {
+            let current = state.read(cx);
+            text_view_style.is_some()
+                || !opt_arc_ptr_eq(&current.code_block_highlighter, &code_block_highlighter)
+                || !opt_arc_ptr_eq(&current.code_block_actions, &self.code_block_actions)
+                || !opt_arc_ptr_eq(&current.table_actions, &self.table_actions)
+                || !opt_arc_ptr_eq(&current.link_click_handler, &self.link_click_handler)
+                || !opt_arc_ptr_eq(&current.image_click_handler, &self.image_click_handler)
+                || !opt_arc_ptr_eq(
+                    &current.image_context_menu_handler,
+                    &self.image_context_menu_handler,
+                )
+                || match (&self.link_tooltip, &current.link_preview) {
+                    (Some(builder), Some(preview)) => {
+                        !builder.ptr_eq(&preview.builder)
+                            || !opt_arc_ptr_eq(&self.interactive_link, &preview.interactive)
+                    }
                     (None, None) => false,
                     _ => true,
                 }
-            {
-                state.preserve_selection_for_reflow();
-            }
-            state.code_block_actions = self.code_block_actions.clone();
-            state.code_block_highlighter = code_block_highlighter;
-            state.table_actions = self.table_actions.clone();
-            state.link_click_handler = self.link_click_handler.clone();
-            state.image_click_handler = self.image_click_handler.clone();
-            state.image_context_menu_handler = self.image_context_menu_handler.clone();
-            match (&self.link_tooltip, &mut state.link_preview) {
-                (Some(builder), Some(preview)) => {
-                    preview.builder = builder.clone();
-                    preview.interactive = self.interactive_link.clone();
+                || !opt_arc_ptr_eq(&current.task_toggle_handler, &self.task_toggle_handler)
+                || !opt_arc_ptr_eq(&current.image_source, &self.image_source)
+                || current.markdown_extensions.revision() != self.markdown_extensions.revision()
+                || self.motion.is_some()
+                || current.selectable != self.selectable
+                || current.selection_format != self.selection_format
+                || current.scrollable != self.scrollable
+                || (self.scrollable && current.list_state.is_none())
+                || current.max_lines != max_lines
+                || self
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| !current.has_same_element_text(text))
+        };
+
+        if needs_state_update {
+            state.update(cx, |state, cx| {
+                if text_view_style.is_some()
+                    || !opt_arc_ptr_eq(&state.code_block_highlighter, &code_block_highlighter)
+                {
+                    state.preserve_selection_for_reflow();
                 }
-                (Some(builder), slot @ None) => {
-                    let text = cx.weak_entity();
-                    let window_id = window.window_handle().window_id();
-                    let escape = cx.intercept_keystrokes(move |event, window, cx| {
-                        if event.keystroke.key != "escape"
-                            || event.keystroke.modifiers.modified()
-                            || window.window_handle().window_id() != window_id
-                        {
-                            return;
-                        }
-                        let position = window.mouse_position();
-                        _ = text.update(cx, |text, cx| {
-                            if text.link_preview.as_ref().is_some_and(|preview| {
-                                let overlay = preview.overlay.read(cx);
-                                let over_trigger = preview
-                                    .target
-                                    .as_ref()
-                                    .is_some_and(|target| target.bounds.contains(&position));
-                                (over_trigger && overlay.loading_interactive())
-                                    || (overlay.interactive_popup_is_visible(window)
-                                        && (over_trigger
-                                            || overlay.contains_interactive_popup(position)))
-                            }) {
-                                text.clear_link_tooltip(cx);
-                                cx.stop_propagation();
+                state.code_block_actions = self.code_block_actions.clone();
+                state.code_block_highlighter = code_block_highlighter;
+                state.table_actions = self.table_actions.clone();
+                state.link_click_handler = self.link_click_handler.clone();
+                state.image_click_handler = self.image_click_handler.clone();
+                state.image_context_menu_handler = self.image_context_menu_handler.clone();
+                match (&self.link_tooltip, &mut state.link_preview) {
+                    (Some(builder), Some(preview)) => {
+                        preview.builder = builder.clone();
+                        preview.interactive = self.interactive_link.clone();
+                    }
+                    (Some(builder), slot @ None) => {
+                        let text = cx.weak_entity();
+                        let window_id = window.window_handle().window_id();
+                        let escape = cx.intercept_keystrokes(move |event, window, cx| {
+                            if event.keystroke.key != "escape"
+                                || event.keystroke.modifiers.modified()
+                                || window.window_handle().window_id() != window_id
+                            {
+                                return;
                             }
+                            let position = window.mouse_position();
+                            _ = text.update(cx, |text, cx| {
+                                if text.link_preview.as_ref().is_some_and(|preview| {
+                                    let overlay = preview.overlay.read(cx);
+                                    let over_trigger = preview
+                                        .target
+                                        .as_ref()
+                                        .is_some_and(|target| target.bounds.contains(&position));
+                                    (over_trigger && overlay.loading_interactive())
+                                        || (overlay.interactive_popup_is_visible(window)
+                                            && (over_trigger
+                                                || overlay.contains_interactive_popup(position)))
+                                }) {
+                                    text.clear_link_tooltip(cx);
+                                    cx.stop_propagation();
+                                }
+                            });
                         });
-                    });
-                    *slot = Some(LinkPreview {
-                        builder: builder.clone(),
-                        interactive: self.interactive_link.clone(),
-                        overlay: cx.new(|_| TooltipOverlay::new()),
-                        target: None,
-                        confirmed: Default::default(),
-                        _escape: escape,
-                    });
+                        *slot = Some(LinkPreview {
+                            builder: builder.clone(),
+                            interactive: self.interactive_link.clone(),
+                            overlay: cx.new(|_| TooltipOverlay::new()),
+                            target: None,
+                            confirmed: Default::default(),
+                            _escape: escape,
+                        });
+                    }
+                    (None, slot) => *slot = None,
                 }
-                (None, slot) => *slot = None,
-            }
-            state.task_toggle_handler = self.task_toggle_handler.clone();
-            state.image_source = self.image_source.clone();
-            state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
-            if let Some(motion) = &self.motion {
-                state.set_motion(motion.clone());
-            }
-            state.selectable = self.selectable;
-            state.selection_format = self.selection_format;
-            state.scrollable = self.scrollable;
-            state.max_lines = max_lines;
-            if let Some(text_view_style) = text_view_style {
-                state.text_view_style = text_view_style;
-            }
+                state.task_toggle_handler = self.task_toggle_handler.clone();
+                state.image_source = self.image_source.clone();
+                state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
+                if let Some(motion) = &self.motion {
+                    state.set_motion(motion.clone());
+                }
+                state.selectable = self.selectable;
+                state.selection_format = self.selection_format;
+                state.scrollable = self.scrollable;
+                if self.scrollable {
+                    state.ensure_list_state();
+                }
+                state.max_lines = max_lines;
+                if let Some(text_view_style) = text_view_style {
+                    state.text_view_style = text_view_style;
+                }
 
-            if let Some(text) = &self.text {
-                state.set_element_text(text, cx);
-            }
-        });
+                if let Some(text) = &self.text {
+                    state.set_element_text(text, cx);
+                }
+            });
+        }
 
-        let focus_handle = state.read(cx).focus_handle.clone();
-        let list_state = state.read(cx).list_state.clone();
+        let (focus_handle, list_state) = {
+            let state = state.read(cx);
+            (
+                state.focus_handle.clone(),
+                self.scrollable.then(|| state.list_state.clone()).flatten(),
+            )
+        };
         // Cap the box at `n` body-text lines (the effective text style may be
         // refined by this view's own style, e.g. `.text_sm()`); hidden
         // overflow also clips descendant hitboxes to the box during prepaint.
@@ -1014,10 +1132,10 @@ impl Element for TextView {
             })
             .on_action(window.listener_for(&state, TextViewState::on_action_select_all))
             .map(|this| {
-                if self.scrollable {
+                if let Some(list_state) = &list_state {
                     let scroll = crate::ScrollBounce::new(
                         ("text-view-bounce", state.entity_id()),
-                        &list_state,
+                        list_state,
                         state.clone(),
                     );
                     this.child(match self.wheel_line_height {
@@ -1030,7 +1148,7 @@ impl Element for TextView {
             })
             // Overlay controls must paint after the document, otherwise rich
             // content and selection backgrounds cover the thumb and hitbox.
-            .when(self.scrollable, |this| {
+            .when_some(list_state, |this, list_state| {
                 this.child(
                     div().absolute().inset_0().child(
                         crate::Scrollbar::vertical(&list_state)
@@ -4995,7 +5113,7 @@ mod tests {
 
         fn scroll_to(state: &Entity<TextViewState>, ix: usize, cx: &mut VisualTestContext) {
             state.read_with(cx, |state, _| {
-                state.list_state.scroll_to(gpui::ListOffset {
+                state.list_state().scroll_to(gpui::ListOffset {
                     item_ix: ix,
                     offset_in_item: px(0.),
                 })
@@ -5225,7 +5343,7 @@ mod tests {
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.update(|window, cx| {
-                state.read(cx).list_state.scroll_by(first.size.height);
+                state.read(cx).list_state().scroll_by(first.size.height);
                 // The logical offset changed, registration and native pixels
                 // have not. This must not select the next wrapped row.
                 assert_copy("alpha\n", window, cx);

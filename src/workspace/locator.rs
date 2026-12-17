@@ -22,7 +22,7 @@ use gpui_component::{
         InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope,
         RopeExt, SearchHistory, SearchHistoryCursor, find_match_options,
     },
-    scroll::ScrollbarViewport as _,
+    scroll::{ScrollbarViewport as _, popup_scrollbar},
     tooltip::label_with_overflow_tooltip,
     v_flex,
 };
@@ -218,7 +218,7 @@ impl Mode {
 struct Tab {
     query: TextQuery,
     selected: usize,
-    scroll: ScrollHandle,
+    list_state: ListState,
 }
 
 impl Default for Tab {
@@ -226,7 +226,7 @@ impl Default for Tab {
         Self {
             query: TextQuery::default(),
             selected: 0,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(64.)),
         }
     }
 }
@@ -391,7 +391,7 @@ enum Preview {
 
 enum LoadedPreview {
     File(FilePreviewContent),
-    Directory(DirectoryPreview),
+    Directory(DirectoryPreviewContent),
 }
 
 struct FilePreviewContent {
@@ -412,14 +412,14 @@ struct FilePreview {
     decoration: RangeDecorationCollection,
 }
 
-struct DirectoryPreview {
+struct DirectoryPreviewContent {
     path: PathBuf,
     entries: Vec<crate::repository::Entry>,
     total: usize,
     truncated: bool,
 }
 
-impl DirectoryPreview {
+impl DirectoryPreviewContent {
     fn from_entries(path: PathBuf, mut entries: Vec<crate::repository::Entry>) -> Self {
         const LIMIT: usize = 200;
         let total = entries.len();
@@ -432,6 +432,31 @@ impl DirectoryPreview {
             entries,
             total,
             truncated,
+        }
+    }
+}
+
+struct DirectoryPreview {
+    path: PathBuf,
+    entries: Vec<crate::repository::Entry>,
+    total: usize,
+    truncated: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl DirectoryPreview {
+    #[cfg(test)]
+    fn from_entries(path: PathBuf, entries: Vec<crate::repository::Entry>) -> Self {
+        Self::from_content(DirectoryPreviewContent::from_entries(path, entries))
+    }
+
+    fn from_content(content: DirectoryPreviewContent) -> Self {
+        Self {
+            path: content.path,
+            entries: content.entries,
+            total: content.total,
+            truncated: content.truncated,
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -510,6 +535,21 @@ impl SearchContinuation {
 
 struct LocatorPopup(WeakEntity<Workspace>);
 
+struct LocatorHeaderView(WeakEntity<Workspace>);
+
+struct LocatorResultsView {
+    workspace: WeakEntity<Workspace>,
+    hovered_row: Option<usize>,
+}
+
+struct LocatorPreviewView(WeakEntity<Workspace>);
+
+struct LocatorProjectsRepoView(WeakEntity<Workspace>);
+
+struct LocatorProjectsWorktreeView(WeakEntity<Workspace>);
+
+struct LocatorFooterView(WeakEntity<Workspace>);
+
 #[derive(Clone, Copy)]
 struct LocatorDrag;
 
@@ -530,12 +570,120 @@ impl Render for LocatorResizeDrag {
 
 impl Render for LocatorPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
         self.0
-            .update(cx, |workspace, cx| {
+            .read_with(cx, |this, cx| {
                 let colors = Palette::for_mode(cx.theme().mode);
-                workspace
-                    .locator_popup(window, cx, colors)
+                this.locator_popup(workspace, window, cx, colors)
                     .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorHeaderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
+        self.0
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                let geometry = LocatorGeometry::new(
+                    window.viewport_size(),
+                    this.locator.layout,
+                    this.locator.position,
+                );
+                this.locator_header(workspace, &geometry, colors, window, cx)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorResultsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hovered_row = self.hovered_row;
+        let results_view = cx.weak_entity();
+        let workspace = self.workspace.clone();
+        self.workspace
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                let geometry = LocatorGeometry::new(
+                    window.viewport_size(),
+                    this.locator.layout,
+                    this.locator.position,
+                );
+                this.locator_results(workspace, results_view, hovered_row, colors, geometry.split)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorPreviewView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
+        self.0
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                let geometry = LocatorGeometry::new(
+                    window.viewport_size(),
+                    this.locator.layout,
+                    this.locator.position,
+                );
+                this.locator_preview_view(workspace, colors, geometry.split.is_none(), cx)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorProjectsRepoView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
+        self.0
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                this.locator_project_repositories(workspace, colors)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorProjectsWorktreeView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
+        self.0
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                this.locator_project_worktrees(workspace, colors)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for LocatorFooterView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.0.clone();
+        self.0
+            .read_with(cx, |this, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                let geometry = LocatorGeometry::new(
+                    window.viewport_size(),
+                    this.locator.layout,
+                    this.locator.position,
+                );
+                let line_only = this.locator.line_command(this.locator_tab());
+                this.locator_footer(
+                    workspace,
+                    geometry.bounds.size.width,
+                    line_only,
+                    colors,
+                    window,
+                    cx,
+                )
+                .into_any_element()
             })
             .unwrap_or_else(|_| Empty.into_any_element())
     }
@@ -543,6 +691,12 @@ impl Render for LocatorPopup {
 
 struct LocatorInputs {
     popup: Entity<LocatorPopup>,
+    header: Entity<LocatorHeaderView>,
+    results: Entity<LocatorResultsView>,
+    preview: Entity<LocatorPreviewView>,
+    projects_repo: Entity<LocatorProjectsRepoView>,
+    projects_worktree: Entity<LocatorProjectsWorktreeView>,
+    footer: Entity<LocatorFooterView>,
     query: Entity<InputState>,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
@@ -623,7 +777,16 @@ pub(super) struct Locator {
 impl LocatorInputs {
     fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let owner = cx.weak_entity();
-        let popup = cx.new(|_| LocatorPopup(owner));
+        let popup = cx.new(|_| LocatorPopup(owner.clone()));
+        let header = cx.new(|_| LocatorHeaderView(owner.clone()));
+        let results = cx.new(|_| LocatorResultsView {
+            workspace: owner.clone(),
+            hovered_row: None,
+        });
+        let preview = cx.new(|_| LocatorPreviewView(owner.clone()));
+        let projects_repo = cx.new(|_| LocatorProjectsRepoView(owner.clone()));
+        let projects_worktree = cx.new(|_| LocatorProjectsWorktreeView(owner.clone()));
+        let footer = cx.new(|_| LocatorFooterView(owner));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(Mode::Files.placeholder()));
         let include = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("locator.include").into_owned()));
@@ -654,11 +817,21 @@ impl LocatorInputs {
         });
         let help_focus = cx.focus_handle();
         let help_focus_events = [
-            cx.on_focus(&help_focus, window, |this, _, cx| this.notify_locator(cx)),
-            cx.on_blur(&help_focus, window, |this, _, cx| this.notify_locator(cx)),
+            cx.on_focus(&help_focus, window, |this, _, cx| {
+                this.notify_locator_footer(cx)
+            }),
+            cx.on_blur(&help_focus, window, |this, _, cx| {
+                this.notify_locator_footer(cx)
+            }),
         ];
         Self {
             popup,
+            header,
+            results,
+            preview,
+            projects_repo,
+            projects_worktree,
+            footer,
             query,
             include,
             exclude,
@@ -819,8 +992,43 @@ impl Locator {
 
 impl Workspace {
     fn notify_locator(&self, cx: &mut Context<Self>) {
-        App::notify(cx, self.locator.popup().entity_id());
+        if let Some(inputs) = &self.locator.inputs {
+            App::notify(cx, inputs.popup.entity_id());
+            App::notify(cx, inputs.header.entity_id());
+            App::notify(cx, inputs.results.entity_id());
+            App::notify(cx, inputs.preview.entity_id());
+            App::notify(cx, inputs.projects_repo.entity_id());
+            App::notify(cx, inputs.projects_worktree.entity_id());
+            App::notify(cx, inputs.footer.entity_id());
+        }
         cx.notify();
+    }
+
+    fn notify_locator_footer(&self, cx: &mut App) {
+        if let Some(inputs) = &self.locator.inputs {
+            App::notify(cx, inputs.footer.entity_id());
+        }
+    }
+
+    fn notify_locator_results_and_footer(&self, cx: &mut App) {
+        if let Some(inputs) = &self.locator.inputs {
+            App::notify(cx, inputs.results.entity_id());
+            App::notify(cx, inputs.footer.entity_id());
+        }
+    }
+
+    fn notify_locator_project_worktrees(&self, cx: &mut App) {
+        if let Some(inputs) = &self.locator.inputs {
+            App::notify(cx, inputs.projects_worktree.entity_id());
+        }
+    }
+
+    fn clear_locator_hovered_row(&self, cx: &mut App) {
+        if let Some(inputs) = &self.locator.inputs {
+            inputs.results.update(cx, |view, _| {
+                view.hovered_row = None;
+            });
+        }
     }
 
     fn locator_update_summary(&mut self) {
@@ -1257,6 +1465,9 @@ impl Workspace {
             self.locator_set_items(Vec::new());
         }
         self.locator.mode = mode;
+        if self.locator.rows.is_empty() && self.locator_tab().list_state.item_count() > 0 {
+            self.locator_tab().list_state.reset(0);
+        }
         self.locator.track_tab_preference = false;
         self.locator.references = None;
         self.locator.summary = None;
@@ -1271,6 +1482,7 @@ impl Workspace {
         self.locator
             .inputs
             .get_or_insert_with(|| LocatorInputs::new(window, cx));
+        self.clear_locator_hovered_row(cx);
         let now = cx.background_executor().now();
         self.locator
             .motion
@@ -1375,6 +1587,10 @@ impl Workspace {
         self.locator.summary = None;
         self.locator.error = None;
         self.locator.mode = mode;
+        if self.locator.rows.is_empty() && self.locator_tab().list_state.item_count() > 0 {
+            self.locator_tab().list_state.reset(0);
+        }
+        self.clear_locator_hovered_row(cx);
         let query = self.locator_tab().query.clone();
         self.locator.inputs().query.update(cx, |input, cx| {
             input.set_placeholder(mode.placeholder(), window, cx);
@@ -1644,6 +1860,7 @@ impl Workspace {
         if skip_search {
             self.locator.reset_preview();
             self.locator_set_items(Vec::new());
+            self.clear_locator_hovered_row(cx);
             self.locator_tab_mut().selected = 0;
             self.locator.summary = (mode == Mode::Text).then_some(SearchSummary {
                 needs_query: true,
@@ -2002,7 +2219,7 @@ impl Workspace {
             if self.locator.results_current {
                 self.locator_push_rows(result.items);
                 self.locator_update_summary();
-                self.notify_locator(cx);
+                self.notify_locator_results_and_footer(cx);
                 return;
             }
         }
@@ -2104,7 +2321,7 @@ impl Workspace {
             .collect())
     }
 
-    fn locator_push_rows(&mut self, items: Vec<Entry>) {
+    fn append_locator_rows(&mut self, items: Vec<Entry>) {
         let locator = &mut self.locator;
         for entry in items {
             let index = locator.items.len();
@@ -2119,6 +2336,21 @@ impl Workspace {
             locator.entry_rows.push(locator.rows.len());
             locator.rows.push(ResultRow::Entry(index));
             locator.items.push(entry);
+        }
+    }
+
+    fn locator_push_rows(&mut self, items: Vec<Entry>) {
+        let start = self.locator.rows.len();
+        self.append_locator_rows(items);
+        let end = self.locator.rows.len();
+        if end > start {
+            let hints: Vec<Pixels> = self.locator.rows[start..end]
+                .iter()
+                .map(|row| row_height_hint(*row, &self.locator.items))
+                .collect();
+            self.locator_tab()
+                .list_state
+                .splice_with_height_hints(start..start, hints);
         }
     }
 
@@ -2277,20 +2509,30 @@ impl Workspace {
     }
 
     fn locator_set_items(&mut self, items: Vec<Entry>) {
-        let locator = &mut self.locator;
-        locator.rows.clear();
-        locator.entry_rows.clear();
-        locator.items.clear();
-        self.locator_push_rows(items);
+        let old_count = self.locator_tab().list_state.item_count();
+        self.locator.rows.clear();
+        self.locator.entry_rows.clear();
+        self.locator.items.clear();
+        self.append_locator_rows(items);
+        if self.locator.rows.is_empty() {
+            if old_count > 0 {
+                self.locator_tab().list_state.reset(0);
+            }
+        } else {
+            let hints: Vec<Pixels> = self
+                .locator
+                .rows
+                .iter()
+                .map(|row| row_height_hint(*row, &self.locator.items))
+                .collect();
+            self.locator_tab()
+                .list_state
+                .splice_with_height_hints(0..old_count, hints);
+        }
     }
 
     fn clear_locator_results(&mut self) {
         self.locator_set_items(Vec::new());
-        let scroll = &mut self.locator_tab_mut().scroll;
-        let offset = scroll.offset();
-        // Retain the position without keeping every row's layout for inactive tabs.
-        *scroll = ScrollHandle::new();
-        scroll.set_offset(offset);
     }
 
     fn locator_requested_index(&self) -> usize {
@@ -2421,7 +2663,7 @@ impl Workspace {
                 return;
             };
             if let Some(entries) = repo.children.get(&entry.path).cloned() {
-                let preview = DirectoryPreview::from_entries(entry.path, entries);
+                let preview = DirectoryPreviewContent::from_entries(entry.path, entries);
                 self.locator_finish_preview(Ok(LoadedPreview::Directory(preview)), window, cx);
                 return;
             }
@@ -2441,9 +2683,9 @@ impl Workspace {
                             )?
                         };
                         let entries = listing.remove(&dir_path).unwrap_or_default();
-                        Ok(LoadedPreview::Directory(DirectoryPreview::from_entries(
-                            dir_path, entries,
-                        )))
+                        Ok(LoadedPreview::Directory(
+                            DirectoryPreviewContent::from_entries(dir_path, entries),
+                        ))
                     })
                     .await;
                 _ = this.update_in(cx, |this, window, cx| {
@@ -2578,7 +2820,8 @@ impl Workspace {
                 self.locator_show_file_preview(preview, window, cx);
             }
             Ok(LoadedPreview::Directory(preview)) => {
-                self.locator.preview = Some(Preview::Directory(preview));
+                self.locator.preview =
+                    Some(Preview::Directory(DirectoryPreview::from_content(preview)));
             }
             Err(error) => {
                 self.locator.preview = None;
@@ -2687,20 +2930,32 @@ impl Workspace {
     }
 
     fn locator_commit(&mut self, next: Presentation, cx: &mut Context<Self>) {
+        let items_replaced = next.items.is_some();
+        let prev_top = if items_replaced && !next.reset_scroll && !next.reveal {
+            Some(self.locator_tab().list_state.logical_scroll_top())
+        } else {
+            None
+        };
         if let Some(items) = next.items {
             self.locator_set_items(items);
             self.locator.results_current = true;
             self.locator.error = next.error;
+            self.clear_locator_hovered_row(cx);
         }
         let row = self.locator.entry_rows.get(next.selected).copied();
         let tab = self.locator_tab_mut();
         tab.selected = next.selected;
         if next.reset_scroll {
-            tab.scroll.set_offset(point(px(0.), px(0.)));
+            tab.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
         } else if next.reveal
             && let Some(row) = row
         {
-            tab.scroll.scroll_to_item(row);
+            tab.list_state.scroll_to_reveal_item(row);
+        } else if let Some(prev_top) = prev_top {
+            tab.list_state.scroll_to(prev_top);
         }
         self.locator_update_summary();
         self.notify_locator(cx);
@@ -3180,15 +3435,15 @@ impl Workspace {
 
     fn locator_popup(
         &self,
+        workspace: WeakEntity<Self>,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &App,
         colors: Palette,
     ) -> impl IntoElement {
         let locator = &self.locator;
         let mode = locator.mode;
         let references = mode == Mode::References;
         let projects = mode == Mode::Projects;
-        let modes = self.locator_modes();
         let tab = self.locator_tab();
         let line_only = locator.line_command(tab);
         let viewport = window.viewport_size();
@@ -3197,155 +3452,21 @@ impl Workspace {
         let origin = bounds.origin;
         let Size { width, height } = bounds.size;
         let narrow = geometry.split.is_none();
-        let stacked_tabs = width < px(480.);
-        let clamp_position =
-            move |position| LocatorGeometry::clamp_position(position, viewport, bounds.size);
-        let tab_button = |value: Mode| {
-            div()
-                .id(("locator-tab", value as usize))
-                .role(Role::Tab)
-                .aria_label(value.label())
-                .aria_selected(value == mode)
-                .tab_index(0)
-                .tab_stop(value == mode)
-                .h(px(36.))
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .border_b(px(2.))
-                .border_color(if value == mode {
-                    colors.accent
-                } else {
-                    transparent_black()
-                })
-                .text_color(if value == mode {
-                    colors.accent
-                } else {
-                    colors.muted
-                })
-                .hover(|style| style.bg(colors.hover))
-                .child(value.label())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.locator_activate_tab(value, window, cx)
-                }))
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    let delta = match event.keystroke.key.as_str() {
-                        "left" => modes.len() - 1,
-                        "right" => 1,
-                        "enter" | "space" => 0,
-                        _ => return,
-                    };
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    let index = modes.iter().position(|mode| *mode == value).unwrap();
-                    this.locator_activate_tab(modes[(index + delta) % modes.len()], window, cx);
-                }))
-        };
-        let tabs = if stacked_tabs {
-            v_flex()
-                .flex_1()
-                .children(modes.chunks(2).map(|row| {
-                    h_flex().children(row.iter().map(|mode| tab_button(*mode).flex_1()))
-                }))
-                .into_any_element()
-        } else {
-            h_flex()
-                .id("locator-tabs")
-                .overflow_x_scroll()
-                .min_w_0()
-                .children(modes.iter().copied().map(tab_button))
-                .into_any_element()
-        };
-        let workspace = cx.weak_entity();
-        let header = h_flex()
-            .id("locator-header")
-            .px_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(colors.border)
-            .when(references, |header| {
-                header.child(div().px_2().font_semibold().child(mode.label()))
-            })
-            .when(!references, |header| header.role(Role::TabList).child(tabs))
-            .child(
-                div()
-                    .id("locator-drag-handle")
-                    .flex_1()
-                    .min_w(px(24.))
-                    .h(px(36.))
-                    .cursor(CursorStyle::OpenHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                            this.locator.drag_anchor = Some(event.position - origin);
-                        }),
-                    )
-                    .on_drag(LocatorDrag, move |drag, _, window, cx| {
-                        let _ = workspace.update(cx, |this, cx| {
-                            if let Some(anchor) = this.locator.drag_anchor {
-                                this.locator.position =
-                                    Some(clamp_position(window.mouse_position() - anchor));
-                                this.notify_locator(cx);
-                            }
-                        });
-                        cx.new(|_| *drag)
-                    })
-                    .on_drag_move(cx.listener(
-                        move |this, event: &DragMoveEvent<LocatorDrag>, _, cx| {
-                            if let Some(anchor) = this.locator.drag_anchor {
-                                let position = clamp_position(event.event.position - anchor);
-                                if this.locator.position != Some(position) {
-                                    this.locator.position = Some(position);
-                                    this.notify_locator(cx);
-                                }
-                            }
-                        },
-                    )),
-            )
-            .child(
-                icon_button(
-                    "locator-refresh",
-                    IconName::RefreshCw,
-                    t!("locator.refresh").into_owned(),
-                )
-                .with_size(px(16.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.locator.busy {
-                        return;
-                    }
-                    if this.locator.mode == Mode::Projects {
-                        this.locator.error = None;
-                        this.refresh_worktrees(cx);
-                        this.refresh_recents(cx);
-                        this.schedule_project_worktrees(true, cx);
-                    }
-                    if this.locator.mode.has_scope() {
-                        this.invalidate_locator_paths();
-                    }
-                    this.locator_search(window, cx);
-                })),
-            )
-            .child(
-                icon_button(
-                    "locator-close",
-                    IconName::X,
-                    t!("common.close").into_owned(),
-                )
-                .with_size(px(16.))
-                .on_click(cx.listener(|this, _, window, cx| this.close_locator(true, window, cx))),
-            );
+        let inputs = locator.inputs();
         let press_resize = |target| {
-            cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                this.locator.resizing = Some(LocatorResize {
-                    target,
-                    pointer: event.position,
-                    change: None,
+            let workspace = workspace.clone();
+            move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                _ = workspace.update(cx, |this, _| {
+                    this.locator.resizing = Some(LocatorResize {
+                        target,
+                        pointer: event.position,
+                        change: None,
+                    });
                 });
-            })
+            }
         };
         let start_resize = {
-            let workspace = cx.weak_entity();
+            let workspace = workspace.clone();
             move |window: &mut Window, cx: &mut App| {
                 let _ = workspace.update(cx, |this, cx| {
                     this.resize_locator(window.mouse_position(), window.viewport_size(), cx);
@@ -3354,10 +3475,13 @@ impl Workspace {
             }
         };
         let reset_layout = |change| {
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.apply_locator_layout(change, cx);
-                this.save_locator_layout(change);
-            })
+            let workspace = workspace.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                _ = workspace.update(cx, |this, cx| {
+                    this.apply_locator_layout(change, cx);
+                    this.save_locator_layout(change);
+                });
+            }
         };
         let popup = v_flex()
             .id("locator")
@@ -3374,121 +3498,154 @@ impl Workspace {
             } else {
                 t!("locator.title").into_owned().into()
             })
-            .track_focus(&locator.inputs().panel_focus)
+            .track_focus(&inputs.panel_focus)
             .tab_group()
             .occlude()
-            .capture_action(cx.listener(Self::locator_navigate))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                this.close_locator(true, window, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(
-                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
-                    if !this.locator_composing(window, cx) {
+            .capture_action({
+                let workspace = workspace.clone();
+                move |action: &NavigateLocator, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        this.locator_navigate(action, window, cx);
+                    });
+                }
+            })
+            .on_mouse_down_out({
+                let workspace = workspace.clone();
+                move |_, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
                         this.close_locator(true, window, cx);
                         cx.stop_propagation();
-                    }
-                }),
-            )
-            .capture_action(
-                cx.listener(|this, _: &gpui_component::input::MoveDown, window, cx| {
-                    if this.navigate_locator_results(false, window, cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .capture_action(
-                cx.listener(|this, _: &gpui_component::input::MoveUp, window, cx| {
-                    if this.navigate_locator_results(true, window, cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if this.locator_composing(window, cx) {
-                    return;
+                    });
                 }
-                let key = event.keystroke.key.as_str();
-                if projects
-                    && event.keystroke.modifiers == Modifiers::alt()
-                    && matches!(key, "up" | "down")
-                {
-                    this.move_project_worktree(key == "up", cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
+            })
+            .capture_action({
+                let workspace = workspace.clone();
+                move |_: &gpui_component::input::Escape, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if !this.locator_composing(window, cx) {
+                            this.close_locator(true, window, cx);
+                            cx.stop_propagation();
+                        }
+                    });
                 }
-                if event.keystroke.modifiers == Modifiers::alt()
-                    && matches!(key, "up" | "down")
-                    && this.locator_text_query_focused(window, cx)
-                {
-                    this.navigate_locator_history(key == "up", window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
+            })
+            .capture_action({
+                let workspace = workspace.clone();
+                move |_: &gpui_component::input::MoveDown, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this.navigate_locator_results(false, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    });
                 }
-                if !this.locator.results_current {
-                    return;
+            })
+            .capture_action({
+                let workspace = workspace.clone();
+                move |_: &gpui_component::input::MoveUp, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this.navigate_locator_results(true, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    });
                 }
-                if !this.standalone_state.standalone
-                    && super::shortcuts::matches("locator.reveal", &event.keystroke, cx)
-                {
-                    let selected = this.locator_tab().selected;
-                    if this
-                        .locator
-                        .items
-                        .get(selected)
-                        .is_some_and(|entry| !entry.path.is_absolute())
-                    {
+            })
+            .capture_key_down({
+                let workspace = workspace.clone();
+                move |event: &KeyDownEvent, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this.locator_composing(window, cx) {
+                            return;
+                        }
+                        let key = event.keystroke.key.as_str();
+                        if projects
+                            && event.keystroke.modifiers == Modifiers::alt()
+                            && matches!(key, "up" | "down")
+                        {
+                            this.move_project_worktree(key == "up", cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if event.keystroke.modifiers == Modifiers::alt()
+                            && matches!(key, "up" | "down")
+                            && this.locator_text_query_focused(window, cx)
+                        {
+                            this.navigate_locator_history(key == "up", window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if !this.locator.results_current {
+                            return;
+                        }
+                        if !this.standalone_state.standalone
+                            && super::shortcuts::matches("locator.reveal", &event.keystroke, cx)
+                        {
+                            let selected = this.locator_tab().selected;
+                            if this
+                                .locator
+                                .items
+                                .get(selected)
+                                .is_some_and(|entry| !entry.path.is_absolute())
+                            {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.locator_reveal_row(selected, window, cx);
+                            }
+                        }
+                    });
+                }
+            })
+            .on_key_down({
+                let workspace = workspace.clone();
+                move |event: &KeyDownEvent, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this.locator_composing(window, cx)
+                            || (this.locator.mode == Mode::Text
+                                && event.keystroke.modifiers.modified())
+                        {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.close_locator(true, window, cx),
+                            "enter"
+                                if references
+                                    && this.locator.inputs().panel_focus.is_focused(window)
+                                    || this.locator.inputs().results_focus.is_focused(window)
+                                    || this
+                                        .locator
+                                        .inputs()
+                                        .project_results_focus
+                                        .is_focused(window)
+                                    || this
+                                        .locator
+                                        .inputs()
+                                        .project_worktrees_focus
+                                        .is_focused(window) =>
+                            {
+                                this.locator_accept(window, cx)
+                            }
+                            "j" | "k"
+                                if projects
+                                    && this.config.current().keyboard.vim_mode
+                                    && event.keystroke.modifiers == Modifiers::none()
+                                    && this
+                                        .locator
+                                        .inputs()
+                                        .project_results_focus
+                                        .is_focused(window) =>
+                            {
+                                this.move_project_selection(event.keystroke.key == "k", cx);
+                            }
+                            "up" if this.navigate_locator_results(true, window, cx) => {}
+                            "down" if this.navigate_locator_results(false, window, cx) => {}
+                            _ => return,
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
-                        this.locator_reveal_row(selected, window, cx);
-                    }
+                    });
                 }
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if this.locator_composing(window, cx)
-                    || (this.locator.mode == Mode::Text && event.keystroke.modifiers.modified())
-                {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "escape" => this.close_locator(true, window, cx),
-                    "enter"
-                        if references && this.locator.inputs().panel_focus.is_focused(window)
-                            || this.locator.inputs().results_focus.is_focused(window)
-                            || this
-                                .locator
-                                .inputs()
-                                .project_results_focus
-                                .is_focused(window)
-                            || this
-                                .locator
-                                .inputs()
-                                .project_worktrees_focus
-                                .is_focused(window) =>
-                    {
-                        this.locator_accept(window, cx)
-                    }
-                    "j" | "k"
-                        if projects
-                            && this.config.current().keyboard.vim_mode
-                            && event.keystroke.modifiers == Modifiers::none()
-                            && this
-                                .locator
-                                .inputs()
-                                .project_results_focus
-                                .is_focused(window) =>
-                    {
-                        this.move_project_selection(event.keystroke.key == "k", cx);
-                    }
-                    "up" if this.navigate_locator_results(true, window, cx) => {}
-                    "down" if this.navigate_locator_results(false, window, cx) => {}
-                    _ => return,
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-            }))
+            })
             .w(width)
             .when(!line_only, |popup| popup.h(height))
             .max_h(height)
@@ -3498,22 +3655,36 @@ impl Workspace {
             .border_color(colors.surface.alpha(0.55))
             .shadow_lg()
             .text_size(px(13.))
-            .child(header)
-            .when(!references, |popup| {
+            .child(inputs.header.clone())
+            .when(projects, |popup| {
                 popup.child(
                     div()
-                        .debug_selector(|| "locator-query".into())
-                        .mx_3()
-                        .mt(px(6.))
-                        .mb_1()
-                        .child(self.locator_query(width, colors, window, cx)),
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            inputs.projects_repo.clone().cached(
+                                div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
+                            ),
+                        )
+                        .child(
+                            inputs.projects_worktree.clone().cached(
+                                div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "locator-project-divider".into())
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(0.5))
+                                .w(px(1.))
+                                .bg(colors.border),
+                        ),
                 )
-            })
-            .when(projects, |popup| {
-                popup.child(self.locator_project_results(cx, colors))
-            })
-            .when(!projects, |popup| {
-                popup.child(self.locator_options(cx, colors, height))
             })
             .when(!line_only && !projects, |popup| {
                 popup.child(
@@ -3524,8 +3695,31 @@ impl Workspace {
                         .relative()
                         .overflow_hidden()
                         .when(narrow, |body| body.flex_col())
-                        .child(self.locator_results(cx, colors, geometry.split))
-                        .child(self.locator_preview_view(cx, colors, narrow))
+                        .child(
+                            inputs.results.clone().cached(
+                                div()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .when(narrow, |list| list.w_full().flex_1())
+                                    .when_some(geometry.split, |list, split| {
+                                        list.w(split).h_full().flex_shrink_0()
+                                    })
+                                    .style()
+                                    .clone(),
+                            ),
+                        )
+                        .child(
+                            inputs.preview.clone().cached(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .when(narrow, |panel| panel.w_full())
+                                    .when(!narrow, |panel| panel.h_full())
+                                    .style()
+                                    .clone(),
+                            ),
+                        )
                         .when_some(geometry.split, |body, split| {
                             let start_resize = start_resize.clone();
                             body.child(
@@ -3559,7 +3753,12 @@ impl Workspace {
                         }),
                 )
             })
-            .child(self.locator_footer(width, line_only, colors, window, cx))
+            .child(
+                inputs
+                    .footer
+                    .clone()
+                    .cached(div().w_full().h(px(34.)).flex_shrink_0().style().clone()),
+            )
             .when(!line_only, |popup| {
                 popup.child(
                     super::corner_resize_handle(
@@ -3578,14 +3777,17 @@ impl Workspace {
             .id("locator-backdrop")
             .size_full()
             .block_mouse_except_scroll()
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<LocatorResizeDrag>, window, cx| {
-                    this.resize_locator(event.event.position, window.viewport_size(), cx);
-                },
-            ))
+            .on_drag_move({
+                let workspace = workspace.clone();
+                move |event: &DragMoveEvent<LocatorResizeDrag>, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        this.resize_locator(event.event.position, window.viewport_size(), cx);
+                    });
+                }
+            })
             .child(
                 canvas(|_, _, _| (), {
-                    let workspace = cx.weak_entity();
+                    let workspace = workspace.clone();
                     move |_, (), window, _| {
                         let moved = workspace.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -3612,12 +3814,211 @@ impl Workspace {
             )
     }
 
+    fn locator_header(
+        &self,
+        workspace: WeakEntity<Self>,
+        geometry: &LocatorGeometry,
+        colors: Palette,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let locator = &self.locator;
+        let mode = locator.mode;
+        let references = mode == Mode::References;
+        let projects = mode == Mode::Projects;
+        let modes = self.locator_modes();
+        let viewport = window.viewport_size();
+        let bounds = geometry.bounds;
+        let origin = bounds.origin;
+        let Size { width, height } = bounds.size;
+        let stacked_tabs = width < px(480.);
+        let clamp_position =
+            move |position| LocatorGeometry::clamp_position(position, viewport, bounds.size);
+        let tab_button = |value: Mode| {
+            let click_workspace = workspace.clone();
+            let key_workspace = workspace.clone();
+            div()
+                .id(("locator-tab", value as usize))
+                .role(Role::Tab)
+                .aria_label(value.label())
+                .aria_selected(value == mode)
+                .tab_index(0)
+                .tab_stop(value == mode)
+                .h(px(36.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .border_b(px(2.))
+                .border_color(if value == mode {
+                    colors.accent
+                } else {
+                    transparent_black()
+                })
+                .text_color(if value == mode {
+                    colors.accent
+                } else {
+                    colors.muted
+                })
+                .hover(|style| style.bg(colors.hover))
+                .child(value.label())
+                .on_click(move |_, window, cx| {
+                    _ = click_workspace.update(cx, |this, cx| {
+                        this.locator_activate_tab(value, window, cx);
+                    });
+                })
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let delta = match event.keystroke.key.as_str() {
+                        "left" => modes.len() - 1,
+                        "right" => 1,
+                        "enter" | "space" => 0,
+                        _ => return,
+                    };
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let index = modes.iter().position(|mode| *mode == value).unwrap();
+                    _ = key_workspace.update(cx, |this, cx| {
+                        this.locator_activate_tab(modes[(index + delta) % modes.len()], window, cx);
+                    });
+                })
+        };
+        let tabs = if stacked_tabs {
+            v_flex()
+                .flex_1()
+                .children(modes.chunks(2).map(|row| {
+                    h_flex().children(row.iter().map(|mode| tab_button(*mode).flex_1()))
+                }))
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("locator-tabs")
+                .overflow_x_scroll()
+                .min_w_0()
+                .children(modes.iter().copied().map(tab_button))
+                .into_any_element()
+        };
+        let header = h_flex()
+            .id("locator-header")
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .when(references, |header| {
+                header.child(div().px_2().font_semibold().child(mode.label()))
+            })
+            .when(!references, |header| header.role(Role::TabList).child(tabs))
+            .child(
+                div()
+                    .id("locator-drag-handle")
+                    .flex_1()
+                    .min_w(px(24.))
+                    .h(px(36.))
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(MouseButton::Left, {
+                        let workspace = workspace.clone();
+                        move |event: &MouseDownEvent, _, cx| {
+                            _ = workspace.update(cx, |this, _| {
+                                this.locator.drag_anchor = Some(event.position - origin);
+                            });
+                        }
+                    })
+                    .on_drag(LocatorDrag, {
+                        let workspace = workspace.clone();
+                        move |drag, _, window, cx| {
+                            let _ = workspace.update(cx, |this, cx| {
+                                if let Some(anchor) = this.locator.drag_anchor {
+                                    this.locator.position =
+                                        Some(clamp_position(window.mouse_position() - anchor));
+                                    this.notify_locator(cx);
+                                }
+                            });
+                            cx.new(|_| *drag)
+                        }
+                    })
+                    .on_drag_move({
+                        let workspace = workspace.clone();
+                        move |event: &DragMoveEvent<LocatorDrag>, _, cx| {
+                            _ = workspace.update(cx, |this, cx| {
+                                if let Some(anchor) = this.locator.drag_anchor {
+                                    let position = clamp_position(event.event.position - anchor);
+                                    if this.locator.position != Some(position) {
+                                        this.locator.position = Some(position);
+                                        this.notify_locator(cx);
+                                    }
+                                }
+                            });
+                        }
+                    }),
+            )
+            .child(
+                icon_button(
+                    "locator-refresh",
+                    IconName::RefreshCw,
+                    t!("locator.refresh").into_owned(),
+                )
+                .with_size(px(16.))
+                .on_click({
+                    let workspace = workspace.clone();
+                    move |_, window, cx| {
+                        _ = workspace.update(cx, |this, cx| {
+                            if this.locator.busy {
+                                return;
+                            }
+                            if this.locator.mode == Mode::Projects {
+                                this.locator.error = None;
+                                this.refresh_worktrees(cx);
+                                this.refresh_recents(cx);
+                                this.schedule_project_worktrees(true, cx);
+                            }
+                            if this.locator.mode.has_scope() {
+                                this.invalidate_locator_paths();
+                            }
+                            this.locator_search(window, cx);
+                        });
+                    }
+                }),
+            )
+            .child(
+                icon_button(
+                    "locator-close",
+                    IconName::X,
+                    t!("common.close").into_owned(),
+                )
+                .with_size(px(16.))
+                .on_click({
+                    let workspace = workspace.clone();
+                    move |_, window, cx| {
+                        _ = workspace.update(cx, |this, cx| {
+                            this.close_locator(true, window, cx);
+                        });
+                    }
+                }),
+            );
+        v_flex()
+            .w_full()
+            .child(header)
+            .when(!references, |area| {
+                area.child(
+                    div()
+                        .debug_selector(|| "locator-query".into())
+                        .mx_3()
+                        .mt(px(6.))
+                        .mb_1()
+                        .child(self.locator_query(workspace.clone(), width, colors, window, cx)),
+                )
+            })
+            .when(!projects, |area| {
+                area.child(self.locator_options(workspace, colors, height))
+            })
+    }
+
     fn locator_query(
         &self,
+        workspace: WeakEntity<Self>,
         width: Pixels,
         colors: Palette,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> impl IntoElement {
         let mode = self.locator.mode;
         let invalid_pattern = mode == Mode::Text
@@ -3652,7 +4053,7 @@ impl Workspace {
                 } else {
                     FindMatchOptionsLayout::Inline
                 };
-                let workspace = cx.weak_entity();
+                let workspace = workspace;
                 input.suffix(find_match_options(
                     layout,
                     [query.case_sensitive, query.whole_word, query.regex],
@@ -3726,11 +4127,12 @@ impl Workspace {
 
     fn locator_footer(
         &self,
+        workspace: WeakEntity<Self>,
         width: Pixels,
         line_only: bool,
         colors: Palette,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> impl IntoElement {
         let help_focus = &self.locator.inputs().help_focus;
         let show_help = self.locator.open && help_focus.is_focused(window);
@@ -3738,8 +4140,7 @@ impl Workspace {
             .id("locator-footer")
             .debug_selector(|| "locator-footer".into())
             .relative()
-            .h(px(34.))
-            .flex_shrink_0()
+            .size_full()
             .gap_2()
             .px_3()
             .when(!line_only, |footer| footer.pr(px(22.)))
@@ -3757,7 +4158,7 @@ impl Workspace {
                     }),
             )
             .when(line_only, |footer| {
-                footer.child(self.locator_jump_button("locator-line-open", false, cx))
+                footer.child(self.locator_jump_button("locator-line-open", false, workspace))
             })
             .when(!line_only, |footer| {
                 footer
@@ -3807,7 +4208,7 @@ impl Workspace {
 
     fn locator_options(
         &self,
-        cx: &Context<Self>,
+        workspace: WeakEntity<Self>,
         colors: Palette,
         height: Pixels,
     ) -> impl IntoElement {
@@ -3828,18 +4229,21 @@ impl Workspace {
             .overflow_y_scroll()
             .text_size(text_size)
             .when_some(self.locator.references.as_ref(), |area, search| {
+                let workspace = workspace.clone();
                 area.child(
                     h_flex().px_3().pt_2().child(
                         Checkbox::new("locator-include-declaration")
                             .text_size(text_size)
                             .label(t!("lsp.include_declaration").into_owned())
                             .checked(search.include_declaration)
-                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                                if let Some(search) = &mut this.locator.references {
-                                    search.include_declaration = *checked;
-                                    this.locator_search(window, cx);
-                                }
-                            })),
+                            .on_change(move |checked: &bool, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    if let Some(search) = &mut this.locator.references {
+                                        search.include_declaration = *checked;
+                                        this.locator_search(window, cx);
+                                    }
+                                });
+                            }),
                     ),
                 )
             })
@@ -3883,24 +4287,27 @@ impl Workspace {
                                             t!("locator.scope").into_owned()
                                         }),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let scope = &mut this.locator_session_mut().scope_open[scope];
-                                    *scope = !*scope;
-                                    if !*scope
-                                        && [
-                                            &this.locator.inputs().include,
-                                            &this.locator.inputs().exclude,
-                                        ]
-                                        .into_iter()
-                                        .any(|input| input.focus_handle(cx).is_focused(window))
-                                    {
-                                        this.locator
-                                            .inputs()
-                                            .query
-                                            .update(cx, |input, cx| input.focus(window, cx));
-                                    }
-                                    this.notify_locator(cx);
-                                })),
+                                .on_click(move |_, window, cx| {
+                                    _ = workspace.update(cx, |this, cx| {
+                                        let scope =
+                                            &mut this.locator_session_mut().scope_open[scope];
+                                        *scope = !*scope;
+                                        if !*scope
+                                            && [
+                                                &this.locator.inputs().include,
+                                                &this.locator.inputs().exclude,
+                                            ]
+                                            .into_iter()
+                                            .any(|input| input.focus_handle(cx).is_focused(window))
+                                        {
+                                            this.locator
+                                                .inputs()
+                                                .query
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        }
+                                        this.notify_locator(cx);
+                                    });
+                                }),
                         )
                         .content(
                             v_flex()
@@ -3960,27 +4367,34 @@ impl Workspace {
 
     fn locator_results(
         &self,
-        cx: &Context<Self>,
+        workspace: WeakEntity<Self>,
+        results_view: WeakEntity<LocatorResultsView>,
+        hovered_row: Option<usize>,
         colors: Palette,
         split: Option<Pixels>,
     ) -> impl IntoElement {
-        let scroll = if self.locator.rows.is_empty() {
-            ScrollHandle::new()
-        } else {
-            self.locator_tab().scroll.clone()
-        };
-        let results = v_flex()
-            .id("locator-result-scroll")
-            .size_full()
-            .min_h_0()
-            .px_2()
-            .pb_2()
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
-            .lock_scroll_axis()
-            .children(
-                (0..self.locator.rows.len()).map(|row| self.locator_result_row(row, colors, cx)),
-            );
+        let list_state = self.locator_tab().list_state.clone();
+        let results = list(list_state.clone(), {
+            let workspace = workspace.clone();
+            move |row, _window, cx| {
+                let row_workspace = workspace.clone();
+                let row_results_view = results_view.clone();
+                workspace
+                    .read_with(cx, move |this, cx| {
+                        this.locator_result_row(
+                            row,
+                            row_workspace,
+                            row_results_view,
+                            hovered_row,
+                            colors,
+                            cx,
+                        )
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+            }
+        })
+        .size_full()
+        .min_h_0();
         let focus = self
             .locator
             .inputs()
@@ -3993,21 +4407,43 @@ impl Workspace {
             .partial_repaint()
             .role(Role::ListBox)
             .track_focus(&focus)
+            .size_full()
             .min_h_0()
             .min_w_0()
             .when(split.is_none(), |list| list.flex_1())
             .when_some(split, |list, split| list.w(split).flex_shrink_0())
-            .child(results)
-            .vertical_popup_scrollbar(&scroll)
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .child(div().size_full().min_h_0().px_2().pb_2().child(results))
+                    .child(
+                        div().absolute().inset_0().child(
+                            popup_scrollbar(&list_state)
+                                .id("locator-results-scroll")
+                                .viewport_from_layout(),
+                        ),
+                    ),
+            )
     }
 
-    fn locator_result_row(&self, row: usize, colors: Palette, cx: &Context<Self>) -> AnyElement {
+    fn locator_result_row(
+        &self,
+        row: usize,
+        workspace: WeakEntity<Self>,
+        results_view: WeakEntity<LocatorResultsView>,
+        hovered_row: Option<usize>,
+        colors: Palette,
+        cx: &App,
+    ) -> AnyElement {
         let Some(row) = self.locator.rows.get(row).copied() else {
             return div().into_any_element();
         };
         let index = match row {
             ResultRow::Heading(index) => {
                 return div()
+                    .w_full()
                     .flex_none()
                     .pb(px(3.))
                     .child(
@@ -4024,6 +4460,7 @@ impl Workspace {
         };
         let entry = &self.locator.items[index];
         let selected = index == self.locator_tab().selected;
+        let show_actions = selected || hovered_row == Some(index);
         let subtitle = if let Some(symbol) = &entry.symbol {
             let key = format!("locator.kind_{}", symbol.kind);
             format!(
@@ -4099,6 +4536,7 @@ impl Workspace {
                 .into_any_element()
         };
         div()
+            .w_full()
             .flex_none()
             .pb(px(3.))
             .child(
@@ -4115,6 +4553,21 @@ impl Workspace {
                     .py(px(5.))
                     .when(!selected, |row| row.rounded(px(6.)))
                     .hover(|style| style.bg(colors.hover))
+                    .on_hover(move |hovered, _, cx| {
+                        _ = results_view.update(cx, |view, cx| {
+                            let next = if *hovered {
+                                Some(index)
+                            } else if view.hovered_row == Some(index) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if view.hovered_row != next {
+                                view.hovered_row = next;
+                                cx.notify();
+                            }
+                        });
+                    })
                     .when(selected, |row| {
                         row.bg(colors.accent.alpha(0.15))
                             .child(locator_selection_bar(colors))
@@ -4145,7 +4598,7 @@ impl Workspace {
                                     .child(subtitle),
                             ),
                     )
-                    .when(can_reveal || !is_directory, |row| {
+                    .when((can_reveal || !is_directory) && show_actions, |row| {
                         row.child(
                             div()
                                 .absolute()
@@ -4175,6 +4628,7 @@ impl Workspace {
                                             cx.stop_propagation()
                                         })
                                         .when(can_reveal, |actions| {
+                                            let workspace = workspace.clone();
                                             actions.child(
                                                 compact_icon_button(
                                                     ("locator-result-reveal", index),
@@ -4195,14 +4649,15 @@ impl Workspace {
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.locator_reveal_row(index, window, cx)
-                                                    },
-                                                )),
+                                                .on_click(move |_, window, cx| {
+                                                    _ = workspace.update(cx, |this, cx| {
+                                                        this.locator_reveal_row(index, window, cx);
+                                                    });
+                                                }),
                                             )
                                         })
                                         .when(!is_directory, |actions| {
+                                            let workspace = workspace.clone();
                                             actions.child(
                                                 compact_icon_button(
                                                     ("locator-result-open", index),
@@ -4219,35 +4674,42 @@ impl Workspace {
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.locator_open_row(index, window, cx)
-                                                    },
-                                                )),
+                                                .on_click(move |_, window, cx| {
+                                                    _ = workspace.update(cx, |this, cx| {
+                                                        this.locator_open_row(index, window, cx);
+                                                    });
+                                                }),
                                             )
                                         }),
                                 ),
                         )
                     })
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if event.click_count() >= 2 {
-                            this.locator_open_row(index, window, cx);
-                        } else if index != this.locator_navigation_index() {
-                            this.locator_choose(index, false, window, cx);
-                        } else if this.locator.results_current && this.locator.mode == Mode::Symbols
-                        {
-                            this.locator.symbol_selected = true;
+                    .on_click({
+                        let workspace = workspace;
+                        move |event: &ClickEvent, window, cx| {
+                            _ = workspace.update(cx, |this, cx| {
+                                if event.click_count() >= 2 {
+                                    this.locator_open_row(index, window, cx);
+                                } else if index != this.locator_navigation_index() {
+                                    this.locator_choose(index, false, window, cx);
+                                } else if this.locator.results_current
+                                    && this.locator.mode == Mode::Symbols
+                                {
+                                    this.locator.symbol_selected = true;
+                                }
+                            });
                         }
-                    })),
+                    }),
             )
             .into_any_element()
     }
 
     fn locator_preview_view(
         &self,
-        cx: &Context<Self>,
+        workspace: WeakEntity<Self>,
         colors: Palette,
         narrow: bool,
+        cx: &App,
     ) -> impl IntoElement {
         let locator = &self.locator;
         let preview_header = match locator.preview.as_ref() {
@@ -4261,7 +4723,9 @@ impl Workspace {
         };
         let preview_is_dir = matches!(locator.preview.as_ref(), Some(Preview::Directory(_)));
         v_flex()
-            .flex_1()
+            .id("locator-preview")
+            .partial_repaint()
+            .size_full()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
@@ -4302,11 +4766,16 @@ impl Workspace {
                         )
                         .with_size(px(16.))
                         .disabled(locator.preview.is_none())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.locator.pending.is_none() {
-                                this.locator_accept(window, cx);
+                        .on_click({
+                            let workspace = workspace.clone();
+                            move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    if this.locator.pending.is_none() {
+                                        this.locator_accept(window, cx);
+                                    }
+                                });
                             }
-                        })),
+                        }),
                     ),
             )
             .when_some(locator.preview.as_ref(), |panel, preview| match preview {
@@ -4332,58 +4801,109 @@ impl Workspace {
                     } else {
                         t!("locator.directory_items_other", count = dir.total).into_owned()
                     };
+                    let count = dir.entries.len();
+                    let list_scroll = dir.scroll.clone();
+                    let entries_list = uniform_list("locator-directory-entries", count, {
+                        let workspace = workspace.clone();
+                        move |range, _, cx| {
+                            workspace
+                                .read_with(cx, |this, _| {
+                                    let Some(Preview::Directory(dir)) =
+                                        this.locator.preview.as_ref()
+                                    else {
+                                        return Vec::new();
+                                    };
+                                    range
+                                        .filter_map(|ix| {
+                                            let entry = dir.entries.get(ix)?;
+                                            let name = file_name(&entry.path);
+                                            let label = if entry.directory {
+                                                format!("{name}/")
+                                            } else {
+                                                name.to_owned()
+                                            };
+                                            Some(
+                                                h_flex()
+                                                    .w_full()
+                                                    .h(px(24.))
+                                                    .gap(px(6.))
+                                                    .py(px(2.))
+                                                    .items_center()
+                                                    .text_size(px(12.5))
+                                                    .text_color(if entry.ignored {
+                                                        colors.muted
+                                                    } else {
+                                                        colors.ink
+                                                    })
+                                                    .child(if entry.directory {
+                                                        icon(IconName::Folder, colors.muted, 13.)
+                                                            .into_any_element()
+                                                    } else if entry.symlink {
+                                                        icon(IconName::Link, colors.muted, 13.)
+                                                            .into_any_element()
+                                                    } else {
+                                                        file_type_icon(
+                                                            this.repository.as_deref(),
+                                                            &this.config.file_associations,
+                                                            &entry.path,
+                                                            this.file_formats
+                                                                .get(&entry.path)
+                                                                .copied(),
+                                                            colors,
+                                                            13.,
+                                                        )
+                                                        .into_any_element()
+                                                    })
+                                                    .child(div().min_w_0().truncate().child(label)),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        }
+                    })
+                    .size_full()
+                    .track_scroll(&list_scroll);
+
                     panel.child(
                         v_flex()
                             .id("locator-directory-preview")
                             .debug_selector(|| "locator-directory-preview".into())
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
                             .px_3()
                             .py_2()
                             .gap_1()
-                            .child(div().text_xs().text_color(colors.muted).child(summary))
-                            .children(dir.entries.iter().map(|entry| {
-                                let name = file_name(&entry.path);
-                                let label = if entry.directory {
-                                    format!("{name}/")
-                                } else {
-                                    name.to_owned()
-                                };
-                                h_flex()
-                                    .gap(px(6.))
-                                    .py(px(2.))
-                                    .items_center()
-                                    .text_size(px(12.5))
-                                    .text_color(if entry.ignored {
-                                        colors.muted
-                                    } else {
-                                        colors.ink
-                                    })
-                                    .child(if entry.directory {
-                                        icon(IconName::Folder, colors.muted, 13.).into_any_element()
-                                    } else if entry.symlink {
-                                        icon(IconName::Link, colors.muted, 13.).into_any_element()
-                                    } else {
-                                        file_type_icon(
-                                            self.repository.as_deref(),
-                                            &self.config.file_associations,
-                                            &entry.path,
-                                            self.file_formats.get(&entry.path).copied(),
-                                            colors,
-                                            13.,
-                                        )
-                                        .into_any_element()
-                                    })
-                                    .child(div().min_w_0().truncate().child(label))
-                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .child(summary),
+                            )
+                            .when(count > 0, |body| {
+                                body.child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(entries_list)
+                                        .vertical_popup_scrollbar(&list_scroll),
+                                )
+                            })
                             .when(dir.truncated, |body| {
-                                body.child(div().pt_1().text_xs().text_color(colors.muted).child(
-                                    t!(
-                                        "workspace.tree_more_drafts",
-                                        count = dir.total - dir.entries.len()
-                                    ),
-                                ))
+                                body.child(
+                                    div()
+                                        .flex_none()
+                                        .pt_1()
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .child(t!(
+                                            "workspace.tree_more_drafts",
+                                            count = dir.total - dir.entries.len()
+                                        )),
+                                )
                             }),
                     )
                 }
@@ -4424,11 +4944,18 @@ impl Workspace {
         )
     }
 
-    fn locator_jump_button(&self, id: &'static str, disabled: bool, cx: &Context<Self>) -> Button {
+    fn locator_jump_button(
+        &self,
+        id: &'static str,
+        disabled: bool,
+        workspace: WeakEntity<Self>,
+    ) -> Button {
         icon_button(id, IconName::LogIn, t!("locator.open").into_owned())
             .with_size(px(16.))
             .disabled(disabled)
-            .on_click(cx.listener(|this, _, window, cx| this.locator_accept(window, cx)))
+            .on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |this, cx| this.locator_accept(window, cx));
+            })
     }
 
     fn locator_reveal_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4491,6 +5018,103 @@ fn path_with_line(entry: &Entry) -> String {
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(test)]
+impl Entry {
+    pub(super) fn text_hit_for_bench(path: PathBuf, line: u32, snippet: String) -> Self {
+        Self {
+            path: path.clone(),
+            title: None,
+            directory: false,
+            hit: Some(Arc::new(TextHit {
+                path,
+                fingerprint: [0; 32],
+                range: 0..snippet.len(),
+                line,
+                snippet,
+                mark: 0..4,
+                clipped: false,
+            })),
+            symbol: None,
+            reference: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    pub(super) fn locator_geometry_for_bench(
+        &self,
+        viewport: Size<Pixels>,
+    ) -> (Bounds<Pixels>, Option<Pixels>) {
+        let geom = LocatorGeometry::new(viewport, self.locator.layout, self.locator.position);
+        (geom.bounds, geom.split)
+    }
+
+    pub(super) fn locator_show_file_preview_for_bench(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.locator_show_file_preview(
+            FilePreviewContent {
+                entry: Entry::file(path),
+                text: Rope::from_str(&text),
+                range: Some(0..10),
+                stale: false,
+                snippet_only: false,
+            },
+            window,
+            cx,
+        );
+        self.notify_locator(cx);
+    }
+
+    pub(super) fn locator_show_dir_preview_for_bench(&mut self, path: PathBuf, count: usize) {
+        let entries = (0..count)
+            .map(|i| crate::repository::Entry {
+                path: path.join(format!("mod_{i:03}.rs")),
+                directory: i % 10 == 0,
+                symlink: false,
+                ignored: false,
+            })
+            .collect();
+        self.locator.preview = Some(Preview::Directory(DirectoryPreview::from_entries(
+            path, entries,
+        )));
+    }
+
+    pub(super) fn locator_seed_text_results_for_bench(
+        &mut self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.locator_tab_mut().query.query = "saturating_add".into();
+        let items: Vec<Entry> = (0..count)
+            .map(|i| {
+                let file_idx = i / 10;
+                Entry::text_hit_for_bench(
+                    PathBuf::from(format!("src/deep/nested/dir/mod_{file_idx:03}.rs")),
+                    (i % 10) as u32 * 4,
+                    format!("    let value = input.len().saturating_add(count + {i});"),
+                )
+            })
+            .collect();
+        self.locator_apply_search_page(
+            Ok(Results {
+                items,
+                ..Results::default()
+            }),
+            true,
+            false,
+            window,
+            cx,
+        );
+    }
+}
+
 fn locator_shortcut_help(mode: Mode, can_reveal: bool, cx: &App) -> String {
     let mut parts = vec![match mode {
         Mode::Text => t!("locator.text_navigation_hint").into_owned(),
@@ -4508,6 +5132,23 @@ fn locator_shortcut_help(mode: Mode, can_reveal: bool, cx: &App) -> String {
     }
     parts.push(t!("locator.close_hint").into_owned());
     parts.join(" · ")
+}
+
+fn row_height_hint(row: ResultRow, items: &[Entry]) -> Pixels {
+    match row {
+        ResultRow::Heading(_) => px(36.),
+        ResultRow::Entry(index) => {
+            let Some(entry) = items.get(index) else {
+                return px(51.);
+            };
+            if let Some(hit) = &entry.hit {
+                let lines = hit.snippet.len().div_ceil(56).clamp(1, 4) as f32;
+                px(31. + lines * 20.)
+            } else {
+                px(51.)
+            }
+        }
+    }
 }
 
 fn locator_selection_bar(colors: Palette) -> Div {

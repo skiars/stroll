@@ -2276,6 +2276,149 @@ fn retained_document_and_live_backdrop_match_full_repaint() -> anyhow::Result<()
 
 #[cfg(target_os = "linux")]
 #[test]
+fn multi_region_partial_repaint_switches_active_region_and_falls_back_cleanly() -> anyhow::Result<()>
+{
+    use gpui::{DevicePixels, PartialFrame, PlatformHeadlessRenderer};
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    let viewport = size(DevicePixels(520), DevicePixels(360));
+    let screen = bounds(0., 0., 520., 360.);
+    let left_region = bounds(16., 32., 180., 300.);
+    let right_region = bounds(212., 32., 292., 300.);
+    let make_scene = |partial, left_offset, right_offset| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(screen, 0x202430));
+        scene.insert_primitive(solid(bounds(0., 0., 520., 28.), 0x2c3240));
+        scene.insert_primitive(solid(bounds(202., 32., 2., 300.), 0x444b5c));
+        if partial {
+            scene.begin_scroll_region(left_region, Some(ScaledPixels(left_offset)));
+        }
+        scene.insert_primitive(solid(left_region, 0x181b24));
+        for row in 0..20 {
+            let mut item = solid(
+                bounds(24., 40. + row as f32 * 22. + left_offset, 150., 14.),
+                if row % 3 == 0 { 0x3b82f6 } else { 0x93c5fd },
+            );
+            item.content_mask = ContentMask {
+                bounds: left_region,
+            };
+            scene.insert_primitive(item);
+        }
+        if partial {
+            scene.end_partial_region();
+            scene.begin_scroll_region(right_region, Some(ScaledPixels(right_offset)));
+        }
+        scene.insert_primitive(solid(right_region, 0x141720));
+        for row in 0..18 {
+            let mut item = solid(
+                bounds(224., 40. + row as f32 * 26. + right_offset, 250., 16.),
+                if row % 2 == 0 { 0x22c55e } else { 0xeab308 },
+            );
+            item.content_mask = ContentMask {
+                bounds: right_region,
+            };
+            scene.insert_primitive(item);
+        }
+        if partial {
+            scene.end_partial_region();
+        }
+        scene.insert_primitive(solid(bounds(0., 336., 520., 24.), 0x2c3240));
+        scene.finish();
+        scene
+    };
+
+    let mut retained = WgpuHeadlessRenderer::new()?;
+    let mut full = WgpuHeadlessRenderer::new()?;
+    let mut previous = PartialFrame::default();
+
+    // 1. Initial capture frame.
+    let scene = make_scene(true, 0., 0.);
+    let (active_bounds, _, overlay) = scene
+        .partial_frame_with_previous(None, &mut previous)
+        .unwrap();
+    assert_eq!(active_bounds, left_region);
+    assert!(overlay.is_none());
+    assert!(!previous.outside_reused());
+    let actual = retained.render_scene_to_image(&scene, viewport)?;
+    let expected = full.render_scene_to_image(&make_scene(false, 0., 0.), viewport)?;
+    assert_eq!(actual.as_raw(), expected.as_raw(), "initial frame");
+
+    // 2. Scroll left_region only for 3 frames, reusing outside.
+    for left_offset in [-16., -32., -48.] {
+        let scene = make_scene(true, left_offset, 0.);
+        let mut current = PartialFrame::default();
+        let (active_bounds, _, _) = scene
+            .partial_frame_with_previous(Some(&previous), &mut current)
+            .unwrap();
+        assert_eq!(active_bounds, left_region);
+        assert!(
+            current.outside_reused(),
+            "outside should be reused while scrolling left_region at {left_offset}"
+        );
+        previous.replace_scroll(&mut current);
+
+        let actual = retained.render_scene_to_image(&scene, viewport)?;
+        let expected = full.render_scene_to_image(&make_scene(false, left_offset, 0.), viewport)?;
+        for (position, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
+            assert_eq!(
+                a, b,
+                "pixel {position} while scrolling left_region at {left_offset}"
+            );
+        }
+    }
+
+    // 3. Switch to scrolling right_region only (leaving left_region stationary) for 3 frames.
+    for (step, right_offset) in [-18., -36., -54.].into_iter().enumerate() {
+        let scene = make_scene(true, -48., right_offset);
+        let mut current = PartialFrame::default();
+        let (active_bounds, _, _) = scene
+            .partial_frame_with_previous(Some(&previous), &mut current)
+            .unwrap();
+        assert_eq!(active_bounds, right_region);
+        if step == 0 {
+            assert!(
+                !current.outside_reused(),
+                "switching active region should rebuild outside"
+            );
+            previous = current;
+        } else {
+            assert!(
+                current.outside_reused(),
+                "outside should be reused while scrolling right_region at {right_offset}"
+            );
+            previous.replace_scroll(&mut current);
+        }
+
+        let actual = retained.render_scene_to_image(&scene, viewport)?;
+        let expected =
+            full.render_scene_to_image(&make_scene(false, -48., right_offset), viewport)?;
+        for (position, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
+            assert_eq!(
+                a, b,
+                "pixel {position} while scrolling right_region at {right_offset}"
+            );
+        }
+    }
+
+    // 4. Scroll both regions in the same frame -> clean fallback to full repaint.
+    let scene = make_scene(true, -64., -72.);
+    let mut fallback = PartialFrame::default();
+    assert!(
+        scene
+            .partial_frame_with_previous(Some(&previous), &mut fallback)
+            .is_none()
+    );
+    let actual = retained.render_scene_to_image(&scene, viewport)?;
+    let expected = full.render_scene_to_image(&make_scene(false, -64., -72.), viewport)?;
+    for (position, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
+        assert_eq!(a, b, "pixel {position} on simultaneous scroll fallback");
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn popover_arrow_joins_the_material_at_fractional_scales() -> anyhow::Result<()> {
     use std::{cell::Cell, rc::Rc, sync::Arc};
 

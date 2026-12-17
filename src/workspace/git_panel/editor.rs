@@ -2148,8 +2148,6 @@ impl ReviewEditor {
         let hunks = self.hunks.clone();
         let revealed_hunk = self.revealed_hunk.clone();
         let revision = self.row_revision.unwrap_or_default();
-        let navigation = panel.diff.read(cx).editor_viewport_position();
-        let pending_file = panel.pending_file_reveal.clone();
         let headers = self.headers.clone();
         let blocks = self.blocks.clone();
         let mixed = panel.review.as_ref().is_some_and(|review| {
@@ -2305,7 +2303,10 @@ impl ReviewEditor {
                     let needed = height - (end.bottom() - header.top());
                     (needed > height.half()).then(|| (needed / line_height).ceil() as usize)
                 });
-                if tail_rows.replace(extra_rows) != extra_rows {
+                let right_input_top = right_state.input_bounds().top();
+                let right_at_bottom = right_state.is_scrolled_to_bottom();
+                let tail_rows_changed = tail_rows.replace(extra_rows) != extra_rows;
+                if tail_rows_changed {
                     let (left, right) = (left.clone(), right.clone());
                     let weak = weak.clone();
                     window.defer(cx, move |window, cx| {
@@ -2322,6 +2323,14 @@ impl ReviewEditor {
                     });
                 }
                 let report = (revision, start, end, offset);
+                let (expected_navigation, pending_file) = weak
+                    .read_with(cx, |panel, cx| {
+                        (
+                            panel.diff.read(cx).editor_viewport_position(),
+                            panel.pending_file_reveal.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
                 let aligned = pending_file.as_ref().is_some_and(|reveal| {
                     matches!(rows.get(start), Some(DiffEditorRow::File(header)) if header.as_str() == reveal.path)
                         && measured_offset.is_some_and(|offset| offset.abs() < px(0.5))
@@ -2329,34 +2338,72 @@ impl ReviewEditor {
                             (left.read(cx).input_bounds().top() - header.top()).abs() < px(0.5)
                         }))
                 });
+                let clamped_reveal = !aligned
+                    && !tail_rows_changed
+                    && pending_file.as_ref().is_some_and(|reveal| {
+                        reveal.scroll == FileRevealScroll::Immediate
+                            && headers
+                                .iter()
+                                .copied()
+                                .find_map(|row| {
+                                    matches!(
+                                        &rows[row],
+                                        DiffEditorRow::File(header) if header.as_str() == reveal.path
+                                    )
+                                    .then(|| bounds_at(row, cx))
+                                    .flatten()
+                                })
+                                .is_some_and(|header| header.top() >= right_input_top - px(0.5))
+                    })
+                    && right_at_bottom
+                    && (!split || left.read(cx).is_scrolled_to_bottom());
                 let finished_animation = pending_file.as_ref().is_some_and(|reveal| {
                     reveal.scroll == FileRevealScroll::Animating
                 });
                 let navigating = left_navigating || right_navigating;
-                if !navigating && (viewport.replace(report) != report || aligned || finished_animation) {
+                if !navigating
+                    && (viewport.get() != report
+                        || aligned
+                        || clamped_reveal
+                        || finished_animation)
+                {
                     let weak = weak.clone();
                     let pending_file = pending_file.clone();
                     window.defer(cx, move |_, cx| {
                         _ = weak.update(cx, |panel, cx| {
                             let diff = panel.diff.read(cx);
                             if diff.editor_row_revision() != revision
-                                || diff.editor_viewport_position() != navigation
+                                || diff.editor_viewport_position() != expected_navigation
                                 || panel.pending_file_reveal != pending_file
                             {
+                                if diff.editor_row_revision() == revision
+                                    && !diff.has_projected_navigation()
+                                    && !panel.editor.restore_viewport
+                                {
+                                    App::notify(cx, panel.review_pane.entity_id());
+                                }
                                 return;
                             }
+                            panel.editor.viewport.set(report);
                             panel.editor.navigation_row = start;
                             panel.diff.update(cx, |diff, cx| {
                                 diff.set_editor_viewport_offset(start..end, offset, cx)
                             });
                             if aligned {
                                 panel.pending_file_reveal = None;
-                            } else if finished_animation && let Some(reveal) = &mut panel.pending_file_reveal {
-                                // Re-resolve the header if a projection update stopped the animation.
-                                reveal.scroll = FileRevealScroll::Immediate;
-                                App::notify(cx, panel.review_pane.entity_id());
+                                panel.follow_review_viewport(cx);
+                            } else if clamped_reveal {
+                                panel.pending_file_reveal = None;
+                            } else {
+                                if finished_animation
+                                    && let Some(reveal) = &mut panel.pending_file_reveal
+                                {
+                                    // Re-resolve the header if a projection update stopped the animation.
+                                    reveal.scroll = FileRevealScroll::Immediate;
+                                    App::notify(cx, panel.review_pane.entity_id());
+                                }
+                                panel.follow_review_viewport(cx);
                             }
-                            panel.follow_review_viewport(cx);
                         });
                     });
                 }
@@ -2691,6 +2738,7 @@ impl ReviewEditor {
                                     diff.set_editor_viewport_offset(start..end, offset, cx)
                                 });
                             }
+                            panel.follow_review_viewport(cx);
                         });
                     }
                 });
@@ -2738,6 +2786,25 @@ impl ReviewEditor {
                                     .ok()
                                     .flatten();
                                 context_click.replace(click);
+                            } else if event.button == MouseButton::Left {
+                                _ = panel.update(cx, |panel, cx| {
+                                    panel.pending_hunk_navigation = None;
+                                    if panel.pending_file_reveal.take().is_some() {
+                                        let (revision, start, end, offset) =
+                                            panel.editor.viewport.get();
+                                        if panel.diff.read(cx).editor_row_revision() == revision {
+                                            panel.editor.navigation_row = start;
+                                            panel.diff.update(cx, |diff, cx| {
+                                                diff.set_editor_viewport_offset(
+                                                    start..end,
+                                                    offset,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                        panel.follow_review_viewport(cx);
+                                    }
+                                });
                             }
                         }
                     })

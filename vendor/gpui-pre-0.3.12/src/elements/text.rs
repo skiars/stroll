@@ -703,6 +703,7 @@ impl TextLayout {
                     return size;
                 }
 
+                let mut unclipped_lines = None;
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
                     let mut line_wrapper =
                         cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -717,64 +718,80 @@ impl TextLayout {
                             &runs,
                             truncate_from,
                         )
-                    } else if let Some(unclipped) = window
-                        .text_system()
-                        .shape_text_with_spacing(
-                            text.clone(),
-                            font_size,
-                            &runs,
-                            None,
-                            None,
-                            spacing,
-                        )
-                        .log_err()
-                        && unclipped
-                            .iter()
-                            .all(|line| line.size(line_height).width <= truncate_width)
-                    {
-                        // The truncation decision below sums per-character advances,
-                        // which overestimates the shaped width (no kerning), truncating
-                        // text that fits exactly in its measured width. Skip truncation
-                        // whenever the honestly-shaped text fits; the shaping result
-                        // comes from the line layout cache when the same text was
-                        // already measured untruncated this frame.
-                        (text.clone(), Cow::Borrowed(&*runs))
                     } else {
-                        line_wrapper.truncate_line(
-                            text.clone(),
-                            truncate_width,
-                            &truncation_affix,
-                            &runs,
-                            truncate_from,
-                        )
+                        let skip_speculative_shape = runs.len() == 1
+                            && runs[0].font == text_style.font()
+                            && spacing >= Pixels::ZERO
+                            && line_wrapper.definitely_overflows_ascii(&text, truncate_width);
+                        if !skip_speculative_shape
+                            && let Some(unclipped) = window
+                                .text_system()
+                                .shape_text_with_spacing(
+                                    text.clone(),
+                                    font_size,
+                                    &runs,
+                                    None,
+                                    None,
+                                    spacing,
+                                )
+                                .log_err()
+                            && unclipped
+                                .iter()
+                                .all(|line| line.size(line_height).width <= truncate_width)
+                        {
+                            // The truncation decision below sums per-character advances,
+                            // which overestimates the shaped width (no kerning), truncating
+                            // text that fits exactly in its measured width. Skip truncation
+                            // whenever the honestly-shaped text fits, and reuse `unclipped`
+                            // directly when wrapping/clamping wouldn't alter the result.
+                            if (wrap_width.is_none() || wrap_width >= Some(truncate_width))
+                                && text_style.line_clamp.is_none()
+                            {
+                                unclipped_lines = Some(unclipped);
+                            }
+                            (text.clone(), Cow::Borrowed(&*runs))
+                        } else {
+                            line_wrapper.truncate_line(
+                                text.clone(),
+                                truncate_width,
+                                &truncation_affix,
+                                &runs,
+                                truncate_from,
+                            )
+                        }
                     }
                 } else {
                     (text.clone(), Cow::Borrowed(&*runs))
                 };
                 let len = text.len();
 
-                let Some(lines) = window
-                    .text_system()
-                    .shape_text_with_spacing(
-                        text,
-                        font_size,
-                        &runs,
-                        wrap_width,
-                        text_style.line_clamp,
-                        spacing,
-                    )
-                    .log_err()
-                else {
-                    element_state.0.borrow_mut().replace(TextLayoutInner {
-                        lines: Default::default(),
-                        len: 0,
-                        line_height,
-                        wrap_width,
-                        truncate_width,
-                        size: Some(Size::default()),
-                        bounds: None,
-                    });
-                    return Size::default();
+                let lines = if let Some(lines) = unclipped_lines {
+                    lines
+                } else {
+                    let Some(lines) = window
+                        .text_system()
+                        .shape_text_with_spacing(
+                            text,
+                            font_size,
+                            &runs,
+                            wrap_width,
+                            text_style.line_clamp,
+                            spacing,
+                        )
+                        .log_err()
+                    else {
+                        element_state.0.borrow_mut().replace(TextLayoutInner {
+                            lines: Default::default(),
+                            len: 0,
+                            line_height,
+                            wrap_width,
+                            truncate_width,
+                            size: Some(Size::default()),
+                            bounds: None,
+                        });
+                        return Size::default();
+                    };
+                    lines
                 };
 
                 let mut size: Size<Pixels> = Size::default();

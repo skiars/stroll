@@ -2489,3 +2489,304 @@ fn split_diff_column_handoff_cancels_opposing_wheel_scroll() {
         "left column should follow upward instead of pulling the right column back down: before={left_before_handoff:?}, after={left_after:?}"
     );
 }
+
+#[::core::prelude::v1::test]
+fn upward_diff_scroll_updates_changed_tree_position_including_top() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    let make_lines = |prefix: &str, count: usize| -> String {
+        (1..=count)
+            .map(|line| format!("{prefix} line {line:03}\n"))
+            .collect()
+    };
+    for i in 0..45 {
+        fs::write(
+            root.join(format!("file_{i:02}.txt")),
+            make_lines(&format!("old_{i:02}"), 15),
+        )
+        .unwrap();
+    }
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    for i in 0..45 {
+        fs::write(
+            root.join(format!("file_{i:02}.txt")),
+            make_lines(&format!("new_{i:02}"), 15),
+        )
+        .unwrap();
+    }
+
+    let mut cx = test_context();
+    cx.update(|cx| {
+        cx.set_smooth_scrolling(true);
+        cx.set_reduce_motion(false);
+    });
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.layout.show_tree = true;
+            cx.notify();
+        });
+    });
+    wait_for_review(visual, "all 45 files ready", |visual| {
+        visual.update(|_, cx| {
+            panel
+                .read(cx)
+                .review
+                .as_ref()
+                .is_some_and(|review| review.detail.files.len() == 45)
+        })
+    });
+
+    let tree_offset_y = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| panel.read(cx).tree_scroll.0.borrow().base_handle.offset().y)
+    };
+
+    // Reveal the last file so the right-hand changed tree scrolls down near the bottom.
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            let ix = panel.review.as_ref().unwrap().by_path["file_44.txt"];
+            panel.reveal_file(ix, false, window, cx);
+        });
+    });
+    wait_for_review(
+        visual,
+        "file_44.txt ready and tree scrolled down",
+        |visual| {
+            visual.update(|_, cx| {
+                let panel = panel.read(cx);
+                let ix = panel.review.as_ref().unwrap().by_path["file_44.txt"];
+                panel.active_file(cx) == Some(ix)
+                    && matches!(
+                        panel.review.as_ref().unwrap().patches[ix],
+                        PatchState::Ready
+                    )
+                    && panel.tree_scroll.0.borrow().base_handle.offset().y < px(-100.)
+            })
+        },
+    );
+    let tree_at_44 = tree_offset_y(visual);
+
+    // Put file_36.txt back into Pending and publish it mid-scroll to exercise concurrent
+    // patch publication + upward wheel scrolling.
+    let (ix_36, patch_36) = visual.update(|_, cx| {
+        let panel_ref = panel.read(cx);
+        let review = panel_ref.review.as_ref().unwrap();
+        let ix = review.by_path["file_36.txt"];
+        let patch = super::model::review_patch(
+            &panel_ref.backend,
+            &review.detail,
+            &review.detail.files[ix],
+            3,
+            false,
+            None,
+        )
+        .unwrap();
+        (ix, patch)
+    });
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let review = panel.review.as_mut().unwrap();
+            let placeholder = git::placeholder(&review.detail.files[ix_36], "").unwrap();
+            review.patches[ix_36] = PatchState::Pending;
+            review.documents[ix_36] = placeholder.clone();
+            review.patch_display[ix_36] = PatchDisplay::default();
+            panel
+                .diff
+                .update(cx, |diff, cx| diff.replace_file(placeholder, cx));
+            panel.editor.restore_viewport();
+        });
+    });
+    settle(visual);
+
+    let mut patch_36 = Some(patch_36);
+    let viewport = visual.debug_bounds("git-diff-editor").unwrap();
+    for step in 0..45 {
+        visual.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Lines(point(0., 16.)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        advance_scroll_frame(visual, 16);
+        if step == 2 {
+            let patch = patch_36.take().unwrap();
+            visual.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.publish_patch(ix_36, Ok(patch), window, cx);
+                });
+            });
+        }
+    }
+    settle(visual);
+
+    let (active_mid, ix_30) = visual.update(|_, cx| {
+        let panel = panel.read(cx);
+        (
+            panel.active_file(cx),
+            panel.review.as_ref().unwrap().by_path["file_30.txt"],
+        )
+    });
+    assert!(
+        active_mid.is_some_and(|ix| ix < ix_30),
+        "upward diff scroll should advance active_file above file_30.txt ({ix_30}): {active_mid:?}"
+    );
+    let tree_mid = tree_offset_y(visual);
+    assert!(
+        tree_mid > tree_at_44,
+        "right-hand tree should scroll upward when diff scrolls up: at_44={tree_at_44:?}, mid={tree_mid:?}"
+    );
+
+    // Scroll all the way back to the top (Preamble) and verify the tree also returns to row 0.
+    for _ in 0..30 {
+        visual.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Lines(point(0., 40.)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        advance_scroll_frame(visual, 16);
+    }
+    settle(visual);
+
+    visual.update(|_, cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.active_file(cx), None);
+        assert_eq!(
+            panel.tree_scroll.0.borrow().base_handle.offset().y,
+            px(0.),
+            "right-hand tree should return to top when diff reaches Preamble"
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
+fn tree_click_then_mouse_or_scrollbar_scroll_keeps_tree_in_sync() {
+    use gpui::MouseButton;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    let make_lines = |prefix: &str, count: usize| -> String {
+        (1..=count)
+            .map(|line| format!("{prefix} line {line:03}\n"))
+            .collect()
+    };
+    for i in 0..45 {
+        fs::write(
+            root.join(format!("file_{i:02}.txt")),
+            make_lines(&format!("old_{i:02}"), 10),
+        )
+        .unwrap();
+    }
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    for i in 0..45 {
+        fs::write(
+            root.join(format!("file_{i:02}.txt")),
+            make_lines(&format!("new_{i:02}"), 10),
+        )
+        .unwrap();
+    }
+
+    let mut cx = test_context();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.layout.show_tree = true;
+            cx.notify();
+        });
+    });
+    wait_for_review(visual, "all 45 files ready", |visual| {
+        visual.update(|_, cx| {
+            panel
+                .read(cx)
+                .review
+                .as_ref()
+                .is_some_and(|review| review.detail.files.len() == 45)
+        })
+    });
+
+    // Reveal the last file (which may clamp before reaching the very top of the viewport),
+    // and ensure pending_file_reveal clears cleanly instead of getting stuck.
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            let ix = panel.review.as_ref().unwrap().by_path["file_44.txt"];
+            panel.reveal_file(ix, false, window, cx);
+        });
+    });
+    wait_for_review(
+        visual,
+        "bottom-clamped pending_file_reveal clears",
+        |visual| {
+            visual.update(|_, cx| {
+                let panel = panel.read(cx);
+                let ix = panel.review.as_ref().unwrap().by_path["file_44.txt"];
+                panel.pending_file_reveal.is_none()
+                    && matches!(
+                        panel.review.as_ref().unwrap().patches[ix],
+                        PatchState::Ready
+                    )
+            })
+        },
+    );
+    let tree_at_bottom =
+        visual.update(|_, cx| panel.read(cx).tree_scroll.0.borrow().base_handle.offset().y);
+    assert!(tree_at_bottom < px(-100.));
+
+    // Click an upper file to start a reveal, then interrupt it with a left-mouse interaction
+    // (such as grabbing the diff scrollbar) and scroll to file_10.txt.
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            let ix = panel.review.as_ref().unwrap().by_path["file_30.txt"];
+            panel.reveal_file(ix, true, window, cx);
+        });
+    });
+    let viewport = visual.debug_bounds("git-diff-editor").unwrap();
+    visual.simulate_mouse_down(
+        point(viewport.right() - px(4.), viewport.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        point(viewport.right() - px(4.), viewport.center().y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.update(|_, cx| {
+        assert!(panel.read(cx).pending_file_reveal.is_none());
+    });
+
+    // Simulate scrollbar/direct offset scrolling up to file_10.txt without Wheel/ScrollEvent.
+    visual.update(|_, cx| {
+        let modified = panel.read(cx).editor.modified_state().clone();
+        let row = panel
+            .read(cx)
+            .diff
+            .read(cx)
+            .editor_rows()
+            .position(|row| matches!(row, gpui_component::diff::DiffEditorRow::File(path) if path.as_str() == "file_10.txt"))
+            .unwrap();
+        modified.update(cx, |editor, cx| {
+            editor.scroll_to_projected_line(row, px(0.), cx);
+        });
+    });
+    settle(visual);
+
+    visual.update(|_, cx| {
+        let panel = panel.read(cx);
+        let ix_10 = panel.review.as_ref().unwrap().by_path["file_10.txt"];
+        assert_eq!(panel.active_file(cx), Some(ix_10));
+        let tree_y = panel.tree_scroll.0.borrow().base_handle.offset().y;
+        assert!(
+            tree_y > tree_at_bottom,
+            "right-hand tree should scroll upward to match file_10.txt: bottom={tree_at_bottom:?}, current={tree_y:?}"
+        );
+    });
+}

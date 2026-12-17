@@ -3639,22 +3639,23 @@ impl<M: InputModeKind> TextElement<M> {
             if !pointer.exited.get() {
                 hovered = hovered_action(window);
             }
+            let current_view = window.current_view();
             window.on_mouse_event({
                 let pointer = pointer.clone();
-                move |_: &MouseMoveEvent, phase, window, _| {
+                move |_: &MouseMoveEvent, phase, window, cx| {
                     if phase.capture() {
                         pointer.exited.set(false);
                         if hovered_action(window) != hovered {
-                            window.refresh();
+                            cx.notify(current_view);
                         }
                     }
                 }
             });
-            window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                 if phase.capture() {
                     pointer.exited.set(true);
                     if hovered.is_some() {
-                        window.refresh();
+                        cx.notify(current_view);
                     }
                 }
             });

@@ -90,6 +90,9 @@ fn file_tree_edge_paints_inside_the_resize_band(cx: &mut gpui::TestAppContext) {
     });
     let draw_thumb = |visual: &mut VisualTestContext| {
         visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.update(|window, cx| {
             window.draw(cx).clear(cx);
             let scale = window.scale_factor();
             let accent = Palette::for_mode(ThemeMode::Dark).accent;

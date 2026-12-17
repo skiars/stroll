@@ -4952,6 +4952,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.scroll_handle.offset()
     }
 
+    /// Whether the editor viewport is scrolled to (or past) its bottom bound.
+    pub fn is_scrolled_to_bottom(&self) -> bool {
+        let min_y = (-self.scroll_size.height + self.input_bounds.size.height).min(px(0.));
+        self.scroll_offset().y <= min_y + px(0.5)
+    }
+
     /// Set scroll offset of the editor viewport.
     ///
     /// The offset will be clamped to the valid range, and applied after the next layout.

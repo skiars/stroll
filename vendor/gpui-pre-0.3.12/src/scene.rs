@@ -9,7 +9,9 @@ use crate::{
     Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
 use std::{
+    collections::hash_map::DefaultHasher,
     fmt::Debug,
+    hash::{Hash, Hasher},
     iter::Peekable,
     ops::{Add, Range, Sub},
     slice,
@@ -171,7 +173,44 @@ impl Scene {
             .push(PaintOperation::BackdropBlur(blur));
     }
 
+    pub(crate) fn has_untranslatable_in_range(&self, range: Range<usize>) -> bool {
+        self.paint_operations[range].iter().any(|op| match op {
+            PaintOperation::BackdropBlur(_)
+            | PaintOperation::BeginPartial { .. }
+            | PaintOperation::EndPartial => true,
+            PaintOperation::Primitive(Primitive::Surface(_)) => true,
+            PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => {
+                sprite.transformation != TransformationMatrix::unit()
+            }
+            PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => {
+                sprite.transformation != TransformationMatrix::unit()
+            }
+            PaintOperation::Primitive(_)
+            | PaintOperation::StartLayer(_)
+            | PaintOperation::EndLayer => false,
+        })
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_inner(range, prev_scene, None);
+    }
+
+    pub(crate) fn replay_translated(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        delta: Point<ScaledPixels>,
+        clip: ContentMask<ScaledPixels>,
+    ) {
+        self.replay_inner(range, prev_scene, Some((delta, clip)));
+    }
+
+    fn replay_inner(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        translation: Option<(Point<ScaledPixels>, ContentMask<ScaledPixels>)>,
+    ) {
         let range_start = range.start;
         let first_highlight = prev_scene
             .text_highlights
@@ -184,13 +223,24 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     let start = self.len();
-                    self.insert_primitive(primitive.clone());
+                    let mut primitive = primitive.clone();
+                    if let Some((delta, clip)) = translation {
+                        translate_primitive(&mut primitive, delta, clip);
+                    }
+                    self.insert_primitive(primitive);
                     if highlights.next_if_eq(&(offset + range_start)).is_some() {
                         self.mark_text_highlights(start);
                     }
                 }
                 PaintOperation::BackdropBlur(blur) => self.insert_backdrop_blur(*blur),
-                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
+                PaintOperation::StartLayer(bounds) => {
+                    let mut bounds = *bounds;
+                    if let Some((delta, clip)) = translation {
+                        bounds.origin += delta;
+                        bounds = bounds.intersect(&clip.bounds);
+                    }
+                    self.push_layer(bounds);
+                }
                 PaintOperation::EndLayer => self.pop_layer(),
                 PaintOperation::BeginPartial { bounds, scroll } => {
                     self.begin_scroll_region(*bounds, *scroll)
@@ -256,11 +306,107 @@ impl Scene {
         &self,
         key: &mut PartialFrame,
     ) -> Option<(Bounds<ScaledPixels>, DrawOrder, Option<DrawOrder>)> {
-        let (region, others) = self.partial_regions.split_first()?;
-        let end = region.end?;
-        if !self.surfaces.is_empty() || others.iter().any(|other| other.start <= end) {
+        self.partial_frame_with_previous(None, key)
+    }
+
+    /// Select and validate the active partial repaint region against an optional
+    /// previous frame, reusing the previous outside operations without cloning
+    /// when they match element-by-element.
+    #[doc(hidden)]
+    pub fn partial_frame_with_previous(
+        &self,
+        previous: Option<&PartialFrame>,
+        key: &mut PartialFrame,
+    ) -> Option<(Bounds<ScaledPixels>, DrawOrder, Option<DrawOrder>)> {
+        key.outside_reused = false;
+        if self.partial_regions.is_empty() || !self.surfaces.is_empty() {
             return None;
         }
+        for region in &self.partial_regions {
+            region.end?;
+        }
+        for pair in self.partial_regions.windows(2) {
+            let prev_end = pair[0].end?;
+            if pair[1].start <= prev_end {
+                return None;
+            }
+        }
+        // Overlay partial regions (e.g. a popup list above a backdrop blur over
+        // a scrolling pane) sit after the blur and are redrawn in the overlay pass,
+        // so only base regions compete as the retained active region.
+        let first_overlay_blur = self.partial_regions.iter().find_map(|region| {
+            region.scroll?;
+            let end = region.end?;
+            self.paint_operations[end + 1..]
+                .iter()
+                .position(|operation| matches!(operation, PaintOperation::BackdropBlur(_)))
+                .map(|offset| end + 1 + offset)
+        });
+        let base_len = match first_overlay_blur {
+            Some(blur_idx) => self
+                .partial_regions
+                .iter()
+                .take_while(|region| region.start < blur_idx)
+                .count(),
+            None => self.partial_regions.len(),
+        };
+        if base_len == 0 {
+            return None;
+        }
+        let base_regions = &self.partial_regions[..base_len];
+        if base_regions.len() > 1 {
+            for (index, left) in base_regions.iter().enumerate() {
+                for right in &base_regions[index + 1..] {
+                    if left.bounds.intersects(&right.bounds) {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        key.region_summaries.clear();
+        for region in base_regions {
+            let end = region.end?;
+            let fingerprint =
+                region_fingerprint(region, &self.paint_operations[region.start + 1..end]);
+            key.region_summaries.push(PartialRegionSummary {
+                bounds: region.bounds,
+                scroll: region.scroll,
+                fingerprint,
+            });
+        }
+
+        let selected_idx = if base_regions.len() == 1 {
+            0
+        } else if let Some(prev) = previous
+            && prev.region_summaries.len() == key.region_summaries.len()
+            && prev
+                .region_summaries
+                .iter()
+                .zip(&key.region_summaries)
+                .all(|(prev_summary, curr_summary)| prev_summary.bounds == curr_summary.bounds)
+        {
+            let mut changed = None;
+            for (index, (prev_summary, curr_summary)) in prev
+                .region_summaries
+                .iter()
+                .zip(&key.region_summaries)
+                .enumerate()
+            {
+                if prev_summary != curr_summary {
+                    if changed.is_some() {
+                        return None;
+                    }
+                    changed = Some(index);
+                }
+            }
+            changed.unwrap_or_else(|| prev.active_region_index.min(base_regions.len() - 1))
+        } else {
+            0
+        };
+
+        let region = &base_regions[selected_idx];
+        let end = region.end?;
         let suffix = &self.paint_operations[end + 1..];
         let first_blur = suffix
             .iter()
@@ -279,9 +425,7 @@ impl Scene {
             });
             if hits_scroll { region.end_order } else { order }
         });
-        if (overlay.is_some() && region.scroll.is_none())
-            || (!others.is_empty() && overlay.is_none())
-        {
+        if overlay.is_some() && region.scroll.is_none() {
             return None;
         }
         // A custom element that bypasses the viewport clip can affect pixels
@@ -299,6 +443,8 @@ impl Scene {
         {
             return None;
         }
+        key.active_region_index = selected_idx;
+        key.bounds = region.bounds;
         key.scroll = region.scroll;
         key.moving.clear();
         key.after.clear();
@@ -333,27 +479,57 @@ impl Scene {
         }
         let opaque = key.opaque_scroll_background(region.bounds);
         key.prefix_len = region.start;
-        key.outside.clear();
-        key.outside.extend(
-            self.paint_operations[..region.start]
-                .iter()
-                .map(PaintOperation::without_order),
-        );
         key.separate_overlay = overlay.is_some();
-        if let Some(order) = overlay {
-            key.outside.extend(suffix.iter().filter_map(|operation| {
+
+        let prefix_ops = self.paint_operations[..region.start].iter();
+        let suffix_ops = suffix.iter().filter(move |operation| {
+            if let Some(order) = overlay {
                 matches!(operation, PaintOperation::Primitive(p)
                     if PartialFrame::scroll_paint_order(p).0 < order)
-                .then(|| operation.without_order())
-            }));
-        }
-        if overlay.is_none() {
-            key.outside.extend(self.paint_operations[end + 1..].iter().filter(|operation| {
+            } else {
                 // Suffix draws fully inside an opaque scroll region are compared
                 // with its moving paints. They cannot invalidate retained pixels outside.
-                !opaque || !matches!(operation, PaintOperation::Primitive(p)
-                    if p.scroll_bounds(ScaledPixels(0.)).intersect(&region.bounds) == p.scroll_bounds(ScaledPixels(0.)))
-            }).map(PaintOperation::without_order));
+                !opaque
+                    || !matches!(operation, PaintOperation::Primitive(p)
+                        if p.scroll_bounds(ScaledPixels(0.)).intersect(&region.bounds)
+                            == p.scroll_bounds(ScaledPixels(0.)))
+            }
+        });
+
+        let can_compare_outside = previous.is_some_and(|prev| {
+            prev.active_region_index == key.active_region_index
+                && prev.bounds == key.bounds
+                && prev.prefix_len == key.prefix_len
+                && prev.separate_overlay == key.separate_overlay
+                && prev.scroll.is_some() == key.scroll.is_some()
+        });
+        let outside_matches = can_compare_outside
+            && previous.is_some_and(|prev| {
+                let mut actual = prefix_ops.clone().chain(suffix_ops.clone());
+                let mut expected = prev.outside.iter();
+                loop {
+                    match (actual.next(), expected.next()) {
+                        (Some(left), Some(right)) => {
+                            if !left.eq_without_order(right) {
+                                return false;
+                            }
+                        }
+                        (None, None) => return true,
+                        _ => return false,
+                    }
+                }
+            });
+
+        if outside_matches {
+            key.outside_reused = true;
+        } else {
+            key.outside_reused = false;
+            key.outside.clear();
+            key.outside.extend(
+                prefix_ops
+                    .chain(suffix_ops)
+                    .map(PaintOperation::without_order),
+            );
         }
         Some((region.bounds, region.order, overlay))
     }
@@ -515,6 +691,48 @@ impl Scene {
     }
 }
 
+fn translate_primitive(
+    primitive: &mut Primitive,
+    delta: Point<ScaledPixels>,
+    clip: ContentMask<ScaledPixels>,
+) {
+    let shift_clip = |bounds: &mut Bounds<ScaledPixels>, mask: &mut ContentMask<ScaledPixels>| {
+        bounds.origin += delta;
+        mask.bounds.origin += delta;
+        mask.bounds = mask.bounds.intersect(&clip.bounds);
+    };
+    match primitive {
+        Primitive::Shadow(shadow) => {
+            shift_clip(&mut shadow.bounds, &mut shadow.content_mask);
+            shadow.element_bounds.origin += delta;
+        }
+        Primitive::Quad(quad) => shift_clip(&mut quad.bounds, &mut quad.content_mask),
+        Primitive::Path(path) => {
+            shift_clip(&mut path.bounds, &mut path.content_mask);
+            path.start += delta;
+            path.current += delta;
+            for vertex in &mut path.vertices {
+                vertex.xy_position += delta;
+                vertex.content_mask.bounds.origin += delta;
+                vertex.content_mask.bounds = vertex.content_mask.bounds.intersect(&clip.bounds);
+            }
+        }
+        Primitive::Underline(underline) => {
+            shift_clip(&mut underline.bounds, &mut underline.content_mask)
+        }
+        Primitive::MonochromeSprite(sprite) => {
+            shift_clip(&mut sprite.bounds, &mut sprite.content_mask)
+        }
+        Primitive::SubpixelSprite(sprite) => {
+            shift_clip(&mut sprite.bounds, &mut sprite.content_mask)
+        }
+        Primitive::PolychromeSprite(sprite) => {
+            shift_clip(&mut sprite.bounds, &mut sprite.content_mask)
+        }
+        Primitive::Surface(surface) => shift_clip(&mut surface.bounds, &mut surface.content_mask),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
 #[cfg_attr(
     all(
@@ -557,23 +775,36 @@ struct PartialRegion {
     end: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PartialRegionSummary {
+    bounds: Bounds<ScaledPixels>,
+    scroll: Option<ScaledPixels>,
+    fingerprint: u64,
+}
+
 #[doc(hidden)]
 #[derive(Default)]
 pub struct PartialFrame {
+    active_region_index: usize,
+    bounds: Bounds<ScaledPixels>,
     scroll: Option<ScaledPixels>,
     moving: Vec<Primitive>,
     after: Vec<Primitive>,
     prefix_len: usize,
     separate_overlay: bool,
+    outside_reused: bool,
+    region_summaries: Vec<PartialRegionSummary>,
     outside: Vec<PaintOperation>,
 }
 
 impl PartialEq for PartialFrame {
     fn eq(&self, other: &Self) -> bool {
-        self.prefix_len == other.prefix_len
+        self.active_region_index == other.active_region_index
+            && self.bounds == other.bounds
+            && self.prefix_len == other.prefix_len
             && self.separate_overlay == other.separate_overlay
-            && self.outside == other.outside
             && self.scroll.is_some() == other.scroll.is_some()
+            && (other.outside_reused || self.outside_reused || self.outside == other.outside)
     }
 }
 
@@ -581,6 +812,22 @@ impl PartialFrame {
     #[doc(hidden)]
     pub fn scroll_offset(&self) -> Option<ScaledPixels> {
         self.scroll
+    }
+
+    #[doc(hidden)]
+    pub fn outside_reused(&self) -> bool {
+        self.outside_reused
+    }
+
+    #[doc(hidden)]
+    pub fn restore_reused_outside(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.outside, &mut previous.outside);
+        self.outside_reused = false;
+    }
+
+    #[doc(hidden)]
+    pub fn swap_region_summaries(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.region_summaries, &mut other.region_summaries);
     }
 
     #[doc(hidden)]
@@ -617,6 +864,9 @@ impl PartialFrame {
         std::mem::swap(&mut self.scroll, &mut other.scroll);
         std::mem::swap(&mut self.moving, &mut other.moving);
         std::mem::swap(&mut self.after, &mut other.after);
+        std::mem::swap(&mut self.region_summaries, &mut other.region_summaries);
+        self.active_region_index = other.active_region_index;
+        self.bounds = other.bounds;
     }
 
     /// Atlas tiles referenced by the pixels retained outside the region.
@@ -629,6 +879,220 @@ impl PartialFrame {
             _ => None,
         })
     }
+}
+
+fn hash_f32(state: &mut impl Hasher, value: f32) {
+    let bits = if value == 0.0 { 0u32 } else { value.to_bits() };
+    bits.hash(state);
+}
+
+fn hash_scaled_pixels(state: &mut impl Hasher, value: ScaledPixels) {
+    hash_f32(state, value.0);
+}
+
+fn hash_point_scaled(state: &mut impl Hasher, value: Point<ScaledPixels>) {
+    hash_scaled_pixels(state, value.x);
+    hash_scaled_pixels(state, value.y);
+}
+
+fn hash_bounds_scaled(state: &mut impl Hasher, bounds: Bounds<ScaledPixels>) {
+    hash_point_scaled(state, bounds.origin);
+    hash_scaled_pixels(state, bounds.size.width);
+    hash_scaled_pixels(state, bounds.size.height);
+}
+
+fn hash_content_mask_scaled(state: &mut impl Hasher, mask: ContentMask<ScaledPixels>) {
+    hash_bounds_scaled(state, mask.bounds);
+}
+
+fn hash_corners_scaled(state: &mut impl Hasher, corners: Corners<ScaledPixels>) {
+    hash_scaled_pixels(state, corners.top_left);
+    hash_scaled_pixels(state, corners.top_right);
+    hash_scaled_pixels(state, corners.bottom_right);
+    hash_scaled_pixels(state, corners.bottom_left);
+}
+
+fn hash_edges_scaled(state: &mut impl Hasher, edges: Edges<ScaledPixels>) {
+    hash_scaled_pixels(state, edges.top);
+    hash_scaled_pixels(state, edges.right);
+    hash_scaled_pixels(state, edges.bottom);
+    hash_scaled_pixels(state, edges.left);
+}
+
+fn hash_hsla(state: &mut impl Hasher, color: Hsla) {
+    hash_f32(state, color.h);
+    hash_f32(state, color.s);
+    hash_f32(state, color.l);
+    hash_f32(state, color.a);
+}
+
+fn hash_background(state: &mut impl Hasher, background: Background) {
+    (background.tag as u8).hash(state);
+    (background.color_space as u8).hash(state);
+    hash_hsla(state, background.solid);
+    hash_f32(state, background.gradient_angle_or_pattern_height);
+    for stop in background.colors {
+        hash_hsla(state, stop.color);
+        hash_f32(state, stop.percentage);
+    }
+}
+
+fn hash_atlas_tile(state: &mut impl Hasher, tile: AtlasTile) {
+    tile.texture_id.index.hash(state);
+    (tile.texture_id.kind as u8).hash(state);
+    tile.tile_id.0.hash(state);
+    tile.padding.hash(state);
+    tile.bounds.origin.x.0.hash(state);
+    tile.bounds.origin.y.0.hash(state);
+    tile.bounds.size.width.0.hash(state);
+    tile.bounds.size.height.0.hash(state);
+}
+
+fn hash_transform(state: &mut impl Hasher, matrix: TransformationMatrix) {
+    for row in matrix.rotation_scale {
+        for cell in row {
+            hash_f32(state, cell);
+        }
+    }
+    for cell in matrix.translation {
+        hash_f32(state, cell);
+    }
+}
+
+fn hash_backdrop_blur_without_order(state: &mut impl Hasher, blur: &BackdropBlur) {
+    hash_bounds_scaled(state, blur.bounds);
+    hash_content_mask_scaled(state, blur.content_mask);
+    hash_corners_scaled(state, blur.corner_radii);
+    hash_scaled_pixels(state, blur.radius);
+    hash_f32(state, blur.saturation);
+    hash_f32(state, blur.opacity);
+}
+
+fn hash_primitive_without_order(state: &mut impl Hasher, primitive: &Primitive) {
+    match primitive {
+        Primitive::Shadow(item) => {
+            0u8.hash(state);
+            hash_scaled_pixels(state, item.blur_radius);
+            hash_bounds_scaled(state, item.bounds);
+            hash_corners_scaled(state, item.corner_radii);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_hsla(state, item.color);
+            hash_bounds_scaled(state, item.element_bounds);
+            hash_corners_scaled(state, item.element_corner_radii);
+            item.inset.hash(state);
+            item.clip_interior.hash(state);
+        }
+        Primitive::Quad(item) => {
+            1u8.hash(state);
+            (item.border_style as u32).hash(state);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_background(state, item.background);
+            hash_hsla(state, item.border_color);
+            hash_corners_scaled(state, item.corner_radii);
+            hash_edges_scaled(state, item.border_widths);
+        }
+        Primitive::Path(item) => {
+            2u8.hash(state);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_background(state, item.color);
+            hash_point_scaled(state, item.start);
+            hash_point_scaled(state, item.current);
+            item.contour_count.hash(state);
+            item.vertices.len().hash(state);
+            for vertex in &item.vertices {
+                hash_point_scaled(state, vertex.xy_position);
+                hash_f32(state, vertex.st_position.x);
+                hash_f32(state, vertex.st_position.y);
+                hash_content_mask_scaled(state, vertex.content_mask);
+            }
+        }
+        Primitive::Underline(item) => {
+            3u8.hash(state);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_hsla(state, item.color);
+            hash_scaled_pixels(state, item.thickness);
+            item.wavy.0.hash(state);
+        }
+        Primitive::MonochromeSprite(item) => {
+            4u8.hash(state);
+            hash_atlas_tile(state, item.tile);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_hsla(state, item.color);
+            hash_transform(state, item.transformation);
+        }
+        Primitive::SubpixelSprite(item) => {
+            5u8.hash(state);
+            hash_atlas_tile(state, item.tile);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_hsla(state, item.color);
+            hash_transform(state, item.transformation);
+        }
+        Primitive::PolychromeSprite(item) => {
+            6u8.hash(state);
+            item.nearest_neighbor.hash(state);
+            hash_atlas_tile(state, item.tile);
+            item.grayscale.0.hash(state);
+            hash_f32(state, item.opacity);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+            hash_corners_scaled(state, item.corner_radii);
+        }
+        Primitive::Surface(item) => {
+            7u8.hash(state);
+            hash_bounds_scaled(state, item.bounds);
+            hash_content_mask_scaled(state, item.content_mask);
+        }
+    }
+}
+
+fn hash_paint_operation_without_order(state: &mut impl Hasher, operation: &PaintOperation) {
+    match operation {
+        PaintOperation::Primitive(primitive) => {
+            0u8.hash(state);
+            hash_primitive_without_order(state, primitive);
+        }
+        PaintOperation::BackdropBlur(blur) => {
+            1u8.hash(state);
+            hash_backdrop_blur_without_order(state, blur);
+        }
+        PaintOperation::StartLayer(bounds) => {
+            2u8.hash(state);
+            hash_bounds_scaled(state, *bounds);
+        }
+        PaintOperation::EndLayer => {
+            3u8.hash(state);
+        }
+        PaintOperation::BeginPartial { bounds, scroll } => {
+            4u8.hash(state);
+            hash_bounds_scaled(state, *bounds);
+            scroll.is_some().hash(state);
+            if let Some(scroll) = scroll {
+                hash_scaled_pixels(state, *scroll);
+            }
+        }
+        PaintOperation::EndPartial => {
+            5u8.hash(state);
+        }
+    }
+}
+
+fn region_fingerprint(region: &PartialRegion, operations: &[PaintOperation]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_bounds_scaled(&mut hasher, region.bounds);
+    region.scroll.is_some().hash(&mut hasher);
+    if let Some(scroll) = region.scroll {
+        hash_scaled_pixels(&mut hasher, scroll);
+    }
+    operations.len().hash(&mut hasher);
+    for operation in operations {
+        hash_paint_operation_without_order(&mut hasher, operation);
+    }
+    hasher.finish()
 }
 
 impl PaintOperation {
@@ -653,6 +1117,34 @@ impl PaintOperation {
         }
         operation
     }
+
+    fn eq_without_order(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Primitive(left), Self::Primitive(right)) => left.eq_without_order(right),
+            (Self::BackdropBlur(left), Self::BackdropBlur(right)) => {
+                left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.corner_radii == right.corner_radii
+                    && left.radius == right.radius
+                    && left.saturation == right.saturation
+                    && left.opacity == right.opacity
+            }
+            (Self::StartLayer(left), Self::StartLayer(right)) => left == right,
+            (Self::EndLayer, Self::EndLayer) => true,
+            (
+                Self::BeginPartial {
+                    bounds: left_bounds,
+                    scroll: left_scroll,
+                },
+                Self::BeginPartial {
+                    bounds: right_bounds,
+                    scroll: right_scroll,
+                },
+            ) => left_bounds == right_bounds && left_scroll == right_scroll,
+            (Self::EndPartial, Self::EndPartial) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -666,6 +1158,73 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+}
+
+impl Primitive {
+    fn eq_without_order(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shadow(left), Self::Shadow(right)) => {
+                left.blur_radius == right.blur_radius
+                    && left.bounds == right.bounds
+                    && left.corner_radii == right.corner_radii
+                    && left.content_mask == right.content_mask
+                    && left.color == right.color
+                    && left.element_bounds == right.element_bounds
+                    && left.element_corner_radii == right.element_corner_radii
+                    && left.inset == right.inset
+                    && left.clip_interior == right.clip_interior
+            }
+            (Self::Quad(left), Self::Quad(right)) => {
+                left.border_style == right.border_style
+                    && left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.background == right.background
+                    && left.border_color == right.border_color
+                    && left.corner_radii == right.corner_radii
+                    && left.border_widths == right.border_widths
+            }
+            (Self::Path(left), Self::Path(right)) => {
+                left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.color == right.color
+                    && left.start == right.start
+                    && left.current == right.current
+                    && left.contour_count == right.contour_count
+                    && left.vertices == right.vertices
+            }
+            (Self::Underline(left), Self::Underline(right)) => {
+                left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.color == right.color
+                    && left.thickness == right.thickness
+                    && left.wavy == right.wavy
+            }
+            (Self::MonochromeSprite(left), Self::MonochromeSprite(right)) => {
+                left.tile == right.tile
+                    && left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.color == right.color
+                    && left.transformation == right.transformation
+            }
+            (Self::SubpixelSprite(left), Self::SubpixelSprite(right)) => {
+                left.tile == right.tile
+                    && left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.color == right.color
+                    && left.transformation == right.transformation
+            }
+            (Self::PolychromeSprite(left), Self::PolychromeSprite(right)) => {
+                left.nearest_neighbor == right.nearest_neighbor
+                    && left.tile == right.tile
+                    && left.grayscale == right.grayscale
+                    && left.opacity == right.opacity
+                    && left.bounds == right.bounds
+                    && left.content_mask == right.content_mask
+                    && left.corner_radii == right.corner_radii
+            }
+            _ => false,
+        }
+    }
 }
 
 impl PartialEq for Primitive {

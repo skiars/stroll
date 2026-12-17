@@ -228,6 +228,9 @@ pub(super) fn apply_theme_with_fonts(
         theme.colors.popover = palette.elevated;
         theme.colors.popover_foreground = palette.ink;
         theme.radius = px(8.);
+        theme.cursor_blink =
+            gpui_base::input::CursorBlink::blinking(std::time::Duration::from_millis(500))
+                .with_idle_timeout(std::time::Duration::from_secs(10));
         theme.notification.placement = toast::PLACEMENT;
     });
 }

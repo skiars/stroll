@@ -14,7 +14,7 @@ use gpui_kit_assets::IconName;
 
 #[cfg(not(target_os = "macos"))]
 use super::app_menu;
-use super::{Palette, Workspace};
+use super::{Palette, Workspace, project_gradient::ProjectGradient};
 
 #[derive(Clone)]
 pub(crate) struct PaneDrag {
@@ -31,6 +31,39 @@ impl PaneDrag {
 impl Render for PaneDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+pub(super) struct TopbarView(pub(super) WeakEntity<Workspace>);
+
+impl Render for TopbarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |workspace, cx| {
+                let mode = cx.theme().mode;
+                let colors = Palette::for_mode(mode);
+                let gradient = workspace.project_gradient(mode, colors);
+                div()
+                    .relative()
+                    .size_full()
+                    .children(gradient.map(|gradient| gradient.titlebar(TOPBAR_HEIGHT)))
+                    .child(if workspace.standalone_state.standalone {
+                        workspace
+                            .standalone_topbar(window, cx, colors)
+                            .into_any_element()
+                    } else {
+                        let topbar_colors = if gradient.is_some() {
+                            ProjectGradient::controls(colors, mode)
+                        } else {
+                            colors
+                        };
+                        workspace
+                            .topbar(window, cx, topbar_colors, gradient.is_some())
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
     }
 }
 

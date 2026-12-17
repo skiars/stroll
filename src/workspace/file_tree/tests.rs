@@ -3905,10 +3905,11 @@ fn drop_on_file_row_sticky_header_and_root_area_with_indicator_overlay() -> Resu
     // 3. Scroll down near end of dir so sticky header `dir` and `z-bottom.txt` are both visible;
     //    drag z-bottom.txt onto sticky header `workspace-tree-sticky-row:dir` -> moves to dir/z-bottom.txt.
     visual.update(|_, cx| {
-        workspace.update(cx, |this, _| {
+        workspace.update(cx, |this, cx| {
             let target = this.rows.len().saturating_sub(1);
             this.tree_scroll
                 .scroll_to_item(target, ScrollStrategy::Bottom);
+            cx.notify();
         });
     });
     draw_tree_frame(&mut visual, Duration::from_millis(16));

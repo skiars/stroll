@@ -940,13 +940,13 @@ mod tests {
         assert!(visual.debug_bounds("editor-blame-icon").is_none());
 
         let baseline_offset = |line, visual: &mut VisualTestContext| {
+            PAINTED_BASELINE.set(None);
             visual.update(|window, cx| {
                 editor.update(cx, |editor, cx| {
                     editor.set_cursor_position(lsp_types::Position::new(line, 0), window, cx)
                 });
             });
             visual.run_until_parked();
-            PAINTED_BASELINE.set(None);
             draw(visual);
             let hint = visual
                 .debug_bounds("editor-blame")
@@ -963,9 +963,7 @@ mod tests {
 
         let wrapped = visual.update(|_, cx| editor.read(cx).projected_wrap_rows(12));
         assert!(wrapped > 1);
-        let assert_frame = |visual: &mut VisualTestContext| {
-            PAINTED_BASELINE.set(None);
-            draw(visual);
+        let read_hint = |visual: &mut VisualTestContext| {
             let hint = visual
                 .debug_bounds("editor-blame")
                 .expect("blame is visible on the first frame after scrolling");
@@ -977,17 +975,25 @@ mod tests {
             assert!((painted - baseline).abs() < px(0.05));
             hint.origin
         };
-        let mut previous = assert_frame(visual);
+        PAINTED_BASELINE.set(None);
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let mut previous = read_hint(visual);
         for y in [-13., -29., -42.] {
+            PAINTED_BASELINE.set(None);
             visual.update(|_, cx| {
                 editor.update(cx, |editor, cx| {
                     editor.set_scroll_offset(point(px(0.), px(y)), cx)
                 });
             });
-            let current = assert_frame(visual);
+            draw(visual);
+            let current = read_hint(visual);
             assert!(current.y < previous.y);
             previous = current;
         }
+        PAINTED_BASELINE.set(None);
         visual.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.set_soft_wrap(false, window, cx);
@@ -996,14 +1002,16 @@ mod tests {
         });
         visual.run_until_parked();
         draw(visual);
-        let mut previous = assert_frame(visual);
+        let mut previous = read_hint(visual);
         for x in [-8., -16., -24.] {
+            PAINTED_BASELINE.set(None);
             visual.update(|_, cx| {
                 editor.update(cx, |editor, cx| {
                     editor.set_scroll_offset(point(px(x), px(-42.)), cx);
                 });
             });
-            let current = assert_frame(visual);
+            draw(visual);
+            let current = read_hint(visual);
             assert!(current.x < previous.x);
             previous = current;
         }

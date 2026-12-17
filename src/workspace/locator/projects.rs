@@ -11,7 +11,8 @@ pub(super) struct ProjectResults {
     repository: Option<usize>,
     worktree: Option<usize>,
     manual_worktree: Option<PathBuf>,
-    worktree_scroll: ScrollHandle,
+    repo_scroll: UniformListScrollHandle,
+    worktree_scroll: UniformListScrollHandle,
     cache: HashMap<PathBuf, WorktreeSnapshot>,
     lookup: Option<(PathBuf, Task<()>)>,
 }
@@ -166,8 +167,21 @@ impl Workspace {
         if !same_repository {
             projects.manual_worktree = None;
         }
-        if reveal && let Some(index) = repository {
-            self.locator_tab().scroll.scroll_to_item(index);
+        if reveal {
+            if let Some(index) = repository {
+                self.locator
+                    .projects
+                    .repo_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            } else {
+                self.locator
+                    .projects
+                    .repo_scroll
+                    .0
+                    .borrow_mut()
+                    .base_handle
+                    .set_offset(point(px(0.), px(0.)));
+            }
         }
         self.update_project_worktrees(cx);
         self.schedule_project_worktrees(false, cx);
@@ -287,9 +301,16 @@ impl Workspace {
             || previous.map(|tree| &tree.root) != target.map(|tree| &tree.root)
         {
             if let Some(index) = selected {
-                projects.worktree_scroll.scroll_to_item(index);
+                projects
+                    .worktree_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
             } else {
-                projects.worktree_scroll.set_offset(point(px(0.), px(0.)));
+                projects
+                    .worktree_scroll
+                    .0
+                    .borrow_mut()
+                    .base_handle
+                    .set_offset(point(px(0.), px(0.)));
             }
         }
         projects.worktree = selected;
@@ -435,7 +456,10 @@ impl Workspace {
         self.locator.projects.repository = Some(index);
         self.locator.projects.manual_worktree = None;
         self.locator.error = None;
-        self.locator_tab().scroll.scroll_to_item(index);
+        self.locator
+            .projects
+            .repo_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
         self.update_project_worktrees(cx);
         self.schedule_project_worktrees(false, cx);
     }
@@ -458,8 +482,10 @@ impl Workspace {
         if let Some(next) = next {
             projects.worktree = Some(next);
             projects.manual_worktree = Some(projects.worktrees[next].root.clone());
-            projects.worktree_scroll.scroll_to_item(next);
-            self.notify_locator(cx);
+            projects
+                .worktree_scroll
+                .scroll_to_item(next, ScrollStrategy::Nearest);
+            self.notify_locator_project_worktrees(cx);
         }
     }
 
@@ -552,104 +578,132 @@ impl Workspace {
         }
     }
 
-    pub(super) fn locator_project_results(
+    pub(super) fn locator_project_repositories(
         &self,
-        cx: &Context<Self>,
+        workspace: WeakEntity<Self>,
         colors: Palette,
     ) -> impl IntoElement {
         let projects = &self.locator.projects;
         let inputs = self.locator.inputs();
-        let repositories = projects
-            .repositories
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
-                project_row(
-                    ("locator-project-repository", index),
-                    colors,
-                    IconName::FolderGit2,
-                    repo.title.clone(),
-                    paths::display(&repo.root),
-                    projects.repository == Some(index),
-                    true,
-                    repo.current.then_some(ProjectRowBadge::Current),
-                )
-                .on_click(cx.listener(
-                    move |this, event: &ClickEvent, window, cx| {
-                        this.select_project_repository(index, cx);
-                        if event.click_count() >= 2 {
-                            this.locator_accept(window, cx);
-                        }
-                    },
-                ))
-            });
-        let worktrees = projects.worktrees.iter().enumerate().map(|(index, tree)| {
-            let available = tree.available && self.repository_ui.opening.is_none();
-            let badge = if tree.current {
-                Some(ProjectRowBadge::Current)
-            } else if !tree.available {
-                Some(ProjectRowBadge::Unavailable)
-            } else {
-                None
-            };
-            project_row(
-                ("locator-project-worktree", index),
-                colors,
-                IconName::GitBranch,
-                tree.title.clone(),
-                paths::display(&tree.root),
-                projects.worktree == Some(index),
-                available,
-                badge,
-            )
-            .when(available, |row| {
-                row.on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_locator_project(index, window, cx);
-                }))
-            })
+        let count = projects.repositories.len();
+        let list = uniform_list("locator-project-repositories-list", count, {
+            let workspace = workspace.clone();
+            move |range, _, cx| {
+                workspace
+                    .read_with(cx, |this, _| {
+                        let projects = &this.locator.projects;
+                        range
+                            .filter_map(|index| {
+                                let repo = projects.repositories.get(index)?;
+                                let ws = workspace.clone();
+                                Some(
+                                    project_row(
+                                        ("locator-project-repository", index),
+                                        colors,
+                                        IconName::FolderGit2,
+                                        repo.title.clone(),
+                                        paths::display(&repo.root),
+                                        projects.repository == Some(index),
+                                        true,
+                                        repo.current.then_some(ProjectRowBadge::Current),
+                                    )
+                                    .on_click(
+                                        move |event: &ClickEvent, window, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.select_project_repository(index, cx);
+                                                if event.click_count() >= 2 {
+                                                    this.locator_accept(window, cx);
+                                                }
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
         });
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .overflow_hidden()
-            .child(project_column(
-                "locator-project-repositories",
-                t!("locator.repositories").into_owned(),
-                t!("locator.repository_keys").into_owned(),
-                false,
-                inputs
-                    .project_results_focus
-                    .clone()
-                    .tab_stop(projects.repository.is_some()),
-                &self.locator_tab().scroll,
-                colors,
-                repositories,
-            ))
-            .child(project_column(
-                "locator-project-worktrees",
-                t!("repository.worktrees").into_owned(),
-                t!("locator.worktree_keys").into_owned(),
-                true,
-                inputs
-                    .project_worktrees_focus
-                    .clone()
-                    .tab_stop(!projects.worktrees.is_empty()),
-                &projects.worktree_scroll,
-                colors,
-                worktrees,
-            ))
-            .child(
-                div()
-                    .debug_selector(|| "locator-project-divider".into())
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(0.5))
-                    .w(px(1.))
-                    .bg(colors.border),
-            )
+        project_column(
+            "locator-project-repositories",
+            t!("locator.repositories").into_owned(),
+            t!("locator.repository_keys").into_owned(),
+            false,
+            inputs
+                .project_results_focus
+                .clone()
+                .tab_stop(projects.repository.is_some()),
+            &projects.repo_scroll,
+            colors,
+            list,
+        )
+    }
+
+    pub(super) fn locator_project_worktrees(
+        &self,
+        workspace: WeakEntity<Self>,
+        colors: Palette,
+    ) -> impl IntoElement {
+        let projects = &self.locator.projects;
+        let inputs = self.locator.inputs();
+        let count = projects.worktrees.len();
+        let list = uniform_list("locator-project-worktrees-list", count, {
+            let workspace = workspace.clone();
+            move |range, _, cx| {
+                workspace
+                    .read_with(cx, |this, _| {
+                        let projects = &this.locator.projects;
+                        let opening = this.repository_ui.opening.is_some();
+                        range
+                            .filter_map(|index| {
+                                let tree = projects.worktrees.get(index)?;
+                                let available = tree.available && !opening;
+                                let badge = if tree.current {
+                                    Some(ProjectRowBadge::Current)
+                                } else if !tree.available {
+                                    Some(ProjectRowBadge::Unavailable)
+                                } else {
+                                    None
+                                };
+                                let ws = workspace.clone();
+                                Some(
+                                    project_row(
+                                        ("locator-project-worktree", index),
+                                        colors,
+                                        IconName::GitBranch,
+                                        tree.title.clone(),
+                                        paths::display(&tree.root),
+                                        projects.worktree == Some(index),
+                                        available,
+                                        badge,
+                                    )
+                                    .when(available, |row| {
+                                        row.on_click(move |_, window, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.open_locator_project(index, window, cx);
+                                            });
+                                        })
+                                    }),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
+        });
+        project_column(
+            "locator-project-worktrees",
+            t!("repository.worktrees").into_owned(),
+            t!("locator.worktree_keys").into_owned(),
+            true,
+            inputs
+                .project_worktrees_focus
+                .clone()
+                .tab_stop(!projects.worktrees.is_empty()),
+            &projects.worktree_scroll,
+            colors,
+            list,
+        )
     }
 }
 
@@ -659,17 +713,18 @@ fn project_column(
     keys: String,
     alt: bool,
     focus: FocusHandle,
-    scroll: &ScrollHandle,
+    scroll: &UniformListScrollHandle,
     colors: Palette,
-    rows: impl IntoIterator<Item = impl IntoElement>,
+    list: UniformList,
 ) -> Stateful<Div> {
     v_flex()
         .id(id)
         .debug_selector(move || id.into())
+        .partial_repaint()
         .role(Role::ListBox)
         .aria_label(format!("{title}. {keys}"))
         .track_focus(&focus)
-        .flex_1()
+        .size_full()
         .min_w_0()
         .min_h_0()
         .child(
@@ -708,17 +763,25 @@ fn project_column(
                 ),
         )
         .child(
-            v_flex()
-                .id("project-column-scroll")
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .px_2()
-                .pb_2()
-                .track_scroll(scroll)
-                .overflow_y_scroll()
-                .lock_scroll_axis()
-                .children(rows)
-                .vertical_popup_scrollbar(scroll),
+                .w_full()
+                .child(
+                    div()
+                        .size_full()
+                        .px_2()
+                        .pb_2()
+                        .child(list.size_full().track_scroll(scroll)),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        popup_scrollbar(scroll)
+                            .id(SharedString::from(format!("{id}-scrollbar")))
+                            .viewport_from_layout(),
+                    ),
+                ),
         )
 }
 
@@ -743,6 +806,8 @@ fn project_row(
         .role(Role::ListBoxOption)
         .aria_label(label)
         .aria_selected(selected)
+        .w_full()
+        .h(px(48.))
         .flex_none()
         .relative()
         .gap_2()

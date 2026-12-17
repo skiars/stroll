@@ -2172,8 +2172,9 @@ mod tests {
         assert!(git(&["ls-files", "--", "new.txt"]).is_empty());
 
         visual.update(|window, cx| {
-            workspace.update(cx, |workspace, _| {
+            workspace.update(cx, |workspace, cx| {
                 assert!(workspace.saving.remove(&untracked));
+                cx.notify();
             });
             window.draw(cx).clear(cx);
         });

@@ -2,6 +2,19 @@ use gpui_component::ElementExt as _;
 
 use super::*;
 
+pub(super) struct StatusBarView(pub(super) WeakEntity<Workspace>);
+
+impl Render for StatusBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |workspace, cx| {
+                let colors = Palette::for_mode(cx.theme().mode);
+                workspace.status_bar(window, cx, colors).into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
 impl Workspace {
     pub(super) fn status_bar(
         &self,
@@ -377,6 +390,7 @@ impl Workspace {
                 },
             );
         h_flex()
+            .w_full()
             .h(px(vim::STATUS_HEIGHT))
             .debug_selector(|| "workspace-status".into())
             .flex_shrink_0()

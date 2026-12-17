@@ -85,11 +85,11 @@ fn locator_text_scroll_reveals_a_selection_after_multiple_search_batches() -> Re
     })?;
     visual.update(|_, cx| {
         let this = workspace.read(cx);
-        let scroll = &this.locator_tab().scroll;
+        let list_state = &this.locator_tab().list_state;
         let row = this.locator.entry_rows[MATCHES - 1];
-        let bounds = scroll.bounds_for_item(row).unwrap();
-        assert!(scroll.offset().y < px(0.));
-        assert!(bounds.bottom() + scroll.offset().y <= scroll.bounds().bottom() + px(0.5));
+        let bounds = list_state.bounds_for_item(row).unwrap();
+        assert!(list_state.scroll_px_offset_for_scrollbar().y < px(0.));
+        assert!(bounds.bottom() <= list_state.viewport_bounds().bottom() + px(0.5));
     });
     visual.simulate_keystrokes("up");
     wait_for(

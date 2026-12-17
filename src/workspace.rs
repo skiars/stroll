@@ -54,6 +54,8 @@ mod project_gradient;
 mod repo_sync;
 mod repository_lifecycle;
 mod repository_ui;
+#[cfg(test)]
+mod scroll_benchmarks;
 mod selection_highlight;
 mod session;
 mod settings;
@@ -657,6 +659,54 @@ impl ConflictUiState {
     }
 }
 
+struct EditorPaneView(WeakEntity<Workspace>);
+
+impl Render for EditorPaneView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |workspace, cx| {
+                let mode = cx.theme().mode;
+                let colors = Palette::for_mode(mode);
+                let viewport_width = window.viewport_size().width;
+                let has_tree_gradient = workspace.visible_file_tree_width(viewport_width).is_some()
+                    && workspace.tree_pane_gradient(mode, colors).is_some();
+                let corner = if has_tree_gradient {
+                    project_gradient::EDITOR_CORNER
+                } else {
+                    px(0.)
+                };
+                let inner = if workspace.view == WorkspaceView::Docs {
+                    workspace.docs_content(window, cx, colors, corner)
+                } else {
+                    workspace.content(window, cx, colors, corner)
+                };
+                workspace
+                    .file_drop_area(inner, cx, colors)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+struct WorkspaceCachedViews {
+    topbar: Entity<chrome::TopbarView>,
+    sidebar: Entity<sidebar::SidebarView>,
+    editor_pane: Entity<EditorPaneView>,
+    status_bar: Entity<status_bar::StatusBarView>,
+}
+
+impl WorkspaceCachedViews {
+    fn new(cx: &mut Context<Workspace>) -> Self {
+        let weak = cx.weak_entity();
+        Self {
+            topbar: cx.new(|_| chrome::TopbarView(weak.clone())),
+            sidebar: cx.new(|_| sidebar::SidebarView(weak.clone())),
+            editor_pane: cx.new(|_| EditorPaneView(weak.clone())),
+            status_bar: cx.new(|_| status_bar::StatusBarView(weak)),
+        }
+    }
+}
+
 pub struct Workspace {
     pub(in crate::workspace) store: Arc<Store>,
     pub(in crate::workspace) config: ConfigFile,
@@ -742,6 +792,8 @@ pub struct Workspace {
     pub(in crate::workspace) draft_task: Task<()>,
     pub(in crate::workspace) session: WorktreeSession,
     pub(in crate::workspace) window_session: WindowSessionState,
+    cached_views: WorkspaceCachedViews,
+    tree_pane_gradient: RefCell<Option<(PathBuf, ThemeMode, PaneGradient)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -950,6 +1002,8 @@ impl Workspace {
             draft_task: Task::ready(()),
             session: WorktreeSession::default(),
             window_session: WindowSessionState::new(view),
+            cached_views: WorkspaceCachedViews::new(cx),
+            tree_pane_gradient: RefCell::new(None),
         };
         workspace.apply_appearance(window, cx);
         let mut mode = cx.theme().mode;
@@ -1426,7 +1480,13 @@ impl Workspace {
         let maximum = terminal::maximum_height(window);
         let mut terminal = self.terminal_panel(maximum, colors, corner, cx);
         let maximized = self.terminal_maximized();
-        let mut main = v_flex().relative().flex_1().min_w_0().min_h_0().h_full();
+        let mut main = v_flex()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .h_full();
         if let Some(conflict_path) = self.active_special_conflict().map(Path::to_owned) {
             main = main
                 .when(!self.standalone_state.standalone, |main| {
@@ -1743,34 +1803,60 @@ impl Workspace {
                         }),
                 );
         }
-        if !maximized && self.agent_panel_open() {
-            let editor_col = self.terminal_column(main.children(terminal), maximum, cx);
-            h_flex()
-                .id("workspace-editor-with-inspector")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .child(editor_col)
-                .child(self.render_right_inspector_rail(window, cx, colors))
-        } else {
-            self.terminal_column(
-                if maximized {
-                    v_flex()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .h_full()
-                        .child(main.invisible())
-                        .children(terminal)
-                } else {
-                    main.children(terminal)
-                },
-                maximum,
-                cx,
-            )
+        self.terminal_column(
+            if maximized {
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(main.invisible())
+                    .children(terminal)
+            } else {
+                main.children(terminal)
+            },
+            maximum,
+            cx,
+        )
+    }
+
+    pub(in crate::workspace) fn project_gradient(
+        &self,
+        mode: ThemeMode,
+        colors: Palette,
+    ) -> Option<ProjectGradient> {
+        self.repository
+            .as_deref()
+            .filter(|_| {
+                !self.standalone_state.standalone
+                    && self.config.current().appearance.gradient_title_bar
+            })
+            .map(|repo| ProjectGradient::for_repository(repo, mode, colors))
+    }
+
+    pub(in crate::workspace) fn tree_pane_gradient(
+        &self,
+        mode: ThemeMode,
+        colors: Palette,
+    ) -> Option<PaneGradient> {
+        let repo = self.repository.as_deref().filter(|_| {
+            !self.standalone_state.standalone && self.config.current().appearance.gradient_title_bar
+        })?;
+        let mut cached = self.tree_pane_gradient.borrow_mut();
+        let matches = cached
+            .as_ref()
+            .is_some_and(|(dir, cached_mode, _)| *cached_mode == mode && *dir == repo.common_dir);
+        if !matches {
+            let gradient = ProjectGradient::for_repository(repo, mode, colors);
+            *cached = Some((
+                repo.common_dir.clone(),
+                mode,
+                PaneGradient::new(gradient, colors.bg),
+            ));
         }
+        cached.as_ref().map(|(_, _, gradient)| gradient.clone())
     }
 
     pub(in crate::workspace) fn workspace_body(
@@ -1778,23 +1864,16 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
         colors: Palette,
-        gradient: Option<ProjectGradient>,
     ) -> impl IntoElement {
         let docs = self.view == WorkspaceView::Docs;
         let viewport_width = window.viewport_size().width;
         let tree_width = self.visible_file_tree_width(viewport_width);
-        let tree_gradient = tree_width
-            .and(gradient)
-            .map(|gradient| PaneGradient::new(gradient, colors.bg));
+        let tree_gradient =
+            tree_width.and_then(|_| self.tree_pane_gradient(cx.theme().mode, colors));
         let corner = if tree_gradient.is_some() {
             project_gradient::EDITOR_CORNER
         } else {
             px(0.)
-        };
-        let tree_colors = if tree_gradient.is_some() {
-            ProjectGradient::controls(colors, cx.theme().mode)
-        } else {
-            colors
         };
         v_flex().flex_1().min_h_0().w_full().child(
             h_flex()
@@ -1815,44 +1894,48 @@ impl Workspace {
                     }),
                 )
                 .when_some(
-                    tree_width.zip(tree_gradient.clone()),
+                    tree_width.zip(tree_gradient),
                     |row, (tree_width, gradient)| {
                         row.child(gradient.background(tree_width, corner))
                     },
                 )
                 .when_some(tree_width, |row, tree_width| {
-                    row.child(self.sidebar(
-                        tree_width,
-                        window,
-                        cx,
-                        tree_colors,
-                        tree_gradient,
-                        corner,
-                    ))
+                    row.child(
+                        self.cached_views
+                            .sidebar
+                            .clone()
+                            .cached(div().w(tree_width).h_full().flex_shrink_0().style().clone()),
+                    )
                 })
-                .child(if docs {
-                    let docs_pane = self.file_drop_area(
-                        self.docs_content(window, cx, colors, corner),
-                        cx,
-                        colors,
-                    );
-                    if self.agent_panel_open() {
+                .child({
+                    let center = self
+                        .cached_views
+                        .editor_pane
+                        .clone()
+                        .cached(div().flex_1().min_w_0().min_h_0().h_full().style().clone());
+                    let show_inspector =
+                        self.agent_panel_open() && (docs || !self.terminal_maximized());
+                    if show_inspector {
+                        let id = if docs {
+                            "workspace-docs-with-inspector"
+                        } else {
+                            "workspace-editor-with-inspector"
+                        };
                         h_flex()
-                            .id("workspace-docs-with-inspector")
-                            .debug_selector(|| "workspace-docs-with-inspector".into())
+                            .id(id)
+                            .when(docs, |el| {
+                                el.debug_selector(|| "workspace-docs-with-inspector".into())
+                            })
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .h_full()
-                            .child(docs_pane)
+                            .child(center)
                             .child(self.render_right_inspector_rail(window, cx, colors))
                             .into_any_element()
                     } else {
-                        docs_pane.into_any_element()
+                        center.into_any_element()
                     }
-                } else {
-                    self.file_drop_area(self.content(window, cx, colors, corner), cx, colors)
-                        .into_any_element()
                 }),
         )
     }
@@ -2122,6 +2205,7 @@ impl Workspace {
         v_flex()
             .id("docs")
             .flex_1()
+            .w_full()
             .min_w_0()
             .min_h_0()
             .h_full()
@@ -2209,14 +2293,6 @@ impl Render for Workspace {
             });
         }
         let colors = Palette::for_mode(cx.theme().mode);
-        let gradient = self
-            .repository
-            .as_deref()
-            .filter(|_| {
-                !self.standalone_state.standalone
-                    && self.config.current().appearance.gradient_title_bar
-            })
-            .map(|repo| ProjectGradient::for_repository(repo, cx.theme().mode, colors));
         let picker_opacity = self.repository_ui.picker_opacity(window, cx);
         let locator_overlay = self.locator_overlay(window, cx);
         let vim_overlay = self.vim_overlay(window, cx);
@@ -2387,19 +2463,16 @@ impl Render for Workspace {
                     this.cycle_tabs(false, window, cx);
                 }))
             })
-            .children(gradient.map(|gradient| gradient.titlebar(TOPBAR_HEIGHT)))
-            .child(if self.standalone_state.standalone {
-                self.standalone_topbar(window, cx, colors)
-                    .into_any_element()
-            } else {
-                let topbar_colors = if gradient.is_some() {
-                    ProjectGradient::controls(colors, cx.theme().mode)
-                } else {
-                    colors
-                };
-                self.topbar(window, cx, topbar_colors, gradient.is_some())
-                    .into_any_element()
-            })
+            .child(
+                self.cached_views.topbar.clone().cached(
+                    div()
+                        .w_full()
+                        .h(TOPBAR_HEIGHT)
+                        .flex_shrink_0()
+                        .style()
+                        .clone(),
+                ),
+            )
             .when(
                 self.view != WorkspaceView::Docs
                     && self
@@ -2444,12 +2517,20 @@ impl Render for Workspace {
                     )
                     .into_any_element()
                 } else {
-                    self.workspace_body(window, cx, colors, gradient)
-                        .into_any_element()
+                    self.workspace_body(window, cx, colors).into_any_element()
                 },
             )
             .when(self.view == WorkspaceView::Editor, |view| {
-                view.child(self.status_bar(window, cx, colors))
+                view.child(
+                    self.cached_views.status_bar.clone().cached(
+                        div()
+                            .w_full()
+                            .h(px(vim::STATUS_HEIGHT))
+                            .flex_shrink_0()
+                            .style()
+                            .clone(),
+                    ),
+                )
             })
             .when_some(locator_overlay, |view, overlay| view.child(overlay))
             .when_some(vim_overlay, |view, overlay| view.child(overlay))

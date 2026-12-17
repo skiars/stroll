@@ -757,9 +757,14 @@ impl GitPanel {
         // Reveal the target at its final height so expanding rows stay in view.
         if frame.is_none() && self.tree_followed_row != selected_identity {
             self.tree_followed_row.clone_from(&selected_identity);
-            if reveal_row.is_none() && target.is_some() {
-                self.tree_scroll.0.borrow_mut().deferred_scroll_to_item = None;
-                reveal_row = target;
+            if reveal_row.is_none() {
+                if target.is_some() {
+                    self.tree_scroll.0.borrow_mut().deferred_scroll_to_item = None;
+                    reveal_row = target;
+                } else if active.is_none() && !rows.is_empty() {
+                    self.tree_scroll.0.borrow_mut().deferred_scroll_to_item = None;
+                    reveal_row = Some(0);
+                }
             }
         }
         let row_height = tree_motion::row_height(window);
@@ -806,6 +811,7 @@ impl GitPanel {
         let stage_allowed = detail.status.is_some() && self.current_worktree();
         let stage_busy = self.writes_busy(cx);
         let view = cx.weak_entity();
+        let retry_view = view.clone();
         let workspace = self.workspace.clone();
         let mode = detail.comparison.worktree_mode().unwrap_or(Mode::All);
         let historical = detail.comparison.commit_target().is_some() || mode == Mode::Staged;
@@ -1463,12 +1469,26 @@ impl GitPanel {
                         panel
                             .when(reveal_span.is_some() || selected_row.is_some(), |panel| {
                                 let scroll = self.tree_scroll.clone();
+                                let retry_view = retry_view.clone();
                                 panel.child(
                                     canvas(
-                                        move |bounds, _, _| {
+                                        move |bounds, window, cx| {
                                             let handle = scroll.0.borrow().base_handle.clone();
                                             if let Some((top, row_size)) = reveal_span {
                                                 let height = bounds.size.height;
+                                                if height <= px(0.) {
+                                                    let retry_view = retry_view.clone();
+                                                    window.defer(cx, move |_, cx| {
+                                                        _ = retry_view.update(cx, |this, cx| {
+                                                            this.tree_followed_row = None;
+                                                            App::notify(
+                                                                cx,
+                                                                this.tree_pane.entity_id(),
+                                                            );
+                                                        });
+                                                    });
+                                                    return;
+                                                }
                                                 let context = row_height * 2.;
                                                 scroll_row_with_context(
                                                     &handle,

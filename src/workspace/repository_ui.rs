@@ -2953,3 +2953,10 @@ fn open_directory_button(
             this.open_browsed_directory(path.clone(), window, cx)
         }))
 }
+
+#[cfg(test)]
+impl Workspace {
+    pub(super) fn set_recents_for_bench(&mut self, recents: Vec<RecentRepository>) {
+        self.repository_ui.recents = recents;
+    }
+}

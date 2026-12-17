@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
     cell::RefCell,
+    collections::VecDeque,
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
@@ -514,10 +515,77 @@ struct WrapScratch {
     break_indices: Vec<usize>,
 }
 
-#[derive(Default)]
+const RETAINED_LINES_CAP: usize = 4096;
+const RETAINED_WRAPPED_LINES_CAP: usize = 2048;
+
+struct RetainedLru<V> {
+    map: FxHashMap<Arc<CacheKey>, (u64, V)>,
+    order: VecDeque<(u64, Arc<CacheKey>)>,
+    clock: u64,
+    cap: usize,
+}
+
+impl<V> RetainedLru<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::new(),
+            clock: 0,
+            cap,
+        }
+    }
+
+    fn insert(&mut self, key: Arc<CacheKey>, value: V) {
+        if self.cap == 0 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.map.insert(key.clone(), (tick, value));
+        self.order.push_back((tick, key));
+        if self.order.len() > self.cap * 2 {
+            let map = &self.map;
+            self.order.retain(|(entry_tick, entry_key)| {
+                map.get(entry_key).is_some_and(|(t, _)| t == entry_tick)
+            });
+        }
+        while self.map.len() > self.cap {
+            let Some((entry_tick, entry_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .map
+                .get(&entry_key)
+                .is_some_and(|(t, _)| *t == entry_tick)
+            {
+                self.map.remove(&entry_key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &dyn AsCacheKeyRef) -> Option<(Arc<CacheKey>, V)> {
+        self.map
+            .remove_entry(key)
+            .map(|(key, (_, value))| (key, value))
+    }
+}
+
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    retained_lines: RetainedLru<Arc<LineLayout>>,
+    retained_wrapped_lines: RetainedLru<Arc<WrappedLineLayout>>,
+}
+
+impl Default for LineLayoutCacheState {
+    fn default() -> Self {
+        Self {
+            previous_frame: FrameCache::default(),
+            current_frame: FrameCache::default(),
+            retained_lines: RetainedLru::new(RETAINED_LINES_CAP),
+            retained_wrapped_lines: RetainedLru::new(RETAINED_WRAPPED_LINES_CAP),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -572,6 +640,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -606,10 +675,19 @@ impl LineLayoutCache {
 
     pub fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
+        let mut state = self.state.borrow_mut();
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
-        } = &mut *self.state.borrow_mut();
+            retained_lines,
+            retained_wrapped_lines,
+        } = &mut *state;
+        for (key, line) in previous_frame.lines.drain() {
+            retained_lines.insert(key, line);
+        }
+        for (key, wrapped_line) in previous_frame.wrapped_lines.drain() {
+            retained_wrapped_lines.insert(key, wrapped_line);
+        }
         std::mem::swap(previous_frame, current_frame);
         current_frame.lines.clear();
         current_frame.wrapped_lines.clear();
@@ -672,8 +750,12 @@ impl LineLayoutCache {
         drop(state);
 
         let mut state = self.state.borrow_mut();
-        let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
-        if let Some((key, layout)) = previous_frame_entry {
+        let previous_or_retained_entry = state
+            .previous_frame
+            .wrapped_lines
+            .remove_entry(key)
+            .or_else(|| state.retained_wrapped_lines.remove(key));
+        if let Some((key, layout)) = previous_or_retained_entry {
             state
                 .current_frame
                 .wrapped_lines
@@ -748,8 +830,14 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            retained_lines,
+            ..
         } = &mut *state;
-        if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
+        if let Some((key, layout)) = previous_frame
+            .lines
+            .remove_entry(key)
+            .or_else(|| retained_lines.remove(key))
+        {
             current_frame.lines.insert(key.clone(), layout.clone());
             current_frame.used_lines.push(key);
             layout
@@ -1103,5 +1191,154 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    struct CountingTextSystem {
+        inner: crate::NoopTextSystem,
+        shape_calls: AtomicUsize,
+    }
+
+    impl PlatformTextSystem for CountingTextSystem {
+        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+
+        fn font_id(&self, descriptor: &crate::Font) -> anyhow::Result<FontId> {
+            self.inner.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<crate::Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &crate::RenderGlyphParams,
+        ) -> anyhow::Result<crate::Bounds<crate::DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &crate::RenderGlyphParams,
+            raster_bounds: crate::Bounds<crate::DevicePixels>,
+        ) -> anyhow::Result<(Size<crate::DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.shape_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> crate::TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn test_retained_lru_reuses_across_idle_frames_and_clears_on_font_generation() {
+        let text_system = Arc::new(CountingTextSystem {
+            inner: crate::NoopTextSystem::new(),
+            shape_calls: AtomicUsize::new(0),
+        });
+        let font_generation = Arc::new(AtomicUsize::new(0));
+        let cache = LineLayoutCache::new(text_system.clone(), font_generation.clone());
+        let runs = [FontRun {
+            len: 5,
+            font_id: FontId(0),
+        }];
+
+        // Frame 1: shape wrapped line and a separate unwrapped line.
+        let _ = cache.layout_wrapped_line("hello", px(14.), &runs, Some(px(200.)), None);
+        let _ = cache.layout_line("plain", px(14.), &runs, None);
+        assert_eq!(text_system.shape_calls.load(Ordering::Relaxed), 2);
+        cache.finish_frame();
+
+        // Frames 2, 3, 4: unused (other lines shaped instead).
+        let other_runs = [FontRun {
+            len: 5,
+            font_id: FontId(0),
+        }];
+        for _ in 0..3 {
+            let _ = cache.layout_wrapped_line("world", px(14.), &other_runs, Some(px(200.)), None);
+            cache.finish_frame();
+        }
+        assert_eq!(text_system.shape_calls.load(Ordering::Relaxed), 3);
+
+        // Frame 5: both "hello" (wrapped) and "plain" (unwrapped) are still retained and reused.
+        let _ = cache.layout_wrapped_line("hello", px(14.), &runs, Some(px(200.)), None);
+        let _ = cache.layout_line("plain", px(14.), &runs, None);
+        assert_eq!(text_system.shape_calls.load(Ordering::Relaxed), 3);
+        cache.finish_frame();
+
+        // Increment font_generation: retained caches are cleared as well.
+        font_generation.fetch_add(1, Ordering::Release);
+        let _ = cache.layout_wrapped_line("hello", px(14.), &runs, Some(px(200.)), None);
+        let _ = cache.layout_line("plain", px(14.), &runs, None);
+        assert_eq!(text_system.shape_calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn test_retained_lru_respects_capacity() {
+        let mut lru = RetainedLru::new(2);
+        let make_key = |text: &str| {
+            Arc::new(CacheKey {
+                text: SharedString::from(text.to_string()),
+                font_size: px(14.),
+                runs: SmallVec::new(),
+                wrap_width: None,
+                force_width: None,
+            })
+        };
+        let as_ref = |text| CacheKeyRef {
+            text,
+            font_size: px(14.),
+            runs: &[],
+            wrap_width: None,
+            force_width: None,
+        };
+
+        lru.insert(make_key("a"), 1usize);
+        lru.insert(make_key("b"), 2usize);
+        // Touch "a" so "b" becomes the oldest entry.
+        lru.insert(make_key("a"), 1usize);
+        lru.insert(make_key("c"), 3usize);
+
+        assert!(lru.remove(&as_ref("b") as &dyn AsCacheKeyRef).is_none());
+        assert_eq!(
+            lru.remove(&as_ref("a") as &dyn AsCacheKeyRef)
+                .map(|(_, v)| v),
+            Some(1)
+        );
+        assert_eq!(
+            lru.remove(&as_ref("c") as &dyn AsCacheKeyRef)
+                .map(|(_, v)| v),
+            Some(3)
+        );
     }
 }

@@ -468,11 +468,12 @@ mod tests {
         ));
 
         let gpui_menu = gpui::Menu::new("File").items([
-            gpui::MenuItem::action("Save", TestAction)
-                .icon(gpui::MenuIcon::new("icons/save.svg", "square.and.arrow.down")),
+            gpui::MenuItem::action("Save", TestAction).icon(gpui::MenuIcon::new(
+                "icons/save.svg",
+                "square.and.arrow.down",
+            )),
             gpui::MenuItem::submenu(
-                gpui::Menu::new("Recent")
-                    .icon(gpui::MenuIcon::asset("icons/rotate-ccw-clock.svg")),
+                gpui::Menu::new("Recent").icon(gpui::MenuIcon::asset("icons/rotate-ccw-clock.svg")),
             ),
         ]);
         let converted = NativeMenu::from(gpui_menu);

@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) struct SidebarView(pub(super) WeakEntity<Workspace>);
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |workspace, cx| {
+                let mode = cx.theme().mode;
+                let colors = Palette::for_mode(mode);
+                let viewport_width = window.viewport_size().width;
+                let Some(tree_width) = workspace.visible_file_tree_width(viewport_width) else {
+                    return Empty.into_any_element();
+                };
+                let tree_gradient = workspace.tree_pane_gradient(mode, colors);
+                let corner = if tree_gradient.is_some() {
+                    project_gradient::EDITOR_CORNER
+                } else {
+                    px(0.)
+                };
+                let tree_colors = if tree_gradient.is_some() {
+                    ProjectGradient::controls(colors, mode)
+                } else {
+                    colors
+                };
+                workspace
+                    .sidebar(tree_width, window, cx, tree_colors, tree_gradient, corner)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
 impl Workspace {
     pub(super) fn sidebar(
         &self,
@@ -109,6 +140,7 @@ impl Workspace {
                 Some((row, content_height, rows.get(index)?.depth))
             });
         let reveal_scroll = self.tree_scroll.0.borrow().base_handle.clone();
+        let tree_scroll_handle = reveal_scroll.clone();
         let rows = frame.as_ref().map_or(rows, |frame| frame.rows.clone());
         let show_doc_titles =
             self.view == WorkspaceView::Docs && self.session.panels.docs_tree_titles;
@@ -606,59 +638,85 @@ impl Workspace {
                             .child(viewport_geometry)
                             .child(
                                 div()
-                                    .id("workspace-file-tree-viewport")
-                                    .debug_selector(|| "workspace-file-tree-viewport".into())
+                                    .relative()
                                     .size_full()
-                                    .when(horizontal, |viewport| {
-                                        viewport
-                                            .overflow_x_scroll()
-                                            .restrict_scroll_to_axis()
-                                            .track_scroll(&self.tree_horizontal.handle)
-                                    })
+                                    .when(
+                                        gradient.is_none() && colors.bg.is_opaque(),
+                                        |viewport| {
+                                            viewport
+                                                .partial_scroll(move |_| {
+                                                    tree_scroll_handle.offset().y
+                                                })
+                                                .child(scroll_viewport_background(colors.bg))
+                                        },
+                                    )
+                                    .when(gradient.is_some(), |viewport| viewport.partial_repaint())
                                     .child(
                                         div()
-                                            .relative()
-                                            .w(content_width)
-                                            .h_full()
-                                            .flex_shrink_0()
-                                            // Scale wheel input before it reaches the viewport scroller.
-                                            .when(scrollbar_height > px(0.), |content| {
-                                                content.on_scroll(
-                                                    cx.listener(Self::scroll_tree_with_wheel),
-                                                )
+                                            .id("workspace-file-tree-viewport")
+                                            .debug_selector(|| "workspace-file-tree-viewport".into())
+                                            .size_full()
+                                            .when(horizontal, |viewport| {
+                                                viewport
+                                                    .overflow_x_scroll()
+                                                    .restrict_scroll_to_axis()
+                                                    .track_scroll(&self.tree_horizontal.handle)
                                             })
-                                            .child(if in_workspace {
-                                                let root_area = tree_transfer::tree_drop_target(
-                                                    div()
-                                                        .id("workspace-tree-root-menu")
-                                                        .size_full()
-                                                        .when(
-                                                            active_drop_target.as_deref()
-                                                                == Some(Path::new("")),
-                                                            |el| {
-                                                                el.bg(colors.accent.opacity(0.06))
-                                                                    .border_1()
-                                                                    .border_color(
-                                                                        colors.accent.opacity(0.35),
-                                                                    )
-                                                            },
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(content_width)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    // Scale wheel input before it reaches the viewport scroller.
+                                                    .when(scrollbar_height > px(0.), |content| {
+                                                        content.on_scroll(
+                                                            cx.listener(
+                                                                Self::scroll_tree_with_wheel,
+                                                            ),
                                                         )
-                                                        .child(list),
-                                                    PathBuf::new(),
-                                                    tree_transfer::DropZone::RootContainer,
-                                                    drop_hover.clone(),
-                                                    root_menu.clone(),
-                                                    colors,
-                                                );
-                                                file_tree::tree_menu(
-                                                    root_area,
-                                                    None,
-                                                    root_menu.clone(),
-                                                )
-                                            } else {
-                                                list.into_any_element()
-                                            })
-                                            .children(sticky),
+                                                    })
+                                                    .child(if in_workspace {
+                                                        let root_area =
+                                                            tree_transfer::tree_drop_target(
+                                                                div()
+                                                                    .id("workspace-tree-root-menu")
+                                                                    .size_full()
+                                                                    .when(
+                                                                        active_drop_target
+                                                                            .as_deref()
+                                                                            == Some(Path::new("")),
+                                                                        |el| {
+                                                                            el.bg(colors
+                                                                                .accent
+                                                                                .opacity(0.06))
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    colors
+                                                                                        .accent
+                                                                                        .opacity(
+                                                                                            0.35,
+                                                                                        ),
+                                                                                )
+                                                                        },
+                                                                    )
+                                                                    .child(list),
+                                                                PathBuf::new(),
+                                                                tree_transfer::DropZone::RootContainer,
+                                                                drop_hover.clone(),
+                                                                root_menu.clone(),
+                                                                colors,
+                                                            );
+                                                        file_tree::tree_menu(
+                                                            root_area,
+                                                            None,
+                                                            root_menu.clone(),
+                                                        )
+                                                    } else {
+                                                        list.into_any_element()
+                                                    })
+                                                    .children(sticky),
+                                            ),
                                     ),
                             )
                             .when(in_workspace, |pane| {

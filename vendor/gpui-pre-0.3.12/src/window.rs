@@ -1279,6 +1279,7 @@ pub struct Window {
     pub(crate) smooth_scroll: crate::smooth_scroll::ScrollAnimations,
     pub(crate) touchpad_scroll: crate::touchpad_scroll::TouchpadScroll,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) notified_entities: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -1313,6 +1314,7 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    pub(crate) frame_generation: u64,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2445,6 +2447,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            notified_entities: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2480,6 +2483,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            frame_generation: 0,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3845,6 +3849,7 @@ impl Window {
             }
         }
         if !cx.mode.skip_drawing() {
+            self.frame_generation = self.frame_generation.wrapping_add(1);
             self.frame_glyphs.clear();
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -3859,6 +3864,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.notified_entities.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -3980,9 +3986,26 @@ impl Window {
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
         for entity in views.drain() {
+            self.notified_entities.insert(entity);
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
+    }
+
+    #[inline]
+    pub(crate) fn any_entity_notified(&self, accessed: &FxHashSet<EntityId>) -> bool {
+        if self.notified_entities.is_empty() || accessed.is_empty() {
+            return false;
+        }
+        if self.notified_entities.len() <= accessed.len() {
+            self.notified_entities
+                .iter()
+                .any(|id| accessed.contains(id))
+        } else {
+            accessed
+                .iter()
+                .any(|id| self.notified_entities.contains(id))
+        }
     }
 
     #[profiling::function]
@@ -4408,11 +4431,49 @@ impl Window {
         }
     }
 
+    pub(crate) fn has_untranslatable_in_ranges(
+        &self,
+        prepaint_range: &Range<PrepaintStateIndex>,
+        paint_range: &Range<PaintIndex>,
+    ) -> bool {
+        prepaint_range.start.deferred_draws_index != prepaint_range.end.deferred_draws_index
+            || prepaint_range.start.tooltips_index != prepaint_range.end.tooltips_index
+            || paint_range.start.input_handlers_index != paint_range.end.input_handlers_index
+            || self.next_frame.scene.has_untranslatable_in_range(
+                paint_range.start.scene_index..paint_range.end.scene_index,
+            )
+    }
+
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        self.reuse_prepaint_inner(range, None);
+    }
+
+    pub(crate) fn reuse_prepaint_translated(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        delta: Point<Pixels>,
+        content_mask: ContentMask<Pixels>,
+    ) {
+        self.reuse_prepaint_inner(range, Some((delta, content_mask)));
+    }
+
+    fn reuse_prepaint_inner(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        translation: Option<(Point<Pixels>, ContentMask<Pixels>)>,
+    ) {
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
-                .cloned(),
+                .cloned()
+                .map(|mut hitbox| {
+                    if let Some((delta, content_mask)) = translation {
+                        hitbox.bounds.origin += delta;
+                        hitbox.content_mask.bounds.origin += delta;
+                        hitbox.content_mask = hitbox.content_mask.intersect(&content_mask);
+                    }
+                    hitbox
+                }),
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -4448,11 +4509,21 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
-                    content_mask: deferred_draw.content_mask,
+                    content_mask: deferred_draw.content_mask.map(|mut mask| {
+                        if let Some((delta, content_mask)) = translation {
+                            mask.bounds.origin += delta;
+                            mask = mask.intersect(&content_mask);
+                        }
+                        mask
+                    }),
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
                     element: None,
-                    absolute_offset: deferred_draw.absolute_offset,
+                    absolute_offset: if let Some((delta, _)) = translation {
+                        deferred_draw.absolute_offset + delta
+                    } else {
+                        deferred_draw.absolute_offset
+                    },
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     paint_only: deferred_draw.paint_only,
@@ -4476,13 +4547,34 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.reuse_paint_inner(range, None);
+    }
+
+    pub(crate) fn reuse_paint_translated(
+        &mut self,
+        range: Range<PaintIndex>,
+        delta: Point<Pixels>,
+        content_mask: ContentMask<Pixels>,
+    ) {
+        self.reuse_paint_inner(range, Some((delta, content_mask)));
+    }
+
+    fn reuse_paint_inner(
+        &mut self,
+        range: Range<PaintIndex>,
+        translation: Option<(Point<Pixels>, ContentMask<Pixels>)>,
+    ) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
+            let mut bounds = *bounds;
+            if let Some((delta, _)) = translation {
+                bounds.origin += delta;
+            }
             self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+                .record_debug_bounds(selector.clone(), bounds);
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -4515,10 +4607,24 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
+        if let Some((delta, content_mask)) = translation {
+            let scale_factor = self.scale_factor();
+            let scaled_delta = delta.scale(scale_factor);
+            let scaled_clip = ContentMask {
+                bounds: self.cover_bounds(content_mask.bounds),
+            };
+            self.next_frame.scene.replay_translated(
+                range.start.scene_index..range.end.scene_index,
+                &self.rendered_frame.scene,
+                scaled_delta,
+                scaled_clip,
+            );
+        } else {
+            self.next_frame.scene.replay(
+                range.start.scene_index..range.end.scene_index,
+                &self.rendered_frame.scene,
+            );
+        }
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -5456,7 +5562,8 @@ impl Window {
         let (integer_y, phase_y) = quantize_glyph_position(glyph_origin.y, subpixel_steps.y);
         let integer_origin = point(integer_x, integer_y);
         let subpixel_variant = point(phase_x, phase_y);
-        let subpixel_rendering = allow_lcd && self.should_use_subpixel_rendering(font_id, font_size);
+        let subpixel_rendering =
+            allow_lcd && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -5918,6 +6025,22 @@ impl Window {
             self.next_frame.hitboxes.push(hitbox.clone());
         }
         hitbox
+    }
+
+    /// Returns the bounds of a hitbox from the current frame (or last rendered frame during event dispatch),
+    /// reflecting any translation applied when a cached view subtree was replayed.
+    pub fn hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        let frame = if self.invalidator.is_painting() {
+            &self.next_frame
+        } else {
+            &self.rendered_frame
+        };
+        frame
+            .hitboxes
+            .iter()
+            .rev()
+            .find(|hitbox| hitbox.id == id)
+            .map(|hitbox| hitbox.bounds)
     }
 
     /// Set a hitbox which will act as a control area of the platform window.
@@ -8080,6 +8203,20 @@ impl Window {
     }
 
     #[inline(never)]
+    pub(crate) fn peek_element_state<S: 'static>(&self, global_id: &GlobalElementId) -> Option<&S> {
+        let key = (global_id.clone(), TypeId::of::<S>());
+        let boxed = self
+            .next_frame
+            .element_states
+            .get(&key)
+            .or_else(|| self.rendered_frame.element_states.get(&key))?;
+        boxed
+            .inner
+            .downcast_ref::<Option<S>>()
+            .and_then(|opt| opt.as_ref())
+    }
+
+    #[inline(never)]
     fn take_element_state(
         &mut self,
         global_id: &GlobalElementId,
@@ -8660,7 +8797,7 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
-        ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
+        ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, HitboxId, InputEvent as _,
         InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
         MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
         Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
@@ -10922,6 +11059,295 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn cached_movable_skips_render_on_clean_translation_and_handles_auto_height(
+        cx: &mut TestAppContext,
+    ) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().w_full().h(px(60.)).bg(crate::rgb(0x112233))
+            }
+        }
+
+        struct Root {
+            top: Pixels,
+            width: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(200.)).h(px(150.)).overflow_hidden().child(
+                    div().mt(self.top).child(
+                        self.child
+                            .clone()
+                            .cached_movable(div().w(self.width).style().clone()),
+                    ),
+                )
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            top: px(10.),
+            width: px(120.),
+            child: child.clone(),
+        });
+
+        let draw_at = |top: Pixels, width: Pixels, cx: &mut TestAppContext| {
+            window
+                .update(cx, |root, _, cx| {
+                    root.top = top;
+                    root.width = width;
+                    cx.notify();
+                })
+                .expect("update root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let quad = *window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .first()
+                    .expect("child quad");
+                (
+                    child.read(cx).renders,
+                    quad.bounds,
+                    quad.content_mask.bounds,
+                    scale,
+                )
+            })
+            .expect("draw window")
+        };
+
+        // Frame 1: initial auto-height measurement renders once.
+        let (renders, bounds, _, scale) = draw_at(px(10.), px(120.), cx);
+        assert_eq!(renders, 1);
+        assert_eq!(bounds.origin.y, ScaledPixels(10. * scale));
+        assert_eq!(bounds.size.width, ScaledPixels(120. * scale));
+        assert_eq!(bounds.size.height, ScaledPixels(60. * scale));
+
+        // Frame 2: clean integer-pixel move skips render and shifts quad.
+        let (renders, bounds, _, _) = draw_at(px(40.), px(120.), cx);
+        assert_eq!(renders, 1);
+        assert_eq!(bounds.origin.y, ScaledPixels(40. * scale));
+
+        // Frame 3: moving from fully unclipped into partial bottom clip reuses and clips.
+        let (renders, bounds, mask, _) = draw_at(px(110.), px(120.), cx);
+        assert_eq!(renders, 1);
+        assert_eq!(bounds.origin.y, ScaledPixels(110. * scale));
+        assert_eq!(mask.bottom(), ScaledPixels(150. * scale));
+
+        // Frame 4: moving deeper into clip (shrinking local visible rect) still reuses.
+        let (renders, bounds, mask, _) = draw_at(px(120.), px(120.), cx);
+        assert_eq!(renders, 1);
+        assert_eq!(bounds.origin.y, ScaledPixels(120. * scale));
+        assert_eq!(mask.bottom(), ScaledPixels(150. * scale));
+
+        // Frame 5: changing width invalidates cached auto-height and re-renders.
+        let (renders, bounds, _, _) = draw_at(px(120.), px(160.), cx);
+        assert_eq!(renders, 2);
+        assert_eq!(bounds.size.width, ScaledPixels(160. * scale));
+    }
+
+    #[gpui::test]
+    fn cached_movable_re_renders_when_reversing_after_partial_clip(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().w_full().h(px(80.)).bg(crate::rgb(0x445566))
+            }
+        }
+
+        struct Root {
+            top: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(200.)).h(px(100.)).overflow_hidden().child(
+                    div().mt(self.top).child(
+                        self.child
+                            .clone()
+                            .cached_movable(div().w(px(120.)).style().clone()),
+                    ),
+                )
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            top: px(50.),
+            child: child.clone(),
+        });
+
+        let draw_at = |top: Pixels, cx: &mut TestAppContext| {
+            window
+                .update(cx, |root, _, cx| {
+                    root.top = top;
+                    cx.notify();
+                })
+                .expect("update root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quad = *window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .first()
+                    .expect("child quad");
+                (child.read(cx).renders, quad.bounds, window.scale_factor())
+            })
+            .expect("draw window")
+        };
+
+        // Frame 1 starts partially clipped (top=50, height=80 inside 100px viewport).
+        let (renders, _, _) = draw_at(px(50.), cx);
+        assert_eq!(renders, 1);
+
+        // Frame 2 moves further down (more clipped): local visible rect shrinks, so reuse holds.
+        let (renders, _, _) = draw_at(px(60.), cx);
+        assert_eq!(renders, 1);
+
+        // Frame 3 reverses direction (top=30): reveals previously clipped area -> re-renders.
+        let (renders, bounds, scale) = draw_at(px(30.), cx);
+        assert_eq!(renders, 2);
+        assert_eq!(bounds.origin.y, ScaledPixels(30. * scale));
+    }
+
+    #[gpui::test]
+    fn cached_movable_shifts_hitbox_bounds_and_dispatches_clicks(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+            clicks: Rc<Cell<usize>>,
+            hitbox_id: Rc<Cell<Option<HitboxId>>>,
+            observed_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let clicks = self.clicks.clone();
+                let hitbox_id_slot = self.hitbox_id.clone();
+                let observed_bounds = self.observed_bounds.clone();
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| {
+                        hitbox_id_slot.set(Some(hitbox.id));
+                        let clicks = clicks.clone();
+                        let observed_bounds = observed_bounds.clone();
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                            if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                                clicks.set(clicks.get() + 1);
+                                observed_bounds.set(window.hitbox_bounds(hitbox.id));
+                            }
+                        });
+                    },
+                )
+                .size(px(40.))
+            }
+        }
+
+        struct Root {
+            top: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(300.)).child(
+                    div().mt(self.top).child(
+                        self.child
+                            .clone()
+                            .cached_movable(div().size(px(40.)).style().clone()),
+                    ),
+                )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let hitbox_id = Rc::new(Cell::new(None));
+        let observed_bounds = Rc::new(Cell::new(None));
+        let child = cx.new(|_| Child {
+            renders: 0,
+            clicks: clicks.clone(),
+            hitbox_id: hitbox_id.clone(),
+            observed_bounds: observed_bounds.clone(),
+        });
+        let window = cx.add_window(|_, _| Root {
+            top: px(10.),
+            child: child.clone(),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let id = hitbox_id.get().expect("hitbox recorded");
+            assert_eq!(
+                window.hitbox_bounds(id),
+                Some(Bounds::new(point(px(0.), px(10.)), size(px(40.), px(40.))))
+            );
+        })
+        .expect("draw initial frame");
+
+        // Move child to y = 100 without dirtying it.
+        window
+            .update(cx, |root, _, cx| {
+                root.top = px(100.);
+                cx.notify();
+            })
+            .expect("move child");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(child.read(cx).renders, 1);
+
+            let id = hitbox_id.get().expect("hitbox recorded");
+            let expected_bounds = Bounds::new(point(px(0.), px(100.)), size(px(40.), px(40.)));
+            assert_eq!(window.hitbox_bounds(id), Some(expected_bounds));
+
+            // Click at old position misses.
+            let old_pos = point(px(20.), px(20.));
+            window.simulate_mouse_move(old_pos, cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: old_pos,
+                    button: MouseButton::Left,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(clicks.get(), 0);
+
+            // Click at shifted position hits and reports shifted hitbox_bounds.
+            let shifted_pos = point(px(20.), px(120.));
+            window.simulate_mouse_move(shifted_pos, cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: shifted_pos,
+                    button: MouseButton::Left,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(clicks.get(), 1);
+            assert_eq!(observed_bounds.get(), Some(expected_bounds));
+        })
+        .expect("verify shifted hitbox and click dispatch");
     }
 
     #[gpui::test]

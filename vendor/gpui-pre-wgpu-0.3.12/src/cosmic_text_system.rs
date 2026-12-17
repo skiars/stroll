@@ -307,7 +307,8 @@ impl CosmicTextSystemState {
 
             for (fallback_id, _) in &*properties.fallback_chain {
                 if let Some(fallback) = self.font_match_properties(*fallback_id) {
-                    let attributes = fallback.attributes(*fallback_id, &fallback.primary_family_name);
+                    let attributes =
+                        fallback.attributes(*fallback_id, &fallback.primary_family_name);
                     self.font_system.get_font_matches(&attributes);
                 }
             }
@@ -1776,10 +1777,7 @@ mod tests {
         let covers = |_: FontId, _: char| false;
         // nothing covers. return `None` so the `cosmic-text` built in script
         // fallback can take over during shaping.
-        assert_eq!(
-            pick_covering_slot('\u{1F600}', primary, &fb, &covers),
-            None
-        );
+        assert_eq!(pick_covering_slot('\u{1F600}', primary, &fb, &covers), None);
     }
 
     #[test]

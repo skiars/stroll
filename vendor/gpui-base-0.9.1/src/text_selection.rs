@@ -1608,7 +1608,7 @@ impl WindowSelectionState {
             order.refresh_requested = false;
             false
         } else {
-            let refresh = order.dirty && !order.refresh_requested;
+            let refresh = self.is_active() && order.dirty && !order.refresh_requested;
             order.refresh_requested |= refresh;
             order.painted.clear();
             refresh
@@ -1622,6 +1622,14 @@ impl WindowSelectionState {
 
     fn schedule_finish_frame(&self) -> bool {
         !self.finish_frame_scheduled.replace(true)
+    }
+
+    fn request_order_refresh_if_dirty(&self, window: &mut Window) {
+        let mut order = self.paint_order.borrow_mut();
+        if order.dirty && !order.refresh_requested {
+            order.refresh_requested = true;
+            window.refresh();
+        }
     }
 
     /// Whether there is a selection, or a gesture or touch selection that
@@ -2160,6 +2168,7 @@ impl WindowSelectionState {
         self.touch.mouse_drag = mouse_drag;
         self.publish_snapshots(cx);
         self.touch_changed(cx);
+        self.request_order_refresh_if_dirty(window);
     }
 
     fn update_edge_drag(&mut self, finger: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
@@ -2259,6 +2268,7 @@ impl WindowSelectionState {
         self.is_selecting = false;
         participant.update(cx, |state, cx| state.focus(window, cx));
         self.publish_snapshots(cx);
+        self.request_order_refresh_if_dirty(window);
         Some(unit)
     }
 
@@ -2405,7 +2415,7 @@ impl WindowSelectionState {
         position: Point<Pixels>,
         extend: bool,
         already_prepared: bool,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut App,
     ) {
         GlobalState::init(cx);
@@ -2439,11 +2449,14 @@ impl WindowSelectionState {
             self.extend_unit(&unit, position, endpoint, cx);
         }
         if let Some(participant) = focus_participant.and_then(|participant| participant.upgrade()) {
-            if let Some(window) = window {
+            if let Some(window) = window.as_deref_mut() {
                 participant.update(cx, |state, cx| state.focus(window, cx));
             }
         }
         self.publish_snapshots(cx);
+        if let Some(window) = window {
+            self.request_order_refresh_if_dirty(window);
+        }
     }
 
     fn update_impl(&mut self, position: Point<Pixels>, window: Option<&Window>, cx: &mut App) {

@@ -2788,7 +2788,7 @@ pub struct CodeBlock {
 
 struct CachedCodeBlockHighlights {
     highlighter: Arc<CodeBlockHighlighterFn>,
-    styles: Vec<(Range<usize>, HighlightStyle)>,
+    styles: Arc<[(Range<usize>, HighlightStyle)]>,
 }
 
 impl std::fmt::Debug for CachedCodeBlockHighlights {
@@ -2901,7 +2901,7 @@ impl CodeBlock {
     fn highlighted_styles(
         &self,
         highlighter: &Arc<CodeBlockHighlighterFn>,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
+    ) -> Arc<[(Range<usize>, HighlightStyle)]> {
         if let Ok(cache) = self.highlight_cache.lock()
             && let Some(cache) = cache.as_ref()
             && Arc::ptr_eq(&cache.highlighter, highlighter)
@@ -2910,10 +2910,11 @@ impl CodeBlock {
         }
 
         let code_len = self.code().len();
-        let styles = highlighter(self)
+        let styles: Arc<[(Range<usize>, HighlightStyle)]> = highlighter(self)
             .into_iter()
             .filter(|(range, _)| range.start <= range.end && range.end <= code_len)
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
         if let Ok(mut cache) = self.highlight_cache.lock() {
             *cache = Some(CachedCodeBlockHighlights {
                 highlighter: highlighter.clone(),
@@ -3034,10 +3035,15 @@ impl CodeBlock {
                             .code_block_highlighter
                             .as_ref()
                             .map(|highlighter| self.highlighted_styles(highlighter))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(range, style)| (range, InlineHighlight::from(style)))
-                            .collect(),
+                            .map(|styles| {
+                                styles
+                                    .iter()
+                                    .map(|(range, style)| {
+                                        (range.clone(), InlineHighlight::from(style.clone()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                         node_cx.stream_fades(leaf_key),
                     ),
                     node_cx.link_click_handler.clone(),
