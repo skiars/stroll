@@ -1005,6 +1005,7 @@ pub(super) struct ReviewEditor {
     pub(super) image_hover: ImageHoverDismiss,
     scroll_to_top: bool,
     restore_viewport: bool,
+    restore_scroll_baseline: Option<(Entity<EditorState>, Pixels)>,
     tail_rows: Rc<Cell<Option<usize>>>,
     wrap_rows: Rc<RefCell<Rc<Vec<usize>>>>,
     wrap_revision: Rc<Cell<Option<(usize, usize)>>>,
@@ -1075,6 +1076,7 @@ impl ReviewEditor {
             image_hover: ImageHoverDismiss::default(),
             scroll_to_top: false,
             restore_viewport: false,
+            restore_scroll_baseline: None,
             tail_rows: Rc::default(),
             wrap_rows: Rc::default(),
             wrap_revision: Rc::default(),
@@ -1328,7 +1330,65 @@ impl ReviewEditor {
     }
 
     pub(super) fn restore_viewport(&mut self) {
+        if !self.restore_viewport {
+            self.restore_scroll_baseline = None;
+        }
         self.restore_viewport = true;
+    }
+
+    pub(super) fn restore_live_viewport(&mut self, cx: &App) {
+        let driver = if self.split && self.scroll_from_left.get() {
+            &self.original.editor
+        } else {
+            &self.modified.editor
+        };
+        self.restore_scroll_baseline = Some((driver.clone(), driver.read(cx).scroll_offset().y));
+        self.restore_viewport = true;
+    }
+
+    pub(super) fn row_revision(&self) -> Option<usize> {
+        self.row_revision
+    }
+
+    pub(super) fn has_live_edit_mapping(&self) -> bool {
+        self.modified.projection.borrow().row_mapping.is_some()
+    }
+
+    pub(super) fn live_viewport_anchor(
+        &self,
+        replaced_path: Option<&str>,
+        was_pending: bool,
+        cx: &App,
+    ) -> Option<(usize, Pixels)> {
+        let driver = if self.split && self.scroll_from_left.get() {
+            &self.original.editor
+        } else {
+            &self.modified.editor
+        };
+        let state = driver.read(cx);
+        let (top_row, offset) = state.live_projected_viewport_top()?;
+        let top_row = top_row.min(self.rows.len());
+        if was_pending && let Some(path) = replaced_path {
+            if let Some(header_pos) = self.headers.iter().position(|&row| {
+                matches!(&self.rows[row], DiffEditorRow::File(header) if header.as_str() == path)
+            }) {
+                let old_start = self.headers[header_pos];
+                let old_end = self
+                    .headers
+                    .get(header_pos + 1)
+                    .copied()
+                    .unwrap_or(self.rows.len());
+                if top_row >= old_start && top_row < old_end && old_end < self.rows.len() {
+                    if let Some(next_y) = state.projected_line_viewport_y(old_end)
+                        && next_y >= px(0.)
+                        && next_y < state.input_bounds().size.height
+                    {
+                        return Some((old_end, -next_y));
+                    }
+                }
+            }
+        }
+        Some((top_row, offset))
     }
 
     pub(super) fn change_anchor(&self, diff: &DiffState, cx: &App) -> Option<DiffViewportAnchor> {
@@ -1509,6 +1569,14 @@ impl ReviewEditor {
             }
         }
         animate
+    }
+
+    fn preserve_rows(&self, rows: [usize; 2], inset: Pixels, cx: &mut App) {
+        for (column, row) in [(&self.original, rows[0]), (&self.modified, rows[1])] {
+            column.editor.update(cx, |editor, cx| {
+                editor.preserve_projected_line(row, inset, cx);
+            });
+        }
     }
 
     pub(super) fn prepare(
@@ -1898,6 +1966,7 @@ impl ReviewEditor {
             panel.editor.navigation_source = None;
             panel.editor.revealed_hunk.set(None);
             panel.editor.restore_viewport = false;
+            panel.editor.restore_scroll_baseline = None;
             panel
                 .diff
                 .update(cx, |diff, _| diff.clear_projected_navigation());
@@ -1956,6 +2025,7 @@ impl ReviewEditor {
                 panel.editor.navigation_row = target;
                 panel.editor.navigation_source = None;
                 panel.editor.restore_viewport = false;
+                panel.editor.restore_scroll_baseline = None;
                 panel
                     .editor
                     .scroll_to_rows([row, projected.start], inset, true, window, cx);
@@ -1990,6 +2060,7 @@ impl ReviewEditor {
                     .update(cx, |diff, _| diff.clear_projected_navigation());
             }
             let preserve_offset = std::mem::take(&mut panel.editor.restore_viewport);
+            let scroll_baseline = panel.editor.restore_scroll_baseline.take();
             let target = file_row.unwrap_or(target);
             panel.editor.navigation_row = target;
             if !preserve_offset {
@@ -2004,7 +2075,13 @@ impl ReviewEditor {
                 };
             }
             let inset = if preserve_offset && file_row.is_none() {
-                -offset
+                let live_delta = (!explicit)
+                    .then_some(scroll_baseline)
+                    .flatten()
+                    .map_or(px(0.), |(driver, baseline_y)| {
+                        driver.read(cx).scroll_offset().y - baseline_y
+                    });
+                -offset + live_delta
             } else if matches!(
                 panel.editor.rows.get(target),
                 Some(DiffEditorRow::Code { .. })
@@ -2019,9 +2096,14 @@ impl ReviewEditor {
                 } else {
                     !preserve_offset && explicit
                 };
-            let animating = panel
-                .editor
-                .scroll_to_rows([target; 2], inset, animate, window, cx);
+            let animating = if preserve_offset && file_row.is_none() {
+                panel.editor.preserve_rows([target; 2], inset, cx);
+                false
+            } else {
+                panel
+                    .editor
+                    .scroll_to_rows([target; 2], inset, animate, window, cx)
+            };
             if let Some(reveal) = &mut panel.pending_file_reveal {
                 reveal.scroll = if animating {
                     FileRevealScroll::Animating
@@ -2077,6 +2159,9 @@ impl ReviewEditor {
         let review_pane = panel.review_pane.entity_id();
         let last_scroll = self.last_scroll.clone();
         let scroll_from_left = self.scroll_from_left.clone();
+        let wheel_scroll_from_left = self.scroll_from_left.clone();
+        let wheel_left = self.original.editor.clone();
+        let wheel_right = self.modified.editor.clone();
         let viewport = self.viewport.clone();
         let tail_rows = self.tail_rows.clone();
         let wrap_rows = self.wrap_rows.clone();
@@ -2573,7 +2658,7 @@ impl ReviewEditor {
                 });
                 (elements, toolbar)
             },
-            |bounds, (elements, toolbar), window, cx| {
+            move |bounds, (elements, toolbar), window, cx| {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if !phase.capture() || !bounds.contains(&event.position) {
                         return;
@@ -2583,6 +2668,16 @@ impl ReviewEditor {
                         image_hover.dismiss(window, cx);
                     }
                     if delta.y != px(0.) {
+                        if split {
+                            let from_left = event.position.x < bounds.center().x;
+                            if wheel_scroll_from_left.replace(from_left) != from_left {
+                                if from_left {
+                                    wheel_right.read(cx).cancel_wheel_scroll(window);
+                                } else {
+                                    wheel_left.read(cx).cancel_wheel_scroll(window);
+                                }
+                            }
+                        }
                         _ = wheel_view.update(cx, |panel, cx| {
                             panel.pending_hunk_navigation = None;
                             panel.editor.revealed_hunk.set(None);

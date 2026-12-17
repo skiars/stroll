@@ -898,6 +898,14 @@ impl DiffState {
         }
     }
 
+    /// Updates the underlying list scroll anchor from a live projected editor without emitting events.
+    pub fn sync_editor_scroll_anchor(&self, item_ix: usize, offset_in_item: Pixels) {
+        self.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item,
+        });
+    }
+
     /// The projected row and pixel offset after an anchor or navigation is applied.
     pub fn editor_viewport_position(&self) -> (usize, Pixels) {
         let top = self.list.logical_scroll_top();

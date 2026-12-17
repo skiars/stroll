@@ -1450,6 +1450,7 @@ impl<M: InputModeKind> TextElement<M> {
     pub(super) fn reflow_around_viewport(
         state: &mut InputBaseState<M>,
         line_height: Pixels,
+        window: Option<&mut Window>,
         update: impl FnOnce(&mut InputBaseState<M>) -> bool,
     ) -> bool {
         let current = state.scroll_handle.offset();
@@ -1505,7 +1506,14 @@ impl<M: InputModeKind> TextElement<M> {
             return false;
         }
         if let Some(anchor) = viewport_anchor {
-            state.scroll_handle.set_offset(anchor(&state.display_map));
+            let next = anchor(&state.display_map);
+            state.scroll_handle.set_offset(next);
+            if let Some(window) = window {
+                state
+                    .scroll_handle
+                    .smooth_scroll()
+                    .shift_wheel(next - current, window);
+            }
         }
         if let Some(anchor) = target_anchor {
             state.deferred_scroll_offset = Some(anchor(&state.display_map));
@@ -6053,7 +6061,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 if line_height > px(0.) && (state.projected_rows.is_some() || closing_hunk) {
                     // Anchor removal of inline deleted rows as well as padding
                     // updates from the other projected diff column.
-                    Self::reflow_around_viewport(state, line_height, |state| {
+                    Self::reflow_around_viewport(state, line_height, Some(window), |state| {
                         Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height)
                     });
                 } else {
@@ -6089,7 +6097,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let (_, visible, _) =
                 self.calculate_visible_range(self.state.read(cx), line_height, bounds.size.height);
             self.state.update(cx, |state, cx| {
-                Self::reflow_around_viewport(state, line_height, |state| {
+                Self::reflow_around_viewport(state, line_height, Some(window), |state| {
                     let mut iter = visible.into_iter().peekable();
                     while let Some(first) = iter.next() {
                         let mut end = first + 1;
@@ -6124,7 +6132,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         let (rows, items) = batch.await;
                         _ = editor.update(cx, |state, cx| {
                             let line_height = state.line_height().unwrap_or(line_height);
-                            if Self::reflow_around_viewport(state, line_height, |state| {
+                            if Self::reflow_around_viewport(state, line_height, None, |state| {
                                 if !state.display_map.apply_wrap_batch(&job, rows, items) {
                                     return false;
                                 }
@@ -6972,7 +6980,14 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.last_selected_range = Some(selected_range);
             state.pending_edit_reveal = false;
             state.scroll_size = scroll_size;
+            let old_scroll = state.scroll_handle.offset();
             state.update_scroll_offset(Some(cursor_scroll_offset), cx);
+            if std::mem::take(&mut state.preserve_wheel_scroll) {
+                state
+                    .scroll_handle
+                    .smooth_scroll()
+                    .shift_wheel(state.scroll_handle.offset() - old_scroll, window);
+            }
             state.deferred_scroll_offset = None;
             state.pending_projected_scroll = None;
             state.pending_scroll_navigation = false;

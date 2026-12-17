@@ -212,6 +212,35 @@ impl SmoothScroll {
             })
     }
 
+    /// Shifts an active wheel smooth-scroll animation when content reflows around the viewport.
+    pub fn shift_wheel(&self, delta: Point<Pixels>, window: &mut Window) {
+        if delta == Point::default() {
+            return;
+        }
+        if let Some(animation) = window
+            .smooth_scroll
+            .active
+            .get_mut(&(Rc::as_ptr(&self.0) as usize))
+            && animation.navigation.is_none()
+        {
+            animation.last += delta;
+            animation.target += delta;
+        }
+    }
+
+    /// Cancels an active wheel smooth-scroll animation for this viewport.
+    pub fn cancel_wheel(&self, window: &mut Window) {
+        let id = Rc::as_ptr(&self.0) as usize;
+        if window
+            .smooth_scroll
+            .active
+            .get(&id)
+            .is_some_and(|animation| animation.navigation.is_none())
+        {
+            window.smooth_scroll.active.remove(&id);
+        }
+    }
+
     /// Adds a wheel delta to any pending movement in the same direction.
     /// Reversing direction starts at the currently visible offset.
     pub fn target(

@@ -752,6 +752,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) overscroll: Overscroll,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+    /// Whether the next deferred scroll adjustment should shift any active wheel animation.
+    pub(super) preserve_wheel_scroll: bool,
     /// The size of the scrollable content.
     pub(crate) scroll_size: gpui::Size<Pixels>,
     pub(super) editor_scrollbar_snapshot: Cell<Option<EditorScrollbarSnapshot>>,
@@ -1321,6 +1323,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             longest_line_width: Cell::new(None),
             editor_paddings: Edges::default(),
             deferred_scroll_offset: None,
+            preserve_wheel_scroll: false,
             placeholder: SharedString::default(),
             mask_pattern: MaskPattern::default(),
             mask_pattern_set: false,
@@ -3965,6 +3968,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.cancel_scroll_navigation();
+        self.preserve_wheel_scroll = false;
         let delta = event.delta.content_delta();
 
         let old_offset = self.scroll_handle.offset();
@@ -4954,6 +4958,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_scroll_offset(&mut self, offset: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.cancel_scroll_navigation();
         self.pending_projected_scroll = None;
+        self.preserve_wheel_scroll = false;
         self.deferred_scroll_offset = Some(offset);
         cx.notify();
     }
@@ -4961,6 +4966,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Cancel an in-progress or queued content navigation for this editor.
     pub fn cancel_scroll_navigation(&mut self) {
         self.pending_caret_reveal = None;
+        self.preserve_wheel_scroll = false;
         if std::mem::take(&mut self.pending_scroll_navigation) {
             self.deferred_scroll_offset = None;
             self.pending_projected_scroll = None;
@@ -5430,10 +5436,45 @@ impl<M: InputModeKind> InputBaseState<M> {
             .projected_buffer_line(self.display_map.display_row_at_y(top - text.top(), height))
     }
 
+    /// Returns the projected buffer line at the top of the current scroll offset and its positive pixel offset.
+    pub fn live_projected_viewport_top(&self) -> Option<(usize, Pixels)> {
+        let height = self.line_height().filter(|h| *h > px(0.))?;
+        let top = (-self.scroll_offset().y - self.editor_paddings.top).max(px(0.));
+        let row = self.display_map.display_row_at_y(top, height);
+        let line = self.display_map.projected_buffer_line(row);
+        let line_top = self
+            .display_map
+            .display_row_top(self.display_map.buffer_line_to_display_row(line), height);
+        Some((line, (top - line_top).max(px(0.))))
+    }
+
+    /// Returns the viewport-relative y offset of a projected buffer line from the current scroll offset.
+    pub fn projected_line_viewport_y(&self, line: usize) -> Option<Pixels> {
+        let height = self.line_height().filter(|h| *h > px(0.))?;
+        let rows = self.display_map.buffer_line_to_display_row_range(line)?;
+        let line_top = self.display_map.display_row_top(rows.start, height);
+        let top = (-self.scroll_offset().y - self.editor_paddings.top).max(px(0.));
+        Some(line_top - top)
+    }
+
     pub fn scroll_to_projected_line(&mut self, line: usize, inset: Pixels, cx: &mut Context<Self>) {
         self.cancel_scroll_navigation();
+        self.preserve_wheel_scroll = false;
         self.pending_projected_scroll = Some(ProjectedScroll::Line { line, inset });
         cx.notify();
+    }
+
+    /// Reposition to a projected line after layout while preserving any active wheel smooth scroll.
+    pub fn preserve_projected_line(&mut self, line: usize, inset: Pixels, cx: &mut Context<Self>) {
+        self.cancel_scroll_navigation();
+        self.pending_projected_scroll = Some(ProjectedScroll::Line { line, inset });
+        self.preserve_wheel_scroll = true;
+        cx.notify();
+    }
+
+    /// Cancel an active wheel smooth-scroll animation for this editor.
+    pub fn cancel_wheel_scroll(&self, window: &mut Window) {
+        self.scroll_handle.smooth_scroll().cancel_wheel(window);
     }
 
     /// Scroll to the caret's wrapped row after layout, with context above it.
@@ -5447,6 +5488,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.cancel_scroll_navigation();
+        self.preserve_wheel_scroll = false;
         self.pending_projected_scroll = Some(ProjectedScroll::Caret {
             context_lines,
             leading_block,
@@ -5463,6 +5505,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.cancel_scroll_navigation();
+        self.preserve_wheel_scroll = false;
         self.pending_projected_scroll = Some(ProjectedScroll::Caret {
             context_lines: 0,
             leading_block,
@@ -16683,7 +16726,7 @@ impl InputBaseState<crate::input::EditorMode> {
     pub fn set_inlay_hints(&mut self, hints: Vec<InlayHint>, cx: &mut Context<Self>) {
         let update = |state: &mut Self| state.display_map.set_inlays(&state.text, hints, cx);
         let changed = if let Some(height) = self.line_height().filter(|h| *h > px(0.)) {
-            TextElement::reflow_around_viewport(self, height, update)
+            TextElement::reflow_around_viewport(self, height, None, update)
         } else {
             update(self)
         };

@@ -1187,10 +1187,11 @@ impl GitPanel {
         };
         let mut document = None;
         let mut position = None;
-        let anchor = self
+        let was_pending = matches!(review.patches[ix], PatchState::Pending);
+        let file_path = review.detail.files[ix].path.clone();
+        let pending_anchor = self
             .pending_review_anchor
-            .take_if(|anchor| review.by_path.get(anchor.path()) == Some(&ix))
-            .or_else(|| self.diff.read(cx).viewport_anchor());
+            .take_if(|anchor| review.by_path.get(anchor.path()) == Some(&ix));
         match result {
             Ok((patch, assets)) => {
                 let same_content = assets.content.is_some()
@@ -1269,20 +1270,48 @@ impl GitPanel {
                 }
             }
         }
-        let restore = position.is_none() && document.is_some() && anchor.is_some();
+        let mut synced_live_scroll = false;
+        if position.is_none()
+            && document.is_some()
+            && pending_anchor.is_none()
+            && Some(self.diff.read(cx).editor_row_revision()) == self.editor.row_revision()
+            && !self.editor.has_live_edit_mapping()
+            && let Some((row, offset)) =
+                self.editor
+                    .live_viewport_anchor(Some(&file_path), was_pending, cx)
+        {
+            self.diff.read(cx).sync_editor_scroll_anchor(row, offset);
+            synced_live_scroll = true;
+        }
+        let replacing_anchor = (position.is_none()
+            && document.is_some()
+            && pending_anchor.is_none()
+            && !was_pending
+            && self
+                .diff
+                .read(cx)
+                .top_file()
+                .is_some_and(|path| path.as_str() == file_path))
+        .then(|| self.diff.read(cx).viewport_anchor())
+        .flatten();
+        let restore = position.is_none() && document.is_some();
         self.diff.update(cx, |diff, cx| {
             if let Some(document) = document {
                 diff.replace_file(document, cx);
             }
             if let Some(position) = position {
                 diff.scroll_to_line(position, cx);
-            } else if restore && let Some(mut anchor) = anchor {
+            } else if let Some(mut anchor) = pending_anchor.or(replacing_anchor) {
                 diff.reconcile_viewport_anchor(&mut anchor, "");
                 diff.restore_viewport_anchor(&anchor);
             }
         });
         if restore {
-            self.editor.restore_viewport();
+            if synced_live_scroll {
+                self.editor.restore_live_viewport(cx);
+            } else {
+                self.editor.restore_viewport();
+            }
         }
         let draft = self.review.as_ref().and_then(|review| {
             if !has_live_target(&review.detail.comparison)

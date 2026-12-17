@@ -2076,3 +2076,416 @@ fn image_diff_thumbnails_only_scale_down_and_stay_centered() {
         }
     }
 }
+
+fn advance_scroll_frame(visual: &mut VisualTestContext, milliseconds: u64) {
+    visual
+        .executor()
+        .advance_clock(Duration::from_millis(milliseconds));
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[::core::prelude::v1::test]
+fn upward_smooth_scroll_survives_patch_publication_above_viewport() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    let make_lines = |prefix: &str, count: usize| -> String {
+        (1..=count)
+            .map(|line| format!("{prefix} line {line:03}\n"))
+            .collect()
+    };
+    fs::write(root.join("a.txt"), make_lines("a-old", 60)).unwrap();
+    fs::write(root.join("b.txt"), make_lines("b-old", 40)).unwrap();
+    fs::write(root.join("c.txt"), make_lines("c-old", 80)).unwrap();
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    fs::write(root.join("a.txt"), make_lines("a-new", 60)).unwrap();
+    fs::write(root.join("b.txt"), make_lines("b-new", 40)).unwrap();
+    let mut c_new = make_lines("c-old", 80);
+    c_new = c_new
+        .replace("c-old line 005\n", "c-new line 005\n")
+        .replace("c-old line 020\n", "c-new line 020\n");
+    fs::write(root.join("c.txt"), c_new).unwrap();
+
+    let mut cx = test_context();
+    cx.update(|cx| {
+        cx.set_smooth_scrolling(true);
+        cx.set_reduce_motion(false);
+    });
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load_review(Selection::Worktree(Mode::Unstaged), false, window, cx);
+            cx.notify();
+        });
+    });
+    wait_for_review(visual, "all three patches ready", |visual| {
+        visual.update(|_, cx| {
+            panel.read(cx).review.as_ref().is_some_and(|review| {
+                review.detail.files.len() == 3
+                    && review
+                        .patches
+                        .iter()
+                        .all(|state| matches!(state, PatchState::Ready))
+            })
+        })
+    });
+
+    let c_ix = visual.update(|_, cx| panel.read(cx).review.as_ref().unwrap().by_path["c.txt"]);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.reload_patch(c_ix, true, window, cx);
+        });
+    });
+    wait_for_review(visual, "c.txt fold row after context expansion", |visual| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            panel
+                .review
+                .as_ref()
+                .is_some_and(|review| matches!(review.patches[c_ix], PatchState::Ready))
+                && panel
+                    .diff
+                    .read(cx)
+                    .editor_rows()
+                    .any(|row| matches!(row, gpui_component::diff::DiffEditorRow::Fold(..)))
+        })
+    });
+
+    // Scroll so c.txt's fold/second hunk is visible and a.txt is well above the viewport.
+    let target = DiffLinePosition::new("c.txt", DiffSide::Modified, 20);
+    let (a_ix, a_patch) = visual.update(|_, cx| {
+        let panel_ref = panel.read(cx);
+        let review = panel_ref.review.as_ref().unwrap();
+        let a_ix = review.by_path["a.txt"];
+        let a_patch = super::model::review_patch(
+            &panel_ref.backend,
+            &review.detail,
+            &review.detail.files[a_ix],
+            3,
+            false,
+            None,
+        )
+        .unwrap();
+        (a_ix, a_patch)
+    });
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.diff.update(cx, |diff, cx| {
+                diff.scroll_to_line(target.clone(), cx);
+            });
+        });
+    });
+    settle(visual);
+
+    // Replace a.txt with a Pending placeholder while keeping c.txt in view.
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let review = panel.review.as_mut().unwrap();
+            let placeholder = git::placeholder(&review.detail.files[a_ix], "").unwrap();
+            review.patches[a_ix] = PatchState::Pending;
+            review.documents[a_ix] = placeholder.clone();
+            review.patch_display[a_ix] = PatchDisplay::default();
+            panel.loader.patch_loading = [true, true];
+            panel
+                .diff
+                .update(cx, |diff, cx| diff.replace_file(placeholder, cx));
+            panel.editor.restore_viewport();
+        });
+    });
+    settle(visual);
+
+    // Position the fold row near the top of the viewport.
+    visual.update(|_, cx| {
+        let panel_ref = panel.read(cx);
+        let fold_row = panel_ref
+            .diff
+            .read(cx)
+            .editor_rows()
+            .position(|row| matches!(row, gpui_component::diff::DiffEditorRow::Fold(..)))
+            .expect("c.txt should have a fold row between hunks");
+        panel_ref
+            .editor
+            .modified_state()
+            .clone()
+            .update(cx, |editor, cx| {
+                editor.scroll_to_projected_line(fold_row, px(0.), cx);
+            });
+    });
+    settle(visual);
+
+    let line_65_y = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            panel
+                .read(cx)
+                .review_source_bounds(&target, cx)
+                .expect("line 65 should be visible in c.txt")
+                .top()
+        })
+    };
+    let y0 = line_65_y(visual);
+    let viewport = visual.debug_bounds("git-diff-editor").unwrap();
+
+    // Start an upward smooth wheel scroll.
+    visual.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Lines(point(0., 8.)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    advance_scroll_frame(visual, 16);
+    let y1 = line_65_y(visual);
+    assert!(
+        y1 > y0,
+        "upward wheel scroll should move c.txt downward on screen: y0={y0:?}, y1={y1:?}"
+    );
+
+    // Publish a.txt's multi-line patch above the viewport while wheel animation is in flight.
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.publish_patch(a_ix, Ok(a_patch), window, cx);
+        });
+    });
+
+    let mut prev_y = y1;
+    for frame in 0..12 {
+        advance_scroll_frame(visual, 16);
+        let y = line_65_y(visual);
+        assert!(
+            y >= prev_y - px(0.5),
+            "frame {frame}: upward scroll snapped backward after patch publication: prev={prev_y:?}, cur={y:?}"
+        );
+        prev_y = y;
+    }
+    assert!(
+        prev_y - y1 > px(20.),
+        "wheel momentum was lost after patch publication: y1={y1:?}, final={prev_y:?}"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn scrolling_up_into_pending_file_expands_upward_without_jumping() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    let make_lines = |prefix: &str, count: usize| -> String {
+        (1..=count)
+            .map(|line| format!("{prefix} line {line:03}\n"))
+            .collect()
+    };
+    fs::write(root.join("first.txt"), make_lines("first-old", 40)).unwrap();
+    fs::write(root.join("second.txt"), make_lines("second-old", 40)).unwrap();
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    fs::write(root.join("first.txt"), make_lines("first-new", 40)).unwrap();
+    fs::write(root.join("second.txt"), make_lines("second-new", 40)).unwrap();
+
+    let mut cx = test_context();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    wait_for_review(visual, "both patches ready", |visual| {
+        visual.update(|_, cx| {
+            panel.read(cx).review.as_ref().is_some_and(|review| {
+                review.detail.files.len() == 2
+                    && review
+                        .patches
+                        .iter()
+                        .all(|state| matches!(state, PatchState::Ready))
+            })
+        })
+    });
+
+    let (first_ix, first_patch) = visual.update(|_, cx| {
+        let panel_ref = panel.read(cx);
+        let review = panel_ref.review.as_ref().unwrap();
+        let ix = review.by_path["first.txt"];
+        let patch = super::model::review_patch(
+            &panel_ref.backend,
+            &review.detail,
+            &review.detail.files[ix],
+            3,
+            false,
+            None,
+        )
+        .unwrap();
+        (ix, patch)
+    });
+
+    // Reset first.txt to Pending placeholder and scroll so first.txt's header/notice is at
+    // the top of the viewport while second.txt's header is visible below it.
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let review = panel.review.as_mut().unwrap();
+            let placeholder = git::placeholder(&review.detail.files[first_ix], "").unwrap();
+            review.patches[first_ix] = PatchState::Pending;
+            review.documents[first_ix] = placeholder.clone();
+            review.patch_display[first_ix] = PatchDisplay::default();
+            panel.loader.patch_loading = [true, true];
+            panel
+                .diff
+                .update(cx, |diff, cx| diff.replace_file(placeholder, cx));
+            panel.editor.restore_viewport();
+        });
+    });
+    settle(visual);
+    visual.update(|_, cx| {
+        let panel_ref = panel.read(cx);
+        let first_header_row = panel_ref
+            .diff
+            .read(cx)
+            .editor_rows()
+            .position(|row| matches!(row, gpui_component::diff::DiffEditorRow::File(path) if path.as_str() == "first.txt"))
+            .unwrap();
+        panel_ref
+            .editor
+            .modified_state()
+            .clone()
+            .update(cx, |editor, cx| {
+                editor.scroll_to_projected_line(first_header_row, px(0.), cx);
+            });
+    });
+    settle(visual);
+
+    let second_top_before = visual
+        .debug_bounds("git-editor-file-header:second.txt")
+        .expect("second.txt header should be visible below pending first.txt")
+        .top();
+
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.publish_patch(first_ix, Ok(first_patch), window, cx);
+        });
+    });
+    settle(visual);
+
+    let second_top_after = visual
+        .debug_bounds("git-editor-file-header:second.txt")
+        .expect("second.txt header should remain anchored in the viewport")
+        .top();
+    assert!(
+        (second_top_after - second_top_before).abs() <= px(1.),
+        "pending file expansion should keep second.txt header in place: before={second_top_before:?}, after={second_top_after:?}"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn split_diff_column_handoff_cancels_opposing_wheel_scroll() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    let make_lines = |prefix: &str, count: usize| -> String {
+        (1..=count)
+            .map(|line| format!("{prefix} line {line:03}\n"))
+            .collect()
+    };
+    fs::write(root.join("split.txt"), make_lines("old", 160)).unwrap();
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    fs::write(root.join("split.txt"), make_lines("new", 160)).unwrap();
+
+    let mut cx = test_context();
+    cx.update(|cx| {
+        cx.set_smooth_scrolling(true);
+        cx.set_reduce_motion(false);
+    });
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.layout.split = true;
+            cx.notify();
+        });
+    });
+    wait_for_review(visual, "split diff ready", |visual| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            panel.diff.read(cx).mode() == DiffMode::Split
+                && panel.review.as_ref().is_some_and(|review| {
+                    review
+                        .patches
+                        .iter()
+                        .all(|state| matches!(state, PatchState::Ready))
+                })
+        })
+    });
+
+    let viewport = visual.debug_bounds("git-diff-editor").unwrap();
+    let left_pos = point(
+        viewport.left() + viewport.size.width * 0.25,
+        viewport.center().y,
+    );
+    let right_pos = point(
+        viewport.left() + viewport.size.width * 0.75,
+        viewport.center().y,
+    );
+
+    // Move down first so there is room to scroll back up.
+    visual.update(|_, cx| {
+        let (original, modified) = {
+            let panel_ref = panel.read(cx);
+            (
+                panel_ref.editor.original_state().clone(),
+                panel_ref.editor.modified_state().clone(),
+            )
+        };
+        for editor in [original, modified] {
+            editor.update(cx, |editor, cx| {
+                editor.set_scroll_offset(point(px(0.), px(-600.)), cx);
+            });
+        }
+    });
+    settle(visual);
+
+    // Start a strong downward wheel scroll on the left column.
+    visual.simulate_event(ScrollEvent {
+        position: left_pos,
+        delta: ScrollDelta::Lines(point(0., -10.)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    advance_scroll_frame(visual, 16);
+
+    let offsets = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            let editor = &panel.read(cx).editor;
+            (
+                editor.original_state().read(cx).scroll_offset().y,
+                editor.modified_state().read(cx).scroll_offset().y,
+            )
+        })
+    };
+    let (left_before_handoff, right_before_handoff) = offsets(visual);
+    assert!(
+        left_before_handoff < px(-600.),
+        "left column should have started scrolling down: {left_before_handoff:?}"
+    );
+
+    // Switch immediately to the right column and scroll upward.
+    visual.simulate_event(ScrollEvent {
+        position: right_pos,
+        delta: ScrollDelta::Lines(point(0., 8.)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    for _ in 0..16 {
+        advance_scroll_frame(visual, 16);
+    }
+
+    let (left_after, right_after) = offsets(visual);
+    assert!(
+        right_after > right_before_handoff + px(20.),
+        "right column should scroll upward cleanly after handoff: before={right_before_handoff:?}, after={right_after:?}"
+    );
+    assert!(
+        left_after > left_before_handoff + px(20.),
+        "left column should follow upward instead of pulling the right column back down: before={left_before_handoff:?}, after={left_after:?}"
+    );
+}
