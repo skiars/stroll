@@ -2813,3 +2813,176 @@ fn terminal_selection_autoscroll_stops_after_a_missing_mouse_up(cx: &mut TestApp
         assert_eq!(emulator.copy().as_deref(), Some(selected.as_str()));
     });
 }
+
+#[gpui::test]
+fn vim_terminal_ctrl_l_focuses_agent_panel_and_clear_terminal_resets_screen(
+    _cx: &mut TestAppContext,
+) {
+    use crate::pty::Command;
+    use crate::session::{TerminalSession, TerminalTab, WorktreeSession};
+    use crate::terminal::Emulator;
+    use crate::workspace::terminal::ClearTerminal;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+    let repo = Repository::open(&root).unwrap();
+    let store = Arc::new(Store::new(temp.path().join("state")).unwrap());
+    let config_path = temp.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )
+    .unwrap();
+    let config = ConfigFile::load(Some(config_path));
+    let mut saved = WorktreeSession {
+        terminal: Some(TerminalSession {
+            open: true,
+            active: Some(1),
+            tabs: vec![TerminalTab {
+                number: 1,
+                ..Default::default()
+            }],
+        }),
+        agent_open: Some(true),
+        ..Default::default()
+    };
+    saved.tabs.open(Path::new("main.rs").to_owned(), false);
+
+    let (command_tx, input) = mpsc::channel();
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        view.update(cx, |view, cx| {
+            view.apply_repository(repo, saved, None, None, window, cx);
+            view.repository_watch_pending = false;
+            view.current_terminal().unwrap().tabs[0]
+                .session
+                .update(cx, |session, _| {
+                    session.pending = None;
+                    session.commands = command_tx;
+                    let mut emulator = Emulator::new(
+                        PtySize {
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 8,
+                            cell_height: 16,
+                        },
+                        session.commands.clone(),
+                    );
+                    emulator.write(b"line one\r\nline two\r\n");
+                    session.emulator = Some(emulator);
+                    session.status = super::Status::Running;
+                });
+        });
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1000.), px(760.)));
+    visual.run_until_parked();
+
+    let (session, terminal_focus) = visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+        let view = workspace.read(cx);
+        let session = view.current_terminal().unwrap().tabs[0].session.clone();
+        let terminal_focus = session.read(cx).focus.clone();
+        (session, terminal_focus)
+    });
+    let drain_pty_input = || -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = input.try_recv() {
+            if let Command::Input(bytes) = cmd {
+                out.extend(bytes);
+            }
+        }
+        out
+    };
+    let _ = drain_pty_input();
+
+    // Focus terminal and press Ctrl+L -> moves to Agent panel without sending \x0c to PTY.
+    visual.update(|window, cx| terminal_focus.focus(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("ctrl-l");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(
+            workspace.read(cx).agent_panel_focused(window, cx),
+            "ctrl-l from terminal in vim mode must focus open agent panel"
+        );
+    });
+    assert!(
+        drain_pty_input().is_empty(),
+        "ctrl-l in vim mode must not leak to terminal PTY"
+    );
+
+    // Close Agent panel, return to Terminal, and press Ctrl+L -> still consumed, never leaks to PTY.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(false);
+            cx.notify();
+        });
+        terminal_focus.focus(window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    let _ = drain_pty_input();
+    visual.simulate_keystrokes("ctrl-l");
+    visual.run_until_parked();
+    visual.update(|window, _cx| {
+        assert!(terminal_focus.is_focused(window));
+    });
+    assert!(
+        drain_pty_input().is_empty(),
+        "ctrl-l in terminal with vim mode on must not clear PTY directly"
+    );
+
+    // Dispatch ClearTerminal -> clears terminal screen/scrollback and sends \x0c redraw.
+    visual.update(|window, cx| {
+        assert!(
+            session
+                .read(cx)
+                .emulator
+                .as_ref()
+                .unwrap()
+                .scrollback_snapshot()
+                .is_some()
+        );
+        terminal_focus.focus(window, cx);
+        window.dispatch_action(Box::new(ClearTerminal), cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(drain_pty_input(), b"\x0c");
+    visual.update(|_, cx| {
+        assert_eq!(
+            session
+                .read(cx)
+                .emulator
+                .as_ref()
+                .unwrap()
+                .scrollback_snapshot()
+                .as_deref(),
+            Some(""),
+            "ClearTerminal must clear terminal screen and scrollback"
+        );
+    });
+}

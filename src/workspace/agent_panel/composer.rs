@@ -459,12 +459,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.prevent_default();
+        cx.stop_propagation();
         let count = self.collect_agent_file_picker_items(cx).len();
         if count == 0 {
             return;
         }
-        window.prevent_default();
-        cx.stop_propagation();
         let current = self.agent_panel.file_picker_selected.min(count - 1);
         let next = if delta >= 0 {
             (current + 1) % count
@@ -506,12 +506,43 @@ impl Workspace {
         let escape_ws = workspace.clone();
         let escape_popup = popup.clone();
 
+        let nav_down_ws = workspace.clone();
+        let nav_up_ws = workspace.clone();
+        let key_escape_ws = workspace.clone();
+        let key_escape_popup = popup.clone();
+        let mut picker_context = KeyContext::default();
+        picker_context.add("AgentPanel");
+        picker_context.add("AgentPicker");
+
         v_flex()
             .id("agent-file-picker")
             .debug_selector(|| "agent-file-picker".into())
+            .key_context(picker_context)
             .w(width)
             .max_h(px(260.))
             .overflow_hidden()
+            .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                let ctrl_only =
+                    mods.control && !mods.shift && !mods.alt && !mods.platform && !mods.function;
+                if ctrl_only && matches!(event.keystroke.key.as_str(), "n" | "j") {
+                    _ = nav_down_ws.update(cx, |this, cx| {
+                        this.move_agent_file_picker_selection(1, window, cx);
+                    });
+                } else if ctrl_only && matches!(event.keystroke.key.as_str(), "p" | "k") {
+                    _ = nav_up_ws.update(cx, |this, cx| {
+                        this.move_agent_file_picker_selection(-1, window, cx);
+                    });
+                } else if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    _ = key_escape_ws.update(cx, |this, cx| {
+                        this.set_agent_file_picker_open(false, window, cx);
+                        this.focus_open_agent_panel(window, cx);
+                    });
+                    _ = key_escape_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                }
+            })
             .capture_action(move |_: &MoveDown, window, cx| {
                 _ = move_down_ws.update(cx, |this, cx| {
                     this.move_agent_file_picker_selection(1, window, cx);
@@ -814,10 +845,11 @@ impl Workspace {
     }
 
     fn composer_handles_escape(&self) -> bool {
-        self.agent_panel.completion.is_some()
-            || self.agent_panel.usage_popover_open
-            || self.agent_panel.is_streaming_or_active()
-            || self.agent_panel.pending_edit.is_some()
+        !self.agent_panel.file_picker_open
+            && (self.agent_panel.completion.is_some()
+                || self.agent_panel.usage_popover_open
+                || self.agent_panel.pending_edit.is_some()
+                || self.config.current().keyboard.vim_mode)
     }
 
     pub(super) fn render_agent_composer(
@@ -1120,9 +1152,16 @@ impl Workspace {
             ]
         };
 
+        let mut composer_context = KeyContext::default();
+        composer_context.add("AgentComposer");
+        if completion_popup.is_some() {
+            composer_context.add("AgentCompletion");
+        }
+
         v_flex()
             .id("agent-composer")
             .debug_selector(|| "agent-composer".into())
+            .key_context(composer_context)
             .relative()
             .flex_shrink_0()
             .mx_2()
@@ -1163,19 +1202,28 @@ impl Workspace {
                 }),
             )
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if this.agent_panel.file_picker_open {
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
+                let ctrl_only =
+                    mods.control && !mods.shift && !mods.alt && !mods.platform && !mods.function;
 
                 if this.agent_panel.completion.is_some() {
+                    if (key == "down" && !mods.modified())
+                        || (ctrl_only && matches!(key, "n" | "j"))
+                    {
+                        this.move_completion_selection(true, window, cx);
+                        return;
+                    }
+                    if (key == "up" && !mods.modified())
+                        || (ctrl_only && matches!(key, "p" | "k"))
+                    {
+                        this.move_completion_selection(false, window, cx);
+                        return;
+                    }
                     match key {
-                        "down" if !mods.modified() => {
-                            this.move_completion_selection(true, window, cx);
-                            return;
-                        }
-                        "up" if !mods.modified() => {
-                            this.move_completion_selection(false, window, cx);
-                            return;
-                        }
                         "tab" | "enter" if !mods.modified() => {
                             if this.agent_panel.read_only_session.is_some() {
                                 return;
@@ -1185,7 +1233,7 @@ impl Workspace {
                             this.accept_selected_completion(window, cx);
                             return;
                         }
-                        "escape" if !mods.modified() => {
+                        _ if crate::workspace::vim::is_escape_key(&event.keystroke) => {
                             window.prevent_default();
                             cx.stop_propagation();
                             this.agent_panel.completion = None;
@@ -1224,21 +1272,18 @@ impl Workspace {
                         DeliveryMode::Normal
                     };
                     this.send_agent_prompt(delivery, window, cx);
-                } else if key == "escape" && !mods.modified() {
-                    if this.agent_panel.pending_interaction.is_some()
-                        && !this.composer_handles_escape()
-                    {
-                        return;
-                    }
-                    if this.composer_handles_escape() {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        this.handle_composer_escape(window, cx);
-                    }
+                } else if crate::workspace::vim::is_escape_key(&event.keystroke)
+                    && !this.agent_panel.composer_input.read(cx).is_composing()
+                    && this.composer_handles_escape()
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.handle_composer_escape(window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                if !this.move_completion_selection(true, window, cx)
+                if !this.agent_panel.file_picker_open
+                    && !this.move_completion_selection(true, window, cx)
                     && this.navigate_agent_prompt_history(false, window, cx)
                 {
                     window.prevent_default();
@@ -1246,7 +1291,8 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                if !this.move_completion_selection(false, window, cx)
+                if !this.agent_panel.file_picker_open
+                    && !this.move_completion_selection(false, window, cx)
                     && this.navigate_agent_prompt_history(true, window, cx)
                 {
                     window.prevent_default();
@@ -1254,7 +1300,8 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.agent_panel.completion.is_some()
+                if !this.agent_panel.file_picker_open
+                    && this.agent_panel.completion.is_some()
                     && this.agent_panel.read_only_session.is_none()
                 {
                     window.prevent_default();
@@ -1263,7 +1310,8 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
-                if !action.secondary
+                if !this.agent_panel.file_picker_open
+                    && !action.secondary
                     && !action.shift
                     && this.agent_panel.completion.is_some()
                     && this.agent_panel.read_only_session.is_none()
@@ -1274,11 +1322,10 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.agent_panel.pending_interaction.is_some() && !this.composer_handles_escape()
+                if !this.agent_panel.file_picker_open
+                    && !this.agent_panel.composer_input.read(cx).is_composing()
+                    && this.composer_handles_escape()
                 {
-                    return;
-                }
-                if this.composer_handles_escape() {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.handle_composer_escape(window, cx);

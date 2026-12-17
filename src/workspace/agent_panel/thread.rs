@@ -59,7 +59,41 @@ impl Workspace {
             .header_view
             .clone()
             .cached(div().w_full().h(px(36.)).flex_shrink_0().style().clone());
-        let body = self.render_agent_body(cx, colors);
+        let body_focused =
+            self.config.current().keyboard.vim_mode && self.agent_transcript_focused(window, cx);
+        let body = div()
+            .id("agent-body-region")
+            .debug_selector(|| "agent-body-region".into())
+            .track_focus(&self.agent_panel.transcript_focus)
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() && !this.agent_transcript_focused(window, cx) {
+                        this.agent_panel.transcript_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(self.render_agent_body(cx, colors))
+            .when(body_focused, |region| {
+                region.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(colors.accent.opacity(0.45)),
+                )
+            });
         let composer = self.render_agent_composer(window, cx, colors);
         let error_banner = self.render_agent_error_banner(cx, colors);
         let readonly_banner = self.render_agent_read_only_banner(cx, colors);
@@ -76,6 +110,7 @@ impl Workspace {
         v_flex()
             .id("agent-panel")
             .debug_selector(|| "agent-panel".into())
+            .track_focus(&self.agent_panel.panel_focus)
             .relative()
             .flex_1()
             .min_w_0()
@@ -196,7 +231,8 @@ impl Workspace {
                                 }))
                                 .on_key_down(cx.listener(
                                     |this, event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "escape" {
+                                        if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                                            window.prevent_default();
                                             cx.stop_propagation();
                                             this.cancel_rename_agent_session(window, cx);
                                         }
@@ -1436,7 +1472,9 @@ impl Workspace {
                     .debug_selector(|| "agent-interaction-bar".into())
                     .track_focus(&self.agent_panel.interaction_focus)
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
+                        let key = event.keystroke.key.as_str();
+                        let unmodified = !event.keystroke.modifiers.modified();
+                        if unmodified && matches!(key, "enter" | "y") {
                             cx.stop_propagation();
                             this.respond_agent_interaction(
                                 InteractionResponse::Confirm {
@@ -1446,7 +1484,17 @@ impl Workspace {
                                 window,
                                 cx,
                             );
-                        } else if event.keystroke.key == "escape" {
+                        } else if unmodified && key == "n" {
+                            cx.stop_propagation();
+                            this.respond_agent_interaction(
+                                InteractionResponse::Confirm {
+                                    id: key_cancel_id.clone(),
+                                    confirmed: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        } else if crate::workspace::vim::is_escape_key(&event.keystroke) {
                             cx.stop_propagation();
                             this.respond_agent_interaction(
                                 InteractionResponse::Cancel {
@@ -1546,15 +1594,28 @@ impl Workspace {
                     .track_focus(&self.agent_panel.interaction_focus)
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
+                        let unmodified = !event.keystroke.modifiers.modified();
                         let len = key_options.len();
+                        if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                            cx.stop_propagation();
+                            this.respond_agent_interaction(
+                                InteractionResponse::Cancel { id: esc_id.clone() },
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if !unmodified {
+                            return;
+                        }
                         match key {
-                            "down" | "right" if len > 0 => {
+                            "down" | "right" | "j" | "l" if len > 0 => {
                                 cx.stop_propagation();
                                 this.agent_panel.interaction_selected =
                                     (this.agent_panel.interaction_selected + 1) % len;
                                 cx.notify();
                             }
-                            "up" | "left" if len > 0 => {
+                            "up" | "left" | "k" | "h" if len > 0 => {
                                 cx.stop_propagation();
                                 this.agent_panel.interaction_selected =
                                     if this.agent_panel.interaction_selected == 0 {
@@ -1564,7 +1625,7 @@ impl Workspace {
                                     };
                                 cx.notify();
                             }
-                            "enter" if !event.keystroke.modifiers.modified() => {
+                            "enter" => {
                                 cx.stop_propagation();
                                 let idx = this
                                     .agent_panel
@@ -1580,14 +1641,6 @@ impl Workspace {
                                         cx,
                                     );
                                 }
-                            }
-                            "escape" => {
-                                cx.stop_propagation();
-                                this.respond_agent_interaction(
-                                    InteractionResponse::Cancel { id: esc_id.clone() },
-                                    window,
-                                    cx,
-                                );
                             }
                             _ => {}
                         }
@@ -1690,15 +1743,28 @@ impl Workspace {
                     .track_focus(&self.agent_panel.interaction_focus)
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
+                        let unmodified = !event.keystroke.modifiers.modified();
                         let len = key_options.len();
+                        if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                            cx.stop_propagation();
+                            this.respond_agent_interaction(
+                                InteractionResponse::Cancel { id: esc_id.clone() },
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if !unmodified {
+                            return;
+                        }
                         match key {
-                            "down" | "right" if len > 0 => {
+                            "down" | "right" | "j" | "l" if len > 0 => {
                                 cx.stop_propagation();
                                 this.agent_panel.interaction_selected =
                                     (this.agent_panel.interaction_selected + 1) % len;
                                 cx.notify();
                             }
-                            "up" | "left" if len > 0 => {
+                            "up" | "left" | "k" | "h" if len > 0 => {
                                 cx.stop_propagation();
                                 this.agent_panel.interaction_selected =
                                     if this.agent_panel.interaction_selected == 0 {
@@ -1708,7 +1774,7 @@ impl Workspace {
                                     };
                                 cx.notify();
                             }
-                            "enter" if !event.keystroke.modifiers.modified() => {
+                            "enter" => {
                                 cx.stop_propagation();
                                 let idx = this
                                     .agent_panel
@@ -1724,14 +1790,6 @@ impl Workspace {
                                         cx,
                                     );
                                 }
-                            }
-                            "escape" => {
-                                cx.stop_propagation();
-                                this.respond_agent_interaction(
-                                    InteractionResponse::Cancel { id: esc_id.clone() },
-                                    window,
-                                    cx,
-                                );
                             }
                             _ => {}
                         }
@@ -1896,10 +1954,22 @@ impl Workspace {
                 let key_submit_id = id.clone();
                 let esc_id = cancel_id.clone();
                 let input_entity = self.agent_panel.interaction_input.clone();
+                let esc_action_id = cancel_id.clone();
                 v_flex()
                     .id("agent-interaction-bar")
                     .debug_selector(|| "agent-interaction-bar".into())
                     .track_focus(&self.agent_panel.interaction_focus)
+                    .capture_action(cx.listener(move |this, _: &InputEscape, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.respond_agent_interaction(
+                            InteractionResponse::Cancel {
+                                id: esc_action_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
                             cx.stop_propagation();
@@ -1917,7 +1987,8 @@ impl Workspace {
                                 window,
                                 cx,
                             );
-                        } else if event.keystroke.key == "escape" {
+                        } else if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                            window.prevent_default();
                             cx.stop_propagation();
                             this.respond_agent_interaction(
                                 InteractionResponse::Cancel { id: esc_id.clone() },

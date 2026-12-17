@@ -41,7 +41,8 @@ gpui::actions!(
         ToggleTerminalMaximized,
         CopyTerminal,
         PasteTerminal,
-        FindInTerminal
+        FindInTerminal,
+        ClearTerminal
     ]
 );
 use surface::{Session, SessionEvent, Status};

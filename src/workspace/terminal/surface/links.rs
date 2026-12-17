@@ -174,6 +174,12 @@ impl Session {
                 PopupMenuItem::new(t!("terminal.find"))
                     .icon(IconName::Search)
                     .action(Box::new(super::FindInTerminal)),
+            )
+            .item(
+                PopupMenuItem::new(t!("terminal.clear"))
+                    .icon(IconName::Eraser)
+                    .disabled(terminal.emulator.is_none())
+                    .action(Box::new(super::ClearTerminal)),
             );
         if let Some(target) = target {
             let open = session.downgrade();

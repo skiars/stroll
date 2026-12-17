@@ -1082,6 +1082,31 @@ impl AgentTranscriptView {
     ) {
     }
 
+    pub(in crate::workspace) fn scroll_lines(&mut self, lines: f32, cx: &mut Context<Self>) {
+        if lines < 0.0 {
+            self.list_state.pause_following_tail();
+        }
+        let step = cx.theme().font_size.as_f32() * 1.6 * lines;
+        self.list_state.navigate_by(px(step));
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn scroll_page(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if fraction < 0.0 {
+            self.list_state.pause_following_tail();
+        }
+        let height = self.list_state.viewport_bounds().size.height;
+        let page = if height > px(0.) { height } else { px(240.) };
+        self.list_state.navigate_by(page * fraction);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.list_state.pause_following_tail();
+        self.list_state.navigate_to(ListOffset::default());
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();

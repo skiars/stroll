@@ -95,6 +95,7 @@ enum GoScope {
     Preview,
     Diff,
     ChangedFiles,
+    AgentTranscript,
 }
 
 struct KeyHint {
@@ -127,6 +128,14 @@ enum Command {
     Format,
     CopyPathAndLine,
     CopyCodeScreenshot,
+    AgentToggle,
+    AgentFocus,
+    AgentNewSession,
+    AgentSendSelection,
+    AgentAttachCurrent,
+    AgentSendLeanGoal,
+    AgentSessions,
+    AgentToggleExpand,
     Go(GoCommand),
 }
 
@@ -259,6 +268,46 @@ const LEADER_BINDINGS: &[Binding] = &[
         command: Command::CopyCodeScreenshot,
         label: "editor.copy_code_screenshot",
     },
+    Binding {
+        keys: "aa",
+        command: Command::AgentToggle,
+        label: "shortcut.command.workspace.toggle_agent",
+    },
+    Binding {
+        keys: "af",
+        command: Command::AgentFocus,
+        label: "shortcut.command.workspace.focus_agent_composer",
+    },
+    Binding {
+        keys: "an",
+        command: Command::AgentNewSession,
+        label: "shortcut.command.workspace.new_agent_session",
+    },
+    Binding {
+        keys: "as",
+        command: Command::AgentSendSelection,
+        label: "shortcut.command.workspace.send_selection_to_agent",
+    },
+    Binding {
+        keys: "ac",
+        command: Command::AgentAttachCurrent,
+        label: "vim.agent_attach_current",
+    },
+    Binding {
+        keys: "al",
+        command: Command::AgentSendLeanGoal,
+        label: "shortcut.command.workspace.send_lean_goal_to_agent",
+    },
+    Binding {
+        keys: "ao",
+        command: Command::AgentSessions,
+        label: "agent.sessions",
+    },
+    Binding {
+        keys: "ax",
+        command: Command::AgentToggleExpand,
+        label: "vim.agent_toggle_expand",
+    },
 ];
 
 const GO_BINDINGS: &[Binding] = &[
@@ -338,6 +387,7 @@ impl HintKind {
 
 fn group_label(key: char) -> &'static str {
     match key {
+        'a' => "agent.title",
         'b' => "vim.buffers",
         'c' => "vim.code",
         'f' => "locator.files",
@@ -549,6 +599,26 @@ impl Workspace {
             consume(window, cx);
             return;
         }
+        if key.modifiers
+            == (Modifiers {
+                control: true,
+                ..Modifiers::none()
+            })
+            && matches!(key.key.as_str(), "d" | "u" | "f" | "b")
+            && self.agent_transcript_focused(window, cx)
+        {
+            let fraction = match key.key.as_str() {
+                "d" => 0.5,
+                "u" => -0.5,
+                "f" => 0.9,
+                _ => -0.9,
+            };
+            self.agent_panel
+                .transcript_view
+                .update(cx, |view, cx| view.scroll_page(fraction, cx));
+            consume(window, cx);
+            return;
+        }
         let control = key.modifiers.control
             && !key.modifiers.shift
             && !key.modifiers.alt
@@ -726,6 +796,7 @@ impl Workspace {
             || (self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none())
             || self.vim_reader(window, cx).is_some()
             || self.vim_non_text_preview_focused(window)
+            || self.agent_transcript_focused(window, cx)
             || self.vim_source(window, cx).is_some_and(|file| {
                 file.vim.accepts_leader() && !file.editor.read(cx).is_composing()
             })
@@ -830,6 +901,12 @@ impl Workspace {
         if self.vim_tree_key(key, plain, window, cx) {
             return None;
         }
+        if self.agent_transcript_focused(window, cx)
+            && self.vim_agent_transcript_key(plain, window, cx)
+        {
+            consume(window, cx);
+            return None;
+        }
         if let Some(file) = self.vim_source(window, cx) {
             let origin = self.source_location(cx);
             let path = file.path.clone();
@@ -891,6 +968,36 @@ impl Workspace {
             return Some((panel, plain));
         }
         None
+    }
+
+    fn vim_agent_transcript_key(
+        &mut self,
+        key: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key {
+            Some('j') => {
+                self.agent_panel
+                    .transcript_view
+                    .update(cx, |view, cx| view.scroll_lines(3.0, cx));
+            }
+            Some('k') => {
+                self.agent_panel
+                    .transcript_view
+                    .update(cx, |view, cx| view.scroll_lines(-3.0, cx));
+            }
+            Some('G') => {
+                self.agent_panel
+                    .transcript_view
+                    .update(cx, |view, cx| view.scroll_to_bottom(cx));
+            }
+            Some('i' | 'a') if self.agent_panel.read_only_session.is_none() => {
+                self.focus_agent_composer(window, cx);
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn vim_preview_key(
@@ -1261,6 +1368,28 @@ impl Workspace {
             Command::CopyCodeScreenshot => {
                 source.is_some_and(|file| file.editor.read(cx).can_capture_code_selection())
             }
+            Command::AgentToggle
+            | Command::AgentFocus
+            | Command::AgentNewSession
+            | Command::AgentSessions => {
+                !self.standalone_state.standalone && self.repository.is_some()
+            }
+            Command::AgentSendSelection => {
+                !self.standalone_state.standalone
+                    && self.repository.is_some()
+                    && self.active_editor_has_selection(cx)
+            }
+            Command::AgentAttachCurrent => {
+                !self.standalone_state.standalone
+                    && self.repository.is_some()
+                    && self.vim_agent_attach_target(window, cx).is_some()
+            }
+            Command::AgentSendLeanGoal => {
+                !self.standalone_state.standalone
+                    && self.repository.is_some()
+                    && self.live_lean_goal_for_agent().is_some()
+            }
+            Command::AgentToggleExpand => self.agent_panel_open(),
             Command::Diff => {
                 self.repository.is_some()
                     && self
@@ -1339,8 +1468,61 @@ impl Workspace {
                     self.copy_code_screenshot(&action, window, cx);
                 }
             }
+            Command::AgentToggle => self.toggle_agent_panel(window, cx),
+            Command::AgentFocus => self.open_agent_panel_and_focus(window, cx),
+            Command::AgentNewSession => {
+                self.open_agent_panel_and_focus(window, cx);
+                self.start_new_agent_session(window, cx);
+            }
+            Command::AgentSendSelection => {
+                self.attach_active_selection_to_agent(true, window, cx);
+            }
+            Command::AgentAttachCurrent => {
+                if let Some(path) = self.vim_agent_attach_target(window, cx) {
+                    self.attach_path_to_agent(&path, true, window, cx);
+                }
+            }
+            Command::AgentSendLeanGoal => {
+                if let Some((path, line, text)) = self.live_lean_goal_for_agent() {
+                    self.send_lean_goal_to_agent(path, line, text, window, cx);
+                }
+            }
+            Command::AgentSessions => {
+                self.open_agent_panel_and_focus(window, cx);
+                self.set_agent_session_picker_open(true, window, cx);
+            }
+            Command::AgentToggleExpand => {
+                if self.agent_panel_open() {
+                    let next = !(self.session.agent_expanded == Some(true));
+                    self.session.agent_expanded = next.then_some(true);
+                    self.window_session.session_revision += 1;
+                    cx.notify();
+                }
+            }
             Command::Go(_) => unreachable!("g commands are dispatched by scope"),
         }
+    }
+
+    fn vim_agent_attach_target(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        if self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none() {
+            let path = &self.tree.tree_keyboard_path;
+            return (!path.as_os_str().is_empty()).then(|| path.clone());
+        }
+        if self.view == WorkspaceView::Docs {
+            return self
+                .doc
+                .as_ref()
+                .map(|doc| doc.read(cx).path.clone())
+                .filter(|path| !super::untitled::is_untitled(path));
+        }
+        if self.view == WorkspaceView::Editor {
+            return self
+                .tabs
+                .active()
+                .filter(|path| !super::untitled::is_untitled(path))
+                .map(std::path::Path::to_owned);
+        }
+        None
     }
 
     fn vim_path_and_line(&self, window: &Window, cx: &App) -> Option<CopyPathAndLine> {
@@ -1672,7 +1854,7 @@ impl Workspace {
                 }
             }
             "l" if in_content
-                && self.view == WorkspaceView::Editor
+                && matches!(self.view, WorkspaceView::Editor | WorkspaceView::Docs)
                 && !self.terminal_maximized()
                 && self.agent_panel_open() =>
             {
@@ -1726,29 +1908,33 @@ impl Workspace {
         }
 
         if self.agent_panel_focused(window, cx) {
-            if self.agent_panel_composing(cx)
-                || self.agent_panel.session_picker_open
-                || self.agent_panel.completion.is_some()
+            if self.agent_panel_has_modal_overlay(cx)
+                || self.agent_panel_text_input_focused(window, cx)
             {
                 return false;
             }
-            if key.key == "h" {
-                let preview = self.view == WorkspaceView::Editor
-                    && self.active_editor_preview_mode()
-                        == crate::session::EditorPreviewMode::Split;
-                if preview {
-                    if let Some(reader) = self.active_markdown_preview() {
-                        reader.update(cx, |reader, cx| reader.focus_content(window, cx));
-                        return true;
-                    }
-                    if self.tabs.active().is_some_and(|path| {
-                        self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
-                    }) {
-                        self.image_ui.image_viewer_focus.focus(window, cx);
-                        return true;
-                    }
-                }
-                self.focus_workspace_content(None, window, cx);
+            if axis == Axis::Horizontal {
+                let viewport = window.viewport_size().width;
+                let tree_width = self.visible_file_tree_width(viewport);
+                let current = f32::from(self.agent_rail_width(window));
+                self.set_agent_rail_width(current - f32::from(delta), viewport, tree_width);
+                cx.notify();
+                return true;
+            }
+            let lean_coexisting = self.view == WorkspaceView::Editor
+                && self
+                    .active_file()
+                    .is_some_and(|file| self.lean_infoview_visible(&file.path, cx))
+                && self
+                    .session
+                    .agent_lean_layout
+                    .unwrap_or(crate::session::RightInspectorLayout::Stacked)
+                    == crate::session::RightInspectorLayout::Stacked;
+            if lean_coexisting {
+                let step = if delta < px(0.) { -0.05 } else { 0.05 };
+                let next = self.agent_lean_split_fraction() + step;
+                self.set_agent_lean_split_fraction(next);
+                cx.notify();
                 return true;
             }
             return false;
@@ -1788,7 +1974,12 @@ impl Workspace {
             return false;
         }
 
-        let content_width = (width - tree_width.unwrap_or_default()).max(px(0.));
+        let agent_width = if self.agent_panel_open() {
+            self.agent_rail_width(window)
+        } else {
+            px(0.)
+        };
+        let content_width = (width - tree_width.unwrap_or_default() - agent_width).max(px(0.));
         if self.view == WorkspaceView::Editor
             && self.active_editor_preview_mode() == crate::session::EditorPreviewMode::Split
             && (in_source || reader.is_some() || self.vim_image_focused(window))
@@ -1837,36 +2028,88 @@ impl Workspace {
                     true
                 }
                 "k" => self.focus_above_terminal(window, cx),
-                _ => false,
+                "l" if self.agent_panel_open() => {
+                    if self.terminal_maximized() {
+                        self.restore_terminal_split();
+                        cx.notify();
+                    }
+                    self.focus_open_agent_panel(window, cx);
+                    true
+                }
+                _ => true,
             };
         }
         if self.agent_panel_focused(window, cx) {
-            if self.agent_panel_composing(cx)
-                || self.agent_panel.session_picker_open
-                || self.agent_panel.completion.is_some()
-            {
+            if self.agent_panel_has_modal_overlay(cx) {
                 return false;
             }
-            if key.key == "h" {
-                let preview = self.view == WorkspaceView::Editor
-                    && self.active_editor_preview_mode()
-                        == crate::session::EditorPreviewMode::Split;
-                if preview {
-                    if let Some(reader) = self.active_markdown_preview() {
-                        reader.update(cx, |reader, cx| reader.focus_content(window, cx));
-                        return true;
+            return match key.key.as_str() {
+                "h" => {
+                    let preview = self.view == WorkspaceView::Editor
+                        && self.active_editor_preview_mode()
+                            == crate::session::EditorPreviewMode::Split;
+                    if preview {
+                        if let Some(reader) = self.active_markdown_preview() {
+                            reader.update(cx, |reader, cx| reader.focus_content(window, cx));
+                            return true;
+                        }
+                        if self.tabs.active().is_some_and(|path| {
+                            self.preview_kind_for(path)
+                                == Some(super::editor_preview::PreviewKind::Svg)
+                        }) {
+                            self.image_ui.image_viewer_focus.focus(window, cx);
+                            return true;
+                        }
                     }
-                    if self.tabs.active().is_some_and(|path| {
-                        self.preview_kind_for(path) == Some(super::editor_preview::PreviewKind::Svg)
-                    }) {
-                        self.image_ui.image_viewer_focus.focus(window, cx);
-                        return true;
-                    }
+                    self.focus_workspace_content(None, window, cx);
+                    true
                 }
-                self.focus_workspace_content(None, window, cx);
-                return true;
-            }
-            return false;
+                "k" => {
+                    let composer_focused = self
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                    let interaction_focused = self.agent_panel.interaction_focus.is_focused(window)
+                        || self
+                            .agent_panel
+                            .interaction_input
+                            .as_ref()
+                            .is_some_and(|input| {
+                                input.read(cx).focus_handle(cx).is_focused(window)
+                            });
+                    if composer_focused {
+                        if !self.focus_agent_interaction(window, cx) {
+                            self.focus_agent_transcript(window, cx);
+                        }
+                    } else if interaction_focused {
+                        self.focus_agent_transcript(window, cx);
+                    }
+                    true
+                }
+                "j" => {
+                    let interaction_focused = self.agent_panel.interaction_focus.is_focused(window)
+                        || self
+                            .agent_panel
+                            .interaction_input
+                            .as_ref()
+                            .is_some_and(|input| {
+                                input.read(cx).focus_handle(cx).is_focused(window)
+                            });
+                    if self.agent_transcript_focused(window, cx) {
+                        if !self.focus_agent_interaction(window, cx)
+                            && self.agent_panel.read_only_session.is_none()
+                        {
+                            self.focus_agent_composer(window, cx);
+                        }
+                    } else if interaction_focused && self.agent_panel.read_only_session.is_none() {
+                        self.focus_agent_composer(window, cx);
+                    }
+                    true
+                }
+                _ => true,
+            };
         }
         let source = self.vim_source(window, cx);
         if source.is_some_and(|file| {

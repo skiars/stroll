@@ -458,6 +458,8 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) pending_interaction_queue: VecDeque<InteractionRequest>,
     pub(crate) interaction_input: Option<Entity<InputState>>,
     pub(crate) interaction_focus: FocusHandle,
+    pub(crate) panel_focus: FocusHandle,
+    pub(crate) transcript_focus: FocusHandle,
     pub(crate) extension_statuses: BTreeMap<String, String>,
     pub(crate) extension_widgets: BTreeMap<String, ExtensionWidget>,
     pub(crate) last_error: Option<String>,
@@ -519,7 +521,6 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) background_sessions: HashMap<u64, BackgroundAgentSession>,
     pub(crate) active_session_key: Option<PathBuf>,
     pub(crate) usage_popover_open: bool,
-    pub(crate) abort_confirm_until: Option<Instant>,
     pub(crate) abort_in_flight: bool,
     pub(crate) applied_prefs_mask: u8,
     pub(crate) last_submitted_draft: Option<(String, Vec<ContextAttachment>)>,
@@ -661,6 +662,8 @@ impl AgentPanelState {
             pending_interaction_queue: VecDeque::new(),
             interaction_input: None,
             interaction_focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
+            transcript_focus: cx.focus_handle(),
             extension_statuses: BTreeMap::new(),
             extension_widgets: BTreeMap::new(),
             last_error: None,
@@ -716,7 +719,6 @@ impl AgentPanelState {
             background_sessions: HashMap::new(),
             active_session_key: None,
             usage_popover_open: false,
-            abort_confirm_until: None,
             abort_in_flight: false,
             applied_prefs_mask: 0,
             last_submitted_draft: None,
@@ -820,7 +822,6 @@ impl AgentPanelState {
         self.interaction_selected = 0;
         self.active_session_key = None;
         self.usage_popover_open = false;
-        self.abort_confirm_until = None;
         self.abort_in_flight = false;
         self.applied_prefs_mask = 0;
         self.last_submitted_draft = None;
@@ -992,12 +993,7 @@ impl Workspace {
 
     pub(in crate::workspace) fn agent_panel_focused(&self, window: &Window, cx: &App) -> bool {
         self.agent_panel_open()
-            && (self
-                .agent_panel
-                .composer_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
+            && (self.agent_panel.panel_focus.contains_focused(window, cx)
                 || self
                     .agent_panel
                     .session_filter
@@ -1009,19 +1005,7 @@ impl Workspace {
                     .file_picker_filter
                     .read(cx)
                     .focus_handle(cx)
-                    .is_focused(window)
-                || self
-                    .agent_panel
-                    .session_rename_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                || self.agent_panel.interaction_focus.is_focused(window)
-                || self
-                    .agent_panel
-                    .interaction_input
-                    .as_ref()
-                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
+                    .is_focused(window))
     }
 
     pub(in crate::workspace) fn agent_panel_composing(&self, cx: &App) -> bool {
@@ -1040,6 +1024,86 @@ impl Workspace {
                 .is_some_and(|input| input.read(cx).is_composing())
     }
 
+    pub(in crate::workspace) fn agent_panel_has_modal_overlay(&self, cx: &App) -> bool {
+        self.agent_panel_composing(cx)
+            || self.agent_panel.session_picker_open
+            || self.agent_panel.file_picker_open
+            || self.agent_panel.renaming_session
+            || self.agent_panel.completion.is_some()
+            || self.agent_panel.usage_popover_open
+    }
+
+    pub(in crate::workspace) fn agent_panel_text_input_focused(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.agent_panel
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .agent_panel
+                .session_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .agent_panel
+                .file_picker_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .agent_panel
+                .session_rename_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .agent_panel
+                .interaction_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(in crate::workspace) fn agent_transcript_focused(&self, window: &Window, cx: &App) -> bool {
+        self.agent_panel_open()
+            && !self.agent_panel_text_input_focused(window, cx)
+            && !self.agent_panel.interaction_focus.is_focused(window)
+            && !self.agent_panel_has_modal_overlay(cx)
+            && self.agent_panel.panel_focus.contains_focused(window, cx)
+    }
+
+    pub(in crate::workspace) fn focus_agent_transcript(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.transcript_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn focus_agent_interaction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.agent_panel.pending_interaction.is_none() {
+            return false;
+        }
+        if let Some(input) = self.agent_panel.interaction_input.clone() {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+        } else {
+            self.agent_panel.interaction_focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(in crate::workspace) fn focus_open_agent_panel(
         &mut self,
         window: &mut Window,
@@ -1053,6 +1117,13 @@ impl Workspace {
         {
             self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
             self.window_session.session_revision += 1;
+        }
+        if self.focus_agent_interaction(window, cx) {
+            return;
+        }
+        if self.agent_panel.read_only_session.is_some() {
+            self.focus_agent_transcript(window, cx);
+            return;
         }
         self.focus_agent_composer(window, cx);
         cx.notify();
@@ -1091,7 +1162,7 @@ impl Workspace {
                 self.window_session.session_revision += 1;
             }
             self.ensure_agent_started(window, cx);
-            self.focus_agent_composer(window, cx);
+            self.focus_open_agent_panel(window, cx);
             cx.notify();
             return;
         }
@@ -1109,7 +1180,7 @@ impl Workspace {
                 self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
             }
             self.ensure_agent_started(window, cx);
-            self.focus_agent_composer(window, cx);
+            self.focus_open_agent_panel(window, cx);
         } else {
             let should_restore_focus =
                 self.agent_panel_focused(window, cx) || window.focused(cx).is_none();
@@ -1209,7 +1280,7 @@ impl Workspace {
             self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
         }
         self.ensure_agent_started(window, cx);
-        self.focus_agent_composer(window, cx);
+        self.focus_open_agent_panel(window, cx);
         super::app_menu::sync_app_menus(cx);
         cx.notify();
     }
@@ -1254,29 +1325,52 @@ impl Workspace {
         let Some(file) = self.active_file() else {
             return;
         };
-        let path = self.agent_display_path(&file.path);
+        let file_path = file.path.clone();
+        let path = self.agent_display_path(&file_path);
         let editor = file.editor.read(cx);
-        let range = editor.selected_range();
-        if range.is_empty() {
-            return;
-        }
-        let text = editor.text();
-        let selected_text = text.slice(range.start..range.end).to_string();
-        let start_pos = text.offset_to_position(range.start);
-        let end_pos = text.offset_to_position(range.end);
+        let vim_visual = self.config.current().keyboard.vim_mode && file.vim.mode().visual();
+        let (start_line, end_line, selected_text) = if vim_visual {
+            let Some(selection) = file.vim.selection_for_agent(editor) else {
+                return;
+            };
+            selection
+        } else {
+            let range = editor.selected_range();
+            if range.is_empty() {
+                return;
+            }
+            let text = editor.text();
+            let selected_text = text.slice(range.start..range.end).to_string();
+            let start_pos = text.offset_to_position(range.start);
+            let end_pos = text.offset_to_position(range.end);
+            let adjusted_end = if end_pos.character == 0 && range.end > range.start {
+                let before = text
+                    .slice(range.start..range.end)
+                    .to_string()
+                    .trim_end_matches(['\r', '\n'])
+                    .len();
+                text.offset_to_position(range.start + before)
+            } else {
+                end_pos
+            };
+            (start_pos.line + 1, adjusted_end.line + 1, selected_text)
+        };
         let attachment = ContextAttachment::Selection {
             path,
-            start_line: start_pos.line + 1,
-            end_line: end_pos.line + 1,
+            start_line,
+            end_line,
             text: selected_text,
         };
         if !self.agent_panel.attachments.contains(&attachment) {
             self.agent_panel.attachments.push(attachment);
         }
+        if vim_visual && let Some(file) = self.files.get_mut(&file_path) {
+            file.vim.exit_visual(&file.editor, cx);
+        }
         if open_and_focus {
             self.open_agent_panel_and_focus(window, cx);
         } else {
-            self.focus_agent_composer(window, cx);
+            self.focus_open_agent_panel(window, cx);
             cx.notify();
         }
     }
@@ -1291,9 +1385,17 @@ impl Workspace {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
         }
-        let display = self.agent_display_path(path);
+        let mut display = self.agent_display_path(path);
         if display.is_empty() {
             return;
+        }
+        if self
+            .repository
+            .as_ref()
+            .is_some_and(|repo| repo.children.contains_key(path))
+            && !display.ends_with('/')
+        {
+            display.push('/');
         }
         let attachment = ContextAttachment::File { path: display };
         if !self.agent_panel.attachments.contains(&attachment) {
@@ -1308,8 +1410,11 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn active_editor_has_selection(&self, cx: &App) -> bool {
-        self.active_file()
-            .is_some_and(|file| !file.editor.read(cx).selected_range().is_empty())
+        let vim_mode = self.config.current().keyboard.vim_mode;
+        self.active_file().is_some_and(|file| {
+            !file.editor.read(cx).selected_range().is_empty()
+                || (vim_mode && file.vim.mode().visual())
+        })
     }
 
     pub(super) fn accepts_agent_drop(&self) -> bool {
@@ -2153,7 +2258,6 @@ impl Workspace {
         };
         self.agent_panel.interaction_input = None;
         self.agent_panel.idle_switch_backup = None;
-        self.agent_panel.abort_confirm_until = None;
         self.agent_panel
             .background_sessions
             .insert(bg.handle.id, bg);
@@ -3591,7 +3695,6 @@ impl Workspace {
         self.send_agent_prompt(DeliveryMode::Normal, window, cx);
     }
 
-    #[allow(dead_code)]
     pub(in crate::workspace) fn handle_composer_escape(
         &mut self,
         window: &mut Window,
@@ -3607,23 +3710,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.agent_panel.is_streaming_or_active() {
-            let now = Instant::now();
-            if self
-                .agent_panel
-                .abort_confirm_until
-                .is_some_and(|until| until > now)
-            {
-                self.abort_agent_run(window, cx);
-            } else {
-                self.agent_panel.abort_confirm_until = Some(now + Duration::from_secs(2));
-                toast::info(window, cx, t!("agent.press_esc_again_to_stop"));
-                cx.notify();
-            }
-            return;
-        }
         if self.agent_panel.pending_edit.is_some() {
             self.cancel_pending_message_edit(window, cx);
+            return;
+        }
+        if self.config.current().keyboard.vim_mode {
+            self.focus_agent_transcript(window, cx);
         }
     }
 
@@ -3636,7 +3728,6 @@ impl Workspace {
             return;
         };
         self.agent_panel.abort_in_flight = true;
-        self.agent_panel.abort_confirm_until = None;
         if let Err(error) = handle.driver.send(AgentCommand::Abort) {
             self.agent_panel.abort_in_flight = false;
             self.set_agent_last_error(Some(error.to_string()), cx);
@@ -4478,6 +4569,9 @@ impl Workspace {
             }
             return;
         }
+        let origin = self
+            .editor_preview_history_location(window, cx)
+            .unwrap_or_else(|| self.locator_history_origin(window, cx));
         if self.view != WorkspaceView::Editor {
             self.switch_view(WorkspaceView::Editor, window, cx);
             if self.view != WorkspaceView::Editor {
@@ -4489,9 +4583,9 @@ impl Workspace {
         }
         self.request_file(
             target.clone(),
-            FileOpen::Select {
-                preview: true,
+            FileOpen::Jump {
                 position,
+                from: origin,
             },
             window,
             cx,
@@ -4580,7 +4674,6 @@ impl Workspace {
                 self.agent_panel.idle_switch_backup = None;
                 self.agent_panel.session_loading = false;
                 self.agent_panel.abort_in_flight = false;
-                self.agent_panel.abort_confirm_until = None;
                 self.agent_panel.run_state = if state.is_compacting {
                     AgentRunState::Compacting
                 } else if state.is_streaming {
@@ -4648,7 +4741,6 @@ impl Workspace {
                 ) {
                     self.agent_panel.session_loading = false;
                     self.agent_panel.abort_in_flight = false;
-                    self.agent_panel.abort_confirm_until = None;
                 }
                 self.agent_panel.snapshot.is_streaming = is_streaming;
                 self.agent_panel.snapshot.is_compacting =
@@ -5025,7 +5117,6 @@ impl Workspace {
             } => {
                 self.agent_panel.snapshot.is_compacting = false;
                 self.agent_panel.abort_in_flight = false;
-                self.agent_panel.abort_confirm_until = None;
                 if !will_retry && matches!(self.agent_panel.run_state, AgentRunState::Compacting) {
                     let is_streaming = self.agent_panel.snapshot.is_streaming;
                     self.agent_panel.run_state = if is_streaming {
@@ -5071,7 +5162,6 @@ impl Workspace {
             AgentEvent::AgentSettled { aborted } => {
                 self.agent_panel.pending_edit_cleanup = None;
                 self.agent_panel.abort_in_flight = false;
-                self.agent_panel.abort_confirm_until = None;
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
@@ -5349,7 +5439,6 @@ impl Workspace {
             AgentEvent::Exited { stderr_tail } => {
                 self.agent_panel.session_loading = false;
                 self.agent_panel.abort_in_flight = false;
-                self.agent_panel.abort_confirm_until = None;
                 self.agent_panel.snapshot.is_streaming = false;
                 if matches!(
                     self.agent_panel.run_state,
@@ -6180,6 +6269,7 @@ impl Workspace {
         div()
             .id("right-inspector-rail")
             .debug_selector(|| "right-inspector-rail".into())
+            .key_context("AgentPanel")
             .relative()
             .flex_none()
             .w(width)

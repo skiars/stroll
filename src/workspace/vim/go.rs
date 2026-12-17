@@ -30,6 +30,9 @@ impl Workspace {
                 return Some(GoScope::ChangedFiles);
             }
         }
+        if self.agent_transcript_focused(window, cx) {
+            return Some(GoScope::AgentTranscript);
+        }
         None
     }
 
@@ -44,7 +47,8 @@ impl Workspace {
             (GoScope::Source, GoCommand::Top)
             | (GoScope::Reader, GoCommand::Top | GoCommand::File)
             | (GoScope::Diff, GoCommand::Top)
-            | (GoScope::ChangedFiles, GoCommand::File) => true,
+            | (GoScope::ChangedFiles, GoCommand::File)
+            | (GoScope::AgentTranscript, GoCommand::Top) => true,
             (GoScope::Source | GoScope::Reader | GoScope::Preview, GoCommand::Tab(_)) => {
                 self.view == WorkspaceView::Editor && self.tabs.paths().len() > 1
             }
@@ -100,6 +104,11 @@ impl Workspace {
         match (scope, command) {
             (GoScope::Source | GoScope::Reader | GoScope::Preview, GoCommand::Tab(forward)) => {
                 self.cycle_tabs(forward, window, cx);
+            }
+            (GoScope::AgentTranscript, GoCommand::Top) => {
+                self.agent_panel
+                    .transcript_view
+                    .update(cx, |view, cx| view.scroll_to_top(cx));
             }
             (GoScope::Reader, GoCommand::Top) => {
                 if let Some(reader) = self.vim_reader(window, cx) {

@@ -866,28 +866,27 @@ fn agent_panel_streaming_steer_followup_and_escape_abort_restores_queue() -> Res
             .update(|_, cx| workspace.read(cx).agent_panel.follow_up_queue == vec!["followup msg"])
     })?;
 
-    // Single Esc while streaming -> sets abort_confirm_until and does NOT abort
-    visual.simulate_keystrokes("escape");
+    // Esc (even pressed twice) while streaming must NOT abort.
+    visual.simulate_keystrokes("escape escape");
     frame(visual);
     visual.update(|_, cx| {
         let ws = workspace.read(cx);
-        assert!(ws.agent_panel.abort_confirm_until.is_some());
         assert!(ws.agent_panel.is_streaming_or_active());
         assert_eq!(ws.agent_panel.steering_queue, vec!["steer msg"]);
         assert_eq!(ws.agent_panel.follow_up_queue, vec!["followup msg"]);
     });
-    let logged_after_first_esc = fs::read_to_string(&log_path)?;
-    assert!(!logged_after_first_esc.contains("\"type\": \"clear_queue\""));
-    assert!(!logged_after_first_esc.contains("\"type\": \"abort\""));
+    let logged_after_esc = fs::read_to_string(&log_path)?;
+    assert!(!logged_after_esc.contains("\"type\": \"clear_queue\""));
+    assert!(!logged_after_esc.contains("\"type\": \"abort\""));
 
-    // Second Esc within 2s -> clear_queue + abort, restoring queued text into composer
-    visual.simulate_keystrokes("escape");
+    // Clicking the explicit Stop button triggers clear_queue + abort and restores queued text.
+    let stop_btn = visual.debug_bounds("agent-stop-button").unwrap();
+    visual.simulate_click(stop_btn.center(), Modifiers::none());
 
     wait(visual, "aborted and queue restored", |visual| {
         visual.update(|_, cx| {
             let ws = workspace.read(cx);
             !ws.agent_panel.is_streaming_or_active()
-                && ws.agent_panel.abort_confirm_until.is_none()
                 && ws.agent_panel.steering_queue.is_empty()
                 && ws.agent_panel.follow_up_queue.is_empty()
                 && ws.agent_panel.composer_input.read(cx).value().as_str()
@@ -6475,7 +6474,7 @@ fn agent_panel_batch2_interaction_queue_draft_protection_double_esc_and_delete()
         })
     })?;
 
-    // Double-Esc abort: first Esc arms 2s window, second Esc sends Abort & sets abort_in_flight.
+    // Esc while streaming must NOT abort; explicit abort_agent_run sends Abort & sets abort_in_flight.
     driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
     wait(visual, "streaming", |visual| {
         visual.update(|_, cx| workspace.read(cx).agent_panel.is_streaming_or_active())
@@ -6484,16 +6483,15 @@ fn agent_panel_batch2_interaction_queue_draft_protection_double_esc_and_delete()
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
             this.handle_composer_escape(window, cx);
-            assert!(this.agent_panel.abort_confirm_until.is_some());
+            this.handle_composer_escape(window, cx);
             assert!(!this.agent_panel.abort_in_flight);
         });
     });
     assert!(driver.take_commands().is_empty());
     visual.update(|window, cx| {
         workspace.update(cx, |this, cx| {
-            this.handle_composer_escape(window, cx);
+            this.abort_agent_run(window, cx);
             assert!(this.agent_panel.abort_in_flight);
-            assert!(this.agent_panel.abort_confirm_until.is_none());
         });
     });
     assert!(driver.take_commands().contains(&AgentCommand::Abort));
@@ -10592,6 +10590,893 @@ fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result
             Some(Path::new("src/alpha.rs")),
             "clicking shifted assistant markdown link at {link_pt:?} must open src/alpha.rs"
         );
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_vim_focus_browse_interactions_popups_and_isolation() -> Result<()> {
+    use super::ReadOnlyAgentSession;
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, InteractionRequest, InteractionResponse,
+            PermissionOption, PermissionOptionKind,
+        },
+    };
+    use crate::workspace::agent_panel::DEFAULT_AGENT_WIDTH;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("README.md"),
+        "# Guide\n\n## Details\n\nBody text\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[keyboard]\nvim_mode = true\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_pi = AgentProfile {
+        id: "pi".into(),
+        label: "Pi".into(),
+        protocol: AgentProtocol::PiRpc,
+        command: "pi".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..Default::default()
+    });
+    let sess_file = fixture.path().join("sess-vim.jsonl");
+    fs::write(&sess_file, "{}\n")?;
+
+    let mut long_items = Vec::new();
+    for i in 0..24 {
+        long_items.push(TranscriptItem::User {
+            id: format!("u-{i}"),
+            text: format!("Question {i} about the codebase"),
+            timestamp_ms: None,
+        });
+        long_items.push(TranscriptItem::Assistant {
+            id: format!("a-{i}"),
+            blocks: vec![AssistantBlock::Text {
+                text: format!(
+                    "Answer {i}:\n\n- Line one for item {i}\n- Line two for item {i}\n- Line three for item {i}\n"
+                ),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: false,
+            timestamp_ms: None,
+        });
+    }
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_pi.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.agent_panel.run_state = AgentRunState::Starting;
+            this.attach_agent_handle(h, window, cx);
+            this.agent_panel.sessions = vec![
+                AgentSessionSummary {
+                    path: sess_file.clone(),
+                    id: "sess-vim".into(),
+                    title: "First Session".into(),
+                    cwd: root.clone(),
+                    updated_at_ms: 200,
+                    message_count: 2,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+                AgentSessionSummary {
+                    path: fixture.path().join("sess-vim-2.jsonl"),
+                    id: "sess-vim-2".into(),
+                    title: "Second Session".into(),
+                    cwd: root.clone(),
+                    updated_at_ms: 100,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+            ];
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-vim".into()),
+            session_file: Some(sess_file),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: long_items,
+    });
+    wait(visual, "long transcript rendered", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .row_count()
+                >= 24
+        })
+    })?;
+
+    // 1. Docs view Ctrl+L / Ctrl+H symmetry.
+    visual.simulate_keystrokes("ctrl-1");
+    wait(visual, "docs view ready", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Docs
+                && ws
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.read(cx).content_focused(window, cx))
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-l");
+    wait(visual, "ctrl-l from docs focuses agent panel", |visual| {
+        visual.update(|window, cx| workspace.read(cx).agent_panel_focused(window, cx))
+    })?;
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "ctrl-h returns to docs reader", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.read(cx).content_focused(window, cx))
+        })
+    })?;
+
+    // 2. Editor view: click into transcript body -> agent_panel_focused & agent_transcript_focused -> Ctrl+H returns.
+    visual.simulate_keystrokes("ctrl-2");
+    wait(visual, "editor active", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Editor
+                && ws
+                    .active_file()
+                    .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    let body_bounds = visual.debug_bounds("agent-body-region").unwrap();
+    visual.simulate_click(body_bounds.center(), Modifiers::none());
+    wait(
+        visual,
+        "clicking transcript focuses agent transcript",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel_focused(window, cx) && ws.agent_transcript_focused(window, cx)
+            })
+        },
+    )?;
+    visual.simulate_keystrokes("ctrl-h");
+    wait(
+        visual,
+        "ctrl-h from transcript returns to editor",
+        |visual| {
+            visual.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+            })
+        },
+    )?;
+
+    // 3. Composer <-> Transcript transitions, Esc/Ctrl+[ while streaming (NO abort!), and Transcript scroll keys.
+    visual.simulate_keystrokes("ctrl-l");
+    wait(visual, "ctrl-l focuses composer", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+    })?;
+
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming active", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.is_streaming_or_active())
+    })?;
+    let _ = driver.take_commands();
+
+    // Esc from composer while streaming does NOT abort and switches to transcript browse mode.
+    visual.simulate_keystrokes("escape");
+    wait(
+        visual,
+        "escape enters transcript without aborting",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_transcript_focused(window, cx) && ws.agent_panel.is_streaming_or_active()
+            })
+        },
+    )?;
+    assert!(driver.take_commands().is_empty());
+
+    // `i` returns to composer; `ctrl-[` returns to transcript without aborting.
+    visual.simulate_keystrokes("i");
+    wait(visual, "i returns to composer", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-[");
+    wait(
+        visual,
+        "ctrl-[ enters transcript without aborting",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_transcript_focused(window, cx) && ws.agent_panel.is_streaming_or_active()
+            })
+        },
+    )?;
+    assert!(driver.take_commands().is_empty());
+
+    // Transcript scrolling: gg -> top, G -> bottom, k / ctrl-u -> scroll up, j / ctrl-d -> scroll down.
+    visual.simulate_keystrokes("g g");
+    wait(visual, "gg scrolls transcript to top", |visual| {
+        visual.update(|_, cx| {
+            let top = workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .list_state()
+                .logical_scroll_top();
+            top.item_ix == 0 && top.offset_in_item == px(0.)
+        })
+    })?;
+    visual.simulate_keystrokes("shift-g");
+    wait(visual, "G scrolls transcript to bottom", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .list_state()
+                .is_following_tail()
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-u");
+    wait(visual, "ctrl-u scrolls transcript up", |visual| {
+        visual.update(|_, cx| {
+            !workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .list_state()
+                .is_following_tail()
+        })
+    })?;
+
+    driver.emit(AgentEvent::AgentSettled { aborted: false });
+    wait(visual, "settled", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).agent_panel.is_streaming_or_active())
+    })?;
+
+    // Ctrl+J from transcript -> composer; Ctrl+K from composer -> transcript.
+    visual.simulate_keystrokes("ctrl-j");
+    wait(visual, "ctrl-j focuses composer", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-k");
+    wait(visual, "ctrl-k focuses transcript", |visual| {
+        visual.update(|window, cx| workspace.read(cx).agent_transcript_focused(window, cx))
+    })?;
+
+    // 4. Ctrl+Arrows resize: works in transcript browse, moves cursor in composer.
+    let initial_width = visual.update(|window, cx| workspace.read(cx).agent_rail_width(window));
+    assert!((f32::from(initial_width) - DEFAULT_AGENT_WIDTH).abs() < 1.0);
+    visual.simulate_keystrokes("ctrl-left");
+    frame(visual);
+    let widened = visual.update(|window, cx| workspace.read(cx).agent_rail_width(window));
+    assert!(widened > initial_width, "ctrl-left should widen agent rail");
+    visual.simulate_keystrokes("ctrl-right");
+    frame(visual);
+    let restored = visual.update(|window, cx| workspace.read(cx).agent_rail_width(window));
+    assert_eq!(restored, initial_width);
+
+    // 5. KeyContext isolation in AgentComposer: Ctrl+W deletes previous word & keeps tab open; Ctrl+G does not open GoToLine; Ctrl+Left moves word cursor without resizing.
+    visual.simulate_keystrokes("ctrl-j");
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("hello world", window, cx);
+                input.set_selected_range(11..11, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("ctrl-w");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_str(),
+            "hello "
+        );
+        assert_eq!(ws.tabs.paths().len(), 1, "ctrl-w must not close editor tab");
+    });
+    visual.simulate_keystrokes("ctrl-g");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(
+            !workspace.read(cx).go_to_line.open,
+            "ctrl-g must not open go_to_line in AgentPanel"
+        );
+    });
+    visual.simulate_keystrokes("ctrl-left");
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.agent_rail_width(window),
+            initial_width,
+            "ctrl-left in composer must not resize rail"
+        );
+        assert_eq!(ws.agent_panel.composer_input.read(cx).cursor(), 0);
+    });
+
+    // 6. Popup guards & Vim keys: completion (@), session picker, file picker, rename.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_input("@");
+    frame(visual);
+    visual.update(|_, cx| assert!(workspace.read(cx).agent_panel.completion.is_some()));
+    visual.simulate_keystrokes("ctrl-n");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.tabs.paths().len(), 1);
+        assert_eq!(
+            ws.agent_panel.completion.as_ref().map(|c| c.selected_index),
+            Some(1),
+            "ctrl-n should advance completion selection"
+        );
+    });
+    visual.simulate_keystrokes("ctrl-p");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            !ws.locator.open,
+            "ctrl-p in completion must not open locator"
+        );
+        assert_eq!(
+            ws.agent_panel.completion.as_ref().map(|c| c.selected_index),
+            Some(0)
+        );
+    });
+    visual.simulate_keystrokes("ctrl-h");
+    frame(visual);
+    visual.update(|window, cx| {
+        assert!(
+            workspace.read(cx).agent_panel_focused(window, cx),
+            "ctrl-h must not steal focus while completion is open"
+        );
+    });
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+    visual.update(|_, cx| assert!(workspace.read(cx).agent_panel.completion.is_none()));
+
+    // Session picker guard & Ctrl+[ close.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_session_picker_open(true, window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("ctrl-h");
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.session_picker_open);
+        assert!(ws.agent_panel_focused(window, cx));
+    });
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+    visual.update(|_, cx| assert!(!workspace.read(cx).agent_panel.session_picker_open));
+
+    // File picker guard & Ctrl+[ close.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_file_picker_open(true, window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("ctrl-h");
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.file_picker_open);
+        assert!(ws.agent_panel_focused(window, cx));
+    });
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+    visual.update(|_, cx| assert!(!workspace.read(cx).agent_panel.file_picker_open));
+
+    // Rename guard & Ctrl+[ cancel.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.begin_rename_agent_session(window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("ctrl-h");
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.renaming_session);
+        assert!(ws.agent_panel_focused(window, cx));
+    });
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+    visual.update(|_, cx| assert!(!workspace.read(cx).agent_panel.renaming_session));
+
+    // 7. Pending interaction routing + y/n/h/j/k/l/Ctrl+[.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "back in editor", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Confirm {
+            id: "confirm-1".into(),
+            title: "Proceed?".into(),
+            message: "Confirm action".into(),
+            timeout_ms: None,
+        },
+    ));
+    wait(visual, "confirm interaction visible", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_some())
+    })?;
+    visual.simulate_keystrokes("ctrl-l");
+    wait(visual, "ctrl-l focuses interaction bar", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .interaction_focus
+                .is_focused(window)
+        })
+    })?;
+    visual.simulate_keystrokes("y");
+    frame(visual);
+    assert!(
+        driver
+            .take_commands()
+            .contains(&AgentCommand::RespondInteraction(
+                InteractionResponse::Confirm {
+                    id: "confirm-1".into(),
+                    confirmed: true,
+                }
+            ))
+    );
+
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Confirm {
+            id: "confirm-2".into(),
+            title: "Proceed again?".into(),
+            message: String::new(),
+            timeout_ms: None,
+        },
+    ));
+    wait(visual, "second confirm interaction visible", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_some())
+    })?;
+    visual.simulate_keystrokes("ctrl-k");
+    // Move to transcript then back down with ctrl-j into interaction bar, then press 'n' -> confirmed: false.
+    wait(visual, "ctrl-k moved to transcript", |visual| {
+        visual.update(|window, cx| workspace.read(cx).agent_transcript_focused(window, cx))
+    })?;
+    visual.simulate_keystrokes("ctrl-j");
+    wait(visual, "ctrl-j moved to interaction bar", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .interaction_focus
+                .is_focused(window)
+        })
+    })?;
+    visual.simulate_keystrokes("n");
+    frame(visual);
+    assert!(
+        driver
+            .take_commands()
+            .contains(&AgentCommand::RespondInteraction(
+                InteractionResponse::Confirm {
+                    id: "confirm-2".into(),
+                    confirmed: false,
+                }
+            ))
+    );
+
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Permission {
+            id: "perm-1".into(),
+            title: "Allow write?".into(),
+            detail: None,
+            locations: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    id: "deny".into(),
+                    label: "Deny".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+        },
+    ));
+    wait(visual, "permission interaction visible", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_some())
+    })?;
+    visual.simulate_keystrokes("ctrl-k");
+    visual.simulate_keystrokes("ctrl-j");
+    visual.simulate_keystrokes("j");
+    frame(visual);
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).agent_panel.interaction_selected, 1));
+    visual.simulate_keystrokes("k");
+    frame(visual);
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).agent_panel.interaction_selected, 0));
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+    assert!(
+        driver
+            .take_commands()
+            .contains(&AgentCommand::RespondInteraction(
+                InteractionResponse::Cancel {
+                    id: "perm-1".into(),
+                }
+            ))
+    );
+
+    // 8. Read-only session: Ctrl+L focuses transcript_focus and Ctrl+H returns.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "editor focused before readonly test", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.read_only_session = Some(ReadOnlyAgentSession {
+                session_id: "ro-1".into(),
+                reason: "Occupied".into(),
+                can_rpc_read: false,
+                can_fork: false,
+                refreshing: false,
+            });
+            cx.notify();
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("ctrl-l");
+    wait(
+        visual,
+        "ctrl-l focuses readonly agent transcript",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel_focused(window, cx) && ws.agent_transcript_focused(window, cx)
+            })
+        },
+    )?;
+    visual.simulate_keystrokes("ctrl-h");
+    wait(
+        visual,
+        "ctrl-h returns from readonly agent to editor",
+        |visual| {
+            visual.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .active_file()
+                    .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+            })
+        },
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_vim_space_a_visual_selection_and_jump_history() -> Result<()> {
+    use super::ContextAttachment;
+    use crate::workspace::vim::source::Mode;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "alpha one\nbeta two\ngamma three\ndelta four\nepsilon five\n",
+    )?;
+    fs::write(
+        root.join("src/other.rs"),
+        "pub fn first() {}\npub fn second() {}\n",
+    )?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[keyboard]\nvim_mode = true\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    wait(visual, "editor focused", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+
+    // 1. Space a a opens Agent panel; Space a x toggles expanded width.
+    visual.simulate_keystrokes("space a a");
+    wait(visual, "space a a opened agent panel", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel_open() && ws.agent_panel_focused(window, cx)
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "returned to editor", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.simulate_keystrokes("space a x");
+    frame(visual);
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).session.agent_expanded, Some(true)));
+    visual.simulate_keystrokes("space a x");
+    frame(visual);
+    visual.update(|_, cx| assert_eq!(workspace.read(cx).session.agent_expanded, None));
+
+    // 2. Space a c attaches active editor file.
+    visual.simulate_keystrokes("space a c");
+    wait(visual, "space a c attached active file", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel_focused(window, cx)
+                && ws.agent_panel.attachments
+                    == vec![ContextAttachment::File {
+                        path: "src/lib.rs".into(),
+                    }]
+        })
+    })?;
+
+    // 3. Space a c from FileTree attaches selected entry.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "back in editor", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_tree(PathBuf::from("README.md"), window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("space a c");
+    wait(visual, "space a c from tree attached README.md", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .attachments
+                .contains(&ContextAttachment::File {
+                    path: "README.md".into(),
+                })
+        })
+    })?;
+
+    // 4. Space a o opens session picker.
+    visual.simulate_keystrokes("ctrl-h");
+    frame(visual);
+    visual.simulate_keystrokes("space a o");
+    wait(visual, "space a o opened session picker", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_open)
+    })?;
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
+
+    // 5. VisualLine (V) and VisualBlock (Ctrl+V) via Space a s: exact line bounds & exits Visual mode.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "editor focused for visual tests", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| this.agent_panel.attachments.clear());
+    });
+    visual.simulate_keystrokes("g g shift-v space a s");
+    wait(visual, "single-line VisualLine attached", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).agent_panel.attachments.is_empty())
+    })?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.agent_panel.attachments[0],
+            ContextAttachment::Selection {
+                path: "src/lib.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                text: "alpha one".into(),
+            }
+        );
+        assert_eq!(ws.active_file().unwrap().vim.mode(), Mode::Normal);
+    });
+
+    // Multi-line VisualBlock (Ctrl+V): rows 1-2, cols 0..4 ("alph\nbeta").
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "back in editor for VisualBlock", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| this.agent_panel.attachments.clear());
+    });
+    visual.simulate_keystrokes("g g 0 ctrl-v j l l l space a s");
+    wait(visual, "VisualBlock attached", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).agent_panel.attachments.is_empty())
+    })?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.agent_panel.attachments[0],
+            ContextAttachment::Selection {
+                path: "src/lib.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                text: "alph\nbeta".into(),
+            }
+        );
+        assert_eq!(ws.active_file().unwrap().vim.mode(), Mode::Normal);
+    });
+
+    // 6. Agent file link jump history (Ctrl+O / Ctrl+I).
+    visual.simulate_keystrokes("ctrl-h");
+    wait(visual, "back in editor for jump test", |visual| {
+        visual.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
+        })
+    })?;
+    visual.simulate_keystrokes("4 shift-g");
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_repo_path("src/other.rs", Some(2), window, cx);
+        });
+    });
+    wait(visual, "jumped to src/other.rs", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.path == Path::new("src/other.rs"))
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-o");
+    wait(visual, "ctrl-o returned to src/lib.rs", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.path == Path::new("src/lib.rs"))
+        })
+    })?;
+    visual.simulate_keystrokes("ctrl-i");
+    wait(visual, "ctrl-i replayed src/other.rs", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .is_some_and(|f| f.path == Path::new("src/other.rs"))
+        })
+    })?;
+
+    // 7. Space a a closes Agent panel.
+    visual.simulate_keystrokes("space a a");
+    wait(visual, "space a a closed agent panel", |visual| {
+        visual.update(|_, cx| !workspace.read(cx).agent_panel_open())
     })?;
 
     Ok(())

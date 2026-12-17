@@ -14,7 +14,10 @@ use alacritty_terminal::{
     term::{Config, Osc52, TermMode, cell::Flags, color::Colors},
     vte::{
         Parser,
-        ansi::{Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb as VtRgb},
+        ansi::{
+            ClearMode, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor,
+            Rgb as VtRgb,
+        },
     },
 };
 
@@ -573,6 +576,20 @@ impl Emulator {
 
     pub(crate) fn copy(&self) -> Option<String> {
         self.term.selection_to_string()
+    }
+
+    pub(crate) fn clear(&mut self, live: bool) {
+        self.clear_selection();
+        self.scrollback_snapshot.take();
+        if !self.in_alternate_screen() {
+            self.term.clear_screen(ClearMode::All);
+            self.term.grid_mut().cursor.point = Point::new(Line(0), Column(0));
+            if live {
+                self.send(b"\x0c".to_vec());
+            }
+        }
+        self.term.clear_screen(ClearMode::Saved);
+        self.term.scroll_display(Scroll::Bottom);
     }
 }
 

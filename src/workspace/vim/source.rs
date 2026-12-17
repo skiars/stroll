@@ -1358,6 +1358,55 @@ impl Source {
         Some((r1.min(r2), r1.max(r2)))
     }
 
+    pub(in crate::workspace) fn selection_for_agent(
+        &self,
+        editor: &EditorState,
+    ) -> Option<(u32, u32, String)> {
+        if !self.mode.visual() {
+            return None;
+        }
+        let text = editor.text();
+        if self.mode == Mode::VisualBlock {
+            let span = self.block(editor)?;
+            let selected_text = span
+                .slices(text, editor.tab_width())
+                .map(|slice| slice.selected)
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some((span.first as u32 + 1, span.last as u32 + 1, selected_text));
+        }
+        let range = editor.selected_range();
+        if range.is_empty() {
+            return None;
+        }
+        let (end_offset, selected_text) = if self.mode == Mode::VisualLine {
+            let slice = text.slice(range.start..range.end).to_string();
+            let trimmed = slice
+                .strip_suffix("\r\n")
+                .or_else(|| slice.strip_suffix('\n'));
+            if let Some(trimmed) = trimmed {
+                (range.start + trimmed.len(), trimmed.to_owned())
+            } else {
+                (range.end, slice)
+            }
+        } else {
+            let end_pos = text.offset_to_position(range.end);
+            let end_offset = if end_pos.character == 0 && range.end > range.start {
+                previous(text, range.end)
+            } else {
+                range.end
+            };
+            (end_offset, text.slice(range.start..range.end).to_string())
+        };
+        let start_line = text.offset_to_position(range.start).line + 1;
+        let end_line = text.offset_to_position(end_offset).line + 1;
+        Some((start_line, end_line, selected_text))
+    }
+
+    pub(in crate::workspace) fn exit_visual(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        state.update(cx, |editor, cx| self.exit_visual_mode(editor, cx));
+    }
+
     pub(super) fn exit_visual_mode(
         &mut self,
         editor: &mut EditorState,

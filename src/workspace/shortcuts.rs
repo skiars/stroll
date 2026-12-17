@@ -235,7 +235,7 @@ fn rules() -> Vec<Rule> {
         "workspace.open_locator",
         "secondary-p",
         OpenLocator,
-        Some("!Terminal && !SettingsPage")
+        Some("!Terminal && !SettingsPage && !AgentCompletion && !AgentPicker")
     );
     bind!(
         "app.settings",
@@ -324,7 +324,7 @@ fn rules() -> Vec<Rule> {
         ToggleWrap,
         Some(OUTSIDE_TERMINAL)
     );
-    let editor_tabs = Some("WorkspaceEditor && !Terminal && !Locator");
+    let editor_tabs = Some("WorkspaceEditor && !Terminal && !Locator && !AgentPanel");
     bind!("file.close_tab", "secondary-w", CloseTab, editor_tabs);
     bind!("file.next_tab", "ctrl-tab", NextTab, editor_tabs);
     bind!(
@@ -333,7 +333,12 @@ fn rules() -> Vec<Rule> {
         PreviousTab,
         editor_tabs
     );
-    bind!("file.new", "secondary-n", NewFile, None);
+    bind!(
+        "file.new",
+        "secondary-n",
+        NewFile,
+        Some("!AgentCompletion && !AgentPicker")
+    );
     bind!("window.new", "secondary-shift-n", NewWindow, None);
     bind!(
         "file.open",
@@ -432,7 +437,7 @@ fn rules() -> Vec<Rule> {
         "editor.go_to_line",
         "ctrl-g",
         GoToLine,
-        Some("WorkspaceEditor && !Terminal && !Locator && !LargeFile")
+        Some("WorkspaceEditor && !Terminal && !Locator && !LargeFile && !AgentPanel")
     );
     unassigned!(
         "editor.toggle_inlay_hints",
@@ -452,7 +457,7 @@ fn rules() -> Vec<Rule> {
     unassigned!(
         "editor.toggle_language_wrap",
         ToggleLanguageWrap,
-        Some("WorkspaceEditor && !Terminal && !Locator")
+        Some("WorkspaceEditor && !Terminal && !Locator && !AgentPanel")
     );
     bind!(
         "lean.toggle_infoview",
@@ -648,6 +653,25 @@ fn fixed_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", file_tree::NavigateTree::Down, Some(FILE_TREE)),
         KeyBinding::new("left", file_tree::NavigateTree::Left, Some(FILE_TREE)),
         KeyBinding::new("right", file_tree::NavigateTree::Right, Some(FILE_TREE)),
+        KeyBinding::new(
+            "ctrl-w",
+            input::DeleteToPreviousWordStart,
+            Some("AgentComposer"),
+        ),
+        KeyBinding::new(
+            "ctrl-n",
+            input::MoveDown,
+            Some(
+                "AgentCompletion || AgentPicker || (AgentCompletion > Input) || (AgentPicker > Input)",
+            ),
+        ),
+        KeyBinding::new(
+            "ctrl-p",
+            input::MoveUp,
+            Some(
+                "AgentCompletion || AgentPicker || (AgentCompletion > Input) || (AgentPicker > Input)",
+            ),
+        ),
     ];
     for (key, action) in [
         ("tab", NavigateLocator::NextTab),

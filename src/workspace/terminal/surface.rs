@@ -19,7 +19,7 @@ use gpui_component::{
 
 use super::{
     super::{clipboard_images, file_tabs::TabDrag, toast, tree_transfer::TreeDrag},
-    CopyTerminal, FindInTerminal, PasteTerminal,
+    ClearTerminal, CopyTerminal, FindInTerminal, PasteTerminal,
 };
 use crate::remote::{RepoPath, SshSession};
 use crate::repository::Repository;
@@ -700,6 +700,17 @@ impl Session {
         true
     }
 
+    fn clear_terminal(&mut self, cx: &mut Context<Self>) {
+        let live = matches!(self.status, Status::Starting | Status::Running);
+        if let Some(emulator) = &mut self.emulator {
+            emulator.clear(live);
+            self.dirty = true;
+            self.find.matches = Default::default();
+            self.schedule_find_refresh(cx);
+            cx.notify();
+        }
+    }
+
     fn can_paste(&self) -> bool {
         self.emulator.is_some() && matches!(self.status, Status::Starting | Status::Running)
     }
@@ -1155,6 +1166,9 @@ impl Render for Session {
                     }))
                     .on_action(cx.listener(|this, _: &PasteTerminal, window, cx| {
                         this.paste_clipboard(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| {
+                        this.clear_terminal(cx);
                     }))
                     .on_key_down(cx.listener(Self::focused_key))
                     .on_any_mouse_down(cx.listener(Self::mouse_down))

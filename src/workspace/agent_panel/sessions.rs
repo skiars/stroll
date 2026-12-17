@@ -175,6 +175,8 @@ impl Workspace {
         let current_count = current_project.len();
         let has_other_projects = !other_projects.is_empty();
         let show_all = self.agent_panel.sessions_show_all_projects && has_other_projects;
+        window.prevent_default();
+        cx.stop_propagation();
         let count = if show_all {
             current_count + other_projects.len()
         } else {
@@ -183,8 +185,6 @@ impl Workspace {
         if count == 0 {
             return;
         }
-        window.prevent_default();
-        cx.stop_propagation();
         let current = self.agent_panel.session_picker_selected.min(count - 1);
         let next = if delta >= 0 {
             (current + 1) % count
@@ -514,12 +514,43 @@ impl Workspace {
         }
         let has_rows = !list_children.is_empty();
 
+        let nav_down_ws = workspace.clone();
+        let nav_up_ws = workspace.clone();
+        let key_escape_ws = workspace.clone();
+        let key_escape_popup = popup.clone();
+        let mut picker_context = KeyContext::default();
+        picker_context.add("AgentPanel");
+        picker_context.add("AgentPicker");
+
         v_flex()
             .id("agent-session-picker")
             .debug_selector(|| "agent-session-picker".into())
+            .key_context(picker_context)
             .w(width)
             .max_h(px(280.))
             .overflow_hidden()
+            .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                let ctrl_only =
+                    mods.control && !mods.shift && !mods.alt && !mods.platform && !mods.function;
+                if ctrl_only && matches!(event.keystroke.key.as_str(), "n" | "j") {
+                    _ = nav_down_ws.update(cx, |this, cx| {
+                        this.move_agent_session_picker_selection(1, window, cx);
+                    });
+                } else if ctrl_only && matches!(event.keystroke.key.as_str(), "p" | "k") {
+                    _ = nav_up_ws.update(cx, |this, cx| {
+                        this.move_agent_session_picker_selection(-1, window, cx);
+                    });
+                } else if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    _ = key_escape_ws.update(cx, |this, cx| {
+                        this.set_agent_session_picker_open(false, window, cx);
+                        this.focus_open_agent_panel(window, cx);
+                    });
+                    _ = key_escape_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                }
+            })
             .capture_action(move |_: &MoveDown, window, cx| {
                 _ = move_down_ws.update(cx, |this, cx| {
                     this.move_agent_session_picker_selection(1, window, cx);
@@ -561,7 +592,7 @@ impl Workspace {
                 cx.stop_propagation();
                 _ = escape_ws.update(cx, |this, cx| {
                     this.set_agent_session_picker_open(false, window, cx);
-                    this.focus_agent_composer(window, cx);
+                    this.focus_open_agent_panel(window, cx);
                 });
                 _ = escape_popup.update(cx, |state, cx| state.dismiss(window, cx));
             })
