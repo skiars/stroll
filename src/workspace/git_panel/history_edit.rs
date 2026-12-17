@@ -1431,6 +1431,7 @@ impl GitPanel {
         let path = path.to_owned();
         Some(
             PopupMenuItem::new(t!("git.history_edit_stage_resolution"))
+                .icon(IconName::Check)
                 .disabled(self.writes_busy(cx))
                 .on_click(move |_, window, cx| {
                     _ = owner.update(cx, |panel, cx| {

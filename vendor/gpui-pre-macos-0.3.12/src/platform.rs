@@ -32,7 +32,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
-    NSControlStateValueOn, NSCursor, NSDocumentController, NSEventModifierFlags, NSMenu,
+    NSControlStateValueOn, NSCursor, NSDocumentController, NSEventModifierFlags, NSImage, NSMenu,
     NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScroller,
     NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
@@ -421,6 +421,22 @@ impl MacPlatform {
         }
     }
 
+    fn apply_menu_icon(item: &NSMenuItem, icon: Option<&gpui::MenuIcon>) {
+        if Self::os_version() < Version::new(11, 0, 0) {
+            return;
+        }
+        let Some(symbol) = icon.and_then(|icon| icon.sf_symbol.as_deref()) else {
+            return;
+        };
+        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            None,
+        ) {
+            image.setTemplate(true);
+            item.setImage(Some(&image));
+        }
+    }
+
     unsafe fn create_menu_item(
         &self,
         item: &OwnedMenuItem,
@@ -439,6 +455,7 @@ impl MacPlatform {
                     os_action,
                     checked,
                     disabled,
+                    icon,
                 } => {
                     let keystrokes = menu_key_binding(
                         keymap,
@@ -518,6 +535,7 @@ impl MacPlatform {
                         item.setState(NSControlStateValueOn);
                     }
                     item.setEnabled(!disabled);
+                    Self::apply_menu_icon(&item, icon.as_ref());
 
                     let tag = actions.len() as NSInteger;
                     item.setTag(tag);
@@ -528,6 +546,7 @@ impl MacPlatform {
                     name,
                     items,
                     disabled,
+                    icon,
                 }) => {
                     let item = NSMenuItem::new(self.1);
                     let submenu = NSMenu::new(self.1);
@@ -538,6 +557,7 @@ impl MacPlatform {
                     item.setSubmenu(Some(&submenu));
                     item.setEnabled(!disabled);
                     item.setTitle(&NSString::from_str(name));
+                    Self::apply_menu_icon(&item, icon.as_ref());
                     item
                 }
                 OwnedMenuItem::SystemMenu(OwnedOsMenu { name, menu_type }) => {

@@ -184,11 +184,11 @@ impl Session {
                     LinkTarget::Web(url) => {
                         PopupMenuItem::link(t!("terminal.open_link"), url.to_string())
                     }
-                    file => {
-                        PopupMenuItem::new(t!("terminal.open_link")).on_click(move |_, _, cx| {
+                    file => PopupMenuItem::new(t!("terminal.open_link"))
+                        .icon(IconName::FileInput)
+                        .on_click(move |_, _, cx| {
                             _ = open.update(cx, |_, cx| Self::open_link(&file, cx));
-                        })
-                    }
+                        }),
                 })
                 .item(
                     PopupMenuItem::new(t!("terminal.copy_link"))

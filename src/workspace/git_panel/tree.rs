@@ -1360,53 +1360,58 @@ impl GitPanel {
                                         let expand = view.clone();
                                         let fold = view.clone();
                                         let unfold = view.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(t!("git.show_matching_files"))
-                                                .checked(only_matching)
-                                                .on_click(move |_, _, cx| {
-                                                    _ = toggle.update(cx, |this, cx| {
-                                                        this.only_matching = !this.only_matching;
-                                                        this.sync_documents(cx);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new(t!("git.collapse_directories"))
-                                                .on_click(move |_, _, cx| {
-                                                    _ = collapse.update(cx, |this, cx| {
-                                                        this.set_directories(true, cx)
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("git.expand_directories"))
-                                                .on_click(move |_, _, cx| {
-                                                    _ = expand.update(cx, |this, cx| {
-                                                        this.set_directories(false, cx)
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new(t!("git.collapse_diffs")).on_click(
-                                                move |_, _, cx| {
-                                                    _ = fold.update(cx, |this, cx| {
-                                                        this.set_files_collapsed(true, cx)
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("git.expand_diffs")).on_click(
-                                                move |_, _, cx| {
-                                                    _ = unfold.update(cx, |this, cx| {
-                                                        this.set_files_collapsed(false, cx)
-                                                    });
-                                                },
-                                            ),
-                                        )
+                                        menu.check_side(gpui_component::Side::Right)
+                                            .item(
+                                                PopupMenuItem::new(t!("git.show_matching_files"))
+                                                    .icon(IconName::ListFilter)
+                                                    .checked(only_matching)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = toggle.update(cx, |this, cx| {
+                                                            this.only_matching =
+                                                                !this.only_matching;
+                                                            this.sync_documents(cx);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(t!("git.collapse_directories"))
+                                                    .icon(IconName::ChevronsDownUp)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = collapse.update(cx, |this, cx| {
+                                                            this.set_directories(true, cx)
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(t!("git.expand_directories"))
+                                                    .icon(IconName::ChevronsUpDown)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = expand.update(cx, |this, cx| {
+                                                            this.set_directories(false, cx)
+                                                        });
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(t!("git.collapse_diffs"))
+                                                    .icon(IconName::FoldVertical)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = fold.update(cx, |this, cx| {
+                                                            this.set_files_collapsed(true, cx)
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(t!("git.expand_diffs"))
+                                                    .icon(IconName::UnfoldVertical)
+                                                    .on_click(move |_, _, cx| {
+                                                        _ = unfold.update(cx, |this, cx| {
+                                                            this.set_files_collapsed(false, cx)
+                                                        });
+                                                    }),
+                                            )
                                     }
                                 }),
                             )

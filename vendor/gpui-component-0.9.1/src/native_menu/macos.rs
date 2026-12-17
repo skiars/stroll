@@ -170,12 +170,20 @@ fn build_menu<'a>(
             NativeMenuItem::Submenu {
                 label,
                 disabled,
+                icon,
                 items,
             } => {
                 let ns_item = NSMenuItem::new(mtm);
                 let submenu = build_menu(items, asset_source, target, mtm, actions);
                 ns_item.setTitle(&NSString::from_str(label));
                 ns_item.setEnabled(!*disabled);
+                if let Some(icon) = icon {
+                    if let Some(ns_image) = ns_image_for_icon(icon, asset_source) {
+                        ns_image.setSize(NSSize::new(MENU_IMAGE_SIZE, MENU_IMAGE_SIZE));
+                        ns_image.setTemplate(true);
+                        ns_item.setImage(Some(&ns_image));
+                    }
+                }
                 ns_item.setSubmenu(Some(&submenu));
                 menu.addItem(&ns_item);
             }

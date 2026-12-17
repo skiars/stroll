@@ -309,6 +309,7 @@ impl Workspace {
                                     let ws_rename = actions_ws.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(t!("agent.rename_session"))
+                                            .icon(IconName::Pencil)
                                             .disabled(running || !has_handle)
                                             .on_click(move |_, window, cx| {
                                                 _ = ws_rename.update(cx, |this, cx| {
@@ -321,6 +322,7 @@ impl Workspace {
                                         let ws_fork = actions_ws.clone();
                                         menu = menu.item(
                                             PopupMenuItem::new(t!("agent.fork_session"))
+                                                .icon(IconName::GitFork)
                                                 .disabled(running)
                                                 .on_click(move |_, window, cx| {
                                                     _ = ws_fork.update(cx, |this, cx| {
@@ -338,6 +340,7 @@ impl Workspace {
                                         if let Some(sid) = session_id {
                                             menu = menu.item(
                                                 PopupMenuItem::new(t!("agent.copy_session_id"))
+                                                    .icon(IconName::Hash)
                                                     .on_click(move |_, window, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(sid.clone()),
@@ -353,6 +356,7 @@ impl Workspace {
                                         if let Some(link) = deeplink {
                                             menu = menu.item(
                                                 PopupMenuItem::new(t!("agent.copy_deeplink"))
+                                                    .icon(IconName::Link2)
                                                     .on_click(move |_, window, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(link.clone()),
@@ -368,6 +372,7 @@ impl Workspace {
                                         if let Some(cmd) = resume_cmd {
                                             menu = menu.item(
                                                 PopupMenuItem::new(t!("agent.copy_resume_command"))
+                                                    .icon(IconName::Terminal)
                                                     .on_click(move |_, window, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(cmd.clone()),
@@ -386,6 +391,7 @@ impl Workspace {
                                     let ws_restart = actions_ws.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(t!("agent.restart_session"))
+                                            .icon(IconName::RotateCcw)
                                             .disabled(!has_repo)
                                             .on_click(move |_, window, cx| {
                                                 _ = ws_restart.update(cx, |this, cx| {

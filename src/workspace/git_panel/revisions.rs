@@ -258,9 +258,11 @@ impl Render for RevisionDialog {
 }
 
 fn custom_item(label: impl Into<SharedString>, panel: WeakEntity<GitPanel>) -> PopupMenuItem {
-    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-        _ = panel.update(cx, |this, cx| this.open_revision_dialog(window, cx));
-    })
+    PopupMenuItem::new(label)
+        .icon(IconName::GitCompareArrows)
+        .on_click(move |_, window, cx| {
+            _ = panel.update(cx, |this, cx| this.open_revision_dialog(window, cx));
+        })
 }
 
 impl GitPanel {
@@ -323,13 +325,15 @@ impl GitPanel {
                     let view = weak.clone();
                     menu.item(custom_item(t!("git.custom_comparison"), weak.clone()))
                         .when_some(previous.clone(), |menu, previous| {
-                            menu.item(PopupMenuItem::new(t!("git.return_to_comparison")).on_click(
-                                move |_, window, cx| {
-                                    _ = view.update(cx, |this, cx| {
-                                        this.load_review(previous.clone(), false, window, cx)
-                                    });
-                                },
-                            ))
+                            menu.item(
+                                PopupMenuItem::new(t!("git.return_to_comparison"))
+                                    .icon(IconName::ArrowLeft)
+                                    .on_click(move |_, window, cx| {
+                                        _ = view.update(cx, |this, cx| {
+                                            this.load_review(previous.clone(), false, window, cx)
+                                        });
+                                    }),
+                            )
                         })
                 });
             return Some(
@@ -360,6 +364,7 @@ impl GitPanel {
                     .tooltip(label)
                     .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.check_side(gpui_component::Side::Right);
                         if parents.len() > 1 {
                             for (ix, parent) in parents.iter().enumerate() {
                                 let view = weak.clone();
@@ -414,6 +419,7 @@ impl GitPanel {
                     .dropdown_caret(true)
                     .accessibility_label(t!("git.comparison_mode"))
                     .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.check_side(gpui_component::Side::Right);
                         if editable {
                             for mode in [Mode::All, Mode::Staged, Mode::Unstaged] {
                                 let view = weak.clone();

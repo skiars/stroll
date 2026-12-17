@@ -2407,6 +2407,7 @@ pub(super) fn render_conflict_toolbar(
                                     "conflict.accept_all_ours",
                                     label = &short_ours
                                 ))
+                                .icon(IconName::CheckCheck)
                                 .disabled(no_conflicts)
                                 .on_click(move |_, window, cx| {
                                     _ = weak_ours.update(cx, |this, cx| {
@@ -2424,6 +2425,7 @@ pub(super) fn render_conflict_toolbar(
                                     "conflict.accept_all_theirs",
                                     label = &short_theirs
                                 ))
+                                .icon(IconName::CheckCheck)
                                 .disabled(no_conflicts)
                                 .on_click(move |_, window, cx| {
                                     _ = weak_theirs.update(cx, |this, cx| {

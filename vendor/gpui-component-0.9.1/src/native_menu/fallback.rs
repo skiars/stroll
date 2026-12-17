@@ -125,10 +125,15 @@ fn build_popup(
                 NativeMenuItem::Submenu {
                     label,
                     disabled,
+                    icon,
                     items,
                 } => {
                     let submenu = build_popup(items, action_context.clone(), window, cx);
-                    menu.item(PopupMenuItem::submenu(label, submenu).disabled(disabled))
+                    let mut item = PopupMenuItem::submenu(label, submenu).disabled(disabled);
+                    if let Some(icon) = icon {
+                        item = item.icon(*icon);
+                    }
+                    menu.item(item)
                 }
             };
         }

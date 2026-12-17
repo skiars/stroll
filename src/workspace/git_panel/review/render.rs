@@ -356,8 +356,10 @@ impl GitPanel {
             let fold_view = view.clone();
             let apply_view = view.clone();
             let menu = menu
+                .check_side(gpui_component::Side::Right)
                 .item(
                     PopupMenuItem::new(t!("git.ignore_whitespace"))
+                        .icon(IconName::Pilcrow)
                         .checked(whitespace)
                         .on_click(move |_, window, cx| {
                             _ = whitespace_view
@@ -366,6 +368,7 @@ impl GitPanel {
                 )
                 .item(
                     PopupMenuItem::new(t!("git.split_diff"))
+                        .icon(IconName::Columns2)
                         .checked(split)
                         .on_click(move |_, _, cx| {
                             _ = split_view.update(cx, |this, cx| {
@@ -376,6 +379,7 @@ impl GitPanel {
                 )
                 .item(
                     PopupMenuItem::new(t!("git.wrap_diff"))
+                        .icon(IconName::TextWrap)
                         .checked(wrap)
                         .on_click(move |_, window, cx| {
                             _ = wrap_view.update(cx, |this, cx| this.toggle_wrap(window, cx));
@@ -395,26 +399,31 @@ impl GitPanel {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(t!("git.previous_hunk")).on_click(move |_, _, cx| {
-                        _ = previous.update(cx, |this, cx| {
-                            this.pending_file_reveal = None;
-                            this.pending_hunk_navigation = None;
-                            this.diff.update(cx, |diff, cx| diff.previous_change(cx))
-                        });
-                    }),
+                    PopupMenuItem::new(t!("git.previous_hunk"))
+                        .icon(IconName::ArrowUp)
+                        .on_click(move |_, _, cx| {
+                            _ = previous.update(cx, |this, cx| {
+                                this.pending_file_reveal = None;
+                                this.pending_hunk_navigation = None;
+                                this.diff.update(cx, |diff, cx| diff.previous_change(cx))
+                            });
+                        }),
                 )
                 .item(
-                    PopupMenuItem::new(t!("git.next_hunk")).on_click(move |_, _, cx| {
-                        _ = next.update(cx, |this, cx| {
-                            this.pending_file_reveal = None;
-                            this.pending_hunk_navigation = None;
-                            this.diff.update(cx, |diff, cx| diff.next_change(cx))
-                        });
-                    }),
+                    PopupMenuItem::new(t!("git.next_hunk"))
+                        .icon(IconName::ArrowDown)
+                        .on_click(move |_, _, cx| {
+                            _ = next.update(cx, |this, cx| {
+                                this.pending_file_reveal = None;
+                                this.pending_hunk_navigation = None;
+                                this.diff.update(cx, |diff, cx| diff.next_change(cx))
+                            });
+                        }),
                 )
                 .separator()
                 .item(
                     PopupMenuItem::new(t!("git.collapse_closed_folder_diffs"))
+                        .icon(IconName::ChevronsDownUp)
                         .disabled(!has_closed_folders)
                         .on_click(move |_, _, cx| {
                             _ = fold_view
@@ -1167,11 +1176,15 @@ impl GitPanel {
                     )
                     .dropdown_menu(move |mut menu, window, cx| {
                         let path_copy = path.clone();
-                        menu = menu.item(PopupMenuItem::new(t!("git.copy_path")).on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
-                            },
-                        ));
+                        menu = menu.item(
+                            PopupMenuItem::new(t!("git.copy_path"))
+                                .icon(IconName::Link2)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        path_copy.clone(),
+                                    ));
+                                }),
+                        );
                         for (side, label) in [
                             (Side::Old, t!("git.view_before")),
                             (Side::New, t!("git.view_after")),
@@ -1182,37 +1195,43 @@ impl GitPanel {
                                     (*diff_side == DiffSide::Original) == (side == Side::Old)
                                 })
                                 .map_or(1, |(_, line)| line);
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    _ = view.update(cx, |this, cx| {
-                                        this.open_layer_snapshot(
-                                            ix,
-                                            this.document_layer(),
-                                            side,
-                                            line,
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                },
-                            ));
+                            menu =
+                                menu.item(PopupMenuItem::new(label).icon(IconName::Eye).on_click(
+                                    move |_, window, cx| {
+                                        _ = view.update(cx, |this, cx| {
+                                            this.open_layer_snapshot(
+                                                ix,
+                                                this.document_layer(),
+                                                side,
+                                                line,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ));
                         }
                         let view = view_for_menu.clone();
-                        menu = menu.item(PopupMenuItem::new(t!("git.more_context")).on_click(
-                            move |_, window, cx| {
-                                _ = view
-                                    .update(cx, |this, cx| this.reload_patch(ix, true, window, cx));
-                            },
-                        ));
+                        menu = menu.item(
+                            PopupMenuItem::new(t!("git.more_context"))
+                                .icon(IconName::UnfoldVertical)
+                                .on_click(move |_, window, cx| {
+                                    _ = view.update(cx, |this, cx| {
+                                        this.reload_patch(ix, true, window, cx)
+                                    });
+                                }),
+                        );
                         if failed {
                             let view = view_for_menu.clone();
-                            menu = menu.item(PopupMenuItem::new(t!("git.retry_patch")).on_click(
-                                move |_, window, cx| {
-                                    _ = view.update(cx, |this, cx| {
-                                        this.reload_patch(ix, false, window, cx)
-                                    });
-                                },
-                            ));
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("git.retry_patch"))
+                                    .icon(IconName::RefreshCw)
+                                    .on_click(move |_, window, cx| {
+                                        _ = view.update(cx, |this, cx| {
+                                            this.reload_patch(ix, false, window, cx)
+                                        });
+                                    }),
+                            );
                         }
                         if show_stage && let Some(state) = &state {
                             menu = menu.separator();

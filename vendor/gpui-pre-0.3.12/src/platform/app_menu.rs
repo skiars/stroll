@@ -1,5 +1,40 @@
 use crate::{Action, App, Platform, SharedString};
 
+/// Optional icon metadata attached to an application menu or menu item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MenuIcon {
+    /// Asset path (for example `"icons/save.svg"`) rendered by GPUI-drawn menus.
+    pub asset: Option<SharedString>,
+    /// macOS SF Symbol name rendered by native `NSMenuItem`.
+    pub sf_symbol: Option<SharedString>,
+}
+
+impl MenuIcon {
+    /// Create a menu icon backed only by an asset path.
+    pub fn asset(path: impl Into<SharedString>) -> Self {
+        Self {
+            asset: Some(path.into()),
+            sf_symbol: None,
+        }
+    }
+
+    /// Create a menu icon backed only by a macOS SF Symbol name.
+    pub fn sf_symbol(name: impl Into<SharedString>) -> Self {
+        Self {
+            asset: None,
+            sf_symbol: Some(name.into()),
+        }
+    }
+
+    /// Create a menu icon with both a GPUI asset path and a macOS SF Symbol name.
+    pub fn new(asset: impl Into<SharedString>, sf_symbol: impl Into<SharedString>) -> Self {
+        Self {
+            asset: Some(asset.into()),
+            sf_symbol: Some(sf_symbol.into()),
+        }
+    }
+}
+
 /// A menu of the application, either a main menu or a submenu
 pub struct Menu {
     /// The name of the menu
@@ -10,6 +45,9 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Optional icon shown when this menu is used as a submenu item
+    pub icon: Option<MenuIcon>,
 }
 
 impl Menu {
@@ -19,6 +57,7 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            icon: None,
         }
     }
 
@@ -34,12 +73,19 @@ impl Menu {
         self
     }
 
+    /// Set an icon for this menu when rendered as a submenu item
+    pub fn icon(mut self, icon: MenuIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
     /// Create an OwnedMenu from this Menu
     pub fn owned(self) -> OwnedMenu {
         OwnedMenu {
             name: self.name.to_string().into(),
             items: self.items.into_iter().map(|item| item.owned()).collect(),
             disabled: self.disabled,
+            icon: self.icon,
         }
     }
 }
@@ -100,6 +146,9 @@ pub enum MenuItem {
 
         /// Whether this action is disabled
         disabled: bool,
+
+        /// Optional icon for this menu item
+        icon: Option<MenuIcon>,
     },
 }
 
@@ -130,6 +179,7 @@ impl MenuItem {
             os_action: None,
             checked: false,
             disabled: false,
+            icon: None,
         }
     }
 
@@ -145,6 +195,7 @@ impl MenuItem {
             os_action: Some(os_action),
             checked: false,
             disabled: false,
+            icon: None,
         }
     }
 
@@ -159,14 +210,42 @@ impl MenuItem {
                 os_action,
                 checked,
                 disabled,
+                icon,
             } => OwnedMenuItem::Action {
                 name: name.into(),
                 action,
                 os_action,
                 checked,
                 disabled,
+                icon,
             },
             MenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.owned()),
+        }
+    }
+
+    /// Set an icon for this menu item.
+    ///
+    /// Applies to [`MenuItem::Action`] and [`MenuItem::Submenu`].
+    pub fn icon(mut self, icon: MenuIcon) -> Self {
+        match &mut self {
+            MenuItem::Action { icon: old, .. } => {
+                *old = Some(icon);
+            }
+            MenuItem::Submenu(submenu) => {
+                submenu.icon = Some(icon);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Returns the icon attached to this menu item, if any.
+    #[inline]
+    pub fn icon_ref(&self) -> Option<&MenuIcon> {
+        match self {
+            MenuItem::Action { icon, .. } => icon.as_ref(),
+            MenuItem::Submenu(submenu) => submenu.icon.as_ref(),
+            _ => None,
         }
     }
 
@@ -244,6 +323,9 @@ pub struct OwnedMenu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Optional icon shown when this menu is used as a submenu item
+    pub icon: Option<MenuIcon>,
 }
 
 /// The different kinds of items that can be in a menu
@@ -274,7 +356,22 @@ pub enum OwnedMenuItem {
 
         /// Whether this action is disabled
         disabled: bool,
+
+        /// Optional icon for this menu item
+        icon: Option<MenuIcon>,
     },
+}
+
+impl OwnedMenuItem {
+    /// Returns the icon attached to this owned menu item, if any.
+    #[inline]
+    pub fn icon(&self) -> Option<&MenuIcon> {
+        match self {
+            OwnedMenuItem::Action { icon, .. } => icon.as_ref(),
+            OwnedMenuItem::Submenu(submenu) => submenu.icon.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 impl Clone for OwnedMenuItem {
@@ -288,12 +385,14 @@ impl Clone for OwnedMenuItem {
                 os_action,
                 checked,
                 disabled,
+                icon,
             } => OwnedMenuItem::Action {
                 name: name.clone(),
                 action: action.boxed_clone(),
                 os_action: *os_action,
                 checked: *checked,
                 disabled: *disabled,
+                icon: icon.clone(),
             },
             OwnedMenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.clone()),
         }
@@ -412,6 +511,7 @@ mod tests {
             name: "Submenu".into(),
             items: vec![],
             disabled: true,
+            icon: None,
         });
         assert_eq!(
             match &submenu {
@@ -422,5 +522,36 @@ mod tests {
         );
         assert!(!submenu.is_checked());
         assert!(submenu.is_disabled());
+    }
+
+    #[test]
+    fn test_menu_icon_preserved_across_owned_and_clone() {
+        use super::{MenuIcon, MenuItem, OwnedMenuItem};
+
+        let icon = MenuIcon::new("icons/save.svg", "square.and.arrow.down");
+        let sub_icon = MenuIcon::new("icons/clock.svg", "clock.arrow.circlepath");
+
+        let menu = Menu::new("File")
+            .items([
+                MenuItem::action("Save", gpui::NoAction).icon(icon.clone()),
+                MenuItem::submenu(Menu::new("Open Recent").icon(sub_icon.clone())),
+            ])
+            .owned();
+
+        assert!(menu.icon.is_none());
+        assert_eq!(menu.items[0].icon(), Some(&icon));
+        assert_eq!(menu.items[1].icon(), Some(&sub_icon));
+
+        let cloned_action = menu.items[0].clone();
+        assert_eq!(cloned_action.icon(), Some(&icon));
+        assert!(matches!(
+            cloned_action,
+            OwnedMenuItem::Action { icon: Some(ref i), .. } if i == &icon
+        ));
+
+        let via_item_builder = MenuItem::submenu(Menu::new("Sub"))
+            .icon(sub_icon.clone())
+            .owned();
+        assert_eq!(via_item_builder.icon(), Some(&sub_icon));
     }
 }

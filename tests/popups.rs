@@ -696,6 +696,74 @@ fn context_menu_reserves_two_extra_pixels_for_leading_icons(cx: &mut gpui::TestA
     assert_eq!(left("default-icon") - left("explicit-icon"), px(2.));
 }
 
+#[gpui::test]
+fn popup_menu_right_check_aligns_after_shortcut(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        AppContext as _, Context, IntoElement, KeyBinding, Render, Styled as _, Window, px,
+    };
+    use gpui_component::{
+        Root, Side,
+        menu::{PopupMenu, PopupMenuItem},
+    };
+    use gpui_kit_assets::IconName;
+
+    gpui::actions!(popup_menu_right_check_it, [CheckedOpt, UncheckedOpt]);
+
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::div().size_full()
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-1", CheckedOpt, None),
+            KeyBinding::new("ctrl-2", UncheckedOpt, None),
+        ]);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let probe = cx.new(|_| Probe);
+        Root::new(probe, window, cx)
+    });
+    visual.update(|window, cx| {
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.check_side(Side::Right)
+                .item(
+                    PopupMenuItem::new("Inlay Hints")
+                        .icon(IconName::Sparkles)
+                        .checked(true)
+                        .action(Box::new(CheckedOpt)),
+                )
+                .item(
+                    PopupMenuItem::new("Line Numbers")
+                        .icon(IconName::ListOrdered)
+                        .checked(false)
+                        .action(Box::new(UncheckedOpt)),
+                )
+        });
+        PopupMenu::show_at(menu, point(px(24.), px(24.)), window, cx);
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let kbd1 = visual.debug_bounds("kbd:ctrl-1").expect("first shortcut");
+    let kbd2 = visual.debug_bounds("kbd:ctrl-2").expect("second shortcut");
+    let check = visual
+        .debug_bounds("popup-menu-right-check")
+        .expect("right check icon");
+
+    assert!(
+        check.left() >= kbd1.right(),
+        "right check ({check:?}) must appear after shortcut ({kbd1:?})"
+    );
+    assert_eq!(
+        kbd1.right(),
+        kbd2.right(),
+        "shortcuts must align across checked and unchecked items"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[gpui::test]
 fn popup_material_uses_the_web_theme_colors_and_filter(cx: &mut gpui::TestAppContext) {

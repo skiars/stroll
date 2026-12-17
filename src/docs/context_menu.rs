@@ -154,20 +154,20 @@ impl DocReader {
     ) -> PopupMenu {
         let open = match link_destination(&self.path, &link) {
             Some(Destination::Local { path, fragment }) => {
-                let label = if path == self.path && fragment.is_some() {
-                    t!("docs.jump_to_section")
+                let (label, icon) = if path == self.path && fragment.is_some() {
+                    (t!("docs.jump_to_section"), IconName::CornerDownRight)
                 } else if self.editor_preview {
-                    t!("docs.open_in_workspace")
+                    (t!("docs.open_in_workspace"), IconName::FileInput)
                 } else if self.standalone && path != self.path {
-                    t!("docs.open_in_window")
+                    (t!("docs.open_in_window"), IconName::AppWindow)
                 } else if is_markdown(&path)
                     && fragment.as_deref().and_then(line_fragment).is_none()
                 {
-                    t!("docs.open_in_reader")
+                    (t!("docs.open_in_reader"), IconName::BookOpen)
                 } else {
-                    t!("docs.open_in_workspace")
+                    (t!("docs.open_in_workspace"), IconName::FileInput)
                 };
-                Some(self.open_local_item(label, link.clone(), reader))
+                Some(self.open_local_item(label, icon, link.clone(), reader))
             }
             Some(Destination::External(url)) => {
                 let label = if url.scheme() == "mailto" {
@@ -215,6 +215,7 @@ impl DocReader {
                 if !self.standalone && crate::image_viewer::is_image(&path) {
                     items.push(self.open_local_item(
                         t!("docs.open_in_workspace"),
+                        IconName::FileInput,
                         image.clone(),
                         reader,
                     ));
@@ -240,10 +241,11 @@ impl DocReader {
     fn open_local_item(
         &self,
         label: impl Into<SharedString>,
+        icon: IconName,
         link: SharedString,
         reader: &WeakEntity<Self>,
     ) -> PopupMenuItem {
-        let item = PopupMenuItem::new(label);
+        let item = PopupMenuItem::new(label).icon(icon);
         if self.editor_preview {
             let reader = reader.clone();
             item.on_click(move |_, window, cx| {

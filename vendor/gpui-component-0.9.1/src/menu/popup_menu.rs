@@ -856,19 +856,34 @@ impl PopupMenu {
     where
         I: Into<OwnedMenuItem>,
     {
+        let items: Vec<OwnedMenuItem> = items.into_iter().map(Into::into).collect();
+        let has_icons = items.iter().any(|item| {
+            item.icon()
+                .and_then(|icon| icon.asset.as_ref())
+                .is_some()
+        });
+        if has_icons {
+            self = self.check_side(Side::Right);
+        }
+
         for item in items {
-            match item.into() {
+            match item {
                 OwnedMenuItem::Action {
                     name,
                     action,
                     checked,
                     disabled,
+                    icon,
                     ..
                 } => {
                     // Every application menu action has a check state, so an
                     // unchecked one is not known to be an option.
+                    let icon = icon
+                        .and_then(|icon| icon.asset)
+                        .map(|path| Icon::default().path(path));
                     self = self.item(
                         PopupMenuItem::new(name)
+                            .when_some(icon, |item, icon| item.icon(icon))
                             .action(action.boxed_clone())
                             .disabled(disabled)
                             .checked(checked),
@@ -878,9 +893,20 @@ impl PopupMenu {
                     self = self.separator();
                 }
                 OwnedMenuItem::Submenu(submenu) => {
-                    self = self.submenu(submenu.name, window, cx, move |menu, window, cx| {
-                        menu.with_menu_items(submenu.items.clone(), window, cx)
-                    })
+                    let icon = submenu
+                        .icon
+                        .and_then(|icon| icon.asset)
+                        .map(|path| Icon::default().path(path));
+                    let sub_items = submenu.items.clone();
+                    self = self.submenu_with_icon(
+                        icon,
+                        submenu.name,
+                        window,
+                        cx,
+                        move |menu, window, cx| {
+                            menu.with_menu_items(sub_items.clone(), window, cx)
+                        },
+                    )
                 }
                 OwnedMenuItem::SystemMenu(_) => {}
             }
@@ -1341,10 +1367,10 @@ impl PopupMenu {
             return None;
         }
 
-        let icon = if let Some(icon) = icon {
-            icon.clone()
-        } else if checked {
+        let icon = if checked {
             Icon::new(IconName::Check).text_color(accent)
+        } else if let Some(icon) = icon {
+            icon.clone()
         } else {
             Icon::empty()
         };
@@ -1398,6 +1424,15 @@ impl PopupMenu {
         let is_left_check = options.check_side.is_left() && item.is_checked();
         let right_check_icon = if options.check_side.is_right() && item.is_checked() {
             Some(Icon::new(IconName::Check).xsmall().text_color(accent))
+        } else {
+            None
+        };
+        let trailing_check = if options.has_right_check {
+            Some(
+                right_check_icon
+                    .clone()
+                    .unwrap_or_else(|| Icon::empty().xsmall()),
+            )
         } else {
             None
         };
@@ -1510,7 +1545,7 @@ impl PopupMenu {
                             accent,
                         ))
                         .child((render)(window, cx))
-                        .children(right_check_icon.map(|icon| icon.ml_3())),
+                        .children(trailing_check.map(|icon| icon.ml_3())),
                 ),
             PopupMenuItem::Item {
                 icon,
@@ -1523,6 +1558,23 @@ impl PopupMenu {
                 let show_link_icon = *is_link && self.external_link_icon;
                 let action = action.as_ref().map(|action| action.boxed_clone());
                 let key = self.render_key_binding(action, window, cx);
+                let trailing = (key.is_some() || trailing_check.is_some()).then(|| {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .children(key)
+                        .children(trailing_check.map(|check| {
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .when(right_check_icon.is_some(), |el| {
+                                    el.debug_selector(|| "popup-menu-right-check".into())
+                                })
+                                .child(check)
+                        }))
+                });
 
                 this.when(!disabled, |this| {
                     this.on_click(cx.listener(move |this, event, window, cx| {
@@ -1552,7 +1604,6 @@ impl PopupMenu {
                                 this.child(label.clone())
                             }
                         })
-                        .children(right_check_icon)
                         .when(show_link_icon, |this| {
                             this.child(
                                 h_flex()
@@ -1567,7 +1618,7 @@ impl PopupMenu {
                                     ),
                             )
                         })
-                        .children(key),
+                        .children(trailing),
                 )
             }
             PopupMenuItem::Submenu {
@@ -1649,6 +1700,7 @@ impl Focusable for PopupMenu {
 #[derive(Clone, Copy)]
 struct RenderOptions {
     has_left_icon: bool,
+    has_right_check: bool,
     icon_size: Size,
     check_side: Side,
     radius: Pixels,
@@ -1695,14 +1747,13 @@ impl Render for PopupMenu {
             .menu_items
             .iter()
             .any(|item| item.has_left_icon(self.check_side));
+        let has_right_check = self.check_side.is_right()
+            && self.menu_items.iter().any(|item| item.is_checked());
 
         let options = RenderOptions {
             has_left_icon,
-            icon_size: if self.in_context_menu {
-                Size::Size(rems(0.75).to_pixels(window.rem_size()) + px(2.))
-            } else {
-                Size::XSmall
-            },
+            has_right_check,
+            icon_size: Size::Size(rems(0.75).to_pixels(window.rem_size()) + px(2.)),
             check_side: self.check_side,
             radius: px(4.),
         };
@@ -1839,5 +1890,89 @@ mod tests {
         );
         assert_eq!(PopupMenuItem::separator().a11y_label(), None);
         assert_eq!(PopupMenuItem::element(|_, _| div()).a11y_label(), None);
+    }
+
+    #[gpui::test]
+    fn with_menu_items_propagates_icons_and_sets_right_check_side(cx: &mut gpui::TestAppContext) {
+        use gpui::{Menu, MenuIcon, MenuItem};
+
+        cx.update(crate::init);
+        let owned = Menu::new("View")
+            .items([
+                MenuItem::action("Inlay Hints", Confirm { secondary: false })
+                    .icon(MenuIcon::new("icons/sparkles.svg", "sparkle"))
+                    .checked(true),
+                MenuItem::submenu(
+                    Menu::new("Open Recent")
+                        .icon(MenuIcon::new("icons/rotate-ccw-clock.svg", "clock")),
+                ),
+            ])
+            .owned();
+
+        let (menu, _) = cx.add_window_view(|window, cx| {
+            PopupMenu::build(window, cx, |menu, window, cx| {
+                menu.with_menu_items(owned.items, window, cx)
+            })
+        });
+
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.check_side, Side::Right);
+            assert!(matches!(
+                &menu.menu_items[0],
+                PopupMenuItem::Item { icon: Some(_), checked: true, .. }
+            ));
+            assert!(matches!(
+                &menu.menu_items[1],
+                PopupMenuItem::Submenu { icon: Some(_), .. }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn right_check_aligns_after_shortcut_across_checked_and_unchecked_items(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        gpui::actions!(popup_menu_right_check_tests, [FirstOption, SecondOption]);
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-1", FirstOption, None),
+                KeyBinding::new("ctrl-2", SecondOption, None),
+            ]);
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            PopupMenu::new(cx)
+                .check_side(Side::Right)
+                .item(
+                    PopupMenuItem::new("Checked option")
+                        .icon(IconName::Check)
+                        .checked(true)
+                        .action(Box::new(FirstOption)),
+                )
+                .item(
+                    PopupMenuItem::new("Unchecked option")
+                        .icon(IconName::Info)
+                        .checked(false)
+                        .action(Box::new(SecondOption)),
+                )
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let kbd_first = cx.debug_bounds("kbd:ctrl-1").expect("first shortcut");
+        let kbd_second = cx.debug_bounds("kbd:ctrl-2").expect("second shortcut");
+        let check = cx
+            .debug_bounds("popup-menu-right-check")
+            .expect("right check icon");
+
+        assert!(
+            check.left() >= kbd_first.right(),
+            "check icon ({check:?}) should appear to the right of shortcut ({kbd_first:?})"
+        );
+        assert_eq!(
+            kbd_first.right(),
+            kbd_second.right(),
+            "shortcuts should stay aligned across checked and unchecked items"
+        );
     }
 }

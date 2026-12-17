@@ -1555,6 +1555,119 @@ mod layout_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn app_menus_attach_icons_to_commands_and_keep_dynamic_windows_plain() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            app_coordinator::AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+        });
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.update(|window, cx| {
+            app_coordinator::AppCoordinator::register_window(
+                window.window_handle(),
+                workspace.downgrade(),
+                false,
+                "repo-reader".to_owned(),
+                cx,
+            );
+        });
+        visual.read(|cx| {
+            let menus = app_menu::build_app_menus_for_workspace(workspace.read(cx), cx);
+            for menu in &menus {
+                assert!(
+                    menu.icon.is_none(),
+                    "top-level menubar header '{}' must stay text-only",
+                    menu.name
+                );
+            }
+
+            let check_icon = |item: &gpui::MenuItem, context: &str| {
+                let icon = item
+                    .icon_ref()
+                    .unwrap_or_else(|| panic!("missing MenuIcon on {context}"));
+                assert!(
+                    icon.asset.as_deref().is_some_and(|p| !p.is_empty()),
+                    "missing asset path on {context}"
+                );
+                assert!(
+                    icon.sf_symbol.as_deref().is_some_and(|s| !s.is_empty()),
+                    "missing sf_symbol on {context}"
+                );
+            };
+
+            let file_menu = menus
+                .iter()
+                .find(|m| m.name.as_ref() == rust_i18n::t!("menu.file").as_ref())
+                .expect("File menu");
+            for item in &file_menu.items {
+                if !matches!(item, gpui::MenuItem::Separator) {
+                    check_icon(item, "File menu item");
+                }
+            }
+            let recent_submenu = file_menu
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    gpui::MenuItem::Submenu(sub)
+                        if sub.name.as_ref() == rust_i18n::t!("menu.open_recent").as_ref() =>
+                    {
+                        Some(sub)
+                    }
+                    _ => None,
+                })
+                .expect("Open Recent submenu");
+            assert!(recent_submenu.icon.is_some());
+
+            for name_key in ["menu.edit", "menu.view", "menu.go"] {
+                let menu = menus
+                    .iter()
+                    .find(|m| m.name.as_ref() == rust_i18n::t!(name_key).as_ref())
+                    .unwrap_or_else(|| panic!("missing {name_key}"));
+                for item in &menu.items {
+                    if !matches!(item, gpui::MenuItem::Separator) {
+                        check_icon(item, name_key);
+                    }
+                }
+            }
+
+            let window_menu = menus
+                .iter()
+                .find(|m| m.name.as_ref() == rust_i18n::t!("menu.window").as_ref())
+                .expect("Window menu");
+            let mut saw_dynamic_window = false;
+            for item in &window_menu.items {
+                match item {
+                    gpui::MenuItem::Action { action, icon, .. }
+                        if action.as_any().is::<app_menu::FocusManagedWindow>() =>
+                    {
+                        saw_dynamic_window = true;
+                        assert!(icon.is_none(), "dynamic window item must remain icon-free");
+                    }
+                    gpui::MenuItem::Separator => {}
+                    other => check_icon(other, "Window menu command"),
+                }
+            }
+            assert!(saw_dynamic_window, "expected active managed window item");
+        });
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn shebang_dynamic_switching_and_overrides_in_extensionless_and_untitled_files() -> Result<()> {
         use crate::workspace::app_coordinator::AppCoordinator;
         let fixture = tempfile::tempdir()?;

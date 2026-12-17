@@ -545,23 +545,28 @@ impl Workspace {
                             } else {
                                 t!("tabs.copy_relative_path")
                             };
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
-                                    toast::info(
-                                        window,
-                                        cx,
-                                        format!("{}: {rel}", t!("messages.copied")),
-                                    );
-                                },
-                            ));
+                            menu = menu.item(
+                                PopupMenuItem::new(label).icon(IconName::Link2).on_click(
+                                    move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            rel.clone(),
+                                        ));
+                                        toast::info(
+                                            window,
+                                            cx,
+                                            format!("{}: {rel}", t!("messages.copied")),
+                                        );
+                                    },
+                                ),
+                            );
                         }
                         if let Some(abs) = copy_absolute.clone()
                             && copy_relative.as_deref() != Some(abs.as_str())
                         {
                             menu = menu.item(
-                                PopupMenuItem::new(t!("tabs.copy_absolute_path")).on_click(
-                                    move |_, window, cx| {
+                                PopupMenuItem::new(t!("tabs.copy_absolute_path"))
+                                    .icon(IconName::Link2)
+                                    .on_click(move |_, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             abs.clone(),
                                         ));
@@ -570,22 +575,24 @@ impl Workspace {
                                             cx,
                                             format!("{}: {abs}", t!("messages.copied")),
                                         );
-                                    },
-                                ),
+                                    }),
                             );
                         }
                         if let Some(line_copy) = copy_line.clone() {
                             menu = menu.item(
-                                PopupMenuItem::new(t!("editor.copy_path_and_line")).on_click(
-                                    move |_, window, cx| line_copy.copy_with_feedback(window, cx),
-                                ),
+                                PopupMenuItem::new(t!("editor.copy_path_and_line"))
+                                    .icon(IconName::Link2)
+                                    .on_click(move |_, window, cx| {
+                                        line_copy.copy_with_feedback(window, cx)
+                                    }),
                             );
                         }
                         if let Some(reveal) = reveal_path.clone() {
                             let workspace = workspace.clone();
                             menu = menu.separator().item(
-                                PopupMenuItem::new(t!("tabs.reveal_in_tree")).on_click(
-                                    move |_, window, cx| {
+                                PopupMenuItem::new(t!("tabs.reveal_in_tree"))
+                                    .icon(IconName::CircleDot)
+                                    .on_click(move |_, window, cx| {
                                         _ = workspace.update(cx, |this, cx| {
                                             this.reveal_in_file_tree(
                                                 reveal.clone(),
@@ -596,8 +603,7 @@ impl Workspace {
                                                 cx,
                                             );
                                         });
-                                    },
-                                ),
+                                    }),
                             );
                         }
                         menu

@@ -60,6 +60,7 @@ enum NativeMenuItem {
     Submenu {
         label: SharedString,
         disabled: bool,
+        icon: Option<Box<Icon>>,
         items: Vec<NativeMenuItem>,
     },
 }
@@ -189,6 +190,23 @@ impl NativeMenu {
         self.items.push(NativeMenuItem::Submenu {
             label: label.into(),
             disabled: false,
+            icon: None,
+            items: submenu.items,
+        });
+        self
+    }
+
+    /// Append a submenu built from another [`NativeMenu`] with an icon.
+    pub fn submenu_with_icon(
+        mut self,
+        label: impl Into<SharedString>,
+        icon: impl Into<Icon>,
+        submenu: NativeMenu,
+    ) -> Self {
+        self.items.push(NativeMenuItem::Submenu {
+            label: label.into(),
+            disabled: false,
+            icon: Some(Box::new(icon.into())),
             items: submenu.items,
         });
         self
@@ -347,17 +365,25 @@ impl From<gpui::Menu> for NativeMenu {
                     action,
                     checked,
                     disabled,
+                    icon,
                     ..
                 } => native.items.push(NativeMenuItem::Item {
                     label: name,
                     disabled,
                     checked,
-                    icon: None,
+                    icon: icon
+                        .and_then(|icon| icon.asset)
+                        .map(|path| Box::new(Icon::default().path(path))),
                     action: Some(action),
                 }),
                 gpui::MenuItem::Submenu(submenu) => native.items.push(NativeMenuItem::Submenu {
                     label: submenu.name.clone(),
                     disabled: submenu.disabled,
+                    icon: submenu
+                        .icon
+                        .as_ref()
+                        .and_then(|icon| icon.asset.clone())
+                        .map(|path| Box::new(Icon::default().path(path))),
                     items: Self::from(submenu).items,
                 }),
                 gpui::MenuItem::SystemMenu(_) => {}
@@ -425,6 +451,49 @@ mod tests {
         assert!(disabled);
         assert!(!checked);
         assert!(matches!(icon.source_ref(), IconSource::Path(path) if path.ends_with("inbox.svg")));
+    }
+
+    #[test]
+    fn test_native_menu_submenu_with_icon_and_from_gpui_menu() {
+        let sub = NativeMenu::new().menu("Inner", Box::new(TestAction));
+        let menu = NativeMenu::new().submenu_with_icon("Git", IconName::GitBranch, sub);
+        assert!(matches!(
+            &menu.items[0],
+            NativeMenuItem::Submenu {
+                label,
+                icon: Some(icon),
+                ..
+            } if label == "Git"
+                && matches!(icon.source_ref(), IconSource::Path(path) if path.ends_with("git-branch.svg"))
+        ));
+
+        let gpui_menu = gpui::Menu::new("File").items([
+            gpui::MenuItem::action("Save", TestAction)
+                .icon(gpui::MenuIcon::new("icons/save.svg", "square.and.arrow.down")),
+            gpui::MenuItem::submenu(
+                gpui::Menu::new("Recent")
+                    .icon(gpui::MenuIcon::asset("icons/rotate-ccw-clock.svg")),
+            ),
+        ]);
+        let converted = NativeMenu::from(gpui_menu);
+        assert!(matches!(
+            &converted.items[0],
+            NativeMenuItem::Item {
+                label,
+                icon: Some(icon),
+                ..
+            } if label == "Save"
+                && matches!(icon.source_ref(), IconSource::Path(path) if path == "icons/save.svg")
+        ));
+        assert!(matches!(
+            &converted.items[1],
+            NativeMenuItem::Submenu {
+                label,
+                icon: Some(icon),
+                ..
+            } if label == "Recent"
+                && matches!(icon.source_ref(), IconSource::Path(path) if path == "icons/rotate-ccw-clock.svg")
+        ));
     }
 
     /// Icon resolution is only compiled for the platforms with an OS-native menu.

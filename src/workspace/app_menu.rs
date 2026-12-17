@@ -6,10 +6,9 @@ use gpui::*;
 use gpui_component::GlobalState;
 #[cfg(not(target_os = "macos"))]
 use gpui_component::{
-    Selectable as _, Sizable as _,
+    Icon, Selectable as _, Sizable as _,
     menu::{PopupMenu, PopupMenuItem},
 };
-#[cfg(not(target_os = "macos"))]
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
@@ -278,38 +277,63 @@ pub(in crate::workspace) fn build_app_menus_for_workspace(ws: &Workspace, cx: &A
     build_app_menus_for_context(ActiveMenuContext::from_workspace(ws), cx)
 }
 
+fn menu_icon(icon: IconName, sf_symbol: &'static str) -> MenuIcon {
+    MenuIcon::new(icon.path(), sf_symbol)
+}
+
 fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
     let mut menus = Vec::new();
 
     #[cfg(target_os = "macos")]
-    menus.push(Menu::new("Stroll").items([
-        MenuItem::action(t!("menu.settings").into_owned(), ToggleSettings),
-        MenuItem::separator(),
-        MenuItem::os_submenu("Services", SystemMenuType::Services),
-        MenuItem::separator(),
-        MenuItem::action(t!("menu.hide_app").into_owned(), HideApp),
-        MenuItem::separator(),
-        MenuItem::action(t!("menu.quit").into_owned(), QuitApp),
-    ]));
+    menus.push(
+        Menu::new("Stroll").items([
+            MenuItem::action(t!("menu.settings").into_owned(), ToggleSettings)
+                .icon(menu_icon(IconName::Settings, "gearshape")),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(t!("menu.hide_app").into_owned(), HideApp)
+                .icon(menu_icon(IconName::EyeOff, "eye.slash")),
+            MenuItem::separator(),
+            MenuItem::action(t!("menu.quit").into_owned(), QuitApp)
+                .icon(menu_icon(IconName::LogOut, "power")),
+        ]),
+    );
 
     let recent_menu = build_recent_menu(cx);
 
-    let mut file_items = vec![MenuItem::action(t!("menu.new_file").into_owned(), NewFile)];
+    let mut file_items = vec![
+        MenuItem::action(t!("menu.new_file").into_owned(), NewFile)
+            .icon(menu_icon(IconName::FilePlus, "doc.badge.plus")),
+    ];
     if ctx.has_window && !ctx.standalone {
-        file_items.push(MenuItem::action(
-            t!("menu.new_standalone_file").into_owned(),
-            NewStandaloneFile,
-        ));
+        file_items.push(
+            MenuItem::action(
+                t!("menu.new_standalone_file").into_owned(),
+                NewStandaloneFile,
+            )
+            .icon(menu_icon(IconName::FileCode, "doc.text")),
+        );
     }
     file_items.extend([
-        MenuItem::action(t!("menu.new_window").into_owned(), NewWindow),
+        MenuItem::action(t!("menu.new_window").into_owned(), NewWindow)
+            .icon(menu_icon(IconName::AppWindow, "macwindow.badge.plus")),
         MenuItem::separator(),
-        MenuItem::action(t!("menu.open_repository").into_owned(), OpenRepository),
-        MenuItem::action(t!("menu.open_file").into_owned(), OpenLocalFile),
+        MenuItem::action(t!("menu.open_repository").into_owned(), OpenRepository)
+            .icon(menu_icon(IconName::FolderGit2, "folder")),
+        MenuItem::action(t!("menu.open_file").into_owned(), OpenLocalFile)
+            .icon(menu_icon(IconName::FolderOpen, "doc")),
         MenuItem::submenu(recent_menu),
         MenuItem::separator(),
-        MenuItem::action(t!("menu.save").into_owned(), SaveFile).disabled(!ctx.can_save),
-        MenuItem::action(t!("menu.save_as").into_owned(), SaveFileAs).disabled(!ctx.can_save_as),
+        MenuItem::action(t!("menu.save").into_owned(), SaveFile)
+            .icon(menu_icon(IconName::Save, "square.and.arrow.down"))
+            .disabled(!ctx.can_save),
+        MenuItem::action(t!("menu.save_as").into_owned(), SaveFileAs)
+            .icon(menu_icon(
+                IconName::SaveAll,
+                "square.and.arrow.down.on.square",
+            ))
+            .disabled(!ctx.can_save_as),
     ]);
     if ctx.standalone {
         file_items.push(
@@ -317,22 +341,27 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
                 t!("menu.open_containing_repository").into_owned(),
                 OpenContainingRepository,
             )
+            .icon(menu_icon(IconName::FolderGit2, "folder"))
             .disabled(!ctx.can_open_containing_repo),
         );
     }
     file_items.extend([
         MenuItem::separator(),
         MenuItem::action(t!("menu.close_tab").into_owned(), CloseTab)
+            .icon(menu_icon(IconName::X, "xmark"))
             .disabled(!(ctx.in_editor && ctx.has_window && !ctx.active_view.is_none())),
         MenuItem::action(t!("menu.close_window").into_owned(), CloseWindow)
+            .icon(menu_icon(IconName::X, "xmark.square"))
             .disabled(!ctx.has_window),
     ]);
     #[cfg(not(target_os = "macos"))]
     {
         file_items.extend([
             MenuItem::separator(),
-            MenuItem::action(t!("menu.settings").into_owned(), ToggleSettings),
-            MenuItem::action(t!("menu.quit").into_owned(), QuitApp),
+            MenuItem::action(t!("menu.settings").into_owned(), ToggleSettings)
+                .icon(menu_icon(IconName::Settings, "gearshape")),
+            MenuItem::action(t!("menu.quit").into_owned(), QuitApp)
+                .icon(menu_icon(IconName::LogOut, "power")),
         ]);
     }
     menus.push(Menu::new(t!("menu.file").into_owned()).items(file_items));
@@ -343,39 +372,48 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
                 t!("menu.undo").into_owned(),
                 gpui_component::input::Undo,
                 OsAction::Undo,
-            ),
+            )
+            .icon(menu_icon(IconName::Undo2, "arrow.uturn.backward")),
             MenuItem::os_action(
                 t!("menu.redo").into_owned(),
                 gpui_component::input::Redo,
                 OsAction::Redo,
-            ),
+            )
+            .icon(menu_icon(IconName::Redo2, "arrow.uturn.forward")),
             MenuItem::separator(),
             MenuItem::os_action(
                 t!("menu.cut").into_owned(),
                 gpui_component::input::Cut,
                 OsAction::Cut,
-            ),
+            )
+            .icon(menu_icon(IconName::Scissors, "scissors")),
             MenuItem::os_action(
                 t!("menu.copy").into_owned(),
                 gpui_component::input::Copy,
                 OsAction::Copy,
-            ),
+            )
+            .icon(menu_icon(IconName::Copy, "doc.on.doc")),
             MenuItem::os_action(
                 t!("menu.paste").into_owned(),
                 gpui_component::input::Paste,
                 OsAction::Paste,
-            ),
+            )
+            .icon(menu_icon(IconName::ClipboardPaste, "doc.on.clipboard")),
             MenuItem::os_action(
                 t!("menu.select_all").into_owned(),
                 gpui_component::input::SelectAll,
                 OsAction::SelectAll,
-            ),
+            )
+            .icon(menu_icon(IconName::SquareDashed, "selection.pin.in.out")),
             MenuItem::separator(),
             MenuItem::action(t!("menu.find").into_owned(), FindInDocument)
+                .icon(menu_icon(IconName::Search, "magnifyingglass"))
                 .disabled(!ctx.has_window),
             MenuItem::action(t!("menu.format_document").into_owned(), FormatDocument)
+                .icon(menu_icon(IconName::WandSparkles, "wand.and.stars"))
                 .disabled(!ctx.has_active_file),
             MenuItem::action(t!("menu.toggle_wrap").into_owned(), ToggleWrap)
+                .icon(menu_icon(IconName::TextWrap, "text.word.spacing"))
                 .disabled(!ctx.has_window),
         ]),
     );
@@ -387,25 +425,31 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
                 t!("menu.view_docs").into_owned(),
                 SwitchWorkspaceView(WorkspaceView::Docs),
             )
+            .icon(menu_icon(IconName::BookOpen, "book"))
             .checked(ctx.active_view == Some(WorkspaceView::Docs)),
             MenuItem::action(
                 t!("menu.view_workspace").into_owned(),
                 SwitchWorkspaceView(WorkspaceView::Editor),
             )
+            .icon(menu_icon(
+                IconName::Code,
+                "chevron.left.forwardslash.chevron.right",
+            ))
             .checked(ctx.active_view == Some(WorkspaceView::Editor)),
             MenuItem::action(
                 t!("menu.view_git").into_owned(),
                 SwitchWorkspaceView(WorkspaceView::Git),
             )
+            .icon(menu_icon(IconName::GitBranch, "arrow.triangle.branch"))
             .checked(ctx.active_view == Some(WorkspaceView::Git)),
             MenuItem::separator(),
         ]);
     }
     if ctx.can_open_terminal {
-        view_items.push(MenuItem::action(
-            t!("menu.toggle_terminal").into_owned(),
-            ToggleTerminal,
-        ));
+        view_items.push(
+            MenuItem::action(t!("menu.toggle_terminal").into_owned(), ToggleTerminal)
+                .icon(menu_icon(IconName::Terminal, "terminal")),
+        );
     }
     if ctx.can_toggle_agent {
         view_items.push(
@@ -413,34 +457,43 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
                 t!("shortcut.command.workspace.toggle_agent").into_owned(),
                 ToggleAgentPanel,
             )
+            .icon(menu_icon(IconName::Bot, "sparkles"))
             .checked(ctx.agent_panel_open),
         );
     }
     view_items.extend([
         MenuItem::action(t!("menu.select_language").into_owned(), SelectLanguage)
+            .icon(menu_icon(IconName::Languages, "globe"))
             .disabled(!ctx.has_active_file),
         MenuItem::separator(),
         MenuItem::action(t!("menu.inlay_hints").into_owned(), ToggleInlayHints)
+            .icon(menu_icon(IconName::Sparkles, "sparkle"))
             .checked(ctx.inlay_hints)
             .disabled(!ctx.has_window),
         MenuItem::action(t!("menu.line_numbers").into_owned(), ToggleLineNumbers)
+            .icon(menu_icon(IconName::ListOrdered, "list.number"))
             .checked(ctx.line_numbers)
             .disabled(!ctx.has_window),
         MenuItem::action(
             t!("menu.render_whitespace").into_owned(),
             ToggleRenderWhitespace,
         )
+        .icon(menu_icon(IconName::Pilcrow, "paragraphsign"))
         .checked(ctx.render_whitespace)
         .disabled(!ctx.has_window),
         MenuItem::separator(),
         MenuItem::action(t!("menu.zoom_in").into_owned(), AdjustUiScale::Increase)
+            .icon(menu_icon(IconName::ZoomIn, "plus.magnifyingglass"))
             .disabled(!ctx.has_window),
         MenuItem::action(t!("menu.zoom_out").into_owned(), AdjustUiScale::Decrease)
+            .icon(menu_icon(IconName::ZoomOut, "minus.magnifyingglass"))
             .disabled(!ctx.has_window),
         MenuItem::action(t!("menu.reset_zoom").into_owned(), AdjustUiScale::Reset)
+            .icon(menu_icon(IconName::RotateCcw, "arrow.counterclockwise"))
             .disabled(!ctx.has_window),
         MenuItem::separator(),
         MenuItem::action(t!("menu.toggle_theme").into_owned(), CycleTheme)
+            .icon(menu_icon(IconName::SunMoon, "circle.lefthalf.filled"))
             .disabled(!ctx.has_window),
     ]);
     menus.push(Menu::new(t!("menu.view").into_owned()).items(view_items));
@@ -448,35 +501,47 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
     menus.push(
         Menu::new(t!("menu.go").into_owned()).items([
             MenuItem::action(t!("menu.go_to_file").into_owned(), OpenLocator)
+                .icon(menu_icon(IconName::LocateFixed, "doc.text.magnifyingglass"))
                 .disabled(!ctx.has_repository),
             MenuItem::action(t!("menu.go_to_line").into_owned(), GoToLine)
+                .icon(menu_icon(IconName::Hash, "number"))
                 .disabled(!ctx.has_go_to_line_target),
             MenuItem::separator(),
             MenuItem::action(
                 t!("menu.back").into_owned(),
                 super::source_history::SourceBack,
             )
+            .icon(menu_icon(IconName::ArrowLeft, "chevron.left"))
             .disabled(!ctx.has_window),
             MenuItem::action(
                 t!("menu.forward").into_owned(),
                 super::source_history::SourceForward,
             )
+            .icon(menu_icon(IconName::ArrowRight, "chevron.right"))
             .disabled(!ctx.has_window),
             MenuItem::separator(),
             MenuItem::action(
                 t!("menu.go_to_definition").into_owned(),
                 gpui_component::input::GoToDefinition,
             )
+            .icon(menu_icon(IconName::ArrowRightToLine, "arrow.right.to.line"))
             .disabled(!ctx.has_active_file),
             MenuItem::action(t!("menu.find_references").into_owned(), FindReferences)
+                .icon(menu_icon(IconName::Search, "magnifyingglass"))
                 .disabled(!ctx.has_active_file),
         ]),
     );
 
     let mut window_items = vec![
         MenuItem::action(t!("menu.minimize").into_owned(), MinimizeWindow)
+            .icon(menu_icon(IconName::Minimize2, "minus.square"))
             .disabled(!ctx.has_window),
-        MenuItem::action(t!("menu.zoom").into_owned(), ZoomWindow).disabled(!ctx.has_window),
+        MenuItem::action(t!("menu.zoom").into_owned(), ZoomWindow)
+            .icon(menu_icon(
+                IconName::Maximize2,
+                "arrow.up.left.and.arrow.down.right",
+            ))
+            .disabled(!ctx.has_window),
     ];
     let managed = AppCoordinator::managed_windows(cx);
     if !managed.is_empty() {
@@ -496,12 +561,15 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
 }
 
 fn build_recent_menu(cx: &App) -> Menu {
+    let recent_icon = menu_icon(IconName::RotateCcwClock, "clock.arrow.circlepath");
     let mut items = Vec::new();
     let Some(store) = AppCoordinator::store(cx) else {
         items.push(
             MenuItem::action(t!("menu.no_recent").into_owned(), ClearRecentItems).disabled(true),
         );
-        return Menu::new(t!("menu.open_recent").into_owned()).items(items);
+        return Menu::new(t!("menu.open_recent").into_owned())
+            .icon(recent_icon)
+            .items(items);
     };
 
     let recent_repos = store.recent_repositories().unwrap_or_default();
@@ -511,10 +579,10 @@ fn build_recent_menu(cx: &App) -> Menu {
 
     for repo in &recent_repos {
         let label = paths::display(&repo.root);
-        items.push(MenuItem::action(
-            label,
-            OpenRecentRepository(repo.root.clone()),
-        ));
+        items.push(
+            MenuItem::action(label, OpenRecentRepository(repo.root.clone()))
+                .icon(menu_icon(IconName::FolderGit2, "folder")),
+        );
     }
 
     if !recent_repos.is_empty() && !recent_files.is_empty() {
@@ -522,10 +590,10 @@ fn build_recent_menu(cx: &App) -> Menu {
     }
 
     for path in &recent_files {
-        items.push(MenuItem::action(
-            paths::display(path),
-            OpenRecentFile(path.clone()),
-        ));
+        items.push(
+            MenuItem::action(paths::display(path), OpenRecentFile(path.clone()))
+                .icon(menu_icon(IconName::FileText, "doc.text")),
+        );
     }
 
     if recent_repos.is_empty() && recent_files.is_empty() {
@@ -534,13 +602,15 @@ fn build_recent_menu(cx: &App) -> Menu {
         );
     } else {
         items.push(MenuItem::separator());
-        items.push(MenuItem::action(
-            t!("menu.clear_recent").into_owned(),
-            ClearRecentItems,
-        ));
+        items.push(
+            MenuItem::action(t!("menu.clear_recent").into_owned(), ClearRecentItems)
+                .icon(menu_icon(IconName::Trash, "trash")),
+        );
     }
 
-    Menu::new(t!("menu.open_recent").into_owned()).items(items)
+    Menu::new(t!("menu.open_recent").into_owned())
+        .icon(recent_icon)
+        .items(items)
 }
 
 pub fn sync_app_menus(cx: &mut App) {
@@ -564,6 +634,12 @@ fn populate_popup_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let has_icons = items
+        .iter()
+        .any(|item| item.icon().and_then(|icon| icon.asset.as_ref()).is_some());
+    if has_icons {
+        menu = menu.check_side(gpui_component::Side::Right);
+    }
     for item in items {
         match item {
             OwnedMenuItem::Separator => {
@@ -574,20 +650,35 @@ fn populate_popup_menu(
                 action,
                 checked,
                 disabled,
+                icon,
                 ..
             } => {
+                let icon = icon
+                    .as_ref()
+                    .and_then(|icon| icon.asset.as_ref())
+                    .map(|path| Icon::default().path(path.clone()));
                 menu = menu.item(
                     PopupMenuItem::new(name.clone())
+                        .when_some(icon, |item, icon| item.icon(icon))
                         .action(action.boxed_clone())
                         .disabled(*disabled)
                         .checked(*checked),
                 );
             }
             OwnedMenuItem::Submenu(submenu) => {
+                let icon = submenu
+                    .icon
+                    .as_ref()
+                    .and_then(|icon| icon.asset.as_ref())
+                    .map(|path| Icon::default().path(path.clone()));
                 let sub_items = submenu.items.clone();
-                menu = menu.submenu(submenu.name.clone(), window, cx, move |sub, window, cx| {
-                    populate_popup_menu(sub, &sub_items, window, cx)
-                });
+                menu = menu.submenu_with_icon(
+                    icon,
+                    submenu.name.clone(),
+                    window,
+                    cx,
+                    move |sub, window, cx| populate_popup_menu(sub, &sub_items, window, cx),
+                );
             }
             OwnedMenuItem::SystemMenu(_) => {}
         }

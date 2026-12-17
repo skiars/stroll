@@ -378,23 +378,28 @@ impl SettingsPage {
             .icon(IconName::Ellipsis)
             .accessibility_label(label.clone())
             .tooltip(label)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let danger = crate::workspace::Palette::for_mode(cx.theme().mode).danger;
                 let target = page.clone();
-                let mut menu = menu.item(PopupMenuItem::new(t!("shortcut.add")).on_click(
-                    move |_, window, cx| {
-                        let target = target.clone();
-                        window.defer(cx, move |window, cx| {
-                            _ = target
-                                .update(cx, |page, cx| page.record_shortcut(id, None, window, cx));
-                        });
-                    },
-                ));
+                let mut menu = menu.item(
+                    PopupMenuItem::new(t!("shortcut.add"))
+                        .icon(IconName::Plus)
+                        .on_click(move |_, window, cx| {
+                            let target = target.clone();
+                            window.defer(cx, move |window, cx| {
+                                _ = target.update(cx, |page, cx| {
+                                    page.record_shortcut(id, None, window, cx)
+                                });
+                            });
+                        }),
+                );
                 for (key, label) in &bindings {
                     let target = page.clone();
                     let key = key.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(t!("shortcut.remove_binding", key = label)).on_click(
-                            move |_, _, cx| {
+                        PopupMenuItem::new(t!("shortcut.remove_binding", key = label))
+                            .icon(Icon::new(IconName::Trash).text_color(danger))
+                            .on_click(move |_, _, cx| {
                                 _ = target.update(cx, |page, cx| {
                                     let mut keys = page.shortcut_keys(id, cx);
                                     if let Some(index) =
@@ -404,8 +409,7 @@ impl SettingsPage {
                                         page.set_shortcut_keys(id, Some(keys), cx);
                                     }
                                 });
-                            },
-                        ),
+                            }),
                     );
                 }
                 let disable_target = page.clone();
@@ -413,6 +417,7 @@ impl SettingsPage {
                 menu.separator()
                     .item(
                         PopupMenuItem::new(t!("shortcut.disable"))
+                            .icon(IconName::Ban)
                             .disabled(bindings.is_empty())
                             .on_click(move |_, _, cx| {
                                 _ = disable_target.update(cx, |page, cx| {
@@ -422,6 +427,7 @@ impl SettingsPage {
                     )
                     .item(
                         PopupMenuItem::new(t!("shortcut.reset"))
+                            .icon(IconName::RotateCcw)
                             .disabled(!modified)
                             .on_click(move |_, _, cx| {
                                 _ = reset_target

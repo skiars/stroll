@@ -1571,12 +1571,14 @@ impl Workspace {
                                     }
                                     if git {
                                         let mut actions = NativeMenu::new()
-                                            .menu(
+                                            .menu_with_icon(
                                                 t!("git.view_file_history"),
+                                                IconName::RotateCcwClock,
                                                 Box::new(ViewFileGitHistory),
                                             )
-                                            .menu_with_disabled(
+                                            .menu_with_icon_disabled(
                                                 t!("git.view_selection_history"),
+                                                IconName::RotateCcwClock,
                                                 editor.selected_range().is_empty()
                                                     || editor.is_composing(),
                                                 Box::new(ViewSelectionGitHistory),
@@ -1587,12 +1589,17 @@ impl Workspace {
                                             })
                                             .unwrap_or(false)
                                         {
-                                            actions = actions.separator().menu(
+                                            actions = actions.separator().menu_with_icon(
                                                 t!("git.editor_clear_commit_markers"),
+                                                IconName::Eraser,
                                                 Box::new(ClearCommitMarkers),
                                             );
                                         }
-                                        menu = menu.separator().submenu("Git", actions);
+                                        menu = menu.separator().submenu_with_icon(
+                                            "Git",
+                                            IconName::GitBranch,
+                                            actions,
+                                        );
                                     }
                                     menu = match editor_row_at_point(
                                         editor,
@@ -1885,18 +1892,15 @@ impl Workspace {
                 .tooltip_placement(Placement::Bottom)
                 .dropdown_menu_with_anchor(
                     Anchor::TopRight,
-                    move |mut menu, window, _| {
+                    move |mut menu, _, _| {
                         let view = view.clone();
-                        let action_icon = |name| {
-                            Icon::new(name)
-                                .with_size(rems(0.75).to_pixels(window.rem_size()) + px(2.))
-                        };
+                        menu = menu.check_side(gpui_component::Side::Right);
                         if let Some(editor) = &editor {
                             menu = menu.action_context(editor.clone());
                             let save = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("common.save"))
-                                    .icon(action_icon(IconName::Save))
+                                    .icon(IconName::Save)
                                     .action(Box::new(SaveFile))
                                     .on_click(move |_, window, cx| {
                                         _ = save.update(cx, |this, cx| {
@@ -1907,7 +1911,7 @@ impl Workspace {
                             let find = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("common.find"))
-                                    .icon(action_icon(IconName::Search))
+                                    .icon(IconName::Search)
                                     .action(Box::new(Search))
                                     .on_click(move |_, window, _| {
                                         // Let the menu restore its own focus before
@@ -1921,6 +1925,7 @@ impl Workspace {
                             let format = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("menu.format_document"))
+                                    .icon(IconName::WandSparkles)
                                     .disabled(!can_format)
                                     .action(Box::new(FormatDocument))
                                     .on_click(move |_, window, _| {
@@ -1936,6 +1941,7 @@ impl Workspace {
                             let inlay_view = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("menu.inlay_hints"))
+                                    .icon(IconName::Sparkles)
                                     .checked(inlay_hints)
                                     .action(Box::new(ToggleInlayHints))
                                     .on_click(move |_, window, cx| {
@@ -1947,6 +1953,7 @@ impl Workspace {
                             let line_num_view = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("menu.line_numbers"))
+                                    .icon(IconName::ListOrdered)
                                     .checked(line_numbers)
                                     .action(Box::new(ToggleLineNumbers))
                                     .on_click(move |_, window, cx| {
@@ -1962,6 +1969,7 @@ impl Workspace {
                             let whitespace_view = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("menu.render_whitespace"))
+                                    .icon(IconName::Pilcrow)
                                     .checked(render_whitespace)
                                     .action(Box::new(ToggleRenderWhitespace))
                                     .on_click(move |_, window, cx| {
@@ -1981,6 +1989,7 @@ impl Workspace {
                                         "workspace.wrap_for_language",
                                         language = lang_display.as_ref()
                                     ))
+                                    .icon(IconName::TextWrap)
                                     .checked(*lang_wrap)
                                     .action(Box::new(ToggleLanguageWrap))
                                     .on_click(
@@ -2006,7 +2015,7 @@ impl Workspace {
                         let terminal_view = view.clone();
                         menu.item(
                             PopupMenuItem::new(t!("workspace.toggle_terminal"))
-                                .icon(action_icon(IconName::Terminal))
+                                .icon(IconName::Terminal)
                                 .action(Box::new(ToggleTerminal))
                                 .on_click(move |_, window, _| {
                                     // Let the menu restore its own focus before the terminal takes it.
@@ -2020,7 +2029,7 @@ impl Workspace {
                         )
                         .item(
                             PopupMenuItem::new(t!("shortcut.command.workspace.toggle_agent"))
-                                .icon(action_icon(IconName::Bot))
+                                .icon(IconName::Bot)
                                 .action(Box::new(ToggleAgentPanel))
                                 .on_click(move |_, window, _| {
                                     let view = view.clone();
