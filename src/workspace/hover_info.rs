@@ -186,6 +186,16 @@ impl Info {
     }
 }
 
+pub(crate) fn file_hover_card(
+    workspace: &WeakEntity<Workspace>,
+    path: PathBuf,
+    cx: &mut App,
+) -> AnyView {
+    FileInfo::new(workspace.clone(), path)
+        .build(None, cx)
+        .into()
+}
+
 #[derive(Clone)]
 pub(super) struct FileInfo {
     workspace: WeakEntity<Workspace>,

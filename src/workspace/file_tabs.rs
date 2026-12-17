@@ -61,6 +61,20 @@ impl TabDrag {
         }
         Some((self.repo.as_deref()?, &self.path))
     }
+
+    pub(super) fn agent_source_in(
+        &self,
+        workspace: &Workspace,
+        entity_id: EntityId,
+    ) -> Option<(Option<&Repository>, &Path)> {
+        if self.workspace.entity_id() != entity_id
+            || super::untitled::is_untitled(&self.path)
+            || !self.is_current(workspace)
+        {
+            return None;
+        }
+        Some((self.repo.as_deref(), &self.path))
+    }
 }
 
 impl Render for TabDrag {
@@ -661,6 +675,25 @@ impl Workspace {
                             )
                         })
                         .unwrap_or((false, false, None, docs::is_markdown(&path)));
+                let can_add_to_agent = !is_untitled
+                    && workspace
+                        .read_with(cx, |this, _| {
+                            !this.standalone_state.standalone && this.repository.is_some()
+                        })
+                        .unwrap_or(false);
+                if can_add_to_agent {
+                    let target = path.clone();
+                    let workspace = workspace.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t!("agent.add_to_agent"))
+                            .icon(IconName::Bot)
+                            .on_click(move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.attach_path_to_agent(&target, true, window, cx);
+                                });
+                            }),
+                    );
+                }
                 if effective_markdown
                     || can_reveal_in_tree
                     || reveal_in_manager.is_some()

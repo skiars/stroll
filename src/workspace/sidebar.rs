@@ -15,7 +15,7 @@ impl Workspace {
         let drag_repo = self
             .repository
             .as_ref()
-            .filter(|_| self.tree_drag_available())
+            .filter(|_| self.tree_entry_drag_available())
             .cloned();
         let repository = self.repository.clone();
         let associations = self.config.file_associations.clone();
@@ -418,6 +418,8 @@ impl Workspace {
                     );
                     file_tree::tree_menu(element, Some(entry), weak.clone())
                 } else {
+                    let element =
+                        tree_transfer::tree_drag_source(element, &entry, drag_repo.as_ref());
                     file_tree::document_tree_menu(element, Some(entry), weak.clone())
                 })
             },

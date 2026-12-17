@@ -7,21 +7,25 @@ mod transcript_view;
 mod tests;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    InteractiveElementExt as _, StyledExt, WindowExt as _, h_flex,
+    InteractiveElementExt as _, Placement, StyledExt, WindowExt as _, h_flex,
     input::{InputEvent, InputState, RopeExt as _, TextareaState},
+    tooltip::{ManagedTooltipExt as _, TooltipRequest},
     v_flex,
 };
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
+
+use base64::Engine as _;
 
 use crate::{
     agent::{
@@ -29,18 +33,18 @@ use crate::{
         AgentSessionHandle, AgentSessionSummary, ProjectAgentHub,
         protocol::{
             AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice,
-            AgentConfigOption, AgentEvent, AgentModeInfo, AgentModelInfo, AgentPlanEntry,
-            AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, DeliveryMode,
-            ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse, NotifyLevel,
-            ToolCallStatus, TranscriptItem,
+            AgentConfigOption, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo,
+            AgentPlanEntry, AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock,
+            DeliveryMode, ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse,
+            NotifyLevel, ToolCallStatus, TranscriptItem,
         },
     },
     session::{AgentProfilePreferences, RightInspectorLayout, RightInspectorTab},
 };
 
 use super::{
-    FileOpen, Palette, SourcePosition, Workspace, WorkspaceView, file_name, flash_editor_range,
-    pane_resize_handle, toast,
+    FileOpen, Palette, SourcePosition, Workspace, WorkspaceView, file_name, file_tabs::TabDrag,
+    flash_editor_range, pane_resize_handle, toast, tree_transfer::TreeDrag,
 };
 use transcript_view::{AgentTranscriptView, TRANSCRIPT_OVERDRAW};
 
@@ -51,6 +55,7 @@ gpui::actions!(
         NewAgentSession,
         FocusAgentComposer,
         SendSelectionToAgent,
+        SendActiveFileToAgent,
         SendLeanGoalToAgent
     ]
 );
@@ -135,7 +140,7 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) transcript: Vec<TranscriptItem>,
     pub(crate) steering_queue: Vec<String>,
     pub(crate) follow_up_queue: Vec<String>,
-    pub(crate) local_queued_prompts: Vec<String>,
+    pub(crate) local_queued_prompts: Vec<QueuedPrompt>,
     pub(crate) usage: Option<AgentUsage>,
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
@@ -145,6 +150,7 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) last_error: Option<String>,
     pub(crate) title_override: Option<String>,
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
+    pub(crate) prompt_history: Vec<String>,
 }
 
 impl BackgroundAgentSession {
@@ -212,8 +218,33 @@ impl Render for StackedSplitDivider {
     }
 }
 
-/// Context attachment chip staged in the Agent composer.
+/// Locally queued user prompt waiting for agent readiness or turn completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedPrompt {
+    pub(crate) text: String,
+    pub(crate) images: Vec<AgentImage>,
+}
+
+impl std::fmt::Display for QueuedPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.text.trim().is_empty() {
+            f.write_str(&self.text)
+        } else if !self.images.is_empty() {
+            write!(f, "{}", t!("agent.clipboard_image"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl PartialEq<&str> for QueuedPrompt {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other && self.images.is_empty()
+    }
+}
+
+/// Context attachment chip staged in the Agent composer.
+#[derive(Clone, Debug)]
 pub(crate) enum ContextAttachment {
     File {
         path: String,
@@ -229,7 +260,65 @@ pub(crate) enum ContextAttachment {
         line: u32,
         state_text: String,
     },
+    Image {
+        id: u64,
+        label: String,
+        mime_type: String,
+        base64_data: String,
+        thumbnail: Option<Arc<RenderImage>>,
+    },
 }
+
+impl PartialEq for ContextAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File { path: a }, Self::File { path: b }) => a == b,
+            (
+                Self::Selection {
+                    path: pa,
+                    start_line: sa,
+                    end_line: ea,
+                    text: ta,
+                },
+                Self::Selection {
+                    path: pb,
+                    start_line: sb,
+                    end_line: eb,
+                    text: tb,
+                },
+            ) => pa == pb && sa == sb && ea == eb && ta == tb,
+            (
+                Self::LeanGoal {
+                    path: pa,
+                    line: la,
+                    state_text: sa,
+                },
+                Self::LeanGoal {
+                    path: pb,
+                    line: lb,
+                    state_text: sb,
+                },
+            ) => pa == pb && la == lb && sa == sb,
+            (
+                Self::Image {
+                    id: ia,
+                    mime_type: ma,
+                    base64_data: da,
+                    ..
+                },
+                Self::Image {
+                    id: ib,
+                    mime_type: mb,
+                    base64_data: db,
+                    ..
+                },
+            ) => ia == ib && ma == mb && da == db,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ContextAttachment {}
 
 impl ContextAttachment {
     pub(crate) fn chip_label(&self) -> String {
@@ -251,6 +340,7 @@ impl ContextAttachment {
             Self::LeanGoal { path, line, .. } => {
                 format!("{}:{line}", file_name(Path::new(path)))
             }
+            Self::Image { label, .. } => label.clone(),
         }
     }
 
@@ -259,31 +349,37 @@ impl ContextAttachment {
             Self::File { path } | Self::Selection { path, .. } | Self::LeanGoal { path, .. } => {
                 path
             }
+            Self::Image { .. } => "",
         }
     }
 
     pub(crate) fn line(&self) -> Option<u32> {
         match self {
-            Self::File { .. } => None,
+            Self::File { .. } | Self::Image { .. } => None,
             Self::Selection { start_line, .. } => Some(*start_line),
             Self::LeanGoal { line, .. } => Some(*line),
         }
     }
 
-    fn format_for_prompt(&self) -> String {
+    fn format_for_prompt(&self) -> Option<String> {
         match self {
-            Self::File { path } => format!("[Context File: {path}]"),
+            Self::File { path } => Some(format!("[Context File: {path}]")),
             Self::Selection {
                 path,
                 start_line,
                 end_line,
                 text,
-            } => format!("[Context Selection: {path}:{start_line}-{end_line}]\n```\n{text}\n```"),
+            } => Some(format!(
+                "[Context Selection: {path}:{start_line}-{end_line}]\n```\n{text}\n```"
+            )),
             Self::LeanGoal {
                 path,
                 line,
                 state_text,
-            } => format!("[Context Lean Goal: {path}:{line}]\n```lean-goal\n{state_text}\n```"),
+            } => Some(format!(
+                "[Context Lean Goal: {path}:{line}]\n```lean-goal\n{state_text}\n```"
+            )),
+            Self::Image { .. } => None,
         }
     }
 }
@@ -355,7 +451,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) transcript: Vec<TranscriptItem>,
     pub(crate) steering_queue: Vec<String>,
     pub(crate) follow_up_queue: Vec<String>,
-    pub(crate) local_queued_prompts: Vec<String>,
+    pub(crate) local_queued_prompts: Vec<QueuedPrompt>,
     pub(crate) usage: Option<AgentUsage>,
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
@@ -392,8 +488,14 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) session_picker_scroll: ScrollHandle,
     pub(crate) session_filter: Entity<InputState>,
 
+    pub(crate) file_picker_open: bool,
+    pub(crate) file_picker_selected: usize,
+    pub(crate) file_picker_scroll: ScrollHandle,
+    pub(crate) file_picker_filter: Entity<InputState>,
+
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) attachments: Vec<ContextAttachment>,
+    pub(crate) next_image_attachment_id: u64,
     pub(crate) pending_edit: Option<PendingMessageEdit>,
     pub(crate) pending_edit_cleanup: Option<PendingEditCleanup>,
     pub(crate) read_only_session: Option<ReadOnlyAgentSession>,
@@ -405,6 +507,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) transcript_view: Entity<AgentTranscriptView>,
     pub(crate) repo_files_cache: Vec<String>,
+    pub(crate) repo_dirs_cache: Vec<String>,
     pub(crate) repo_files_project_key: Option<PathBuf>,
     pub(crate) pending_deeplink: Option<(Option<String>, Option<String>)>,
 
@@ -419,6 +522,9 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) abort_in_flight: bool,
     pub(crate) applied_prefs_mask: u8,
     pub(crate) last_submitted_draft: Option<(String, Vec<ContextAttachment>)>,
+    pub(crate) prompt_history: Vec<String>,
+    pub(crate) prompt_history_cursor: Option<usize>,
+    pub(crate) prompt_history_draft: String,
     pub(crate) profile_prefs_cache: HashMap<String, AgentProfilePreferences>,
     pub(crate) idle_switch_backup: Option<IdleSwitchBackup>,
 
@@ -439,6 +545,8 @@ impl AgentPanelState {
     pub(in crate::workspace) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let session_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.search_sessions")));
+        let file_picker_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.search_files")));
         let session_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.rename_placeholder")));
         let composer_input = cx.new(|cx| {
@@ -454,6 +562,13 @@ impl AgentPanelState {
                 cx.notify();
             }
         });
+        let file_filter_sub =
+            cx.subscribe(&file_picker_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.agent_panel.file_picker_selected = 0;
+                    cx.notify();
+                }
+            });
         let rename_sub = cx.subscribe_in(
             &session_rename_input,
             window,
@@ -474,6 +589,19 @@ impl AgentPanelState {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    if let Some(idx) = this.agent_panel.prompt_history_cursor
+                        && this
+                            .agent_panel
+                            .prompt_history
+                            .get(idx)
+                            .is_none_or(|entry| {
+                                entry.as_str()
+                                    != this.agent_panel.composer_input.read(cx).value().as_ref()
+                            })
+                    {
+                        this.agent_panel.prompt_history_cursor = None;
+                        this.agent_panel.prompt_history_draft.clear();
+                    }
                     this.update_composer_completion(cx);
                     cx.notify();
                 }
@@ -487,7 +615,11 @@ impl AgentPanelState {
                         this.send_agent_prompt(delivery, window, cx);
                     }
                 }
-                InputEvent::Focus | InputEvent::Blur => {
+                InputEvent::Focus => {
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.agent_panel.completion = None;
                     cx.notify();
                 }
                 _ => {}
@@ -554,8 +686,13 @@ impl AgentPanelState {
             session_picker_selected: 0,
             session_picker_scroll: ScrollHandle::new(),
             session_filter,
+            file_picker_open: false,
+            file_picker_selected: 0,
+            file_picker_scroll: ScrollHandle::new(),
+            file_picker_filter,
             composer_input,
             attachments: Vec::new(),
+            next_image_attachment_id: 1,
             pending_edit: None,
             pending_edit_cleanup: None,
             read_only_session: None,
@@ -566,6 +703,7 @@ impl AgentPanelState {
             tool_repo_paths: HashMap::new(),
             transcript_view,
             repo_files_cache: Vec::new(),
+            repo_dirs_cache: Vec::new(),
             repo_files_project_key: None,
             pending_deeplink: None,
             width_drag: None,
@@ -579,6 +717,9 @@ impl AgentPanelState {
             abort_in_flight: false,
             applied_prefs_mask: 0,
             last_submitted_draft: None,
+            prompt_history: Vec::new(),
+            prompt_history_cursor: None,
+            prompt_history_draft: String::new(),
             profile_prefs_cache: HashMap::new(),
             idle_switch_backup: None,
             event_task: Task::ready(()),
@@ -589,7 +730,7 @@ impl AgentPanelState {
             skills_task: Task::ready(()),
             pending_delete_timer: Task::ready(()),
             read_only_load_task: Task::ready(()),
-            _subscriptions: vec![filter_sub, rename_sub, composer_sub],
+            _subscriptions: vec![filter_sub, file_filter_sub, rename_sub, composer_sub],
             #[cfg(test)]
             test_sessions_env: None,
         }
@@ -671,6 +812,7 @@ impl AgentPanelState {
         self.pending_delete_timer = Task::ready(());
         self.read_only_load_task = Task::ready(());
         self.completion = None;
+        self.file_picker_open = false;
         self.tool_repo_paths.clear();
         self.interaction_selected = 0;
         self.active_session_key = None;
@@ -679,6 +821,9 @@ impl AgentPanelState {
         self.abort_in_flight = false;
         self.applied_prefs_mask = 0;
         self.last_submitted_draft = None;
+        self.prompt_history.clear();
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft.clear();
         self.idle_switch_backup = None;
         self.transcript_view.update(cx, |view, cx| {
             view.set_streaming(false, cx);
@@ -693,6 +838,44 @@ impl AgentPanelState {
                 .update(cx, |view, cx| view.scroll_to_bottom(cx));
         }
     }
+
+    pub(crate) fn record_prompt_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_owned());
+        }
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft.clear();
+    }
+}
+
+pub(super) fn attach_agent_path_hover(
+    trigger: Stateful<Div>,
+    workspace: WeakEntity<Workspace>,
+    repository: Option<Arc<crate::repository::Repository>>,
+    path: String,
+    line: Option<u32>,
+    placement: Placement,
+) -> Stateful<Div> {
+    trigger.managed_interactive_tooltip(move |bounds, _, _| {
+        let target = match line {
+            Some(line) => format!("{path}#L{line}"),
+            None => path.clone(),
+        };
+        let source = crate::docs::link_preview::LinkPreviewSource::for_agent(
+            repository.clone(),
+            workspace.clone(),
+        );
+        let target_shared = SharedString::from(target);
+        let view = OnceCell::new();
+        Some(
+            TooltipRequest::new(bounds, move |window, cx| {
+                view.get_or_init(|| source.agent_link_tooltip_view(&target_shared, window, cx))
+                    .clone()
+            })
+            .with_placement(placement),
+        )
+    })
 }
 
 pub(crate) fn clamp_agent_width(
@@ -820,6 +1003,12 @@ impl Workspace {
                     .is_focused(window)
                 || self
                     .agent_panel
+                    .file_picker_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self
+                    .agent_panel
                     .session_rename_input
                     .read(cx)
                     .focus_handle(cx)
@@ -835,6 +1024,7 @@ impl Workspace {
     pub(in crate::workspace) fn agent_panel_composing(&self, cx: &App) -> bool {
         self.agent_panel.composer_input.read(cx).is_composing()
             || self.agent_panel.session_filter.read(cx).is_composing()
+            || self.agent_panel.file_picker_filter.read(cx).is_composing()
             || self
                 .agent_panel
                 .session_rename_input
@@ -888,11 +1078,11 @@ impl Workspace {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
         }
-        let was_other_view = self.view != WorkspaceView::Editor;
-        if was_other_view {
+        let was_git = self.view == WorkspaceView::Git;
+        if was_git {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
-        if was_other_view && self.agent_panel_open() {
+        if was_git && self.agent_panel_open() {
             if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
                 self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
                 self.window_session.session_revision += 1;
@@ -924,6 +1114,7 @@ impl Workspace {
             self.session.agent_open = Some(false);
             self.window_session.session_revision += 1;
             self.agent_panel.session_picker_open = false;
+            self.agent_panel.file_picker_open = false;
             self.agent_panel.completion = None;
             self.agent_panel.renaming_session = false;
             if should_restore_focus {
@@ -961,6 +1152,22 @@ impl Workspace {
         self.attach_active_selection_to_agent(true, window, cx);
     }
 
+    pub(in crate::workspace) fn send_active_file_to_agent_action(
+        &mut self,
+        _: &SendActiveFileToAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if super::untitled::is_untitled(&file.path) {
+            return;
+        }
+        let path = file.path.clone();
+        self.attach_path_to_agent(&path, true, window, cx);
+    }
+
     pub(in crate::workspace) fn send_lean_goal_to_agent_action(
         &mut self,
         _: &SendLeanGoalToAgent,
@@ -981,7 +1188,7 @@ impl Workspace {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
         }
-        if self.view != WorkspaceView::Editor {
+        if self.view == WorkspaceView::Git {
             self.switch_view(WorkspaceView::Editor, window, cx);
         }
         if self.session.agent_open != Some(true) {
@@ -1069,9 +1276,258 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn attach_path_to_agent(
+        &mut self,
+        path: &Path,
+        open_and_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_state.standalone || self.repository.is_none() {
+            return;
+        }
+        let display = self.agent_display_path(path);
+        if display.is_empty() {
+            return;
+        }
+        let attachment = ContextAttachment::File { path: display };
+        if !self.agent_panel.attachments.contains(&attachment) {
+            self.agent_panel.attachments.push(attachment);
+        }
+        if open_and_focus {
+            self.open_agent_panel_and_focus(window, cx);
+        } else {
+            self.focus_agent_composer(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(in crate::workspace) fn active_editor_has_selection(&self, cx: &App) -> bool {
         self.active_file()
             .is_some_and(|file| !file.editor.read(cx).selected_range().is_empty())
+    }
+
+    pub(super) fn accepts_agent_drop(&self) -> bool {
+        self.agent_panel_open()
+            && self.agent_panel.read_only_session.is_none()
+            && self.accepts_file_drop()
+    }
+
+    pub(super) fn accepts_agent_tree_drag(&self, drag: &TreeDrag) -> bool {
+        self.accepts_agent_drop()
+            && self
+                .repository
+                .as_ref()
+                .is_some_and(|repo| Arc::ptr_eq(repo, &drag.repo))
+    }
+
+    pub(super) fn accepts_agent_tab_drag(&self, drag: &TabDrag, entity_id: EntityId) -> bool {
+        self.accepts_agent_drop()
+            && drag
+                .agent_source_in(self, entity_id)
+                .is_some_and(|(repo, _)| match (repo, &self.repository) {
+                    (Some(source), Some(current)) => source.same_worktree(current),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
+    pub(super) fn drop_tree_path_in_agent(
+        &mut self,
+        drag: &TreeDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_agent_tree_drag(drag) {
+            return;
+        }
+        let mut display = self.agent_display_path(&drag.path);
+        if drag.repo.children.contains_key(&drag.path) && !display.ends_with('/') {
+            display.push('/');
+        }
+        self.attach_and_insert_agent_path(display, window, cx);
+    }
+
+    pub(super) fn drop_tab_path_in_agent(
+        &mut self,
+        drag: &TabDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity_id = cx.entity_id();
+        if !self.accepts_agent_tab_drag(drag, entity_id) {
+            return;
+        }
+        let Some((_, path)) = drag.agent_source_in(self, entity_id) else {
+            return;
+        };
+        let display = self.agent_display_path(path);
+        self.attach_and_insert_agent_path(display, window, cx);
+    }
+
+    pub(in crate::workspace) fn agent_composer_accepts_image_paste(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.agent_panel_open()
+            && self.agent_panel.read_only_session.is_none()
+            && self
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    pub(in crate::workspace) fn attach_clipboard_image_to_agent(
+        &mut self,
+        image: Image,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.agent_panel_open() || self.agent_panel.read_only_session.is_some() {
+            return;
+        }
+        let virtual_path = PathBuf::from(format!("clipboard.{}", image.format.extension()));
+        self.attach_image_bytes_to_agent(
+            t!("agent.clipboard_image").into_owned(),
+            image.format.mime_type().to_owned(),
+            &virtual_path,
+            &image.bytes,
+            window,
+            cx,
+        );
+    }
+
+    fn attach_image_bytes_to_agent(
+        &mut self,
+        label: String,
+        mime_type: String,
+        path_hint: &Path,
+        bytes: &[u8],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base64_data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let scale = window.scale_factor();
+        let max_w = (super::image_preview::THUMBNAIL_SIZE.width.as_f32() * scale).ceil() as u32;
+        let max_h = (super::image_preview::THUMBNAIL_SIZE.height.as_f32() * scale).ceil() as u32;
+        let thumbnail = super::image_preview::decode_preview(
+            path_hint,
+            bytes,
+            cx.svg_renderer(),
+            max_w.max(64),
+            max_h.max(64),
+        )
+        .ok()
+        .map(|decoded| decoded.image);
+        let id = self.agent_panel.next_image_attachment_id;
+        self.agent_panel.next_image_attachment_id += 1;
+        self.agent_panel.attachments.push(ContextAttachment::Image {
+            id,
+            label,
+            mime_type,
+            base64_data,
+            thumbnail,
+        });
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn drop_external_paths_in_agent(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_agent_drop() || paths.paths().is_empty() {
+            return;
+        }
+        let repo = self.repository.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        for original in paths.paths() {
+            let resolved = match &repo {
+                Some(repo) if repo.ssh.is_none() => repo
+                    .local_file_key(original)
+                    .or_else(|_| crate::repository::canonical_local_file(original)),
+                _ => crate::repository::canonical_local_file(original),
+            };
+            let path = resolved.unwrap_or_else(|_| crate::paths::simplified(original));
+            if path.is_absolute()
+                && crate::image_viewer::is_image(original)
+                && let Some(fmt) = crate::image_viewer::format(original)
+                && fmt != gpui::ImageFormat::Svg
+                && let Ok(bytes) = std::fs::read(original)
+            {
+                let key = crate::paths::display(&path);
+                if seen.insert(key) {
+                    self.attach_image_bytes_to_agent(
+                        file_name(original).to_owned(),
+                        fmt.mime_type().to_owned(),
+                        original,
+                        &bytes,
+                        window,
+                        cx,
+                    );
+                }
+                continue;
+            }
+            let mut display = if path.is_absolute() {
+                crate::paths::display(&path)
+            } else {
+                self.agent_display_path(&path)
+            };
+            if original.is_dir() && !display.ends_with('/') {
+                display.push('/');
+            }
+            if seen.insert(display.clone()) {
+                self.attach_and_insert_agent_path(display, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn attach_and_insert_agent_path(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = path.trim().trim_start_matches("./").to_owned();
+        if path.is_empty() {
+            return;
+        }
+        let attachment = ContextAttachment::File { path: path.clone() };
+        if !self.agent_panel.attachments.contains(&attachment) {
+            self.agent_panel.attachments.push(attachment);
+        }
+        let (value, range) = {
+            let state = self.agent_panel.composer_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let start = range.start.min(value.len());
+        let end = range.end.min(value.len()).max(start);
+        let need_leading_space = value[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace());
+        let need_trailing_space = !value[end..].chars().next().is_some_and(char::is_whitespace);
+        let mut insertion = String::new();
+        if need_leading_space {
+            insertion.push(' ');
+        }
+        insertion.push_str(&path);
+        if need_trailing_space {
+            insertion.push(' ');
+        }
+        let next = format!("{}{insertion}{}", &value[..start], &value[end..]);
+        let caret = start + insertion.len();
+        self.agent_panel.composer_input.update(cx, |input, cx| {
+            input.set_value(next, window, cx);
+            input.set_selected_range(caret..caret, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub(in crate::workspace) fn agent_display_path(&self, path: &Path) -> String {
@@ -1106,6 +1562,7 @@ impl Workspace {
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.picker_worktree_roots.clear();
             self.agent_panel.repo_files_cache.clear();
+            self.agent_panel.repo_dirs_cache.clear();
             self.agent_panel.repo_files_project_key = None;
             self.agent_panel.local_skills.clear();
             self.agent_panel.skills_project_key = None;
@@ -1117,6 +1574,7 @@ impl Workspace {
                 crate::language::resources::LanguageResources::installed().code_languages();
             self.agent_panel.transcript_view.update(cx, |view, cx| {
                 view.set_code_languages(default_langs, cx);
+                view.set_repository(None, cx);
             });
             return;
         };
@@ -1124,6 +1582,7 @@ impl Workspace {
         let code_languages = repo.language_resources().code_languages();
         self.agent_panel.transcript_view.update(cx, |view, cx| {
             view.set_code_languages(code_languages, cx);
+            view.set_repository(Some(repo.clone()), cx);
         });
 
         let project_key = ProjectAgentHub::project_key(&repo);
@@ -1149,6 +1608,7 @@ impl Workspace {
             self.agent_panel.picker_worktree_roots.clear();
             self.agent_panel.sessions_error = None;
             self.agent_panel.repo_files_cache.clear();
+            self.agent_panel.repo_dirs_cache.clear();
             self.agent_panel.repo_files_project_key = None;
             self.agent_panel.local_skills.clear();
             self.agent_panel.skills_project_key = None;
@@ -1305,24 +1765,30 @@ impl Workspace {
         let root_key = repo.root.clone();
         self.agent_panel.repo_files_project_key = Some(root_key.clone());
         self.agent_panel.repo_files_task = cx.spawn_in(window, async move |workspace, cx| {
-            let paths = cx
+            let (paths, dirs) = cx
                 .background_spawn(async move {
                     let mut list = Vec::new();
+                    let mut dirs = Vec::new();
                     if let Ok(snapshot) = repo.complete_tree() {
                         for entries in snapshot.children.values() {
                             for entry in entries {
-                                if !entry.directory {
+                                if entry.directory {
+                                    if !entry.path.as_os_str().is_empty() {
+                                        dirs.push(format!("{}/", entry.path.to_string_lossy()));
+                                    }
+                                } else {
                                     list.push(entry.path.to_string_lossy().into_owned());
                                 }
                             }
                         }
                     }
-                    list
+                    (list, dirs)
                 })
                 .await;
             _ = workspace.update(cx, |this, cx| {
                 if this.repository.as_ref().is_some_and(|r| r.root == root_key) {
                     this.agent_panel.repo_files_cache = paths;
+                    this.agent_panel.repo_dirs_cache = dirs;
                     cx.notify();
                 }
             });
@@ -1678,6 +2144,7 @@ impl Workspace {
             last_error: self.agent_panel.last_error.take(),
             title_override: self.agent_panel.title_override.take(),
             tool_repo_paths: std::mem::take(&mut self.agent_panel.tool_repo_paths),
+            prompt_history: std::mem::take(&mut self.agent_panel.prompt_history),
         };
         self.agent_panel.interaction_input = None;
         self.agent_panel.idle_switch_backup = None;
@@ -1777,6 +2244,7 @@ impl Workspace {
         self.agent_panel.last_error = bg.last_error;
         self.agent_panel.title_override = bg.title_override;
         self.agent_panel.tool_repo_paths = bg.tool_repo_paths;
+        self.agent_panel.prompt_history = bg.prompt_history;
 
         self.agent_panel.attachments = bg.draft_attachments;
         self.agent_panel.composer_input.update(cx, |state, cx| {
@@ -2304,12 +2772,27 @@ impl Workspace {
         }
 
         let mut parts = Vec::new();
+        let mut images = Vec::new();
         for attachment in &self.agent_panel.attachments {
-            parts.push(attachment.format_for_prompt());
+            if let Some(formatted) = attachment.format_for_prompt() {
+                parts.push(formatted);
+            }
+            if let ContextAttachment::Image {
+                mime_type,
+                base64_data,
+                ..
+            } = attachment
+            {
+                images.push(AgentImage {
+                    data: base64_data.clone(),
+                    mime_type: mime_type.clone(),
+                });
+            }
         }
         if !trimmed.is_empty() {
             parts.push(trimmed.to_owned());
         }
+        let history_entry = trimmed.to_owned();
         let message_text = parts.join("\n\n");
 
         if self.agent_panel.pending_edit.is_some() {
@@ -2349,13 +2832,19 @@ impl Workspace {
                     edit.submitting = None;
                 }
                 self.set_agent_last_error(Some(error.to_string()), cx);
+            } else {
+                self.agent_panel.record_prompt_history(&history_entry);
             }
             cx.notify();
             return;
         }
 
         if matches!(self.agent_panel.run_state, AgentRunState::Starting) {
-            self.agent_panel.local_queued_prompts.push(message_text);
+            self.agent_panel.record_prompt_history(&history_entry);
+            self.agent_panel.local_queued_prompts.push(QueuedPrompt {
+                text: message_text,
+                images,
+            });
             self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
@@ -2379,7 +2868,11 @@ impl Workspace {
         if self.agent_panel.is_streaming_or_active()
             && !self.agent_panel.capabilities.supports_steering
         {
-            self.agent_panel.local_queued_prompts.push(message_text);
+            self.agent_panel.record_prompt_history(&history_entry);
+            self.agent_panel.local_queued_prompts.push(QueuedPrompt {
+                text: message_text,
+                images,
+            });
             self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
@@ -2398,7 +2891,11 @@ impl Workspace {
         };
 
         if matches!(self.agent_panel.run_state, AgentRunState::Starting) {
-            self.agent_panel.local_queued_prompts.push(message_text);
+            self.agent_panel.record_prompt_history(&history_entry);
+            self.agent_panel.local_queued_prompts.push(QueuedPrompt {
+                text: message_text,
+                images,
+            });
             self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
@@ -2415,7 +2912,7 @@ impl Workspace {
         if let Err(error) = handle.driver.send(AgentCommand::Prompt {
             text: message_text,
             delivery,
-            images: Vec::new(),
+            images,
         }) {
             self.agent_panel.last_submitted_draft = None;
             self.set_agent_last_error(Some(error.to_string()), cx);
@@ -2423,6 +2920,7 @@ impl Workspace {
             return;
         }
 
+        self.agent_panel.record_prompt_history(&history_entry);
         self.agent_panel.attachments.clear();
         self.agent_panel.composer_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -2431,6 +2929,68 @@ impl Workspace {
         self.agent_panel.request_scroll_to_bottom(true, cx);
         self.set_agent_last_error(None, cx);
         cx.notify();
+    }
+
+    pub(super) fn navigate_agent_prompt_history(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.agent_panel.completion.is_some()
+            || self.agent_panel.read_only_session.is_some()
+            || self.agent_panel.prompt_history.is_empty()
+        {
+            return false;
+        }
+
+        let (value, cursor) = {
+            let input = self.agent_panel.composer_input.read(cx);
+            let value = input.value().to_string();
+            let cursor = input.cursor().min(value.len());
+            (value, cursor)
+        };
+        if older {
+            if value[..cursor].contains('\n') {
+                return false;
+            }
+        } else if self.agent_panel.prompt_history_cursor.is_none() || value[cursor..].contains('\n')
+        {
+            return false;
+        }
+
+        let history_len = self.agent_panel.prompt_history.len();
+        let target = if older {
+            let next_idx = match self.agent_panel.prompt_history_cursor {
+                None => {
+                    self.agent_panel.prompt_history_draft = value;
+                    history_len - 1
+                }
+                Some(idx) => idx.saturating_sub(1),
+            };
+            self.agent_panel.prompt_history_cursor = Some(next_idx);
+            self.agent_panel.prompt_history[next_idx].clone()
+        } else {
+            let Some(idx) = self.agent_panel.prompt_history_cursor else {
+                return false;
+            };
+            if idx + 1 < history_len {
+                let next_idx = idx + 1;
+                self.agent_panel.prompt_history_cursor = Some(next_idx);
+                self.agent_panel.prompt_history[next_idx].clone()
+            } else {
+                self.agent_panel.prompt_history_cursor = None;
+                std::mem::take(&mut self.agent_panel.prompt_history_draft)
+            }
+        };
+
+        let caret = target.len();
+        self.agent_panel.composer_input.update(cx, |input, cx| {
+            input.set_value(target, window, cx);
+            input.set_selected_range(caret..caret, cx);
+        });
+        cx.notify();
+        true
     }
 
     pub(in crate::workspace) fn derived_session_title(&self) -> String {
@@ -3626,7 +4186,34 @@ impl Workspace {
             .update(cx, |view, cx| view.set_last_error(error_ref, cx));
     }
 
-    pub(in crate::workspace) fn open_agent_link(
+    pub(crate) fn open_agent_link_from(
+        &mut self,
+        base: &Path,
+        href: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dest) =
+            crate::docs::link_destination_for_repo(base, self.repository.as_deref(), href)
+        {
+            match dest {
+                crate::docs::Destination::External(url) => {
+                    cx.open_url(url.as_str());
+                }
+                crate::docs::Destination::Local { path, fragment } => {
+                    let target_str = match fragment {
+                        Some(frag) => format!("{}#{frag}", path.to_string_lossy()),
+                        None => path.to_string_lossy().into_owned(),
+                    };
+                    self.open_agent_link(&target_str, window, cx);
+                }
+            }
+        } else {
+            self.open_agent_link(href, window, cx);
+        }
+    }
+
+    pub(crate) fn open_agent_link(
         &mut self,
         href: &str,
         window: &mut Window,
@@ -3649,7 +4236,7 @@ impl Workspace {
             && (matches!(url.scheme(), "http" | "https" | "mailto" | "file")
                 || trimmed.contains("://")
                 || (!url.scheme().contains('.')
-                    && transcript_view::split_path_and_line_spec(trimmed)
+                    && crate::docs::link_preview::split_path_and_line_spec(trimmed)
                         .1
                         .is_none()))
         {
@@ -3680,7 +4267,7 @@ impl Workspace {
                                 && fragment.is_none()
                                 && let Some(raw) = path.to_str()
                                 && let (stripped, Some(line)) =
-                                    transcript_view::split_path_and_line_spec(raw)
+                                    crate::docs::link_preview::split_path_and_line_spec(raw)
                                 && let Ok(fallback) =
                                     self.resolve_local_link_path(PathBuf::from(stripped))
                             {
@@ -3733,7 +4320,7 @@ impl Workspace {
             .filter(|value| !value.is_empty())
             .map(|value| value.into_owned());
         let (path_part, line_1_based) = if fragment.is_none() {
-            transcript_view::split_path_and_line_spec(raw_path)
+            crate::docs::link_preview::split_path_and_line_spec(raw_path)
         } else {
             (raw_path, None)
         };
@@ -3829,7 +4416,7 @@ impl Workspace {
             }
             return;
         }
-        let rel = trimmed.trim_start_matches("./");
+        let rel = trimmed.trim_start_matches("./").trim_end_matches('/');
         if rel.is_empty() || rel == "." {
             return;
         }
@@ -3844,6 +4431,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_directory = if target.is_absolute() {
+            target.is_dir()
+        } else {
+            self.repository
+                .as_ref()
+                .is_some_and(|repo| repo.children.contains_key(&target))
+        };
+        if is_directory {
+            if self.view != WorkspaceView::Editor {
+                self.switch_view(WorkspaceView::Editor, window, cx);
+                if self.view != WorkspaceView::Editor {
+                    return;
+                }
+            }
+            if !target.is_absolute() {
+                self.reveal_in_file_tree(target, false, false, true, window, cx);
+            }
+            return;
+        }
         let mut position = line_1_based
             .map(|line| SourcePosition::Lsp(lsp_types::Position::new(line.saturating_sub(1), 0)));
         let mut flash_line = line_1_based.map(|line| line.max(1));
@@ -3934,20 +4540,20 @@ impl Workspace {
         {
             return;
         }
-        let text = self.agent_panel.local_queued_prompts.remove(0);
+        let prompt = self.agent_panel.local_queued_prompts.remove(0);
         if let Some(handle) = &self.agent_panel.active_handle {
             if let Err(error) = handle.driver.send(AgentCommand::Prompt {
-                text: text.clone(),
+                text: prompt.text.clone(),
                 delivery: DeliveryMode::Normal,
-                images: Vec::new(),
+                images: prompt.images.clone(),
             }) {
-                self.agent_panel.local_queued_prompts.insert(0, text);
+                self.agent_panel.local_queued_prompts.insert(0, prompt);
                 self.set_agent_last_error(Some(error.to_string()), cx);
             } else {
                 self.agent_panel.request_scroll_to_bottom(true, cx);
             }
         } else {
-            self.agent_panel.local_queued_prompts.insert(0, text);
+            self.agent_panel.local_queued_prompts.insert(0, prompt);
         }
     }
 
@@ -3985,6 +4591,20 @@ impl Workspace {
                 self.agent_panel.models = models;
                 self.agent_panel.thinking_levels = thinking_levels;
                 self.agent_panel.transcript = messages;
+                if self.agent_panel.prompt_history.is_empty() {
+                    for item in &self.agent_panel.transcript {
+                        if let TranscriptItem::User { text, .. } = item {
+                            let parsed = transcript_view::parse_user_message(text);
+                            let body = parsed.body.trim();
+                            if !body.is_empty()
+                                && self.agent_panel.prompt_history.last().map(String::as_str)
+                                    != Some(body)
+                            {
+                                self.agent_panel.prompt_history.push(body.to_owned());
+                            }
+                        }
+                    }
+                }
                 self.agent_panel.last_error = None;
                 self.agent_panel.usage = None;
                 let can_fork = self.agent_panel.capabilities.supports_fork;
@@ -4792,13 +5412,13 @@ impl Workspace {
                 bg.last_error = None;
                 bg.usage = None;
                 if !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
-                    let text = bg.local_queued_prompts.remove(0);
+                    let prompt = bg.local_queued_prompts.remove(0);
                     if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
-                        text: text.clone(),
+                        text: prompt.text.clone(),
                         delivery: DeliveryMode::Normal,
-                        images: Vec::new(),
+                        images: prompt.images.clone(),
                     }) {
-                        bg.local_queued_prompts.insert(0, text);
+                        bg.local_queued_prompts.insert(0, prompt);
                         bg.last_error = Some(error.to_string());
                     }
                 }
@@ -5102,13 +5722,13 @@ impl Workspace {
                 bg.has_unread_output = true;
                 bg.last_active_at = Instant::now();
                 if !aborted && !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
-                    let text = bg.local_queued_prompts.remove(0);
+                    let prompt = bg.local_queued_prompts.remove(0);
                     if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
-                        text: text.clone(),
+                        text: prompt.text.clone(),
                         delivery: DeliveryMode::Normal,
-                        images: Vec::new(),
+                        images: prompt.images.clone(),
                     }) {
-                        bg.local_queued_prompts.insert(0, text);
+                        bg.local_queued_prompts.insert(0, prompt);
                         bg.last_error = Some(error.to_string());
                     }
                 } else {
@@ -5340,10 +5960,13 @@ impl Workspace {
         colors: Palette,
     ) -> AnyElement {
         let width = self.agent_rail_width(window);
-        let lean_path = self
-            .active_file()
-            .map(|file| file.path.clone())
-            .filter(|path| self.lean_infoview_visible(path, cx));
+        let lean_path = (self.view == WorkspaceView::Editor)
+            .then(|| {
+                self.active_file()
+                    .map(|file| file.path.clone())
+                    .filter(|path| self.lean_infoview_visible(path, cx))
+            })
+            .flatten();
 
         let inner = if let Some(lean_path) = lean_path {
             let layout = self

@@ -52,6 +52,7 @@ pub(crate) struct LinkPreviewSource {
     pub repository: Option<Arc<Repository>>,
     pub workspace: WeakEntity<Workspace>,
     pub editor_preview: bool,
+    pub agent_link: bool,
 }
 
 pub(crate) enum LinkContent {
@@ -349,7 +350,20 @@ impl LinkPreviewSource {
         }
     }
 
-    pub(super) fn tooltip(
+    pub(crate) fn for_agent(
+        repository: Option<Arc<Repository>>,
+        workspace: WeakEntity<Workspace>,
+    ) -> Self {
+        Self {
+            path: PathBuf::new(),
+            repository,
+            workspace,
+            editor_preview: false,
+            agent_link: true,
+        }
+    }
+
+    pub(crate) fn tooltip(
         &self,
         target: &SharedString,
         current: SharedString,
@@ -357,15 +371,61 @@ impl LinkPreviewSource {
         cx: &mut App,
     ) -> Task<Option<AnyView>> {
         let Some(Destination::Local { path, fragment }) = self.destination(target) else {
-            let target = target.clone();
-            let address = Tooltip::element(move |_, _| {
-                div()
-                    .debug_selector(|| "document-link-hover-address".into())
-                    .child(target.clone())
-            })
-            .build(window, cx);
-            return Task::ready(Some(address));
+            return Task::ready(Some(address_tooltip(target.clone(), window, cx)));
         };
+        self.spawn_local_tooltip(path, fragment, current, window, cx)
+    }
+
+    pub(crate) fn agent_link_tooltip_view(
+        &self,
+        target: &SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyView {
+        if resolve_agent_destination(self.repository.as_deref(), target).is_none() {
+            return address_tooltip(target.clone(), window, cx);
+        }
+        let task = self.agent_link_tooltip(target, window, cx);
+        let label = target.clone();
+        cx.new(|cx| {
+            let task = cx.spawn(async move |this, cx| {
+                let view = task.await;
+                _ = this.update(cx, |this: &mut DeferredLinkTooltip, cx| {
+                    this.loaded = view;
+                    cx.notify();
+                });
+            });
+            DeferredLinkTooltip {
+                label,
+                loaded: None,
+                _task: task,
+            }
+        })
+        .into()
+    }
+
+    pub(crate) fn agent_link_tooltip(
+        &self,
+        target: &SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<AnyView>> {
+        let Some(Destination::Local { path, fragment }) =
+            resolve_agent_destination(self.repository.as_deref(), target)
+        else {
+            return Task::ready(Some(address_tooltip(target.clone(), window, cx)));
+        };
+        self.spawn_local_tooltip(path, fragment, SharedString::default(), window, cx)
+    }
+
+    fn spawn_local_tooltip(
+        &self,
+        path: PathBuf,
+        fragment: Option<String>,
+        current: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<AnyView>> {
         let mut label = path.to_string_lossy().into_owned();
         if let Some(fragment) = &fragment {
             label.push('#');
@@ -375,13 +435,42 @@ impl LinkPreviewSource {
         let svg = cx.svg_renderer();
         let scale = window.scale_factor();
         let load = cx.background_spawn(async move {
-            source.load_local(path, fragment.as_deref(), &current, svg, scale)
+            let is_dir = if path.is_absolute() {
+                path.is_dir()
+            } else {
+                source
+                    .repository
+                    .as_ref()
+                    .is_some_and(|repo| repo.children.contains_key(&path))
+            };
+            if is_dir {
+                return (path, Err(PreviewError::Unavailable), true);
+            }
+            let result = source.load_local(path.clone(), fragment.as_deref(), &current, svg, scale);
+            let exists_non_text = matches!(result, Err(PreviewError::Unavailable))
+                && if path.is_absolute() {
+                    path.exists()
+                } else {
+                    source
+                        .repository
+                        .as_ref()
+                        .is_some_and(|repo| repo.exists(&path))
+                };
+            (path, result, exists_non_text)
         });
         let source = self.clone();
         window.spawn(cx, async move |cx| {
-            let result = load.await;
+            let (path, result, fallback_info) = load.await;
             cx.update(|window, cx| {
-                let content = result.map(|content| source.preview(content, true, window, cx));
+                let content = match result {
+                    Ok(content) => Ok(source.preview(content, true, window, cx)),
+                    Err(_) if fallback_info => Ok(HoverPreview {
+                        body: crate::workspace::file_hover_card(&source.workspace, path, cx),
+                        copy: None,
+                        preferred_width: px(360.),
+                    }),
+                    Err(error) => Err(error),
+                };
                 cx.new(|_| LinkTooltip {
                     path_label: label.into(),
                     content,
@@ -392,6 +481,237 @@ impl LinkPreviewSource {
             .ok()
         })
     }
+
+    pub(crate) fn snippet_tooltip(
+        &self,
+        path_label: SharedString,
+        path: &Path,
+        text: &str,
+        first_line: usize,
+        target_line: Option<usize>,
+        language_override: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyView {
+        let language: SharedString = match language_override {
+            Some(lang) => lang.to_owned().into(),
+            None => {
+                let rope = Rope::from_str(text);
+                let resources = LanguageResources::for_file(self.repository.as_deref(), path);
+                resources
+                    .for_path(path)
+                    .unwrap_or_else(|| language_for_source(path, &rope).into())
+                    .into()
+            }
+        };
+        let body_text = text.strip_suffix('\n').unwrap_or(text);
+        let markup = crate::lsp::fenced_markdown(&language, body_text);
+        let extensions = MarkdownExtensions::default();
+        let content = extensions
+            .parse_mdast(&markup)
+            .map_err(|_| PreviewError::Unavailable)
+            .map(|ast| {
+                let markdown = PreparedMarkdown::from_mdast(markup.into(), ast, extensions.clone());
+                self.preview(
+                    LinkContent::Code {
+                        text: PreviewText {
+                            copy: text.to_owned(),
+                            markdown,
+                            extensions,
+                            graphics: None,
+                        },
+                        first_line,
+                        target_line,
+                    },
+                    true,
+                    window,
+                    cx,
+                )
+            });
+        cx.new(|_| LinkTooltip {
+            path_label,
+            content,
+            scroll: ScrollHandle::new(),
+        })
+        .into()
+    }
+
+    pub(crate) fn image_tooltip(
+        &self,
+        path_label: SharedString,
+        image: Arc<RenderImage>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyView {
+        let preview = self.preview(LinkContent::Image(image), false, window, cx);
+        cx.new(|_| LinkTooltip {
+            path_label,
+            content: Ok(preview),
+            scroll: ScrollHandle::new(),
+        })
+        .into()
+    }
+}
+
+fn address_tooltip(target: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    Tooltip::element(move |_, _| {
+        div()
+            .debug_selector(|| "document-link-hover-address".into())
+            .child(target.clone())
+    })
+    .build(window, cx)
+}
+
+pub(crate) fn split_path_and_line_spec(raw: &str) -> (&str, Option<u32>) {
+    let has_drive = matches!(
+        raw.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    let path_start = if has_drive { 2 } else { 0 };
+    if let Some((path, suffix)) = raw.rsplit_once(':')
+        && path.len() > path_start
+    {
+        if let Some((start_str, end_str)) = suffix.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_str.parse::<u32>(), end_str.parse::<u32>())
+            && start > 0
+            && start <= end
+        {
+            return (path, Some(start));
+        }
+        if let Ok(num) = suffix.parse::<u32>()
+            && num > 0
+        {
+            if let Some((inner_path, line_str)) = path.rsplit_once(':')
+                && inner_path.len() > path_start
+                && let Ok(line) = line_str.parse::<u32>()
+                && line > 0
+            {
+                return (inner_path, Some(line));
+            }
+            return (path, Some(num));
+        }
+    }
+    (raw, None)
+}
+
+fn normalize_agent_rel_path(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) if name != ".git" => normalized.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if normalized.pop() => {}
+            _ => return None,
+        }
+    }
+    (!normalized.as_os_str().is_empty()).then_some(normalized)
+}
+
+pub(crate) fn resolve_agent_destination(
+    repository: Option<&Repository>,
+    target: &str,
+) -> Option<Destination> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("//") {
+        return url::Url::parse(&format!("https:{trimmed}"))
+            .ok()
+            .map(Destination::External);
+    }
+    let has_drive = matches!(
+        trimmed.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    if !has_drive
+        && let Ok(url) = url::Url::parse(trimmed)
+        && (matches!(url.scheme(), "http" | "https" | "mailto" | "file")
+            || trimmed.contains("://")
+            || (!url.scheme().contains('.') && split_path_and_line_spec(trimmed).1.is_none()))
+    {
+        return match url.scheme() {
+            "http" | "https" | "mailto" => Some(Destination::External(url)),
+            "file" => {
+                let Destination::Local {
+                    mut path,
+                    mut fragment,
+                } = super::file_url_destination_for_repo(repository, trimmed)?
+                else {
+                    return None;
+                };
+                if fragment.is_none()
+                    && let Some(raw) = path.to_str()
+                    && let (stripped, Some(line)) = split_path_and_line_spec(raw)
+                {
+                    let candidate = PathBuf::from(stripped);
+                    let exists = if candidate.is_absolute() {
+                        candidate.exists()
+                    } else {
+                        repository.is_some_and(|repo| repo.exists(&candidate))
+                    };
+                    if exists {
+                        path = candidate;
+                        fragment = Some(format!("L{line}"));
+                    }
+                }
+                Some(Destination::Local { path, fragment })
+            }
+            _ => None,
+        };
+    }
+
+    let (raw_path, raw_fragment) = trimmed
+        .split_once('#')
+        .map_or((trimmed, None), |(p, f)| (p, Some(f)));
+    let raw_path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+    let mut fragment = raw_fragment
+        .and_then(|value| {
+            percent_encoding::percent_decode_str(value)
+                .decode_utf8()
+                .ok()
+        })
+        .filter(|value| !value.is_empty())
+        .map(|value| value.into_owned());
+    let (path_part, line_1_based) = if fragment.is_none() {
+        split_path_and_line_spec(raw_path)
+    } else {
+        (raw_path, None)
+    };
+    if fragment.is_none()
+        && let Some(line) = line_1_based
+    {
+        fragment = Some(format!("L{line}"));
+    }
+    let decoded = percent_encoding::percent_decode_str(path_part)
+        .decode_utf8()
+        .ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let target_path = Path::new(decoded.as_ref());
+    let resolved = if target_path.is_absolute() {
+        if let Some(repo) = repository
+            && repo.ssh.is_none()
+            && let Ok(rel) = repo.local_file_key(target_path)
+        {
+            rel
+        } else if !target_path.exists()
+            && let Some(rooted) = decoded.strip_prefix('/')
+            && let Some(rel) = normalize_agent_rel_path(Path::new(rooted))
+            && repository.is_some_and(|repo| repo.exists(&rel) || repo.children.contains_key(&rel))
+        {
+            rel
+        } else {
+            target_path.to_path_buf()
+        }
+    } else {
+        normalize_agent_rel_path(target_path)?
+    };
+    Some(Destination::Local {
+        path: resolved,
+        fragment,
+    })
 }
 
 fn code_excerpt(source: &str, target: usize) -> Option<(String, usize)> {
@@ -488,6 +808,28 @@ fn markdown_excerpt(
         }
     });
     Ok((excerpt.to_owned(), definitions))
+}
+
+struct DeferredLinkTooltip {
+    label: SharedString,
+    loaded: Option<AnyView>,
+    _task: Task<()>,
+}
+
+impl Render for DeferredLinkTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        if let Some(view) = &self.loaded {
+            return div().child(view.clone()).into_any_element();
+        }
+        div()
+            .max_w(px(360.))
+            .px(px(12.))
+            .py(px(8.))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(self.label.clone())
+            .into_any_element()
+    }
 }
 
 struct LinkTooltip {
@@ -619,7 +961,9 @@ impl Render for TextBody {
                         let source = source.clone();
                         window.defer(cx, move |window, cx| {
                             _ = source.workspace.update(cx, |workspace, cx| {
-                                if source.editor_preview {
+                                if source.agent_link {
+                                    workspace.open_agent_link_from(&path, &target, window, cx);
+                                } else if source.editor_preview {
                                     workspace.follow_editor_preview_link(
                                         &source.path,
                                         &path,

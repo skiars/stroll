@@ -27,9 +27,9 @@ pub(super) fn show(
 ) {
     window.defer(cx, move |window, cx| {
         _ = reader.update(cx, |doc, cx| {
-            let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
-                if let Some(link) = target.link {
-                    menu = doc.link_menu(menu, link, &reader);
+            let menu = PopupMenu::build(window, cx, |mut menu, _, cx| {
+                if let Some(ref link) = target.link {
+                    menu = doc.link_menu(menu, link.clone(), &reader);
                 }
                 if let Some(image) = target.image {
                     let items = doc.image_menu_items(image, &reader);
@@ -51,6 +51,27 @@ pub(super) fn show(
                         menu = menu.separator();
                     }
                     menu = doc.heading_menu(menu, heading);
+                }
+                if let Some(link) = target.link
+                    && let Some(Destination::Local {
+                        path: target_path, ..
+                    }) = link_destination(&doc.path, &link)
+                    && !doc.standalone
+                    && doc
+                        .workspace
+                        .read_with(cx, |ws, _| ws.document_repository().is_some())
+                        .unwrap_or(false)
+                {
+                    let workspace = doc.workspace.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t!("agent.add_to_agent"))
+                            .icon(IconName::Bot)
+                            .on_click(move |_, window, cx| {
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.attach_path_to_agent(&target_path, true, window, cx);
+                                });
+                            }),
+                    );
                 }
                 menu
             });

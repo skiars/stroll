@@ -631,7 +631,10 @@ fn setup_workspace(
         None,
         crate::test_support::text_system(cfg!(target_os = "linux")),
     );
-    app.update(gpui_component::init);
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::clipboard_images::init(cx);
+    });
 
     let mut workspace = None;
     let (_, visual) = app.add_window_view(|window, cx| {
@@ -1396,7 +1399,10 @@ fn agent_panel_remote_ssh_never_falls_back_to_local() -> Result<()> {
         None,
         crate::test_support::text_system(cfg!(target_os = "linux")),
     );
-    app.update(gpui_component::init);
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::clipboard_images::init(cx);
+    });
     let mut workspace = None;
     let (_, visual) = app.add_window_view(|window, cx| {
         let view =
@@ -1677,12 +1683,18 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
         visual.debug_bounds("agent-at-completion-popup").is_none()
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
-                ws.agent_panel.composer_input.read(cx).value().as_str() == "check @src/lib.rs "
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs "
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .contains(&super::ContextAttachment::File {
+                            path: "src/lib.rs".into(),
+                        })
                     && ws.agent_panel.transcript.is_empty()
             })
     })?;
 
-    // Type `@` then Escape -> dismisses popup without inserting or sending
+    // Type `@` then Escape -> dismisses popup without removing `@` or sending
     visual.simulate_input("@");
     wait(visual, "popup reopened for escape", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_some()
@@ -1690,10 +1702,14 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
     visual.simulate_keystrokes("escape");
     wait(visual, "popup dismissed on escape", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_none()
-            && visual.update(|_, cx| workspace.read(cx).agent_panel.transcript.is_empty())
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs @"
+                    && ws.agent_panel.transcript.is_empty()
+            })
     })?;
 
-    // Type `alp` and accept `@src/alpha.rs ` with Enter -> inserts without sending
+    // Type `alp` and accept `src/alpha.rs ` with Enter -> removes `@`, adds chip, inserts path without sending
     visual.simulate_input("alp");
     wait(visual, "second at completion open", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_some()
@@ -1707,7 +1723,13 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
                 && visual.update(|_, cx| {
                     let ws = workspace.read(cx);
                     ws.agent_panel.composer_input.read(cx).value().as_str()
-                        == "check @src/lib.rs @src/alpha.rs "
+                        == "check src/lib.rs src/alpha.rs "
+                        && ws
+                            .agent_panel
+                            .attachments
+                            .contains(&super::ContextAttachment::File {
+                                path: "src/alpha.rs".into(),
+                            })
                         && ws.agent_panel.transcript.is_empty()
                 })
         },
@@ -3483,7 +3505,10 @@ fn agent_panel_persists_state_across_reopen() -> Result<()> {
             None,
             crate::test_support::text_system(cfg!(target_os = "linux")),
         );
-        app.update(gpui_component::init);
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::clipboard_images::init(cx);
+        });
 
         let mut workspace = None;
         let (_, visual) = app.add_window_view(|window, cx| {
@@ -3566,7 +3591,10 @@ fn agent_panel_persists_state_across_reopen() -> Result<()> {
         None,
         crate::test_support::text_system(cfg!(target_os = "linux")),
     );
-    app.update(gpui_component::init);
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::clipboard_images::init(cx);
+    });
     let mut workspace = None;
     let (_, visual) = app.add_window_view(|window, cx| {
         let view =
@@ -3665,15 +3693,50 @@ fn agent_panel_vim_shortcuts_and_focus_restoration() -> Result<()> {
         visual.update(|window, cx| workspace.read(cx).agent_panel_focused(window, cx))
     })?;
 
-    // Switching to Docs view and pressing Ctrl+Shift+A brings back Editor while keeping Agent panel open.
+    // Switching to Docs view keeps Agent panel open and toggling stays in Docs view.
     visual.simulate_keystrokes("ctrl-1");
-    wait(visual, "switched to docs view", |visual| {
-        visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Docs)
+    wait(
+        visual,
+        "switched to docs view keeping agent panel open",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Docs && ws.agent_panel_open()
+            }) && visual.debug_bounds("agent-panel").is_some()
+        },
+    )?;
+    visual.simulate_keystrokes(toggle_key);
+    wait(visual, "agent panel closed inside docs view", |visual| {
+        visual.debug_bounds("agent-panel").is_none()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Docs && !ws.agent_panel_open()
+            })
     })?;
     visual.simulate_keystrokes(toggle_key);
     wait(
         visual,
-        "returned to editor keeping agent panel open",
+        "agent panel reopened and focused inside docs view",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Docs
+                        && ws.agent_panel_open()
+                        && ws.agent_panel_focused(window, cx)
+                })
+        },
+    )?;
+
+    // Switching to Git view and pressing Ctrl+Shift+A returns to Editor keeping Agent panel open.
+    visual.simulate_keystrokes("ctrl-3");
+    wait(visual, "switched to git view", |visual| {
+        visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Git)
+    })?;
+    visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "returned to editor from git view keeping agent panel open",
         |visual| {
             visual.update(|window, cx| {
                 let ws = workspace.read(cx);
@@ -4627,7 +4690,10 @@ fn agent_panel_acp_restart_persistence_and_project_session_filtering() -> Result
                 None,
                 crate::test_support::text_system(cfg!(target_os = "linux")),
             );
-            app.update(gpui_component::init);
+            app.update(|cx| {
+                gpui_component::init(cx);
+                crate::workspace::clipboard_images::init(cx);
+            });
             let mut workspace = None;
             let (_, visual) = app.add_window_view(|window, cx| {
                 let view = cx.new(|cx| {
@@ -7022,7 +7088,10 @@ fn agent_panel_persists_model_thinking_mode_config_and_titles_across_reopen() ->
             None,
             crate::test_support::text_system(cfg!(target_os = "linux")),
         );
-        app.update(gpui_component::init);
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::clipboard_images::init(cx);
+        });
         let mut workspace = None;
         let (_, mut visual) = app.add_window_view(|window, cx| {
             let view = cx
@@ -7895,14 +7964,15 @@ fn agent_panel_preserves_draft_on_starting_and_rejected_prompt_plus_ui_polish() 
         |visual| {
             visual.debug_bounds("agent-at-completion-popup").is_none()
                 && visual.update(|_, cx| {
-                    workspace
-                        .read(cx)
-                        .agent_panel
-                        .composer_input
-                        .read(cx)
-                        .value()
-                        .as_str()
-                        == "@src/workspace/agent_panel/mod.rs "
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.composer_input.read(cx).value().as_str()
+                        == "src/workspace/agent_panel/mod.rs "
+                        && ws
+                            .agent_panel
+                            .attachments
+                            .contains(&super::ContextAttachment::File {
+                                path: "src/workspace/agent_panel/mod.rs".into(),
+                            })
                 })
         },
     )?;
@@ -9193,6 +9263,837 @@ fn agent_panel_in_place_edit_deletes_old_acp_session_and_supports_two_click_pick
             })
         },
     )?;
+
+    Ok(())
+}
+
+const TINY_TEST_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn attach_mock_acp_agent(
+    visual: &mut VisualTestContext,
+    workspace: &Entity<Workspace>,
+    root: &Path,
+) -> (Arc<MockBatch2Driver>, crate::agent::AgentProfile, PathBuf) {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap_or_else(|| root.to_path_buf())
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let handle = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.to_path_buf(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(handle, window, cx);
+            this.refresh_agent_repo_files(window, cx);
+            this.focus_agent_composer(window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot::default(),
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    (driver, profile, project_key)
+}
+
+#[test]
+fn agent_panel_at_completion_cjk_email_dir_and_blur() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "repo files and dirs indexed", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .repo_files_cache
+                .iter()
+                .any(|p| p == "src/alpha.rs")
+                && ws.agent_panel.repo_dirs_cache.iter().any(|d| d == "src/")
+                && ws.agent_panel_focused(window, cx)
+        })
+    })?;
+
+    // CJK prefix without space triggers `@` completion; accepting removes `@` and adds file chip.
+    visual.simulate_input("帮我看看@alp");
+    wait(visual, "CJK @ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait(visual, "CJK @ completion accepted (Scheme 1B)", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "帮我看看src/alpha.rs "
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .contains(&super::ContextAttachment::File {
+                            path: "src/alpha.rs".into(),
+                        })
+            })
+    })?;
+
+    // Email address must NOT trigger `@` completion.
+    visual.simulate_input("user@example.com ");
+    frame(visual);
+    assert!(
+        visual.debug_bounds("agent-at-completion-popup").is_none(),
+        "email address should not open @ completion popup"
+    );
+
+    // Directory candidate appears for `@src` and accepts cleanly.
+    visual.simulate_input("@src");
+    wait(visual, "@src completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .completion
+                    .as_ref()
+                    .is_some_and(|c| c.trigger == super::CompletionTrigger::File)
+            })
+    })?;
+    let has_dir = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .collect_agent_completion_paths("src", 10)
+            .iter()
+            .any(|(p, is_dir)| p == "src/" && *is_dir)
+    });
+    assert!(has_dir, "src/ directory candidate should be indexed");
+
+    // Moving focus away (blur) dismisses popup while leaving `@src` intact in composer.
+    visual.update(|window, cx| {
+        let editor_focus = workspace
+            .read(cx)
+            .active_file()
+            .unwrap()
+            .editor
+            .read(cx)
+            .focus_handle(cx);
+        editor_focus.focus(window, cx);
+    });
+    wait(visual, "completion dismissed on blur", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.completion.is_none()
+                    && ws
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .value()
+                        .ends_with("@src")
+            })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_drag_and_drop_tree_tab_and_external_paths() -> Result<()> {
+    use gpui::{ExternalPaths, FileDropEvent, MouseMoveEvent};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let ext_png = fixture.path().join("outside-diagram.png");
+    fs::write(&ext_png, TINY_TEST_PNG)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(
+        visual,
+        "agent panel, tab, and tree row rendered",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual
+                    .debug_bounds("workspace-tree-row:README.md")
+                    .is_some()
+                && visual.debug_bounds("select-tab:src/lib.rs").is_some()
+        },
+    )?;
+
+    let agent_center = visual.debug_bounds("agent-panel").unwrap().center();
+
+    // 1. Real mouse drag from file tree row -> Agent panel inserts path + adds File chip.
+    let tree_center = visual
+        .debug_bounds("workspace-tree-row:README.md")
+        .unwrap()
+        .center();
+    visual.simulate_event(MouseDownEvent {
+        position: tree_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: point(tree_center.x + px(12.), tree_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: agent_center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        position: agent_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    wait(visual, "tree drag dropped into agent panel", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .contains("README.md ")
+                && ws
+                    .agent_panel
+                    .attachments
+                    .contains(&super::ContextAttachment::File {
+                        path: "README.md".into(),
+                    })
+        })
+    })?;
+
+    // 2. Real mouse drag from editor tab -> Agent panel inserts path + adds File chip.
+    let tab_center = visual
+        .debug_bounds("select-tab:src/lib.rs")
+        .unwrap()
+        .center();
+    visual.simulate_event(MouseDownEvent {
+        position: tab_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: point(tab_center.x + px(12.), tab_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: agent_center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        position: agent_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    wait(visual, "tab drag dropped into agent panel", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .contains("src/lib.rs ")
+                && ws
+                    .agent_panel
+                    .attachments
+                    .contains(&super::ContextAttachment::File {
+                        path: "src/lib.rs".into(),
+                    })
+        })
+    })?;
+
+    // 3. ExternalPaths drop on agent-panel must add chip & text, and NOT bubble to file_drop_area.
+    let open_files_before = visual.update(|_, cx| workspace.read(cx).files.len());
+    let paths = ExternalPaths(vec![root.join("src/alpha.rs"), ext_png.clone()].into());
+    visual.simulate_event(FileDropEvent::Entered {
+        position: agent_center,
+        paths,
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: agent_center,
+    });
+    wait(
+        visual,
+        "external paths dropped onto agent panel",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .contains("src/alpha.rs ")
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .contains(&super::ContextAttachment::File {
+                            path: "src/alpha.rs".into(),
+                        })
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .iter()
+                        .any(|att| matches!(att, super::ContextAttachment::Image { .. }))
+                    && ws.agent_panel_focused(window, cx)
+            })
+        },
+    )?;
+    let open_files_after = visual.update(|_, cx| workspace.read(cx).files.len());
+    assert_eq!(
+        open_files_after, open_files_before,
+        "ExternalPaths drop onto agent-panel must not bubble to file_drop_area"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_docs_view_panel_and_docs_tree_drag() -> Result<()> {
+    use gpui::MouseMoveEvent;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Project Docs\n\nWelcome.\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    // Pre-register a mock ACP handle so toggling in Docs starts immediately without spawning external CLI.
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent closed before docs test", |visual| {
+        visual.debug_bounds("agent-panel").is_none()
+    })?;
+
+    // Switch to Docs view and toggle Agent panel open directly in Docs.
+    visual.simulate_keystrokes("ctrl-1");
+    wait(visual, "docs view active", |visual| {
+        visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Docs)
+    })?;
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(
+        visual,
+        "agent panel opens inside Docs view without switching to Editor",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual
+                    .debug_bounds("workspace-docs-with-inspector")
+                    .is_some()
+                && visual
+                    .debug_bounds("workspace-tree-row:README.md")
+                    .is_some()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Docs
+                        && ws.agent_panel_open()
+                        && ws.agent_panel_focused(window, cx)
+                })
+        },
+    )?;
+
+    // Drag a document row from Docs sidebar into Agent panel.
+    let tree_center = visual
+        .debug_bounds("workspace-tree-row:README.md")
+        .unwrap()
+        .center();
+    let agent_center = visual.debug_bounds("agent-panel").unwrap().center();
+    visual.simulate_event(MouseDownEvent {
+        position: tree_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: point(tree_center.x + px(12.), tree_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: agent_center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        position: agent_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    wait(visual, "docs tree row dropped into agent panel", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Docs
+                && ws
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .contains("README.md ")
+                && ws
+                    .agent_panel
+                    .attachments
+                    .contains(&super::ContextAttachment::File {
+                        path: "README.md".into(),
+                    })
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_hover_previews_links_and_chips() -> Result<()> {
+    use gpui::MouseMoveEvent;
+    use serde_json::json;
+
+    use crate::docs::link_preview::{LinkPreviewSource, resolve_agent_destination};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/alpha.rs"),
+        "pub fn alpha_one() -> i32 { 1 }\npub fn alpha_two() -> i32 { 2 }\n",
+    )?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/alpha.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    // Verify LinkPreviewSource + destination resolution for line fragments and external URLs.
+    let resolved_tooltips = Rc::new(Cell::new(None));
+    let resolved_tooltips_flag = resolved_tooltips.clone();
+    visual.update(|window, cx| {
+        let repo = workspace.read(cx).repository.clone();
+        assert!(matches!(
+            resolve_agent_destination(repo.as_deref(), "src/alpha.rs:2"),
+            Some(crate::docs::Destination::Local { fragment: Some(ref f), .. }) if f == "L2"
+        ));
+        assert!(matches!(
+            resolve_agent_destination(repo.as_deref(), "src/alpha.rs#L2"),
+            Some(crate::docs::Destination::Local { fragment: Some(ref f), .. }) if f == "L2"
+        ));
+        let source = LinkPreviewSource::for_agent(repo, workspace.downgrade());
+        let local_task = source.agent_link_tooltip(&"src/alpha.rs#L2".into(), window, cx);
+        let ext_task = source.agent_link_tooltip(&"https://example.com".into(), window, cx);
+        cx.spawn(async move |_| {
+            let local_ok = local_task.await.is_some();
+            let ext_ok = ext_task.await.is_some();
+            resolved_tooltips_flag.set(Some(local_ok && ext_ok));
+        })
+        .detach();
+
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments = vec![
+                super::ContextAttachment::File {
+                    path: "src/alpha.rs".into(),
+                },
+                super::ContextAttachment::Selection {
+                    path: "src/alpha.rs".into(),
+                    start_line: 1,
+                    end_line: 2,
+                    text: "pub fn alpha_one() -> i32 { 1 }".into(),
+                },
+                super::ContextAttachment::LeanGoal {
+                    path: "src/alpha.rs".into(),
+                    line: 2,
+                    state_text: "⊢ 1 + 1 = 2".into(),
+                },
+            ];
+            cx.notify();
+        });
+    });
+    wait(visual, "agent link tooltips resolved", |_| {
+        resolved_tooltips.get() == Some(true)
+    })?;
+
+    driver.emit(AgentEvent::MessageEnded {
+        item: TranscriptItem::User {
+            id: "u1".into(),
+            text: "[Context File: src/alpha.rs]\n\nCheck [src/alpha.rs](src/alpha.rs#L2)".into(),
+            timestamp_ms: None,
+        },
+    });
+    driver.emit(AgentEvent::MessageEnded {
+        item: TranscriptItem::Assistant {
+            id: "a1".into(),
+            blocks: vec![
+                AssistantBlock::ToolCall {
+                    id: "tc1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "src/alpha.rs", "offset": 2 }),
+                    arguments_raw: String::new(),
+                    partial_output: None,
+                    output: Some("pub fn alpha_two() -> i32 { 2 }".into()),
+                    is_error: false,
+                    status: ToolCallStatus::Completed,
+                    duration_ms: Some(12),
+                    repo_paths: vec!["src/alpha.rs".into()],
+                },
+                AssistantBlock::Text {
+                    text: "See [alpha](src/alpha.rs#L2) and [docs](https://example.com).".into(),
+                },
+            ],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: Some("end_turn".into()),
+            error_message: None,
+            streaming: false,
+            timestamp_ms: None,
+        },
+    });
+
+    wait(visual, "all agent chips rendered", |visual| {
+        visual.debug_bounds("agent-att-chip:0").is_some()
+            && visual.debug_bounds("agent-att-chip:1").is_some()
+            && visual.debug_bounds("agent-att-chip:2").is_some()
+            && visual.debug_bounds("agent-user-chip:0:0").is_some()
+            && visual
+                .debug_bounds("agent-tool-path:src/alpha.rs")
+                .is_some()
+    })?;
+
+    // Hover over composer File chip, Selection chip, User chip, and Tool path chip.
+    for selector in [
+        "agent-att-chip:0",
+        "agent-att-chip:1",
+        "agent-user-chip:0:0",
+        "agent-tool-path:src/alpha.rs",
+    ] {
+        let pos = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_event(MouseMoveEvent {
+            position: pos,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+        frame(visual);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_clipboard_image_paste_and_sends_images() -> Result<()> {
+    use gpui::{ClipboardItem, Image, ImageFormat};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "composer focused", |visual| {
+        visual.update(|window, cx| workspace.read(cx).agent_panel_focused(window, cx))
+    })?;
+
+    visual.update(|window, cx| {
+        let item =
+            ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, TINY_TEST_PNG.to_vec()));
+        cx.write_to_clipboard(item);
+        window.dispatch_action(Box::new(gpui_base::input::Paste), cx);
+    });
+
+    wait(
+        visual,
+        "clipboard image attached to agent composer",
+        |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .attachments
+                    .iter()
+                    .any(|att| {
+                        matches!(
+                            att,
+                            super::ContextAttachment::Image {
+                                mime_type,
+                                base64_data,
+                                ..
+                            } if mime_type == "image/png" && !base64_data.is_empty()
+                        )
+                    })
+            })
+        },
+    )?;
+
+    visual.simulate_input("describe this screenshot");
+    frame(visual);
+    let _ = driver.take_commands();
+    visual.simulate_keystrokes("enter");
+    wait(visual, "prompt with attached image sent", |_| {
+        driver.take_commands().into_iter().any(|cmd| {
+            matches!(
+                cmd,
+                AgentCommand::Prompt { text, images, .. }
+                    if text.contains("describe this screenshot")
+                        && images.len() == 1
+                        && images[0].mime_type == "image/png"
+            )
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_file_picker_search_history_and_bash_copy() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "attach button and repo files ready", |visual| {
+        visual.debug_bounds("agent-attach-file").is_some()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .repo_files_cache
+                    .iter()
+                    .any(|p| p == "src/alpha.rs")
+            })
+    })?;
+
+    // 1. Searchable `+` file picker opens, filters, and attaches chosen file.
+    let attach_btn = visual.debug_bounds("agent-attach-file").unwrap().center();
+    visual.simulate_click(attach_btn, Modifiers::none());
+    wait(visual, "agent-file-picker open", |visual| {
+        visual.debug_bounds("agent-file-picker").is_some()
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.file_picker_filter.update(cx, |input, cx| {
+                input.set_value("alpha", window, cx);
+            });
+        });
+    });
+    wait(visual, "file picker filtered to alpha", |visual| {
+        visual.debug_bounds("agent-file-row:0").is_some()
+    })?;
+    let row0 = visual.debug_bounds("agent-file-row:0").unwrap().center();
+    visual.simulate_click(row0, Modifiers::none());
+    wait(visual, "alpha attached from file picker", |visual| {
+        visual.debug_bounds("agent-file-picker").is_none()
+            && visual.update(|_, cx| {
+                workspace.read(cx).agent_panel.attachments.contains(
+                    &super::ContextAttachment::File {
+                        path: "src/alpha.rs".into(),
+                    },
+                )
+            })
+    })?;
+
+    // 2. Composer prompt history Up/Down recall and draft restoration.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.focus_agent_composer(window, cx));
+    });
+    visual.simulate_input("first prompt");
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "first prompt cleared", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .is_empty()
+        })
+    })?;
+    visual.simulate_input("second prompt");
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "second prompt cleared", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .is_empty()
+        })
+    })?;
+    visual.simulate_input("wip draft");
+    frame(visual);
+    visual.simulate_keystrokes("up");
+    wait(visual, "up recalls second prompt", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str()
+                == "second prompt"
+        })
+    })?;
+    visual.simulate_keystrokes("up");
+    wait(visual, "second up recalls first prompt", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str()
+                == "first prompt"
+        })
+    })?;
+    visual.simulate_keystrokes("down");
+    wait(visual, "down returns to second prompt", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str()
+                == "second prompt"
+        })
+    })?;
+    visual.simulate_keystrokes("down");
+    wait(visual, "second down restores draft", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str()
+                == "wip draft"
+        })
+    })?;
+
+    // 3. Bash execution row copy button & selectable TextView rows render cleanly.
+    driver.emit(AgentEvent::MessageEnded {
+        item: TranscriptItem::BashExecution {
+            id: "bash-1".into(),
+            command: "echo hi".into(),
+            output: "hi\nline2".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            timestamp_ms: None,
+        },
+    });
+    wait(visual, "bash copy button rendered", |visual| {
+        visual.debug_bounds("agent-bash-copy:0").is_some()
+    })?;
+    let bash_copy = visual.debug_bounds("agent-bash-copy:0").unwrap().center();
+    visual.simulate_click(bash_copy, Modifiers::none());
+    wait(visual, "bash output copied to clipboard", |visual| {
+        visual.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref()
+                == Some("hi\nline2")
+        })
+    })?;
 
     Ok(())
 }

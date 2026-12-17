@@ -34,6 +34,7 @@ mod git_panel;
 mod git_time;
 mod go_to_line;
 mod hover_info;
+pub(crate) use hover_info::file_hover_card;
 pub(crate) mod image_preview;
 mod image_tab;
 mod inlay_hints;
@@ -77,8 +78,8 @@ mod window_bounds;
 mod worktree_recovery_tests;
 
 pub use agent_panel::{
-    FocusAgentComposer, NewAgentSession, SendLeanGoalToAgent, SendSelectionToAgent,
-    ToggleAgentPanel,
+    FocusAgentComposer, NewAgentSession, SendActiveFileToAgent, SendLeanGoalToAgent,
+    SendSelectionToAgent, ToggleAgentPanel,
 };
 pub use app_menu::{
     ClearRecentItems, CloseWindow, CycleTheme, HideApp, MinimizeWindow, NewFile, NewWindow,
@@ -1533,6 +1534,8 @@ impl Workspace {
                             .map(|editor| {
                                 let workspace = cx.weak_entity();
                                 let git = self.repository.is_some() && !file.path.is_absolute();
+                                let can_agent =
+                                    !self.standalone_state.standalone && self.repository.is_some();
                                 let path = file.path.clone();
                                 let editor_state = file.editor.clone();
                                 editor.extend_context_menu(move |menu, window, app| {
@@ -1550,6 +1553,22 @@ impl Workspace {
                                     } else {
                                         menu
                                     };
+                                    if can_agent {
+                                        menu = menu.separator().menu_with_icon_and_disabled(
+                                            t!("agent.send_selection_to_agent"),
+                                            IconName::Sparkles,
+                                            Box::new(SendSelectionToAgent),
+                                            editor.selected_range().is_empty()
+                                                || editor.is_composing(),
+                                        );
+                                        if !untitled::is_untitled(&path) {
+                                            menu = menu.menu_with_icon(
+                                                t!("agent.add_to_agent"),
+                                                IconName::Bot,
+                                                Box::new(SendActiveFileToAgent),
+                                            );
+                                        }
+                                    }
                                     if git {
                                         let mut actions = NativeMenu::new()
                                             .menu(
@@ -1805,8 +1824,25 @@ impl Workspace {
                     ))
                 })
                 .child(if docs {
-                    self.file_drop_area(self.docs_content(window, cx, colors, corner), cx, colors)
-                        .into_any_element()
+                    let docs_pane = self.file_drop_area(
+                        self.docs_content(window, cx, colors, corner),
+                        cx,
+                        colors,
+                    );
+                    if self.agent_panel_open() {
+                        h_flex()
+                            .id("workspace-docs-with-inspector")
+                            .debug_selector(|| "workspace-docs-with-inspector".into())
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .child(docs_pane)
+                            .child(self.render_right_inspector_rail(window, cx, colors))
+                            .into_any_element()
+                    } else {
+                        docs_pane.into_any_element()
+                    }
                 } else {
                     self.file_drop_area(self.content(window, cx, colors, corner), cx, colors)
                         .into_any_element()
@@ -2287,6 +2323,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_agent_session_action))
             .on_action(cx.listener(Self::focus_agent_composer_action))
             .on_action(cx.listener(Self::send_selection_to_agent_action))
+            .on_action(cx.listener(Self::send_active_file_to_agent_action))
             .on_action(cx.listener(Self::send_lean_goal_to_agent_action))
             .on_action(cx.listener(Self::switch_view_shortcut))
             .on_action(cx.listener(Self::source_back))

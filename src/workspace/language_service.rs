@@ -1798,6 +1798,7 @@ impl Workspace {
             repository: self.repository.clone(),
             workspace: workspace.clone(),
             editor_preview: true,
+            agent_link: false,
         };
         let link_path = path.to_owned();
         let link_repository = self.repository.clone();
@@ -2365,19 +2366,16 @@ impl Workspace {
         let budget = cx
             .try_global::<LspRegistry>()
             .map(|registry| registry.domain_budget(&domain));
-        let trigger_label = match budget {
-            Some(budget) if budget.level != GuardLevel::Normal => {
-                if matches!(signal, ServiceSignal::Ready | ServiceSignal::Inactive) {
-                    color = match budget.level {
-                        GuardLevel::Elevated => colors.warning,
-                        GuardLevel::Critical => colors.danger,
-                        GuardLevel::Normal => color,
-                    };
-                }
-                format!("LSP · {}", super::format_binary_size(budget.used_lsp_bytes))
-            }
-            _ => "LSP".to_owned(),
-        };
+        if let Some(budget) = budget
+            && budget.level != GuardLevel::Normal
+            && matches!(signal, ServiceSignal::Ready | ServiceSignal::Inactive)
+        {
+            color = match budget.level {
+                GuardLevel::Elevated => colors.warning,
+                GuardLevel::Critical => colors.danger,
+                GuardLevel::Normal => color,
+            };
+        }
         let workspace = cx.weak_entity();
         let popover = Popover::new("language-service")
             .dropdown_motion()
@@ -2411,7 +2409,7 @@ impl Workspace {
                         !matches!(signal, ServiceSignal::Busy | ServiceSignal::Slow),
                         |button| button.icon(icon(glyph, color, 12.)),
                     )
-                    .label(trigger_label),
+                    .label("LSP"),
             )
             .content({
                 let workspace = workspace.clone();

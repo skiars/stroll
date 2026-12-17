@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Sizable as _, StyledExt,
     button::ButtonVariants as _,
     h_flex,
     input::{Escape as InputEscape, Input},
@@ -21,12 +21,12 @@ use crate::{
     },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
-        Palette, Workspace, action_button, compact_icon_button, file_name, icon, quiet_button,
-        shortcuts, toast, ui_code_font,
+        Palette, Workspace, action_button, compact_icon_button, file_name, file_tabs::TabDrag,
+        icon, quiet_button, shortcuts, toast, tree_transfer::TreeDrag, ui_code_font,
     },
 };
 
-use super::transcript_view::split_path_and_line;
+use super::{attach_agent_path_hover, transcript_view::split_path_and_line};
 
 impl Workspace {
     pub(super) fn render_agent_panel(
@@ -48,6 +48,9 @@ impl Workspace {
         let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
         let below_widgets = self.render_agent_widgets(WidgetPlacement::BelowEditor, cx, colors);
 
+        let drop_workspace = cx.weak_entity();
+        let accepts_drop = self.accepts_agent_drop();
+
         v_flex()
             .id("agent-panel")
             .debug_selector(|| "agent-panel".into())
@@ -58,6 +61,51 @@ impl Workspace {
             .h_full()
             .bg(colors.bg)
             .overflow_hidden()
+            .when(accepts_drop, |panel| {
+                panel
+                    .can_drop(move |value, _, cx| {
+                        if let Some(drag) = value.downcast_ref::<TreeDrag>() {
+                            return drop_workspace
+                                .read_with(cx, |this, _| this.accepts_agent_tree_drag(drag))
+                                .unwrap_or(false);
+                        }
+                        if let Some(drag) = value.downcast_ref::<TabDrag>() {
+                            return drop_workspace
+                                .read_with(cx, |this, _| {
+                                    this.accepts_agent_tab_drag(drag, drop_workspace.entity_id())
+                                })
+                                .unwrap_or(false);
+                        }
+                        if let Some(paths) = value.downcast_ref::<ExternalPaths>() {
+                            return !paths.paths().is_empty()
+                                && drop_workspace
+                                    .read_with(cx, |this, _| this.accepts_agent_drop())
+                                    .unwrap_or(false);
+                        }
+                        false
+                    })
+                    .drag_over::<TreeDrag>(move |style, _, _, _| {
+                        style.bg(colors.accent.opacity(0.08))
+                    })
+                    .drag_over::<TabDrag>(move |style, _, _, _| {
+                        style.bg(colors.accent.opacity(0.08))
+                    })
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.bg(colors.accent.opacity(0.08))
+                    })
+                    .on_drop(cx.listener(|this, drag: &TreeDrag, window, cx| {
+                        cx.stop_propagation();
+                        this.drop_tree_path_in_agent(drag, window, cx);
+                    }))
+                    .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
+                        cx.stop_propagation();
+                        this.drop_tab_path_in_agent(drag, window, cx);
+                    }))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.drop_external_paths_in_agent(paths, window, cx);
+                    }))
+            })
             .child(header)
             .child(body)
             .when_some(status_strip, |panel, strip| panel.child(strip))
@@ -1730,7 +1778,7 @@ impl Workspace {
                                     None => file_name(Path::new(&rel_path)).to_owned(),
                                 };
                                 let jump_path = rel_path.clone();
-                                h_flex()
+                                let chip_el = h_flex()
                                     .id(SharedString::from(format!(
                                         "agent-permission-loc:{loc_idx}"
                                     )))
@@ -1754,7 +1802,15 @@ impl Workspace {
                                             .text_size(micro_size)
                                             .text_color(colors.ink)
                                             .child(chip_label),
-                                    )
+                                    );
+                                attach_agent_path_hover(
+                                    chip_el,
+                                    cx.weak_entity(),
+                                    self.repository.clone(),
+                                    rel_path,
+                                    line,
+                                    Placement::Left,
+                                )
                             }),
                         ))
                     })

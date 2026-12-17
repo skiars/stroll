@@ -39,16 +39,31 @@ impl RootPlugin for ImagePaste {
                     .view()
                     .clone()
                     .downcast::<Workspace>()
-                    && workspace.read(cx).view == WorkspaceView::Editor
-                    && workspace.read(cx).tree.tree_focus.is_focused(window)
                 {
-                    workspace.update(cx, |this, cx| this.tree_key_paste(false, window, cx));
+                    let ws = workspace.read(cx);
+                    if ws.view == WorkspaceView::Editor && ws.tree.tree_focus.is_focused(window) {
+                        workspace.update(cx, |this, cx| this.tree_key_paste(false, window, cx));
+                    } else if ws.agent_composer_accepts_image_paste(window, cx) {
+                        if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+                            ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                                Some(image.clone())
+                            }
+                            _ => None,
+                        }) {
+                            workspace.update(cx, |this, cx| {
+                                this.attach_clipboard_image_to_agent(image, window, cx);
+                            });
+                        }
+                    } else if item.text().is_none() {
+                        show_paste_hint(window, cx);
+                    } else {
+                        return;
+                    }
+                    cx.stop_propagation();
                 } else if item.text().is_none() {
                     show_paste_hint(window, cx);
-                } else {
-                    return;
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
             });
     }
 }

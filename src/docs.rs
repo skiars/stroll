@@ -48,7 +48,7 @@ mod context_menu;
 mod heading_numbers;
 pub(crate) mod link_preview;
 mod markdown_alerts;
-mod online_images;
+pub(crate) mod online_images;
 mod table_math;
 
 pub(crate) use markdown_alerts::quote_prose;
@@ -2267,6 +2267,7 @@ impl Render for DocReader {
                 .and_then(|workspace| workspace.read(cx).document_repository()),
             workspace: self.workspace.clone(),
             editor_preview: self.editor_preview,
+            agent_link: false,
         };
         let link_path = self.path.clone();
         let link_text = self.document.source.clone();

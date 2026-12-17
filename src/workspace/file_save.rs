@@ -1691,6 +1691,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.view == WorkspaceView::Docs {
+            if let Some(fallback) = fallback.filter(|focus| self.focus.contains(focus, window)) {
+                fallback.focus(window, cx);
+            } else if let Some(doc) = &self.doc {
+                doc.update(cx, |doc, cx| doc.focus_content(window, cx));
+            } else {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         let reading = self.active_editor_preview_mode() == EditorPreviewMode::Full;
         if self.active_file_information().is_some() {
             self.file_information_focus.focus(window, cx);

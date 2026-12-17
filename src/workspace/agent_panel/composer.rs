@@ -2,6 +2,7 @@ use std::{
     cell::OnceCell,
     collections::BTreeSet,
     f32::consts::{FRAC_PI_2, TAU},
+    path::Path,
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -10,11 +11,13 @@ use gpui_component::{
     ThemeStyled as _,
     button::ButtonVariants as _,
     h_flex,
-    input::{Enter as InputEnter, Escape as InputEscape, IndentInline, MoveDown, MoveUp, Textarea},
+    input::{
+        Enter as InputEnter, Escape as InputEscape, IndentInline, Input, MoveDown, MoveUp, Textarea,
+    },
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::{Popover, PopoverState},
     spinner::Spinner,
-    tooltip::{ManagedTooltipExt as _, TooltipRequest},
+    tooltip::{ManagedTooltipExt as _, Tooltip, TooltipRequest},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -24,14 +27,16 @@ use crate::{
     agent::protocol::DeliveryMode,
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, hover_info::ArrowHover, icon,
-        quiet_button,
+        pane_scrollbar, quiet_button,
     },
 };
 
-use super::{CompletionTrigger, ComposerCompletionState, ContextAttachment};
+use super::{
+    CompletionTrigger, ComposerCompletionState, ContextAttachment, attach_agent_path_hover,
+};
 
 const MAX_COMPLETIONS: usize = 10;
-const MAX_FILE_MENU_ITEMS: usize = 20;
+const MAX_FILE_PICKER_ITEMS: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuiltinSlashCommand {
@@ -42,7 +47,10 @@ enum BuiltinSlashCommand {
 
 #[derive(Clone)]
 enum CompletionCandidate {
-    File(String),
+    File {
+        path: String,
+        is_dir: bool,
+    },
     Command {
         name: String,
         description: String,
@@ -76,6 +84,46 @@ fn fuzzy_match_score(candidate: &str, query: &str) -> Option<u8> {
     q_chars.peek().is_none().then_some(1)
 }
 
+fn is_mention_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) if ch.is_whitespace() => true,
+        Some(ch) => {
+            !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '.' | '/' | '\\' | '-' | '@' | '$')
+        }
+    }
+}
+
+fn find_completion_token(before: &str) -> Option<(CompletionTrigger, usize, &str)> {
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_whitespace() {
+            return None;
+        }
+        let prev = before[..idx].chars().next_back();
+        match ch {
+            '@' if is_mention_boundary(prev) => {
+                return Some((CompletionTrigger::File, idx, &before[idx + ch.len_utf8()..]));
+            }
+            '$' if is_mention_boundary(prev) => {
+                return Some((
+                    CompletionTrigger::Skill,
+                    idx,
+                    &before[idx + ch.len_utf8()..],
+                ));
+            }
+            '/' if prev.is_none_or(char::is_whitespace) => {
+                return Some((
+                    CompletionTrigger::Command,
+                    idx,
+                    &before[idx + ch.len_utf8()..],
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Workspace {
     pub(super) fn update_composer_completion(&mut self, cx: &mut Context<Self>) {
         let state = self.agent_panel.composer_input.read(cx);
@@ -83,19 +131,7 @@ impl Workspace {
         let cursor = state.cursor().min(text.len());
         let before = &text[..cursor];
 
-        let token_start = before
-            .char_indices()
-            .rfind(|(_, ch)| ch.is_whitespace())
-            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
-        let token = &before[token_start..];
-
-        let (trigger, query) = if let Some(q) = token.strip_prefix('@') {
-            (CompletionTrigger::File, q)
-        } else if let Some(q) = token.strip_prefix('/') {
-            (CompletionTrigger::Command, q)
-        } else if let Some(q) = token.strip_prefix('$') {
-            (CompletionTrigger::Skill, q)
-        } else {
+        let Some((trigger, token_start, query)) = find_completion_token(before) else {
             self.agent_panel.completion = None;
             return;
         };
@@ -120,9 +156,9 @@ impl Workspace {
     ) -> Vec<CompletionCandidate> {
         match state.trigger {
             CompletionTrigger::File => self
-                .collect_agent_repo_files(&state.query, MAX_COMPLETIONS)
+                .collect_agent_completion_paths(&state.query, MAX_COMPLETIONS)
                 .into_iter()
-                .map(CompletionCandidate::File)
+                .map(|(path, is_dir)| CompletionCandidate::File { path, is_dir })
                 .collect(),
             CompletionTrigger::Command => {
                 let mut seen = BTreeSet::new();
@@ -251,34 +287,51 @@ impl Workspace {
         }
     }
 
-    pub(super) fn collect_agent_repo_files(&self, query: &str, limit: usize) -> Vec<String> {
-        let mut unique = BTreeSet::new();
+    pub(super) fn collect_agent_completion_paths(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(String, bool)> {
+        let mut unique_files = BTreeSet::new();
+        let mut unique_dirs = BTreeSet::new();
         if let Some(repo) = &self.repository {
             for entries in repo.children.values() {
                 for entry in entries {
-                    if !entry.directory {
-                        unique.insert(entry.path.to_string_lossy().into_owned());
+                    if entry.directory {
+                        if !entry.path.as_os_str().is_empty() {
+                            unique_dirs.insert(format!("{}/", entry.path.to_string_lossy()));
+                        }
+                    } else {
+                        unique_files.insert(entry.path.to_string_lossy().into_owned());
                     }
                 }
             }
         }
         for path in &self.agent_panel.repo_files_cache {
-            unique.insert(path.clone());
+            unique_files.insert(path.clone());
+        }
+        for dir in &self.agent_panel.repo_dirs_cache {
+            unique_dirs.insert(dir.clone());
         }
         for path in self.files.keys() {
-            unique.insert(self.agent_display_path(path));
+            unique_files.insert(self.agent_display_path(path));
         }
 
         let active_path = self.active_file().map(|f| self.agent_display_path(&f.path));
         let query_lower = query.trim().to_ascii_lowercase();
-        let mut matches: Vec<(u8, String)> = unique
+        let mut matches: Vec<(u8, bool, String)> = unique_files
             .into_iter()
-            .filter_map(|path| fuzzy_match_score(&path, &query_lower).map(|score| (score, path)))
+            .filter_map(|path| {
+                fuzzy_match_score(&path, &query_lower).map(|score| (score, false, path))
+            })
+            .chain(unique_dirs.into_iter().filter_map(|path| {
+                fuzzy_match_score(&path, &query_lower).map(|score| (score, true, path))
+            }))
             .collect();
 
-        matches.sort_by(|(score_a, a), (score_b, b)| {
-            let a_active = active_path.as_deref() == Some(a.as_str());
-            let b_active = active_path.as_deref() == Some(b.as_str());
+        matches.sort_by(|(score_a, dir_a, a), (score_b, dir_b, b)| {
+            let a_active = !dir_a && active_path.as_deref() == Some(a.as_str());
+            let b_active = !dir_b && active_path.as_deref() == Some(b.as_str());
             b_active
                 .cmp(&a_active)
                 .then_with(|| score_b.cmp(score_a))
@@ -290,11 +343,345 @@ impl Workspace {
                     b_prefix
                         .cmp(&a_prefix)
                         .then_with(|| a.len().cmp(&b.len()))
+                        .then_with(|| dir_a.cmp(dir_b))
                         .then_with(|| a.cmp(b))
                 })
         });
         matches.truncate(limit);
-        matches.into_iter().map(|(_, path)| path).collect()
+        matches
+            .into_iter()
+            .map(|(_, is_dir, path)| (path, is_dir))
+            .collect()
+    }
+
+    pub(super) fn set_agent_file_picker_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.file_picker_open = open;
+        if open {
+            self.agent_panel.file_picker_selected = 0;
+            self.agent_panel.file_picker_filter.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn collect_agent_file_picker_items(&self, cx: &App) -> Vec<(String, bool, bool)> {
+        let query = self
+            .agent_panel
+            .file_picker_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let mut open_paths = BTreeSet::new();
+        for path in self.tabs.paths() {
+            if !crate::workspace::untitled::is_untitled(path) {
+                open_paths.insert(self.agent_display_path(path));
+            }
+        }
+        if let Some(doc) = &self.doc {
+            open_paths.insert(self.agent_display_path(&doc.read(cx).path));
+        }
+        let active_path = self
+            .active_file()
+            .map(|f| self.agent_display_path(&f.path))
+            .or_else(|| {
+                self.doc
+                    .as_ref()
+                    .map(|d| self.agent_display_path(&d.read(cx).path))
+            });
+
+        let mut unique_files = BTreeSet::new();
+        let mut unique_dirs = BTreeSet::new();
+        if let Some(repo) = &self.repository {
+            for entries in repo.children.values() {
+                for entry in entries {
+                    if entry.directory {
+                        if !entry.path.as_os_str().is_empty() {
+                            unique_dirs.insert(format!("{}/", entry.path.to_string_lossy()));
+                        }
+                    } else {
+                        unique_files.insert(entry.path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        for path in &self.agent_panel.repo_files_cache {
+            unique_files.insert(path.clone());
+        }
+        for dir in &self.agent_panel.repo_dirs_cache {
+            unique_dirs.insert(dir.clone());
+        }
+        for path in &open_paths {
+            unique_files.insert(path.clone());
+        }
+
+        let mut matches: Vec<(u8, bool, bool, String)> = unique_files
+            .into_iter()
+            .filter_map(|path| {
+                fuzzy_match_score(&path, &query).map(|score| {
+                    let is_open = open_paths.contains(&path);
+                    (score, is_open, false, path)
+                })
+            })
+            .chain(unique_dirs.into_iter().filter_map(|path| {
+                fuzzy_match_score(&path, &query).map(|score| (score, false, true, path))
+            }))
+            .collect();
+
+        matches.sort_by(|(sa, oa, da, a), (sb, ob, db, b)| {
+            let a_active = !da && active_path.as_deref() == Some(a.as_str());
+            let b_active = !db && active_path.as_deref() == Some(b.as_str());
+            b_active
+                .cmp(&a_active)
+                .then_with(|| ob.cmp(oa))
+                .then_with(|| sb.cmp(sa))
+                .then_with(|| da.cmp(db))
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        });
+        matches.truncate(MAX_FILE_PICKER_ITEMS);
+        matches
+            .into_iter()
+            .map(|(_, is_open, is_dir, path)| (path, is_open, is_dir))
+            .collect()
+    }
+
+    fn move_agent_file_picker_selection(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.collect_agent_file_picker_items(cx).len();
+        if count == 0 {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        let current = self.agent_panel.file_picker_selected.min(count - 1);
+        let next = if delta >= 0 {
+            (current + 1) % count
+        } else if current == 0 {
+            count - 1
+        } else {
+            current - 1
+        };
+        self.agent_panel.file_picker_selected = next;
+        self.agent_panel.file_picker_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn render_agent_file_picker(
+        &self,
+        workspace: WeakEntity<Self>,
+        popup: WeakEntity<PopoverState>,
+        window: &Window,
+        cx: &App,
+        colors: Palette,
+    ) -> AnyElement {
+        let items = self.collect_agent_file_picker_items(cx);
+        let selected_idx = self
+            .agent_panel
+            .file_picker_selected
+            .min(items.len().saturating_sub(1));
+        let body_size = cx.theme().font_size;
+        let meta_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(1.5)).max(px(10.5));
+        let width = (self.agent_rail_width(window) - px(24.))
+            .max(px(230.))
+            .min(px(340.))
+            .min((window.viewport_size().width - px(24.)).max(px(200.)));
+
+        let move_down_ws = workspace.clone();
+        let move_up_ws = workspace.clone();
+        let enter_ws = workspace.clone();
+        let enter_popup = popup.clone();
+        let escape_ws = workspace.clone();
+        let escape_popup = popup.clone();
+
+        v_flex()
+            .id("agent-file-picker")
+            .debug_selector(|| "agent-file-picker".into())
+            .w(width)
+            .max_h(px(260.))
+            .overflow_hidden()
+            .capture_action(move |_: &MoveDown, window, cx| {
+                _ = move_down_ws.update(cx, |this, cx| {
+                    this.move_agent_file_picker_selection(1, window, cx);
+                });
+            })
+            .capture_action(move |_: &MoveUp, window, cx| {
+                _ = move_up_ws.update(cx, |this, cx| {
+                    this.move_agent_file_picker_selection(-1, window, cx);
+                });
+            })
+            .capture_action(move |action: &InputEnter, window, cx| {
+                if action.secondary || action.shift {
+                    return;
+                }
+                let picked = enter_ws
+                    .update(cx, |this, cx| {
+                        let items = this.collect_agent_file_picker_items(cx);
+                        let idx = this
+                            .agent_panel
+                            .file_picker_selected
+                            .min(items.len().saturating_sub(1));
+                        if let Some((path, _, _)) = items.get(idx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            let attachment = ContextAttachment::File { path: path.clone() };
+                            if !this.agent_panel.attachments.contains(&attachment) {
+                                this.agent_panel.attachments.push(attachment);
+                            }
+                            this.agent_panel.file_picker_open = false;
+                            this.focus_agent_composer(window, cx);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if picked {
+                    _ = enter_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                }
+            })
+            .capture_action(move |_: &InputEscape, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                _ = escape_ws.update(cx, |this, cx| {
+                    this.set_agent_file_picker_open(false, window, cx);
+                    this.focus_agent_composer(window, cx);
+                });
+                _ = escape_popup.update(cx, |state, cx| state.dismiss(window, cx));
+            })
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(colors.border.opacity(0.45))
+                    .debug_selector(|| "agent-file-picker-filter".into())
+                    .child(
+                        Input::new(&self.agent_panel.file_picker_filter)
+                            .small()
+                            .cleanable(true)
+                            .w_full(),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("agent-file-picker-scroll-wrap")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(px(210.))
+                    .child(
+                        v_flex()
+                            .id("agent-file-picker-list")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agent_panel.file_picker_scroll)
+                            .p_1()
+                            .gap_0p5()
+                            .when(items.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .child(t!("agent.no_files_matching")),
+                                )
+                            })
+                            .children(items.into_iter().enumerate().map(
+                                |(idx, (path, is_open, is_dir))| {
+                                    let is_selected = idx == selected_idx;
+                                    let row_ws = workspace.clone();
+                                    let row_popup = popup.clone();
+                                    let click_path = path.clone();
+                                    h_flex()
+                                        .id(SharedString::from(format!("agent-file-row:{idx}")))
+                                        .debug_selector(move || format!("agent-file-row:{idx}"))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .when(is_selected, |row| row.bg(colors.selection_bg()))
+                                        .when(!is_selected, |row| row.hover(|s| s.bg(colors.hover)))
+                                        .on_click(move |_, window, cx| {
+                                            _ = row_ws.update(cx, |this, cx| {
+                                                let attachment = ContextAttachment::File {
+                                                    path: click_path.clone(),
+                                                };
+                                                if !this
+                                                    .agent_panel
+                                                    .attachments
+                                                    .contains(&attachment)
+                                                {
+                                                    this.agent_panel.attachments.push(attachment);
+                                                }
+                                                this.agent_panel.file_picker_open = false;
+                                                this.focus_agent_composer(window, cx);
+                                                cx.notify();
+                                            });
+                                            _ = row_popup
+                                                .update(cx, |state, cx| state.dismiss(window, cx));
+                                        })
+                                        .child(icon(
+                                            if is_dir {
+                                                IconName::Folder
+                                            } else {
+                                                IconName::FileText
+                                            },
+                                            if is_selected {
+                                                colors.accent
+                                            } else {
+                                                colors.muted
+                                            },
+                                            12.,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(meta_size)
+                                                .when(is_selected, |l| l.font_semibold())
+                                                .when(!is_selected, |l| l.font_medium())
+                                                .text_color(colors.ink)
+                                                .child(path),
+                                        )
+                                        .when(is_open, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1()
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(colors.accent.opacity(0.14))
+                                                    .text_size(micro_size)
+                                                    .text_color(colors.accent)
+                                                    .child(t!("agent.open_files")),
+                                            )
+                                        })
+                                },
+                            )),
+                    )
+                    .child(pane_scrollbar(&self.agent_panel.file_picker_scroll)),
+            )
+            .into_any_element()
     }
 
     fn accept_selected_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -398,7 +785,21 @@ impl Workspace {
         }
 
         let insertion = match chosen {
-            CompletionCandidate::File(path) => format!("@{path} "),
+            CompletionCandidate::File { path, .. } => {
+                let attachment = ContextAttachment::File { path: path.clone() };
+                if !self.agent_panel.attachments.contains(&attachment) {
+                    self.agent_panel.attachments.push(attachment);
+                }
+                if current[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+                {
+                    path
+                } else {
+                    format!("{path} ")
+                }
+            }
             CompletionCandidate::Command { name, .. } => format!("/{name} "),
             CompletionCandidate::Skill { name, .. } => format!("${name} "),
         };
@@ -493,115 +894,138 @@ impl Workspace {
         let meta_size = (body_size - px(1.)).max(px(11.));
         let micro_size = (body_size - px(1.5)).max(px(10.5));
 
-        let completion_popup = self.agent_panel.completion.as_ref().map(|state| {
-            let candidates = completion_candidates.clone();
-            let empty_msg = match state.trigger {
-                CompletionTrigger::File => t!("agent.no_files_matching"),
-                CompletionTrigger::Command => t!("agent.no_commands_matching"),
-                CompletionTrigger::Skill => t!("agent.no_skills_matching"),
-            };
-            v_flex()
-                .id("agent-at-completion-popup")
-                .debug_selector(|| "agent-at-completion-popup".into())
-                .absolute()
-                .bottom_full()
-                .left(px(8.))
-                .right(px(8.))
-                .mb(px(4.))
-                .max_h(px(156.))
-                .overflow_y_scroll()
-                .track_scroll(&self.agent_panel.completion_scroll)
-                .p_1()
-                .gap_0p5()
-                .popover_style(cx)
-                .when(candidates.is_empty(), |list| {
-                    list.child(
-                        div()
+        let composer_focused = self
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let completion_popup = composer_focused
+            .then(|| self.agent_panel.completion.as_ref())
+            .flatten()
+            .map(|state| {
+                let candidates = completion_candidates.clone();
+                let empty_msg = match state.trigger {
+                    CompletionTrigger::File => t!("agent.no_files_matching"),
+                    CompletionTrigger::Command => t!("agent.no_commands_matching"),
+                    CompletionTrigger::Skill => t!("agent.no_skills_matching"),
+                };
+                v_flex()
+                    .id("agent-at-completion-popup")
+                    .debug_selector(|| "agent-at-completion-popup".into())
+                    .absolute()
+                    .bottom_full()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .mb(px(4.))
+                    .max_h(px(156.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agent_panel.completion_scroll)
+                    .p_1()
+                    .gap_0p5()
+                    .popover_style(cx)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .when(candidates.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .child(empty_msg),
+                        )
+                    })
+                    .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
+                        let selected = idx == completion_selected;
+                        let chosen = candidate.clone();
+                        let (row_icon, primary, hint, desc) = match candidate {
+                            CompletionCandidate::File { path, is_dir } => (
+                                if is_dir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::FileText
+                                },
+                                path,
+                                None,
+                                String::new(),
+                            ),
+                            CompletionCandidate::Command {
+                                name,
+                                description,
+                                input_hint,
+                                ..
+                            } => (
+                                IconName::Terminal,
+                                format!("/{name}"),
+                                input_hint,
+                                description,
+                            ),
+                            CompletionCandidate::Skill { name, description } => {
+                                (IconName::Sparkles, format!("${name}"), None, description)
+                            }
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("agent-at-item:{idx}")))
+                            .debug_selector(move || format!("agent-at-item:{idx}"))
                             .px_2()
                             .py_1()
-                            .text_xs()
-                            .text_color(colors.muted)
-                            .child(empty_msg),
-                    )
-                })
-                .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
-                    let selected = idx == completion_selected;
-                    let chosen = candidate.clone();
-                    let (row_icon, primary, hint, desc) = match candidate {
-                        CompletionCandidate::File(path) => {
-                            (IconName::FileText, path, None, String::new())
-                        }
-                        CompletionCandidate::Command {
-                            name,
-                            description,
-                            input_hint,
-                            ..
-                        } => (
-                            IconName::Terminal,
-                            format!("/{name}"),
-                            input_hint,
-                            description,
-                        ),
-                        CompletionCandidate::Skill { name, description } => {
-                            (IconName::Sparkles, format!("${name}"), None, description)
-                        }
-                    };
-                    h_flex()
-                        .id(SharedString::from(format!("agent-at-item:{idx}")))
-                        .debug_selector(move || format!("agent-at-item:{idx}"))
-                        .px_2()
-                        .py_1()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .when(selected, |row| row.bg(colors.selection_bg()))
-                        .when(!selected, |row| row.hover(|s| s.bg(colors.hover)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.accept_completion_candidate(chosen.clone(), window, cx);
-                        }))
-                        .child(icon(
-                            row_icon,
-                            if selected {
-                                colors.accent
-                            } else {
-                                colors.muted
-                            },
-                            12.,
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .when(selected, |l| l.font_semibold())
-                                .when(!selected, |l| l.font_medium())
-                                .text_color(colors.ink)
-                                .child(primary),
-                        )
-                        .when_some(hint, |row, h| {
-                            row.child(
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .when(selected, |row| row.bg(colors.selection_bg()))
+                            .when(!selected, |row| row.hover(|s| s.bg(colors.hover)))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.accept_completion_candidate(chosen.clone(), window, cx);
+                            }))
+                            .child(icon(
+                                row_icon,
+                                if selected {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                },
+                                12.,
+                            ))
+                            .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(micro_size)
-                                    .text_color(colors.muted)
-                                    .child(h),
+                                    .text_xs()
+                                    .when(selected, |l| l.font_semibold())
+                                    .when(!selected, |l| l.font_medium())
+                                    .text_color(colors.ink)
+                                    .child(primary),
                             )
-                        })
-                        .when(!desc.trim().is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(micro_size)
-                                    .text_color(colors.muted)
-                                    .child(desc),
-                            )
-                        })
-                }))
-                .into_any_element()
-        });
+                            .when_some(hint, |row, h| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(micro_size)
+                                        .text_color(colors.muted)
+                                        .child(h),
+                                )
+                            })
+                            .when(!desc.trim().is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(micro_size)
+                                        .text_color(colors.muted)
+                                        .child(desc),
+                                )
+                            })
+                    }))
+                    .into_any_element()
+            });
 
         let has_prompt_text = !self
             .agent_panel
@@ -768,8 +1192,24 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
+                        "left" | "right" | "home" | "end" => {
+                            let ws = cx.weak_entity();
+                            window.defer(cx, move |_, cx| {
+                                _ = ws.update(cx, |this, cx| {
+                                    this.update_composer_completion(cx);
+                                    cx.notify();
+                                });
+                            });
+                        }
                         _ => {}
                     }
+                } else if !mods.modified()
+                    && ((key == "up" && this.navigate_agent_prompt_history(true, window, cx))
+                        || (key == "down" && this.navigate_agent_prompt_history(false, window, cx)))
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
                 }
 
                 if key == "enter" && mods.alt && !mods.shift && !mods.control && !mods.platform {
@@ -798,10 +1238,20 @@ impl Workspace {
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                this.move_completion_selection(true, window, cx);
+                if !this.move_completion_selection(true, window, cx)
+                    && this.navigate_agent_prompt_history(false, window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                this.move_completion_selection(false, window, cx);
+                if !this.move_completion_selection(false, window, cx)
+                    && this.navigate_agent_prompt_history(true, window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if this.agent_panel.completion.is_some()
@@ -1005,10 +1455,194 @@ impl Workspace {
                                     ContextAttachment::File { .. } => IconName::FileText,
                                     ContextAttachment::Selection { .. } => IconName::Code,
                                     ContextAttachment::LeanGoal { .. } => IconName::Sparkles,
+                                    ContextAttachment::Image { .. } => IconName::Image,
                                 };
                                 let label = att.chip_label();
                                 let jump_path = att.path().to_owned();
                                 let jump_line = att.line();
+                                let jump_image = match att {
+                                    ContextAttachment::Image {
+                                        label, thumbnail, ..
+                                    } => Some((label.clone(), thumbnail.clone())),
+                                    _ => None,
+                                };
+                                let jump_repo = self.repository.clone();
+                                let jump_ws = workspace.clone();
+                                let chip_icon = match att {
+                                    ContextAttachment::Image {
+                                        thumbnail: Some(thumb),
+                                        ..
+                                    } => img(thumb.clone())
+                                        .size(px(13.))
+                                        .rounded(px(2.))
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element(),
+                                    _ => icon(icon_name, colors.accent, 11.).into_any_element(),
+                                };
+                                let jump_trigger = h_flex()
+                                    .id(SharedString::from(format!("agent-att-jump:{idx}")))
+                                    .gap_1()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some((title, thumb)) = &jump_image {
+                                            if let Some(thumb) = thumb {
+                                                this.open_image_preview(
+                                                    ImageSource::Render(thumb.clone()),
+                                                    title.clone().into(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        } else {
+                                            this.open_agent_repo_path(
+                                                &jump_path, jump_line, window, cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(chip_icon)
+                                    .child(
+                                        div()
+                                            .text_size(meta_size)
+                                            .text_color(colors.ink)
+                                            .child(label),
+                                    );
+                                let jump_trigger = match att {
+                                    ContextAttachment::File { path } => attach_agent_path_hover(
+                                        jump_trigger,
+                                        jump_ws,
+                                        jump_repo,
+                                        path.clone(),
+                                        None,
+                                        Placement::Top,
+                                    ),
+                                    ContextAttachment::Image {
+                                        label,
+                                        thumbnail: Some(thumb),
+                                        ..
+                                    } => {
+                                        let label = label.clone();
+                                        let thumb = thumb.clone();
+                                        jump_trigger.managed_interactive_tooltip(
+                                            move |bounds, _, _| {
+                                                let label = label.clone();
+                                                let thumb = thumb.clone();
+                                                let repo = jump_repo.clone();
+                                                let ws = jump_ws.clone();
+                                                let view = OnceCell::new();
+                                                Some(
+                                                    TooltipRequest::new(bounds, move |window, cx| {
+                                                        view.get_or_init(|| {
+                                                            crate::docs::link_preview::LinkPreviewSource::for_agent(repo.clone(), ws.clone()).image_tooltip(
+                                                                label.clone().into(),
+                                                                thumb.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .clone()
+                                                    })
+                                                    .with_placement(Placement::Top),
+                                                )
+                                            },
+                                        )
+                                    }
+                                    ContextAttachment::Image {
+                                        label,
+                                        thumbnail: None,
+                                        ..
+                                    } => {
+                                        let label = label.clone();
+                                        jump_trigger.tooltip(move |window, cx| {
+                                            Tooltip::new(label.clone()).build(window, cx)
+                                        })
+                                    }
+                                    ContextAttachment::Selection {
+                                        path,
+                                        start_line,
+                                        end_line,
+                                        text,
+                                    } => {
+                                        let path = path.clone();
+                                        let start_line = *start_line;
+                                        let end_line = *end_line;
+                                        let text = text.clone();
+                                        jump_trigger.managed_interactive_tooltip(
+                                            move |bounds, _, _| {
+                                                let path = path.clone();
+                                                let text = text.clone();
+                                                let repo = jump_repo.clone();
+                                                let ws = jump_ws.clone();
+                                                let view = OnceCell::new();
+                                                Some(
+                                                    TooltipRequest::new(bounds, move |window, cx| {
+                                                        view.get_or_init(|| {
+                                                            let path_label = if start_line == end_line
+                                                            {
+                                                                format!("{path}:{start_line}")
+                                                            } else {
+                                                                format!(
+                                                                    "{path}:{start_line}-{end_line}"
+                                                                )
+                                                            };
+                                                            crate::docs::link_preview::LinkPreviewSource::for_agent(repo.clone(), ws.clone()).snippet_tooltip(
+                                                                path_label.into(),
+                                                                Path::new(&path),
+                                                                &text,
+                                                                start_line as usize,
+                                                                Some(start_line as usize),
+                                                                None,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .clone()
+                                                    })
+                                                    .with_placement(Placement::Top),
+                                                )
+                                            },
+                                        )
+                                    }
+                                    ContextAttachment::LeanGoal {
+                                        path,
+                                        line,
+                                        state_text,
+                                    } => {
+                                        let path = path.clone();
+                                        let line = *line;
+                                        let state_text = state_text.clone();
+                                        jump_trigger.managed_interactive_tooltip(
+                                            move |bounds, _, _| {
+                                                let path = path.clone();
+                                                let state_text = state_text.clone();
+                                                let repo = jump_repo.clone();
+                                                let ws = jump_ws.clone();
+                                                let view = OnceCell::new();
+                                                Some(
+                                                    TooltipRequest::new(bounds, move |window, cx| {
+                                                        view.get_or_init(|| {
+                                                            crate::docs::link_preview::LinkPreviewSource::for_agent(repo.clone(), ws.clone()).snippet_tooltip(
+                                                                format!("{path}:{line}").into(),
+                                                                Path::new(&path),
+                                                                &state_text,
+                                                                1,
+                                                                None,
+                                                                Some("lean4"),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .clone()
+                                                    })
+                                                    .with_placement(Placement::Top),
+                                                )
+                                            },
+                                        )
+                                    }
+                                };
                                 h_flex()
                                     .id(SharedString::from(format!("agent-att-chip:{idx}")))
                                     .debug_selector(move || format!("agent-att-chip:{idx}"))
@@ -1019,28 +1653,7 @@ impl Workspace {
                                     .items_center()
                                     .rounded(px(6.))
                                     .bg(colors.soft)
-                                    .child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("agent-att-jump:{idx}")))
-                                            .gap_1()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                window.prevent_default()
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_agent_repo_path(
-                                                    &jump_path, jump_line, window, cx,
-                                                );
-                                            }))
-                                            .child(icon(icon_name, colors.accent, 11.))
-                                            .child(
-                                                div()
-                                                    .text_size(meta_size)
-                                                    .text_color(colors.ink)
-                                                    .child(label),
-                                            ),
-                                    )
+                                    .child(jump_trigger)
                                     .child(
                                         compact_icon_button(
                                             SharedString::from(format!("agent-att-remove:{idx}")),
@@ -1073,6 +1686,20 @@ impl Workspace {
                             .debug_selector(|| "agent-composer-textarea".into())
                             .w_full()
                             .min_w_0()
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    if this.agent_panel.completion.is_some() {
+                                        let ws = cx.weak_entity();
+                                        window.defer(cx, move |_, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.update_composer_completion(cx);
+                                                cx.notify();
+                                            });
+                                        });
+                                    }
+                                }),
+                            )
                             .child(
                                 Textarea::new(&self.agent_panel.composer_input)
                                     .appearance(false)
@@ -1099,8 +1726,8 @@ impl Workspace {
                             .gap(px(2.))
                             .items_center()
                             .child({
-                                let workspace = workspace.clone();
-                                compact_icon_button(
+                                let picker_ws = workspace.clone();
+                                let trigger = compact_icon_button(
                                     "agent-attach-file",
                                     IconName::Plus,
                                     t!("agent.attach_file"),
@@ -1108,54 +1735,44 @@ impl Workspace {
                                 .debug_selector(|| "agent-attach-file".into())
                                 .size(px(22.))
                                 .flex_shrink_0()
-                                .disabled(is_read_only)
-                                .dropdown_menu_with_anchor(
-                                    Anchor::BottomLeft,
-                                    move |mut menu, _, cx| {
-                                        menu = menu.max_h(px(200.));
-                                        let repo_files = workspace
-                                            .read_with(cx, |this, _| {
-                                                this.collect_agent_repo_files(
-                                                    "",
-                                                    MAX_FILE_MENU_ITEMS,
+                                .toggled(self.agent_panel.file_picker_open)
+                                .disabled(is_read_only);
+                                Popover::new("agent-file-picker-popover")
+                                    .dropdown_motion()
+                                    .scrollable(false)
+                                    .anchor(Anchor::BottomLeft)
+                                    .offset(px(6.))
+                                    .p_0()
+                                    .open(self.agent_panel.file_picker_open && !is_read_only)
+                                    .track_focus(
+                                        &self
+                                            .agent_panel
+                                            .file_picker_filter
+                                            .read(cx)
+                                            .focus_handle(cx),
+                                    )
+                                    .on_open_change(cx.listener(|this, &open, window, cx| {
+                                        if open && this.agent_panel.read_only_session.is_some() {
+                                            return;
+                                        }
+                                        this.set_agent_file_picker_open(open, window, cx);
+                                    }))
+                                    .trigger(trigger)
+                                    .content(move |_: &mut PopoverState, window, cx| {
+                                        let popup = cx.weak_entity();
+                                        let picker_ws = picker_ws.clone();
+                                        picker_ws
+                                            .read_with(cx, |this, cx| {
+                                                this.render_agent_file_picker(
+                                                    picker_ws.clone(),
+                                                    popup,
+                                                    window,
+                                                    cx,
+                                                    colors,
                                                 )
                                             })
-                                            .unwrap_or_default();
-                                        if repo_files.is_empty() {
-                                            return menu.item(PopupMenuItem::label(t!(
-                                                "agent.no_files_matching"
-                                            )));
-                                        }
-                                        for rel in &repo_files {
-                                            let ws = workspace.clone();
-                                            let path = rel.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(rel.clone()).on_click(
-                                                    move |_, window, cx| {
-                                                        _ = ws.update(cx, |this, cx| {
-                                                            let attachment =
-                                                                ContextAttachment::File {
-                                                                    path: path.clone(),
-                                                                };
-                                                            if !this
-                                                                .agent_panel
-                                                                .attachments
-                                                                .contains(&attachment)
-                                                            {
-                                                                this.agent_panel
-                                                                    .attachments
-                                                                    .push(attachment);
-                                                            }
-                                                            this.focus_agent_composer(window, cx);
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                        menu
-                                    },
-                                )
+                                            .unwrap_or_else(|_| div().into_any_element())
+                                    })
                             })
                             .when(has_selection, |row| {
                                 row.child(

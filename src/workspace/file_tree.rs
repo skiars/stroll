@@ -315,6 +315,7 @@ pub(super) enum TreeAction {
     OpenStandalone,
     OpenSource,
     RevealInWorkspace,
+    AddToAgent,
     PreviewAudio,
     SaveCopy,
     Create(bool),
@@ -380,6 +381,7 @@ impl TreeAction {
             Self::OpenStandalone => (IconName::FileInput, None),
             Self::OpenSource => (IconName::FileCode, None),
             Self::RevealInWorkspace => (IconName::CircleDot, None),
+            Self::AddToAgent => (IconName::Bot, None),
             Self::PreviewAudio => (IconName::Play, None),
             Self::SaveCopy => (IconName::Download, None),
             Self::Create(false) => (IconName::FilePlus, None),
@@ -532,6 +534,12 @@ pub(super) fn tree_menu(
                 path_copy_menu(menu, &item)
                     .separator()
                     .item(item(
+                        TreeAction::AddToAgent,
+                        t!("agent.add_to_agent").into(),
+                        true,
+                    ))
+                    .separator()
+                    .item(item(
                         TreeAction::Rename,
                         t!("workspace.tree_rename").into(),
                         mutable,
@@ -598,7 +606,17 @@ pub(super) fn document_tree_menu(
             );
             let menu = system_menu_for_entry(menu, entry.as_ref(), &workspace, cx);
             if entry.is_some() {
-                path_copy_menu(menu.action_context(focus).separator(), &item)
+                path_copy_menu(
+                    menu.action_context(focus)
+                        .separator()
+                        .item(item(
+                            TreeAction::AddToAgent,
+                            t!("agent.add_to_agent").into(),
+                            true,
+                        ))
+                        .separator(),
+                    &item,
+                )
             } else {
                 menu
             }
@@ -961,6 +979,15 @@ impl Workspace {
                     window,
                     cx,
                 );
+            }
+            TreeAction::AddToAgent => {
+                if !path.as_os_str().is_empty() {
+                    let mut display = self.agent_display_path(&path);
+                    if entry.as_ref().is_some_and(|e| e.directory) && !display.ends_with('/') {
+                        display.push('/');
+                    }
+                    self.attach_path_to_agent(Path::new(&display), true, window, cx);
+                }
             }
             TreeAction::PreviewAudio => self.preview_audio(path, window, cx),
             TreeAction::SaveCopy => self.save_tree_copy(repo, path, window, cx),

@@ -68,7 +68,7 @@ enum ImageRequest {
 }
 
 #[derive(Clone)]
-pub(super) struct DocumentImages {
+pub(crate) struct DocumentImages {
     pub root: PathBuf,
     pub document: PathBuf,
     pub remote: Option<RemoteResources>,
@@ -78,7 +78,7 @@ pub(super) struct DocumentImages {
 }
 
 impl DocumentImages {
-    pub(super) fn source(&self, uri: &SharedString, block: Option<usize>) -> Option<ImageSource> {
+    pub(crate) fn source(&self, uri: &SharedString, block: Option<usize>) -> Option<ImageSource> {
         let request = self.request(uri, false)?;
         Some(request_source(
             request,
@@ -89,11 +89,11 @@ impl DocumentImages {
         ))
     }
 
-    pub(super) fn can_preview(&self, uri: &SharedString) -> bool {
+    pub(crate) fn can_preview(&self, uri: &SharedString) -> bool {
         self.request(uri, true).is_some()
     }
 
-    pub(super) fn preview_source(&self, uri: &SharedString, cx: &mut App) -> Option<ImageSource> {
+    pub(crate) fn preview_source(&self, uri: &SharedString, cx: &mut App) -> Option<ImageSource> {
         let request = self.request(uri, true)?;
         let display = if matches!(request, ImageRequest::Online { .. }) {
             if let Some(cached) = self
@@ -156,7 +156,7 @@ impl DocumentImages {
     }
 }
 
-pub(super) fn is_data_url(uri: &str) -> bool {
+pub(crate) fn is_data_url(uri: &str) -> bool {
     uri.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
@@ -193,7 +193,7 @@ fn request_source(
 // Decoded rasters and SVG trees are owned by the open reader. The
 // shared cache stores the original image files, including across app launches.
 #[derive(Default)]
-pub(super) struct DisplayedImages {
+pub(crate) struct DisplayedImages {
     results: HashMap<ImageRequest, DisplayedImage>,
     blocks: RefCell<HashMap<ImageRequest, HashSet<usize>>>,
     changed: HashSet<usize>,
@@ -215,7 +215,7 @@ impl DisplayedImage {
 }
 
 impl DisplayedImages {
-    pub(super) fn new(cx: &mut App) -> Entity<Self> {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             cx.on_release(|images: &mut Self, cx| {
                 images.pause_ssh(true);
@@ -251,7 +251,7 @@ impl DisplayedImages {
         Ok(())
     }
 
-    pub(super) fn take_changed_blocks(&mut self) -> HashSet<usize> {
+    pub(crate) fn take_changed_blocks(&mut self) -> HashSet<usize> {
         std::mem::take(&mut self.changed)
     }
 

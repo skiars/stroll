@@ -130,6 +130,13 @@ impl Workspace {
             && self.accepts_file_drop()
     }
 
+    pub(super) fn tree_entry_drag_available(&self) -> bool {
+        !self.tree_busy
+            && self.tree.tree_edit.is_none()
+            && matches!(self.view, WorkspaceView::Editor | WorkspaceView::Docs)
+            && self.accepts_file_drop()
+    }
+
     pub(super) fn tree_transfer_available(&self) -> bool {
         self.tree_drag_available()
             && self.repository.as_ref().is_some_and(|repo| {

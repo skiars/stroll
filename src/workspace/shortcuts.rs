@@ -10,12 +10,13 @@ use rust_i18n::t;
 use super::{
     CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
     CompleteSuggestion, FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences,
-    FormatDocument, GoToLine, HideApp, MinimizeWindow, NewFile, NewWindow, NextRepositoryPath,
-    NextTab, OpenLocalFile, OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal,
-    PreviousRepositoryPath, PreviousTab, QuitApp, RestartLeanFile, SaveFile, SaveFileAs,
-    SelectLanguage, SwitchWorkspaceView, ToggleAgentPanel, ToggleInlayHints, ToggleLanguageWrap,
-    ToggleLeanInfoView, ToggleLineNumbers, ToggleRenderWhitespace, ToggleSettings, ToggleTerminal,
-    ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    FocusAgentComposer, FormatDocument, GoToLine, HideApp, MinimizeWindow, NewAgentSession,
+    NewFile, NewWindow, NextRepositoryPath, NextTab, OpenLocalFile, OpenLocalFileStandalone,
+    OpenLocator, OpenRepository, PinLeanGoal, PreviousRepositoryPath, PreviousTab, QuitApp,
+    RestartLeanFile, SaveFile, SaveFileAs, SelectLanguage, SendLeanGoalToAgent,
+    SendSelectionToAgent, SwitchWorkspaceView, ToggleAgentPanel, ToggleInlayHints,
+    ToggleLanguageWrap, ToggleLeanInfoView, ToggleLineNumbers, ToggleRenderWhitespace,
+    ToggleSettings, ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -279,6 +280,30 @@ fn rules() -> Vec<Rule> {
         "secondary-shift-a",
         ToggleAgentPanel,
         Some(COMMAND_VIEWS)
+    );
+    bind!(
+        "workspace.focus_agent_composer",
+        "secondary-alt-a",
+        FocusAgentComposer,
+        Some(COMMAND_VIEWS)
+    );
+    bind!(
+        "workspace.new_agent_session",
+        "secondary-alt-n",
+        NewAgentSession,
+        Some(COMMAND_VIEWS)
+    );
+    bind!(
+        "workspace.send_selection_to_agent",
+        "secondary-alt-k",
+        SendSelectionToAgent,
+        Some(SOURCE_EDITOR)
+    );
+    bind!(
+        "workspace.send_lean_goal_to_agent",
+        "alt-shift-a",
+        SendLeanGoalToAgent,
+        Some(SOURCE_EDITOR)
     );
     bind!(
         "editor.find",
