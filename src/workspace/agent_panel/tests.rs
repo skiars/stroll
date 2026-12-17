@@ -9635,12 +9635,35 @@ fn agent_panel_docs_view_panel_and_docs_tree_drag() -> Result<()> {
         visual.debug_bounds("agent-panel").is_none()
     })?;
 
-    // Switch to Docs view and toggle Agent panel open directly in Docs.
+    // Switch to Docs view, confirm View menu exposes ToggleAgentPanel unchecked, and open via its action.
     visual.simulate_keystrokes("ctrl-1");
     wait(visual, "docs view active", |visual| {
         visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Docs)
     })?;
-    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    let toggle_action = visual.update(|_, cx| {
+        let view_menu =
+            crate::workspace::app_menu::build_app_menus_for_workspace(workspace.read(cx), cx)
+                .into_iter()
+                .find(|m| m.name.as_ref() == rust_i18n::t!("menu.view").as_ref())
+                .expect("View menu present");
+        view_menu
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                gpui::MenuItem::Action {
+                    action, checked, ..
+                } if action.as_any().is::<ToggleAgentPanel>() => {
+                    assert!(
+                        !checked,
+                        "ToggleAgentPanel must start unchecked in View menu"
+                    );
+                    Some(action)
+                }
+                _ => None,
+            })
+            .expect("View menu must contain ToggleAgentPanel item")
+    });
+    visual.update(|window, cx| window.dispatch_action(toggle_action.boxed_clone(), cx));
     wait(
         visual,
         "agent panel opens inside Docs view without switching to Editor",
@@ -9654,9 +9677,21 @@ fn agent_panel_docs_view_panel_and_docs_tree_drag() -> Result<()> {
                     .is_some()
                 && visual.update(|window, cx| {
                     let ws = workspace.read(cx);
+                    let checked = crate::workspace::app_menu::build_app_menus_for_workspace(ws, cx)
+                        .into_iter()
+                        .find(|m| m.name.as_ref() == rust_i18n::t!("menu.view").as_ref())
+                        .and_then(|m| {
+                            m.items.into_iter().find_map(|item| match item {
+                                gpui::MenuItem::Action {
+                                    action, checked, ..
+                                } if action.as_any().is::<ToggleAgentPanel>() => Some(checked),
+                                _ => None,
+                            })
+                        });
                     ws.view == WorkspaceView::Docs
                         && ws.agent_panel_open()
                         && ws.agent_panel_focused(window, cx)
+                        && checked == Some(true)
                 })
         },
     )?;

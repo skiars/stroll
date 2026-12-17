@@ -1824,6 +1824,48 @@ impl GitPanel {
         self.history_focus.focus(window, cx);
     }
 
+    #[cfg(test)]
+    pub(in crate::workspace) fn projected_tab_settings(
+        &self,
+        cx: &App,
+    ) -> gpui_component::input::TabSize {
+        self.editor.modified_state().read(cx).tab_settings()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn review_ready(&self) -> bool {
+        self.review.is_some() && !self.detail_loading
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn has_active_file(&self, cx: &App) -> bool {
+        self.active_file(cx).is_some()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn active_diff_paths(&self, cx: &App) -> Vec<String> {
+        self.diff
+            .read(cx)
+            .files()
+            .iter()
+            .map(|file| file.path().to_string())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn toggle_single_file_for_test(&mut self, cx: &mut Context<Self>) {
+        self.toggle_single_file(cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn focus_vim_tree_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_vim_file_tree(window, cx);
+    }
+
     pub(super) fn vim_key(
         &mut self,
         event: &KeyDownEvent,

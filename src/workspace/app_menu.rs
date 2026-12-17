@@ -17,9 +17,10 @@ use crate::paths;
 
 use super::{
     CloseTab, FindInDocument, FindReferences, FormatDocument, GoToLine, OpenLocator,
-    OpenRepository, SaveFile, SwitchWorkspaceView, ToggleInlayHints, ToggleLineNumbers,
-    ToggleRenderWhitespace, ToggleSettings, ToggleTerminal, ToggleWrap, Workspace, WorkspaceView,
-    app_coordinator::AppCoordinator, toast, ui_scale::AdjustUiScale, untitled,
+    OpenRepository, SaveFile, SwitchWorkspaceView, ToggleAgentPanel, ToggleInlayHints,
+    ToggleLineNumbers, ToggleRenderWhitespace, ToggleSettings, ToggleTerminal, ToggleWrap,
+    Workspace, WorkspaceView, app_coordinator::AppCoordinator, toast, ui_scale::AdjustUiScale,
+    untitled,
 };
 #[cfg(not(target_os = "macos"))]
 use super::{Palette, icon_button, quiet_button, titlebar_actions, topbar_segments};
@@ -178,6 +179,8 @@ struct ActiveMenuContext {
     has_window: bool,
     has_repository: bool,
     can_open_terminal: bool,
+    can_toggle_agent: bool,
+    agent_panel_open: bool,
     standalone: bool,
     in_editor: bool,
     has_active_file: bool,
@@ -224,6 +227,8 @@ impl ActiveMenuContext {
             has_window: true,
             has_repository: ws.repository.is_some(),
             can_open_terminal: ws.can_open_terminal(),
+            can_toggle_agent: !ws.standalone_state.standalone && ws.repository.is_some(),
+            agent_panel_open: ws.agent_panel_open(),
             standalone: ws.standalone_state.standalone,
             in_editor,
             has_active_file,
@@ -245,6 +250,8 @@ impl ActiveMenuContext {
                 has_window: false,
                 has_repository: false,
                 can_open_terminal: false,
+                can_toggle_agent: false,
+                agent_panel_open: false,
                 standalone: false,
                 in_editor: false,
                 has_active_file: false,
@@ -264,6 +271,11 @@ impl ActiveMenuContext {
 
 pub fn build_app_menus(cx: &App) -> Vec<Menu> {
     build_app_menus_for_context(ActiveMenuContext::capture(cx), cx)
+}
+
+#[cfg(test)]
+pub(in crate::workspace) fn build_app_menus_for_workspace(ws: &Workspace, cx: &App) -> Vec<Menu> {
+    build_app_menus_for_context(ActiveMenuContext::from_workspace(ws), cx)
 }
 
 fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
@@ -394,6 +406,15 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
             t!("menu.toggle_terminal").into_owned(),
             ToggleTerminal,
         ));
+    }
+    if ctx.can_toggle_agent {
+        view_items.push(
+            MenuItem::action(
+                t!("shortcut.command.workspace.toggle_agent").into_owned(),
+                ToggleAgentPanel,
+            )
+            .checked(ctx.agent_panel_open),
+        );
     }
     view_items.extend([
         MenuItem::action(t!("menu.select_language").into_owned(), SelectLanguage)

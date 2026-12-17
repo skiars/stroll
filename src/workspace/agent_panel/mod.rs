@@ -1121,6 +1121,7 @@ impl Workspace {
                 self.focus_workspace_content(previous, window, cx);
             }
         }
+        super::app_menu::sync_app_menus(cx);
         cx.notify();
     }
 
@@ -1206,6 +1207,7 @@ impl Workspace {
         }
         self.ensure_agent_started(window, cx);
         self.focus_agent_composer(window, cx);
+        super::app_menu::sync_app_menus(cx);
         cx.notify();
     }
 

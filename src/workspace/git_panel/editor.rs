@@ -651,14 +651,13 @@ impl DefinitionProvider for ProjectedLanguageFeatures {
     }
 }
 
-pub(in crate::workspace::git_panel) fn resolve_tab_size(
-    workspace: Option<&Entity<Workspace>>,
+fn resolve_tab_size_with_workspace(
+    workspace: Option<&Workspace>,
     path: &Path,
     text: &Rope,
     cx: &App,
 ) -> TabSize {
-    if let Some(workspace) = workspace {
-        let ws = workspace.read(cx);
+    if let Some(ws) = workspace {
         if let Some(file) = ws.files.get(path) {
             return file.editor.read(cx).tab_settings();
         }
@@ -668,6 +667,15 @@ pub(in crate::workspace::git_panel) fn resolve_tab_size(
     }
     let lang = crate::workspace::language_for_source(path, text);
     crate::indentation::resolve_indentation(&crate::config::Editor::default(), lang, text).tab
+}
+
+pub(in crate::workspace::git_panel) fn resolve_tab_size(
+    workspace: Option<&Entity<Workspace>>,
+    path: &Path,
+    text: &Rope,
+    cx: &App,
+) -> TabSize {
+    resolve_tab_size_with_workspace(workspace.map(|ws| ws.read(cx)), path, text, cx)
 }
 
 fn same_tab_size(a: TabSize, b: TabSize) -> bool {
@@ -3806,23 +3814,21 @@ impl GitPanel {
         }
     }
 
-    pub(in crate::workspace::git_panel) fn resolve_tab_size_for_path(
-        &self,
-        path: &Path,
-        text: &Rope,
-        cx: &App,
-    ) -> TabSize {
-        let workspace = self.workspace.upgrade();
-        resolve_tab_size(workspace.as_ref(), path, text, cx)
-    }
-
     fn projected_tab_size(&self, cx: &App) -> Option<TabSize> {
         let workspace = self.workspace.upgrade();
+        self.projected_tab_size_with_workspace(workspace.as_ref().map(|ws| ws.read(cx)), cx)
+    }
+
+    fn projected_tab_size_with_workspace(
+        &self,
+        workspace: Option<&Workspace>,
+        cx: &App,
+    ) -> Option<TabSize> {
         if let Some(ix) = self.active_file(cx)
             && let Some(review) = &self.review
         {
             let file_path = Path::new(&review.detail.files[ix].path);
-            if let Some(ws) = workspace.as_ref().map(|ws| ws.read(cx))
+            if let Some(ws) = workspace
                 && let Some(file) = ws.files.get(file_path)
             {
                 return Some(file.editor.read(cx).tab_settings());
@@ -3843,7 +3849,7 @@ impl GitPanel {
             {
                 return Some(snap.editor.read(cx).tab_settings());
             }
-            if let Some(ws) = workspace.as_ref().map(|ws| ws.read(cx)) {
+            if let Some(ws) = workspace {
                 let empty = Rope::new();
                 let lang = ws.auto_detected_language_id(file_path, &empty);
                 return Some(
@@ -3857,7 +3863,7 @@ impl GitPanel {
             }
         }
         workspace.map(|ws| {
-            let editor = &ws.read(cx).config.current().editor;
+            let editor = &ws.config.current().editor;
             TabSize {
                 tab_size: editor.tab_size.max(1),
                 hard_tabs: editor.hard_tabs,
@@ -3866,7 +3872,15 @@ impl GitPanel {
     }
 
     fn sync_projected_tab_size(&self, cx: &mut App) {
-        if let Some(tab) = self.projected_tab_size(cx) {
+        self.apply_projected_tab_size(self.projected_tab_size(cx), cx);
+    }
+
+    fn sync_projected_tab_size_with_workspace(&self, workspace: Option<&Workspace>, cx: &mut App) {
+        self.apply_projected_tab_size(self.projected_tab_size_with_workspace(workspace, cx), cx);
+    }
+
+    fn apply_projected_tab_size(&self, tab: Option<TabSize>, cx: &mut App) {
+        if let Some(tab) = tab {
             for column in [&self.editor.original, &self.editor.modified] {
                 set_editor_tab_size(&column.editor, tab, cx);
             }
@@ -3876,6 +3890,7 @@ impl GitPanel {
     /// Syncs tab-stop settings on snapshot and projected diff editors from open buffers or config.
     pub(in crate::workspace) fn sync_source_indentation(
         &mut self,
+        workspace: &Workspace,
         path: Option<&Path>,
         cx: &mut Context<Self>,
     ) {
@@ -3889,7 +3904,8 @@ impl GitPanel {
                     target == snap_path || target == Path::new(key_path.as_str())
                 }) {
                     let text = snap.editor.read(cx).text().clone();
-                    let tab = self.resolve_tab_size_for_path(snap_path, &text, cx);
+                    let tab =
+                        resolve_tab_size_with_workspace(Some(workspace), snap_path, &text, cx);
                     set_editor_tab_size(&snap.editor, tab, cx);
                 }
             }
@@ -3900,11 +3916,11 @@ impl GitPanel {
             let snap_path = Path::new(&snapshot.detail.files[snapshot.file].path);
             if path.is_none_or(|target| target == snap_path) {
                 let text = editor.read(cx).text().clone();
-                let tab = self.resolve_tab_size_for_path(snap_path, &text, cx);
+                let tab = resolve_tab_size_with_workspace(Some(workspace), snap_path, &text, cx);
                 set_editor_tab_size(editor, tab, cx);
             }
         }
-        self.sync_projected_tab_size(cx);
+        self.sync_projected_tab_size_with_workspace(Some(workspace), cx);
     }
 
     pub(super) fn preload_working_buffers(&self, window: &mut Window, cx: &mut Context<Self>) {

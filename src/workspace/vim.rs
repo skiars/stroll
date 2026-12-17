@@ -407,6 +407,20 @@ fn consume(window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+pub(super) fn handle_vim_key_down(
+    workspace: &WeakEntity<Workspace>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Ok(Some((panel, plain))) =
+        workspace.update(cx, |this, cx| this.vim_key_down(event, window, cx))
+        && panel.update(cx, |panel, cx| panel.vim_key(event, plain, window, cx))
+    {
+        consume(window, cx);
+    }
+}
+
 pub(super) fn dismiss_insert_overlays(
     editor: &mut input::EditorState,
     window: &mut Window,
@@ -727,9 +741,9 @@ impl Workspace {
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<(Entity<super::git_panel::GitPanel>, Option<char>)> {
         if window.default_prevented() {
-            return;
+            return None;
         }
         if self.locator.open
             || self.repository_overlay_open()
@@ -737,7 +751,7 @@ impl Workspace {
             || self.image_ui.image_preview.is_some()
         {
             self.cancel_vim_keys(cx);
-            return;
+            return None;
         }
         let key = &event.keystroke;
         let plain = plain_key(key);
@@ -747,15 +761,15 @@ impl Workspace {
             {
                 self.vim_reader_key(reader, key, plain, window, cx);
             }
-            return;
+            return None;
         }
         if window.has_active_dialog(cx) || window.has_active_prompt() {
             self.cancel_vim_keys(cx);
-            return;
+            return None;
         }
         if (key.key == "escape" && !key.modifiers.modified()) || ctrl_bracket(key) {
             self.vim_escape(window, cx);
-            return;
+            return None;
         }
         if self.terminal_focused(window, cx) {
             if ctrl_backslash(key) && !self.terminal_composing(cx) {
@@ -764,7 +778,7 @@ impl Workspace {
                 }
                 consume(window, cx);
             }
-            return;
+            return None;
         }
         if !self
             .vim
@@ -779,14 +793,14 @@ impl Workspace {
                 self.advance_vim_hint(key, plain, window, cx);
             }
             consume(window, cx);
-            return;
+            return None;
         }
         if plain == Some(':') && self.can_start_ex_cmdline(window, cx) {
             if !event.is_held {
                 self.start_ex_cmdline(window, cx);
             }
             consume(window, cx);
-            return;
+            return None;
         }
         if self.vim_eligible(window, cx) {
             if plain == Some(' ') {
@@ -794,14 +808,14 @@ impl Workspace {
                     self.start_vim_hint(HintKind::Leader, window, cx);
                 }
                 consume(window, cx);
-                return;
+                return None;
             }
             if ctrl_backslash(key) && self.can_open_terminal() {
                 if !event.is_held {
                     self.toggle_terminal_shortcut(&super::ToggleTerminal, window, cx);
                 }
                 consume(window, cx);
-                return;
+                return None;
             }
         }
         if plain == Some('g')
@@ -811,10 +825,10 @@ impl Workspace {
                 self.start_vim_hint(HintKind::Go(scope), window, cx);
             }
             consume(window, cx);
-            return;
+            return None;
         }
         if self.vim_tree_key(key, plain, window, cx) {
-            return;
+            return None;
         }
         if let Some(file) = self.vim_source(window, cx) {
             let origin = self.source_location(cx);
@@ -835,7 +849,7 @@ impl Workspace {
                         window.dispatch_action(Box::new(input::Paste), cx);
                     }
                     consume(window, cx);
-                    return;
+                    return None;
                 }
                 file.vim.clear_pending();
                 paste_key = Keystroke {
@@ -859,7 +873,7 @@ impl Workspace {
                 consume(window, cx);
                 cx.notify();
             }
-            return;
+            return None;
         }
         let reader = self.vim_reader(window, cx);
         if self.view == WorkspaceView::Editor
@@ -867,16 +881,16 @@ impl Workspace {
             && self.vim_preview_key(plain, window, cx)
         {
             consume(window, cx);
-            return;
+            return None;
         }
         if let Some(reader) = reader {
             self.vim_reader_key(reader, key, plain, window, cx);
         } else if self.view == WorkspaceView::Git
             && let Some(panel) = self.git.clone()
-            && panel.update(cx, |panel, cx| panel.vim_key(event, plain, window, cx))
         {
-            consume(window, cx);
+            return Some((panel, plain));
         }
+        None
     }
 
     fn vim_preview_key(
@@ -1291,13 +1305,15 @@ impl Workspace {
                     .active()
                     .map(|path| path.to_string_lossy().into_owned());
                 self.switch_view(WorkspaceView::Git, window, cx);
-                if let Some(panel) = self.git.clone() {
-                    panel.update(cx, |panel, cx| match command {
-                        Command::Tree => panel.vim_toggle_tree(window, cx),
-                        Command::Status => panel.vim_worktree(false, active, window, cx),
-                        Command::Diff => panel.vim_worktree(true, active, window, cx),
-                        Command::Log => panel.vim_history(window, cx),
-                        _ => {}
+                if let Some(panel) = self.git.as_ref().map(Entity::downgrade) {
+                    window.defer(cx, move |window, cx| {
+                        _ = panel.update(cx, |panel, cx| match command {
+                            Command::Tree => panel.vim_toggle_tree(window, cx),
+                            Command::Status => panel.vim_worktree(false, active, window, cx),
+                            Command::Diff => panel.vim_worktree(true, active, window, cx),
+                            Command::Log => panel.vim_history(window, cx),
+                            _ => {}
+                        });
                     });
                 }
             }

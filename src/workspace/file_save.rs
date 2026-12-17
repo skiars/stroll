@@ -1374,7 +1374,7 @@ impl Workspace {
             && let Some(panel) = self.git.clone()
         {
             panel.update(cx, |panel, cx| {
-                panel.sync_source_indentation(Some(path), cx)
+                panel.sync_source_indentation(self, Some(path), cx)
             });
         }
     }
@@ -1405,7 +1405,7 @@ impl Workspace {
         });
         if let Some(panel) = self.git.clone() {
             panel.update(cx, |panel, cx| {
-                panel.sync_source_indentation(Some(path), cx)
+                panel.sync_source_indentation(self, Some(path), cx)
             });
         }
         cx.notify();
@@ -1443,7 +1443,7 @@ impl Workspace {
         });
         if let Some(panel) = self.git.clone() {
             panel.update(cx, |panel, cx| {
-                panel.sync_source_indentation(Some(path), cx)
+                panel.sync_source_indentation(self, Some(path), cx)
             });
         }
         cx.notify();
@@ -2341,6 +2341,156 @@ mod indentation_tests {
                     vec![(10, 10)]
                 );
             });
+        });
+
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn indentation_sync_with_git_panel_does_not_reenter_workspace() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        std::fs::create_dir(&root)?;
+        let git = |args: &[&str]| -> Result<()> {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(args)
+                    .status()?
+                    .success()
+            );
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["config", "user.name", "Tester"])?;
+        git(&["config", "user.email", "tester@example.invalid"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+
+        std::fs::write(root.join("main.rs"), "fn main() {}\n")?;
+        git(&["add", "main.rs"])?;
+        git(&["commit", "-qm", "Initial"])?;
+        std::fs::write(root.join("main.rs"), "fn main() { let x = 2; }\n")?;
+
+        let config_path = fixture.path().join("config.toml");
+        std::fs::write(&config_path, "[lsp]\nenabled = false\n")?;
+        let config = ConfigFile::load(Some(config_path));
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(gpui_component::init);
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.simulate_resize(size(px(1024.), px(720.)));
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: Some(PathBuf::from("main.rs")),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_view(WorkspaceView::Git, window, cx);
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.executor().advance_clock(Duration::from_millis(50));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            let ready = visual.update(|_, cx| {
+                workspace.read(cx).git.as_ref().is_some_and(|panel| {
+                    let panel = panel.read(cx);
+                    panel.review_ready() && !panel.active_diff_paths(cx).is_empty()
+                })
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for GitPanel review"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.toggle_single_file_for_test(cx));
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            panel.review_ready() && panel.has_active_file(cx)
+        }));
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_view(WorkspaceView::Editor, window, cx);
+                ws.set_file_indentation(
+                    Path::new("main.rs"),
+                    TabSize {
+                        tab_size: 2,
+                        hard_tabs: true,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let tab = panel.read(cx).projected_tab_settings(cx);
+            assert_eq!((tab.tab_size, tab.hard_tabs), (2, true));
+
+            workspace.update(cx, |ws, cx| {
+                ws.reset_file_indentation(Path::new("main.rs"), window, cx);
+            });
+            let tab = panel.read(cx).projected_tab_settings(cx);
+            assert_eq!((tab.tab_size, tab.hard_tabs), (4, false));
+
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_language(Path::new("main.rs"), Some("go".into()), window, cx);
+            });
+            let tab = panel.read(cx).projected_tab_settings(cx);
+            assert_eq!((tab.tab_size, tab.hard_tabs), (4, true));
+
+            workspace.update(cx, |ws, cx| {
+                ws.set_file_language(Path::new("main.rs"), None, window, cx);
+                let mut next = ws.config.current().clone();
+                next.editor.languages.insert(
+                    "rust".into(),
+                    LanguageEditorSettings {
+                        tab_size: Some(6),
+                        hard_tabs: Some(false),
+                        detect_indentation: Some(false),
+                        soft_wrap: Some(false),
+                    },
+                );
+                ws.commit_settings(next, window, cx).unwrap();
+            });
+            let tab = panel.read(cx).projected_tab_settings(cx);
+            assert_eq!((tab.tab_size, tab.hard_tabs), (6, false));
         });
 
         Ok(())

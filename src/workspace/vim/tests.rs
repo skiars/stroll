@@ -4743,3 +4743,145 @@ fn vim_ex_indentation_options_retab_completions_and_soft_tab_delete() -> anyhow:
     assert_eq!(standalone_text(&mut visual), "        fn main() {}\n");
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn vim_git_single_file_navigation_does_not_reenter_workspace() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let repository = fixture.path().join("repo");
+    let config = fixture.path().join("config.toml");
+    fs::create_dir(&repository)?;
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.name", "Tester"])?;
+    git(&["config", "user.email", "tester@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    fs::write(repository.join("a.rs"), "fn a() {}\n")?;
+    fs::write(repository.join("b.rs"), "fn b() {}\n")?;
+    git(&["add", "a.rs", "b.rs"])?;
+    git(&["commit", "-qm", "Initial"])?;
+    fs::write(repository.join("a.rs"), "fn a() { let x = 1; }\n")?;
+    fs::write(repository.join("b.rs"), "fn b() { let y = 2; }\n")?;
+    fs::write(
+        &config,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )?;
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(config));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1200.), px(760.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                super::super::Location {
+                    root: repository.clone(),
+                    file: Some(PathBuf::from("a.rs")),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    draw(visual);
+
+    visual.simulate_keystrokes("space g s");
+    let wait_ready =
+        |visual: &mut VisualTestContext,
+         ready: &dyn Fn(&super::super::git_panel::GitPanel, &App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                visual
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(50));
+                draw(visual);
+                let done = visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .git
+                        .as_ref()
+                        .is_some_and(|panel| ready(panel.read(cx), cx))
+                });
+                if done {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Timed out waiting for GitPanel"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+    wait_ready(visual, &|panel, cx| {
+        panel.review_ready() && panel.active_diff_paths(cx).len() == 2
+    });
+
+    let panel = visual.update(|_, cx| workspace.read(cx).git.clone().unwrap());
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.toggle_single_file_for_test(cx);
+            panel.focus_vim_tree_for_test(window, cx);
+        });
+    });
+    draw(visual);
+    assert_eq!(
+        visual.update(|_, cx| panel.read(cx).active_diff_paths(cx)),
+        vec!["a.rs".to_string()]
+    );
+
+    visual.simulate_keystrokes("j");
+    draw(visual);
+    assert_eq!(
+        visual.update(|_, cx| panel.read(cx).active_diff_paths(cx)),
+        vec!["b.rs".to_string()]
+    );
+
+    visual.simulate_keystrokes("k");
+    draw(visual);
+    assert_eq!(
+        visual.update(|_, cx| panel.read(cx).active_diff_paths(cx)),
+        vec!["a.rs".to_string()]
+    );
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Editor, window, cx);
+            this.open_file(PathBuf::from("b.rs"), false, window, cx);
+        });
+    });
+    draw(visual);
+
+    visual.simulate_keystrokes("space g d");
+    draw(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.view, WorkspaceView::Git);
+        assert_eq!(
+            panel.read(cx).active_diff_paths(cx),
+            vec!["b.rs".to_string()]
+        );
+    });
+
+    Ok(())
+}

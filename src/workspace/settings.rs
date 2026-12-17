@@ -891,7 +891,9 @@ impl Workspace {
                 self.recompute_file_indentation_and_wrap(&path, window, cx);
             }
             if let Some(panel) = self.git.clone() {
-                panel.update(cx, |panel, cx| panel.sync_source_indentation(None, cx));
+                panel.update(cx, |panel, cx| {
+                    panel.sync_source_indentation(self, None, cx)
+                });
             }
         }
         cx.notify();

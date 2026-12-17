@@ -2328,7 +2328,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_view_shortcut))
             .on_action(cx.listener(Self::source_back))
             .on_action(cx.listener(Self::source_forward))
-            .capture_key_down(cx.listener(Self::vim_key_down))
+            .capture_key_down({
+                let workspace = cx.weak_entity();
+                move |event, window, cx| vim::handle_vim_key_down(&workspace, event, window, cx)
+            })
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
                     this.vim_escape(window, cx);

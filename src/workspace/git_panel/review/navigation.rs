@@ -644,7 +644,7 @@ impl GitPanel {
         }
     }
 
-    pub(super) fn toggle_single_file(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::workspace::git_panel) fn toggle_single_file(&mut self, cx: &mut Context<Self>) {
         let anchor = self.editor.change_anchor(self.diff.read(cx), cx);
         self.single_file = !self.single_file;
         self.pending_file_reveal = None;
