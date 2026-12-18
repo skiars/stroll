@@ -2317,6 +2317,7 @@ pub(crate) struct WindowGeometry {
 pub struct Store {
     root: PathBuf,
     ai: std::sync::OnceLock<crate::ai::Service>,
+    agent_session_index: std::sync::OnceLock<crate::agent::session_index::AgentSessionIndex>,
     state: std::sync::Mutex<Option<rusqlite::Connection>>,
     search_histories: std::sync::Mutex<search_history::SearchHistories>,
 }
@@ -2354,6 +2355,16 @@ impl Store {
             .clone()
     }
 
+    pub(crate) fn agent_session_index(&self) -> crate::agent::session_index::AgentSessionIndex {
+        self.agent_session_index
+            .get_or_init(|| {
+                crate::agent::session_index::AgentSessionIndex::new(
+                    self.root.join("agent_sessions.sqlite3"),
+                )
+            })
+            .clone()
+    }
+
     pub fn default_root() -> Result<PathBuf> {
         env::var_os("STROLL_GPUI_DATA")
             .map(PathBuf::from)
@@ -2376,6 +2387,7 @@ impl Store {
         Ok(Self {
             root,
             ai: Default::default(),
+            agent_session_index: Default::default(),
             state: Default::default(),
             search_histories: Default::default(),
         })

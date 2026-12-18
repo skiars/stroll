@@ -8570,4 +8570,165 @@ for raw in sys.stdin.buffer:
             "session/close must precede cli_clean for active session"
         );
     }
+
+    #[test]
+    fn incremental_local_pi_and_codex_indexers_skip_unchanged_and_update_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("agent_sessions.sqlite3");
+        let index = crate::agent::session_index::AgentSessionIndex::new(db_path);
+
+        // 1. Pi local sessions across current project and another project.
+        let pi_sessions_root = dir.path().join("pi-sessions");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        let dir_a = pi_sessions_root.join(discovery::encode_pi_cwd(&repo_a));
+        let dir_b = pi_sessions_root.join(discovery::encode_pi_cwd(&repo_b));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let sess_a_path = dir_a.join("sess-a.jsonl");
+        let write_pi_session = |path: &Path,
+                                id: &str,
+                                cwd: &Path,
+                                user_text: &str,
+                                assistant_text: &str| {
+            let lines = [
+                json!({ "type": "session", "id": id, "cwd": cwd }),
+                json!({ "type": "message", "message": { "role": "user", "content": user_text, "timestamp": 1000 } }),
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": assistant_text }],
+                        "timestamp": 2000
+                    }
+                }),
+            ];
+            let body = lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(path, body).unwrap();
+        };
+
+        write_pi_session(
+            &sess_a_path,
+            "pi-a",
+            &repo_a,
+            "Investigate slow query",
+            "Added SQLite trigram index in repo-a.",
+        );
+        let sess_b_path = dir_b.join("sess-b.jsonl");
+        write_pi_session(
+            &sess_b_path,
+            "pi-b",
+            &repo_b,
+            "Debug remote ssh tunnel",
+            "Fixed keepalive timeout in repo-b.",
+        );
+
+        let mut pi_env = HashMap::new();
+        pi_env.insert(
+            OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+            pi_sessions_root.clone().into_os_string(),
+        );
+        let worktrees = vec![(repo_a.clone(), Some("main".into()), true)];
+
+        // Initial scan with scan_all_projects=false indexes only repo_a.
+        let indexed_first =
+            discovery::index_local_pi_sessions(&index, "pi", &worktrees, false, Some(&pi_env))
+                .unwrap();
+        assert_eq!(indexed_first, 1);
+
+        // Re-scan with scan_all_projects=false skips unchanged sess-a.
+        let indexed_repeat =
+            discovery::index_local_pi_sessions(&index, "pi", &worktrees, false, Some(&pi_env))
+                .unwrap();
+        assert_eq!(indexed_repeat, 0);
+
+        // Scan with scan_all_projects=true indexes repo_b too.
+        let indexed_all =
+            discovery::index_local_pi_sessions(&index, "pi", &worktrees, true, Some(&pi_env))
+                .unwrap();
+        assert_eq!(indexed_all, 1);
+
+        let pi_hits = index
+            .query_sessions("local", "pi", "keepalive", 20)
+            .unwrap();
+        assert_eq!(pi_hits.len(), 1);
+        assert_eq!(pi_hits[0].summary.id, "pi-b");
+        assert_eq!(pi_hits[0].tail_messages.len(), 2);
+
+        // Modifying sess-a triggers incremental re-index.
+        std::thread::sleep(Duration::from_millis(20));
+        write_pi_session(
+            &sess_a_path,
+            "pi-a",
+            &repo_a,
+            "Investigate slow query",
+            "Added SQLite trigram index and verified_reindexed_marker.",
+        );
+        let indexed_modified =
+            discovery::index_local_pi_sessions(&index, "pi", &worktrees, true, Some(&pi_env))
+                .unwrap();
+        assert_eq!(indexed_modified, 1);
+        let updated_hits = index
+            .query_sessions("local", "pi", "verified_reindexed_marker", 20)
+            .unwrap();
+        assert_eq!(updated_hits.len(), 1);
+        assert_eq!(updated_hits[0].summary.id, "pi-a");
+
+        // 2. Codex local rollout indexing.
+        let codex_home = dir.path().join("codex-home");
+        let codex_sess_dir = codex_home.join("sessions").join("2026/12/18");
+        fs::create_dir_all(&codex_sess_dir).unwrap();
+        let codex_rollout = codex_sess_dir.join("rollout-2026-12-18-codex-111.jsonl");
+        let codex_lines = [
+            json!({
+                "timestamp": "2026-12-18T10:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "codex-111", "cwd": repo_a, "title": "Codex Session One" }
+            }),
+            json!({
+                "timestamp": "2026-12-18T10:00:01Z",
+                "type": "response_item",
+                "payload": { "type": "message", "role": "user", "content": "Check codex_needle_token in tests" }
+            }),
+            json!({
+                "timestamp": "2026-12-18T10:00:02Z",
+                "type": "response_item",
+                "payload": { "type": "message", "role": "assistant", "content": "Found codex_needle_token in test suite." }
+            }),
+        ];
+        fs::write(
+            &codex_rollout,
+            codex_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let mut codex_env = HashMap::new();
+        codex_env.insert(OsString::from("CODEX_HOME"), codex_home.into_os_string());
+        let codex_first =
+            discovery::index_local_codex_sessions(&index, "codex", Some(&codex_env)).unwrap();
+        assert_eq!(codex_first, 1);
+        let codex_repeat =
+            discovery::index_local_codex_sessions(&index, "codex", Some(&codex_env)).unwrap();
+        assert_eq!(codex_repeat, 0);
+
+        let codex_hits = index
+            .query_sessions("local", "codex", "codex_needle_token", 20)
+            .unwrap();
+        assert_eq!(codex_hits.len(), 1);
+        assert_eq!(codex_hits[0].summary.id, "codex-111");
+        assert_eq!(codex_hits[0].summary.path, PathBuf::from("codex-111"));
+        assert_eq!(codex_hits[0].tail_messages.len(), 2);
+    }
 }

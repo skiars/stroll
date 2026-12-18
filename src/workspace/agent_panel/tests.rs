@@ -18,8 +18,8 @@ use gpui::{
 };
 use gpui_component::Root;
 
-use super::ToggleAgentPanel;
 use super::transcript_view::{MAX_INLINE_OUTPUT_BYTES, MAX_TEXT_VIEW_CACHE};
+use super::{ManageAgentSessions, ToggleAgentPanel};
 use crate::{
     agent::protocol::{
         AgentCommand, AgentEvent, AgentRunState, AssistantBlock, ToolCallStatus, TranscriptItem,
@@ -17054,6 +17054,647 @@ fn agent_panel_session_picker_auto_fills_and_infinite_scrolls_without_persistent
                     && !ws.agent_panel.sessions_loading_more
             }) && visual.debug_bounds("agent-sessions-loading-more").is_none()
                 && visual.debug_bounds("agent-sessions-load-more").is_none()
+        },
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_session_content_search_hover_preview_and_manager_batch_delete_acp() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot, AssistantBlock, TranscriptItem},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        supports_session_delete: true,
+        ..Default::default()
+    });
+
+    // Pre-seed a cold session in SQLite that is NOT in page 1 of session/list.
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let index = ws.store.agent_session_index();
+        let cold_summary = AgentSessionSummary {
+            id: "sess-cold-1".into(),
+            path: PathBuf::from("sess-cold-1"),
+            cwd: root.clone(),
+            title: "Older optimization task".into(),
+            updated_at_ms: 1_700_000_000_000,
+            message_count: 2,
+            worktree_name: None,
+            is_main_worktree: true,
+        };
+        let cold_transcript = vec![
+            TranscriptItem::User {
+                id: "u-cold".into(),
+                text: "请帮我排查 全文检索 延迟问题".into(),
+                timestamp_ms: Some(1000),
+            },
+            TranscriptItem::Assistant {
+                id: "a-cold".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "已经通过 SQLite trigram 索引完成延迟优化。".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(2000),
+            },
+        ];
+        index
+            .upsert_transcript(
+                "local",
+                "acp",
+                &cold_summary,
+                &cold_transcript,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile,
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    // Runtime indexing on Ready for sess-cur.
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-cur".into()),
+            session_name: Some("Current Active Session".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "Inspect hover preview".into(),
+                timestamp_ms: Some(1000),
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Tail assistant message for hover preview.".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(2000),
+            },
+        ],
+    });
+    wait(visual, "acp idle and current session indexed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws
+                    .agent_panel
+                    .indexed_sessions
+                    .get("sess-cur")
+                    .is_some_and(|rec| rec.content_indexed && rec.tail_messages.len() == 2)
+        })
+    })?;
+
+    // Open quick picker -> ListSessions sent.
+    let _ = driver.take_commands();
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "picker open", |visual| {
+        visual.debug_bounds("agent-session-picker").is_some()
+            && driver
+                .take_commands()
+                .into_iter()
+                .any(|cmd| matches!(cmd, AgentCommand::ListSessions))
+    })?;
+
+    // Emit 8 rows in page 1 (with sess-cur at the top) + cursor c2 (stops idle auto-load because >= 8 rows).
+    let mut page1 = vec![
+        AgentSessionSummary {
+            id: "sess-cur".into(),
+            path: PathBuf::from("sess-cur"),
+            cwd: root.clone(),
+            title: "Current Active Session".into(),
+            updated_at_ms: 1_700_000_002_000,
+            message_count: 2,
+            worktree_name: None,
+            is_main_worktree: true,
+        },
+        AgentSessionSummary {
+            id: "sess-page1-b".into(),
+            path: PathBuf::from("sess-page1-b"),
+            cwd: root.clone(),
+            title: "Page1 Delete B".into(),
+            updated_at_ms: 1_700_000_001_001,
+            message_count: 1,
+            worktree_name: None,
+            is_main_worktree: true,
+        },
+        AgentSessionSummary {
+            id: "sess-page1-a".into(),
+            path: PathBuf::from("sess-page1-a"),
+            cwd: root.clone(),
+            title: "Page1 Delete A".into(),
+            updated_at_ms: 1_700_000_001_000,
+            message_count: 1,
+            worktree_name: None,
+            is_main_worktree: true,
+        },
+    ];
+    for i in 1..=5 {
+        page1.push(AgentSessionSummary {
+            id: format!("sess-extra-{i}"),
+            path: PathBuf::from(format!("sess-extra-{i}")),
+            cwd: root.clone(),
+            title: format!("Extra Session {i}"),
+            updated_at_ms: 1_700_000_000_100 + i as u64,
+            message_count: 1,
+            worktree_name: None,
+            is_main_worktree: true,
+        });
+    }
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: page1,
+        next_cursor: Some("c2".into()),
+        append: false,
+    });
+    wait(visual, "page 1 rows visible in picker", |visual| {
+        visual
+            .debug_bounds("agent-session-row:sess-page1-a")
+            .is_some()
+            && visual.debug_bounds("agent-session-row:sess-cur").is_some()
+    })?;
+
+    // Hover over sess-cur row -> agent-session-hover-preview appears with tail message.
+    let row_bounds = visual
+        .debug_bounds("agent-session-row:sess-cur")
+        .expect("sess-cur row bounds");
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(80));
+    wait(visual, "hover tail preview visible", |visual| {
+        visual.debug_bounds("agent-session-hover-preview").is_some()
+    })?;
+
+    // Search by CJK body content not in page 1 -> finds sess-cold-1 and drains cursor c2.
+    let _ = driver.take_commands();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.session_filter.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+    });
+    visual.simulate_input("全文检索");
+    wait(
+        visual,
+        "content search finds sess-cold-1 beyond page 1",
+        |visual| {
+            visual
+                .debug_bounds("agent-session-row:sess-cold-1")
+                .is_some()
+                && visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .agent_panel
+                        .session_search_results
+                        .as_ref()
+                        .is_some_and(|hits| {
+                            hits.iter().any(|h| {
+                                h.summary.id == "sess-cold-1"
+                                    && h.match_snippet
+                                        .as_deref()
+                                        .is_some_and(|s| s.contains("全文检索"))
+                            })
+                        })
+                })
+        },
+    )?;
+    assert!(
+        driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ListSessionsMore { cursor } if cursor == "c2")),
+        "searching in picker should trigger background pagination drain"
+    );
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: Vec::new(),
+        next_cursor: None,
+        append: true,
+    });
+    frame(visual);
+
+    // Open dual-pane Session Manager from the picker manage button.
+    let manage_btn = visual
+        .debug_bounds("agent-session-picker-manage")
+        .expect("picker manage button");
+    visual.simulate_click(manage_btn.center(), Modifiers::none());
+    wait(visual, "session manager modal open", |visual| {
+        visual.debug_bounds("agent-session-manager").is_some()
+            && visual
+                .debug_bounds("agent-session-manager-preview")
+                .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:sess-cold-1")
+                .is_some()
+    })?;
+
+    // Drain Refresh ListSessions command triggered on modal open, then test zero-SwitchSession preview click.
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: vec![
+            AgentSessionSummary {
+                id: "sess-page1-b".into(),
+                path: PathBuf::from("sess-page1-b"),
+                cwd: root.clone(),
+                title: "Page1 Delete B".into(),
+                updated_at_ms: 1_700_000_001_001,
+                message_count: 1,
+                worktree_name: None,
+                is_main_worktree: true,
+            },
+            AgentSessionSummary {
+                id: "sess-page1-a".into(),
+                path: PathBuf::from("sess-page1-a"),
+                cwd: root.clone(),
+                title: "Page1 Delete A".into(),
+                updated_at_ms: 1_700_000_001_000,
+                message_count: 1,
+                worktree_name: None,
+                is_main_worktree: true,
+            },
+        ],
+        next_cursor: None,
+        append: false,
+    });
+    wait(visual, "session manager list settled", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-row:sess-cold-1")
+            .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:sess-page1-a")
+                .is_some()
+    })?;
+    let _ = driver.take_commands();
+
+    let cold_row = visual
+        .debug_bounds("agent-session-manager-row:sess-cold-1")
+        .expect("cold row in manager");
+    visual.simulate_click(cold_row.center(), Modifiers::none());
+    frame(visual);
+    assert!(
+        !driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::SwitchSession { .. })),
+        "highlighting a row in Session Manager must NOT send SwitchSession"
+    );
+
+    // Multi-select sess-page1-a & sess-page1-b and batch delete -> serialized DeleteSession.
+    let chk_a = visual
+        .debug_bounds("agent-session-manager-check:sess-page1-a")
+        .expect("checkbox a");
+    visual.simulate_click(chk_a.center(), Modifiers::none());
+    let chk_b = visual
+        .debug_bounds("agent-session-manager-check:sess-page1-b")
+        .expect("checkbox b");
+    visual.simulate_click(chk_b.center(), Modifiers::none());
+    wait(visual, "batch delete button visible", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-batch-delete")
+            .is_some()
+    })?;
+
+    let del_btn = visual
+        .debug_bounds("agent-session-manager-batch-delete")
+        .unwrap();
+    visual.simulate_click(del_btn.center(), Modifiers::none());
+    wait(visual, "batch delete confirm visible", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-batch-delete-confirm")
+            .is_some()
+    })?;
+
+    let _ = driver.take_commands();
+    let confirm_btn = visual
+        .debug_bounds("agent-session-manager-batch-delete-confirm")
+        .unwrap();
+    visual.simulate_click(confirm_btn.center(), Modifiers::none());
+
+    // First DeleteSession sent (only 1 in flight, serialized).
+    let mut first_deleted = None;
+    wait(visual, "first DeleteSession dispatched", |_| {
+        let cmds = driver.take_commands();
+        let deletes: Vec<PathBuf> = cmds
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                AgentCommand::DeleteSession { path } => Some(path),
+                _ => None,
+            })
+            .collect();
+        if deletes.len() == 1 {
+            first_deleted = Some(deletes[0].to_string_lossy().into_owned());
+            true
+        } else {
+            false
+        }
+    })?;
+    let first_id = first_deleted.unwrap();
+    assert!(first_id == "sess-page1-b" || first_id == "sess-page1-a");
+
+    // Finish first delete -> dispatches second DeleteSession, still no ListSessions refresh yet.
+    driver.emit(AgentEvent::SessionDeleted {
+        session_id: first_id.clone(),
+        error: None,
+    });
+    let mut second_deleted = None;
+    wait(
+        visual,
+        "second DeleteSession dispatched after first completes",
+        |_| {
+            let cmds = driver.take_commands();
+            assert!(
+                !cmds.iter().any(|c| matches!(c, AgentCommand::ListSessions)),
+                "ListSessions must wait until batch delete queue drains"
+            );
+            for cmd in cmds {
+                if let AgentCommand::DeleteSession { path } = cmd {
+                    second_deleted = Some(path.to_string_lossy().into_owned());
+                    return true;
+                }
+            }
+            false
+        },
+    )?;
+    let second_id = second_deleted.unwrap();
+    assert_ne!(second_id, first_id);
+
+    // Finish second delete -> single ListSessions refresh dispatched and SQLite index cleaned.
+    driver.emit(AgentEvent::SessionDeleted {
+        session_id: second_id,
+        error: None,
+    });
+    wait(visual, "single ListSessions after batch drains", |_| {
+        driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ListSessions))
+    })?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.pending_acp_delete_queue.is_empty());
+        assert!(!ws.agent_panel.acp_delete_in_flight);
+        assert!(
+            !ws.agent_panel.indexed_sessions.contains_key("sess-page1-a")
+                && !ws.agent_panel.indexed_sessions.contains_key("sess-page1-b")
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_pi_session_content_search_and_batch_delete_jsonl() -> Result<()> {
+    use crate::agent::discovery::encode_pi_cwd;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let sessions_dir = fixture.path().join("pi-sessions");
+    let repo_sess_dir = sessions_dir.join(encode_pi_cwd(&root));
+    fs::create_dir_all(&repo_sess_dir)?;
+
+    let write_pi = |name: &str, id: &str, title: &str, body: &str| -> PathBuf {
+        let path = repo_sess_dir.join(name);
+        let lines = [
+            serde_json::json!({ "type": "session", "version": 3, "id": id, "cwd": root }),
+            serde_json::json!({ "type": "session_info", "name": title }),
+            serde_json::json!({
+                "type": "message",
+                "message": { "role": "user", "content": format!("Prompt for {id}"), "timestamp": 1000 }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": body }],
+                    "timestamp": 2000
+                }
+            }),
+        ];
+        fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        path
+    };
+
+    let path_alpha = write_pi(
+        "alpha.jsonl",
+        "pi-alpha",
+        "Alpha Task",
+        "Contains alpha_needle",
+    );
+    std::thread::sleep(Duration::from_millis(15));
+    let path_beta = write_pi(
+        "beta.jsonl",
+        "pi-beta",
+        "Beta Task",
+        "Contains beta_needle_marker",
+    );
+    std::thread::sleep(Duration::from_millis(15));
+    let path_gamma = write_pi(
+        "gamma.jsonl",
+        "pi-gamma",
+        "Gamma Task",
+        "Contains gamma_keep",
+    );
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("README.md"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let mut test_env = HashMap::new();
+    test_env.insert(
+        OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+        sessions_dir.as_os_str().to_os_string(),
+    );
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| {
+            this.agent_panel.test_sessions_env = Some(test_env);
+        });
+    });
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "pi sessions loaded and disk-indexed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.sessions.len() == 3
+                && ws.agent_panel.session_index_stats.content_indexed_count == 3
+        })
+    })?;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ManageAgentSessions), cx));
+    wait(visual, "session manager opened for pi", |visual| {
+        visual.debug_bounds("agent-session-manager").is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:pi-beta")
+                .is_some()
+    })?;
+
+    // Content search finds pi-beta by assistant body text.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel
+                .session_manager_filter
+                .update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+        });
+    });
+    visual.simulate_input("beta_needle_marker");
+    wait(visual, "pi-beta filtered by body content", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-row:pi-beta")
+            .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:pi-alpha")
+                .is_none()
+            && visual
+                .debug_bounds("agent-session-manager-row:pi-gamma")
+                .is_none()
+    })?;
+
+    // Clear filter, check alpha and beta, batch delete them.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel
+                .session_manager_filter
+                .update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+        });
+    });
+    visual.simulate_keystrokes("backspace");
+    wait(visual, "all 3 pi rows visible again", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-row:pi-alpha")
+            .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:pi-beta")
+                .is_some()
+    })?;
+
+    let chk_alpha = visual
+        .debug_bounds("agent-session-manager-check:pi-alpha")
+        .unwrap();
+    visual.simulate_click(chk_alpha.center(), Modifiers::none());
+    let chk_beta = visual
+        .debug_bounds("agent-session-manager-check:pi-beta")
+        .unwrap();
+    visual.simulate_click(chk_beta.center(), Modifiers::none());
+    wait(visual, "pi batch delete button visible", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-batch-delete")
+            .is_some()
+    })?;
+    let del_btn = visual
+        .debug_bounds("agent-session-manager-batch-delete")
+        .unwrap();
+    visual.simulate_click(del_btn.center(), Modifiers::none());
+    wait(visual, "pi batch delete confirm visible", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-batch-delete-confirm")
+            .is_some()
+    })?;
+    let confirm_btn = visual
+        .debug_bounds("agent-session-manager-batch-delete-confirm")
+        .unwrap();
+    visual.simulate_click(confirm_btn.center(), Modifiers::none());
+
+    wait(
+        visual,
+        "alpha and beta deleted from disk and index",
+        |visual| {
+            !path_alpha.exists()
+                && !path_beta.exists()
+                && path_gamma.exists()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.agent_panel.sessions.len() == 1
+                        && ws.agent_panel.sessions[0].id == "pi-gamma"
+                        && ws.agent_panel.session_index_stats.total_count == 1
+                })
         },
     )?;
 

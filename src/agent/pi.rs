@@ -2054,7 +2054,7 @@ fn parse_session_stats_usage(data: &Value) -> Option<AgentUsage> {
     })
 }
 
-fn parse_agent_message(
+pub(crate) fn parse_agent_message(
     message: &Value,
     id: &str,
     streaming: bool,

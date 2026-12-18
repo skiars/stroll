@@ -1,38 +1,51 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Instant,
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, StyledExt,
+    ActiveTheme as _, Placement, Sizable as _, StyledExt,
     button::{ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
-    popover::PopoverState,
+    popover::{Popover, PopoverState},
     spinner::Spinner,
+    tooltip::{ManagedTooltipExt as _, Positioner, TooltipRequest},
     v_flex,
 };
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::{AgentProtocol, AgentSessionSummary},
+    agent::{
+        AgentProtocol, AgentSessionSummary,
+        session_index::{PreviewRole, SessionPreviewMessage, extract_match_snippet},
+    },
     workspace::{
-        Palette, Workspace, action_button, compact_icon_button, git_time, icon, pane_scrollbar,
-        quiet_button,
+        Palette, Workspace, action_button, compact_icon_button, file_name, git_time, icon,
+        pane_scrollbar, quiet_button,
     },
 };
 
 use super::BackgroundSessionIndicator;
 
 const SESSION_PICKER_LOAD_MORE_THRESHOLD: Pixels = px(48.);
+const HOVER_PREVIEW_MARGIN: Pixels = px(8.);
+const HOVER_PREVIEW_GAP: Pixels = px(10.);
+const HOVER_PREVIEW_WIDTH: Pixels = px(340.);
+const HOVER_PREVIEW_ARROW_INSET: Pixels = px(16.);
 
-struct PartitionedSession<'a> {
-    summary: &'a AgentSessionSummary,
-    worktree_name: Option<String>,
-    is_main_worktree: bool,
-    is_other_project: bool,
+pub(super) struct PartitionedSession {
+    pub(super) summary: AgentSessionSummary,
+    pub(super) worktree_name: Option<String>,
+    pub(super) is_main_worktree: bool,
+    pub(super) is_other_project: bool,
+    pub(super) content_indexed: bool,
+    pub(super) tail_messages: Vec<SessionPreviewMessage>,
+    pub(super) edited_files: Vec<String>,
+    pub(super) match_snippet: Option<String>,
 }
 
 fn normalize_string_path(path: &Path) -> PathBuf {
@@ -62,7 +75,7 @@ fn normalize_session_path(path: &Path, is_remote: bool) -> PathBuf {
     }
 }
 
-fn compact_folder_badge(cwd: &Path) -> String {
+pub(super) fn compact_folder_badge(cwd: &Path) -> String {
     let mut parts: Vec<String> = cwd
         .components()
         .filter_map(|comp| match comp {
@@ -80,8 +93,37 @@ fn compact_folder_badge(cwd: &Path) -> String {
     }
 }
 
+pub(super) fn format_session_meta_text(summary: &AgentSessionSummary, now_secs: i64) -> String {
+    if summary.updated_at_ms > 0 {
+        let updated_secs = (summary.updated_at_ms / 1000) as i64;
+        let age = git_time::relative_age((now_secs - updated_secs).max(0));
+        if summary.message_count == 0 {
+            age.into_owned()
+        } else {
+            let count_text = if summary.message_count == 1 {
+                t!("agent.session_messages_one", count = 1).into_owned()
+            } else {
+                t!(
+                    "agent.session_messages_other",
+                    count = summary.message_count
+                )
+                .into_owned()
+            };
+            format!("{age} · {count_text}")
+        }
+    } else if summary.message_count == 1 {
+        t!("agent.session_messages_one", count = 1).into_owned()
+    } else {
+        t!(
+            "agent.session_messages_other",
+            count = summary.message_count
+        )
+        .into_owned()
+    }
+}
+
 impl Workspace {
-    fn session_display_title(&self, summary: &AgentSessionSummary) -> String {
+    pub(super) fn session_display_title(&self, summary: &AgentSessionSummary) -> String {
         self.session
             .agent_session_titles
             .get(&summary.id)
@@ -97,17 +139,17 @@ impl Workspace {
             .unwrap_or_else(|| summary.title.clone())
     }
 
-    fn partitioned_agent_sessions(
+    pub(super) fn partitioned_sessions_for_query(
         &self,
-        cx: &App,
-    ) -> (Vec<PartitionedSession<'_>>, Vec<PartitionedSession<'_>>) {
-        let query = self
-            .agent_panel
-            .session_filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
+        raw_query: &str,
+    ) -> (Vec<PartitionedSession>, Vec<PartitionedSession>) {
+        let trimmed_query = raw_query.trim();
+        let query_lower = trimmed_query.to_lowercase();
+        let tokens: Vec<String> = query_lower
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
         let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
         let raw_roots: Vec<(PathBuf, Option<String>, bool)> =
             if !self.agent_panel.picker_worktree_roots.is_empty() {
@@ -124,29 +166,170 @@ impl Workspace {
             })
             .collect();
 
+        let search_hits_by_id: std::collections::HashMap<
+            &str,
+            &crate::agent::session_index::IndexedSessionRecord,
+        > = if !tokens.is_empty()
+            && self
+                .agent_panel
+                .session_search_query_applied
+                .eq_ignore_ascii_case(trimmed_query)
+        {
+            self.agent_panel
+                .session_search_results
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|rec| (rec.summary.id.as_str(), rec))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        let mut candidates: Vec<(
+            AgentSessionSummary,
+            bool,
+            Vec<SessionPreviewMessage>,
+            Vec<String>,
+            Option<String>,
+        )> = Vec::new();
+
+        let summary_matches_in_memory =
+            |summary: &AgentSessionSummary,
+             indexed: Option<&crate::agent::session_index::IndexedSessionRecord>|
+             -> (bool, Option<String>) {
+                if tokens.is_empty() {
+                    return (true, None);
+                }
+                if let Some(hit) = search_hits_by_id.get(summary.id.as_str()) {
+                    return (true, hit.match_snippet.clone());
+                }
+                let display_title = self.session_display_title(summary).to_lowercase();
+                let title_lower = summary.title.to_lowercase();
+                let id_lower = summary.id.to_lowercase();
+                let wt_lower = summary
+                    .worktree_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let cwd_lower = summary.cwd.to_string_lossy().to_lowercase();
+                let tail_text = indexed
+                    .map(|r| {
+                        r.tail_messages
+                            .iter()
+                            .map(|m| m.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let tail_lower = tail_text.to_lowercase();
+                let edited_lower = indexed
+                    .map(|r| r.edited_files.join(" ").to_lowercase())
+                    .unwrap_or_default();
+
+                let matched = display_title.contains(&query_lower)
+                    || title_lower.contains(&query_lower)
+                    || id_lower.contains(&query_lower)
+                    || wt_lower.contains(&query_lower)
+                    || cwd_lower.contains(&query_lower)
+                    || ((!tail_lower.is_empty() || !edited_lower.is_empty())
+                        && tokens
+                            .iter()
+                            .all(|tok| tail_lower.contains(tok) || edited_lower.contains(tok)));
+                if !matched {
+                    return (false, None);
+                }
+                let snippet = indexed
+                    .and_then(|r| extract_match_snippet(&tail_text, &r.edited_files, &tokens));
+                (true, snippet)
+            };
+
+        for summary in &self.agent_panel.sessions {
+            let indexed = self.agent_panel.indexed_sessions.get(&summary.id);
+            let (matched, snippet) = summary_matches_in_memory(summary, indexed);
+            if !matched {
+                continue;
+            }
+            seen_ids.insert(summary.id.clone());
+            seen_paths.insert(summary.path.clone());
+            candidates.push((
+                summary.clone(),
+                indexed.is_some_and(|r| r.content_indexed),
+                indexed.map(|r| r.tail_messages.clone()).unwrap_or_default(),
+                indexed.map(|r| r.edited_files.clone()).unwrap_or_default(),
+                snippet,
+            ));
+        }
+
+        if tokens.is_empty() {
+            for rec in &self.agent_panel.indexed_catalog {
+                if seen_ids.contains(&rec.summary.id) || seen_paths.contains(&rec.summary.path) {
+                    continue;
+                }
+                seen_ids.insert(rec.summary.id.clone());
+                seen_paths.insert(rec.summary.path.clone());
+                candidates.push((
+                    rec.summary.clone(),
+                    rec.content_indexed,
+                    rec.tail_messages.clone(),
+                    rec.edited_files.clone(),
+                    None,
+                ));
+            }
+        } else {
+            if let Some(results) = self
+                .agent_panel
+                .session_search_results
+                .as_ref()
+                .filter(|_| {
+                    self.agent_panel
+                        .session_search_query_applied
+                        .eq_ignore_ascii_case(trimmed_query)
+                })
+            {
+                for rec in results {
+                    if seen_ids.contains(&rec.summary.id) || seen_paths.contains(&rec.summary.path)
+                    {
+                        continue;
+                    }
+                    seen_ids.insert(rec.summary.id.clone());
+                    seen_paths.insert(rec.summary.path.clone());
+                    candidates.push((
+                        rec.summary.clone(),
+                        rec.content_indexed,
+                        rec.tail_messages.clone(),
+                        rec.edited_files.clone(),
+                        rec.match_snippet.clone(),
+                    ));
+                }
+            }
+            // Also check local title overrides on indexed_catalog entries not yet matched.
+            for rec in &self.agent_panel.indexed_catalog {
+                if seen_ids.contains(&rec.summary.id) || seen_paths.contains(&rec.summary.path) {
+                    continue;
+                }
+                let (matched, snippet) = summary_matches_in_memory(&rec.summary, Some(rec));
+                if !matched {
+                    continue;
+                }
+                seen_ids.insert(rec.summary.id.clone());
+                seen_paths.insert(rec.summary.path.clone());
+                candidates.push((
+                    rec.summary.clone(),
+                    rec.content_indexed,
+                    rec.tail_messages.clone(),
+                    rec.edited_files.clone(),
+                    snippet,
+                ));
+            }
+        }
+
         let mut current_project = Vec::new();
         let mut other_projects = Vec::new();
 
-        for summary in &self.agent_panel.sessions {
-            if !query.is_empty() {
-                let display_title = self.session_display_title(summary);
-                let matches_query = display_title.to_ascii_lowercase().contains(&query)
-                    || summary.title.to_ascii_lowercase().contains(&query)
-                    || summary.id.to_ascii_lowercase().contains(&query)
-                    || summary
-                        .worktree_name
-                        .as_deref()
-                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
-                    || summary
-                        .cwd
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&query);
-                if !matches_query {
-                    continue;
-                }
-            }
-
+        for (summary, content_indexed, tail_messages, edited_files, match_snippet) in candidates {
             let matched_root = if summary.cwd.as_os_str().is_empty() {
                 None
             } else {
@@ -159,17 +342,25 @@ impl Workspace {
 
             if let Some((_, wt_label, is_main)) = matched_root {
                 current_project.push(PartitionedSession {
-                    summary,
                     worktree_name: summary.worktree_name.clone().or_else(|| wt_label.clone()),
                     is_main_worktree: summary.is_main_worktree || *is_main,
                     is_other_project: false,
+                    summary,
+                    content_indexed,
+                    tail_messages,
+                    edited_files,
+                    match_snippet,
                 });
             } else {
                 other_projects.push(PartitionedSession {
-                    summary,
                     worktree_name: summary.worktree_name.clone(),
                     is_main_worktree: summary.is_main_worktree,
                     is_other_project: true,
+                    summary,
+                    content_indexed,
+                    tail_messages,
+                    edited_files,
+                    match_snippet,
                 });
             }
         }
@@ -177,7 +368,15 @@ impl Workspace {
         (current_project, other_projects)
     }
 
-    fn visible_agent_sessions(&self, cx: &App) -> Vec<PartitionedSession<'_>> {
+    fn partitioned_agent_sessions(
+        &self,
+        cx: &App,
+    ) -> (Vec<PartitionedSession>, Vec<PartitionedSession>) {
+        let query = self.agent_panel.session_filter.read(cx).value().to_string();
+        self.partitioned_sessions_for_query(&query)
+    }
+
+    fn visible_agent_sessions(&self, cx: &App) -> Vec<PartitionedSession> {
         let (mut current_project, other_projects) = self.partitioned_agent_sessions(cx);
         if self.agent_panel.sessions_show_all_projects && !other_projects.is_empty() {
             current_project.extend(other_projects);
@@ -280,14 +479,16 @@ impl Workspace {
         let new_ws = workspace.clone();
         let new_popup = popup.clone();
         let refresh_ws = workspace.clone();
+        let manage_ws = workspace.clone();
+        let manage_popup = popup.clone();
         let this_proj_ws = workspace.clone();
         let all_proj_ws = workspace.clone();
         let load_more_ws = workspace.clone();
         let scroll_canvas_ws = workspace.clone();
         let scroll_wheel_ws = workspace.clone();
 
-        let render_row = |idx: usize, item: PartitionedSession<'_>| {
-            let summary = item.summary;
+        let render_row = |idx: usize, item: PartitionedSession| {
+            let summary = &item.summary;
             let is_current = active_session_file.is_some_and(|p| p == summary.path.as_path())
                 || active_session_id.is_some_and(|id| id == summary.id);
             let bg_status = (!is_current)
@@ -336,38 +537,23 @@ impl Workspace {
             });
             let folder_badge = (item.is_other_project && !summary.cwd.as_os_str().is_empty())
                 .then(|| compact_folder_badge(&summary.cwd));
-            let meta_text = if summary.updated_at_ms > 0 {
-                let updated_secs = (summary.updated_at_ms / 1000) as i64;
-                let age = git_time::relative_age((now_secs - updated_secs).max(0));
-                if summary.message_count == 0 {
-                    age.into_owned()
-                } else {
-                    let count_text = if summary.message_count == 1 {
-                        t!("agent.session_messages_one", count = 1).into_owned()
-                    } else {
-                        t!(
-                            "agent.session_messages_other",
-                            count = summary.message_count
-                        )
-                        .into_owned()
-                    };
-                    format!("{age} · {count_text}")
-                }
-            } else if summary.message_count == 1 {
-                t!("agent.session_messages_one", count = 1).into_owned()
-            } else {
-                t!(
-                    "agent.session_messages_other",
-                    count = summary.message_count
-                )
-                .into_owned()
+            let meta_text = format_session_meta_text(summary, now_secs);
+            let match_snippet = item.match_snippet.clone();
+
+            let preview_content = SessionHoverPreviewContent {
+                title: title.clone().into(),
+                meta: meta_text.clone().into(),
+                match_snippet: match_snippet.clone().map(Into::into),
+                tail_messages: item.tail_messages.clone(),
+                edited_files: item.edited_files.clone(),
+                content_indexed: item.content_indexed,
             };
 
             let is_selected = idx == selected_idx;
             let group_id = SharedString::from(format!("agent-session-row-group:{idx}"));
             let row_ws = workspace.clone();
             let row_popup = popup.clone();
-            h_flex()
+            let row = h_flex()
                 .id(SharedString::from(format!("agent-session-row:{idx}")))
                 .debug_selector(move || format!("agent-session-row:{session_id}"))
                 .group(group_id.clone())
@@ -460,6 +646,16 @@ impl Workspace {
                                     )
                                 }),
                         )
+                        .when_some(match_snippet, |col, snippet| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.accent)
+                                    .child(snippet),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .min_w_0()
@@ -546,7 +742,8 @@ impl Workspace {
                                     }
                                 }),
                         ),
-                )
+                );
+            attach_session_hover_preview(row, colors, move || preview_content.clone())
         };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
@@ -699,6 +896,21 @@ impl Workspace {
                                 this.refresh_agent_sessions(window, cx);
                             });
                         }),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "agent-session-picker-manage",
+                            IconName::Maximize2,
+                            t!("agent.manage_sessions"),
+                        )
+                        .debug_selector(|| "agent-session-picker-manage".into())
+                        .flex_shrink_0()
+                        .on_click(move |_, window, cx| {
+                            _ = manage_popup.update(cx, |state, cx| state.dismiss(window, cx));
+                            _ = manage_ws.update(cx, |this, cx| {
+                                this.open_agent_session_manager(window, cx);
+                            });
+                        }),
                     ),
             )
             .when(has_other_projects, |picker| {
@@ -742,6 +954,7 @@ impl Workspace {
                                         this.agent_panel.session_picker_selected = 0;
                                         this.agent_panel.sessions_auto_load_pages = 0;
                                         this.maybe_auto_load_more_agent_sessions(cx);
+                                        this.trigger_local_pi_all_projects_index(cx);
                                         cx.notify();
                                     });
                                 }),
@@ -905,6 +1118,248 @@ impl Workspace {
                     })
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+struct SessionHoverPreviewContent {
+    title: SharedString,
+    meta: SharedString,
+    match_snippet: Option<SharedString>,
+    tail_messages: Vec<SessionPreviewMessage>,
+    edited_files: Vec<String>,
+    content_indexed: bool,
+}
+
+fn attach_session_hover_preview(
+    row: Stateful<Div>,
+    colors: Palette,
+    content: impl Fn() -> SessionHoverPreviewContent + 'static,
+) -> Stateful<Div> {
+    row.managed_tooltip_request(true, move |row, window, _| {
+        let viewport = Positioner::viewport_bounds(window, HOVER_PREVIEW_MARGIN);
+        if viewport.size.height < px(160.) {
+            return None;
+        }
+        let left_width =
+            (row.left() - viewport.left() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
+        let right_width =
+            (viewport.right() - row.right() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
+
+        let (placement, width, target, corner, position) = if left_width >= px(220.) {
+            let target = point(
+                row.left(),
+                row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
+            );
+            let pos = point(target.x - HOVER_PREVIEW_GAP, row.top() - px(4.));
+            (Placement::Left, left_width, target, Anchor::TopRight, pos)
+        } else if right_width >= px(200.) {
+            let target = point(
+                row.right(),
+                row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
+            );
+            let pos = point(target.x + HOVER_PREVIEW_GAP, row.top() - px(4.));
+            (Placement::Right, right_width, target, Anchor::TopLeft, pos)
+        } else {
+            return None;
+        };
+
+        let content = content();
+        Some(
+            TooltipRequest::new(row, move |_, cx| {
+                cx.new(|_| SessionHoverPreview {
+                    content: content.clone(),
+                    colors,
+                    placement,
+                    width,
+                    target,
+                })
+                .into()
+            })
+            .with_positioner(move || {
+                Positioner::corner(corner, position).margin(HOVER_PREVIEW_MARGIN)
+            })
+            .paint_only(),
+        )
+    })
+}
+
+struct SessionHoverPreview {
+    content: SessionHoverPreviewContent,
+    colors: Palette,
+    placement: Placement,
+    width: Pixels,
+    target: Point<Pixels>,
+}
+
+impl Render for SessionHoverPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors;
+        let body_size = cx.theme().font_size;
+        let small_size = (body_size - px(1.)).max(px(11.));
+        let micro_size = (body_size - px(2.)).max(px(10.5));
+
+        let total = self.content.tail_messages.len();
+        let tail_start = total.saturating_sub(4);
+        let visible_tail = &self.content.tail_messages[tail_start..];
+        let edited_summary = if self.content.edited_files.is_empty() {
+            None
+        } else {
+            let names: Vec<&str> = self
+                .content
+                .edited_files
+                .iter()
+                .take(4)
+                .map(|p| file_name(Path::new(p)))
+                .collect();
+            let extra = self.content.edited_files.len().saturating_sub(names.len());
+            if extra > 0 {
+                Some(format!("{} (+{extra})", names.join(", ")))
+            } else {
+                Some(names.join(", "))
+            }
+        };
+
+        Popover::surface_with_arrow(self.placement, self.target, window, cx)
+            .id("agent-session-hover-preview")
+            .debug_selector(|| "agent-session-hover-preview".into())
+            .role(gpui::Role::Tooltip)
+            .relative()
+            .w(self.width)
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(6.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(body_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .text_color(colors.ink)
+                            .child(self.content.title.clone()),
+                    )
+                    .when(!self.content.meta.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(micro_size)
+                                .text_color(colors.muted)
+                                .child(self.content.meta.clone()),
+                        )
+                    }),
+            )
+            .when_some(self.content.match_snippet.clone(), |card, snippet| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.))
+                        .bg(colors.accent.opacity(0.10))
+                        .border_1()
+                        .border_color(colors.accent.opacity(0.25))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(micro_size)
+                                .font_medium()
+                                .text_color(colors.accent)
+                                .child(t!("agent.match_label")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(small_size)
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .text_color(colors.ink)
+                                .child(snippet),
+                        ),
+                )
+            })
+            .when(!visible_tail.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(5.))
+                        .pt(px(2.))
+                        .border_t_1()
+                        .border_color(colors.border.opacity(0.4))
+                        .children(visible_tail.iter().enumerate().map(|(i, msg)| {
+                            let is_last = i + 1 == visible_tail.len();
+                            let (role_label, role_color) = match msg.role {
+                                PreviewRole::User => (t!("agent.preview_role_you"), colors.accent),
+                                PreviewRole::Assistant => {
+                                    (t!("agent.preview_role_agent"), cx.theme().success)
+                                }
+                                PreviewRole::Summary => {
+                                    (t!("agent.preview_role_summary"), colors.warning)
+                                }
+                            };
+                            v_flex()
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .bg(colors.soft.opacity(0.65))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(micro_size)
+                                        .font_semibold()
+                                        .text_color(role_color)
+                                        .child(role_label),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(small_size)
+                                        .line_height(px(16.))
+                                        .line_clamp(if is_last { 4 } else { 2 })
+                                        .text_ellipsis()
+                                        .text_color(colors.ink)
+                                        .child(msg.text.clone()),
+                                )
+                        })),
+                )
+            })
+            .when(visible_tail.is_empty(), |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(colors.border.opacity(0.4))
+                        .text_size(small_size)
+                        .text_color(colors.muted)
+                        .child(if self.content.content_indexed {
+                            t!("agent.preview_empty")
+                        } else {
+                            t!("agent.session_not_indexed_hint")
+                        }),
+                )
+            })
+            .when_some(edited_summary, |card, files| {
+                card.child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .pt(px(2.))
+                        .border_t_1()
+                        .border_color(colors.border.opacity(0.3))
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(icon(IconName::FileText, colors.muted, 11.))
+                        .child(div().flex_1().min_w_0().truncate().child(files)),
+                )
+            })
             .into_any_element()
     }
 }

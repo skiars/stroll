@@ -438,6 +438,293 @@ fn parse_pi_session_file(
     })
 }
 
+/// Parses a Pi `.jsonl` session file into both its summary and full normalized transcript items.
+#[cfg(feature = "desktop")]
+pub(crate) fn parse_pi_session_transcript(
+    path: &Path,
+    fallback_cwd: &Path,
+    worktree_name: &Option<String>,
+    is_main_worktree: bool,
+) -> Option<(
+    AgentSessionSummary,
+    Vec<super::protocol::TranscriptItem>,
+    u64,
+    u64,
+)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let size = metadata.len();
+    let updated_at_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_millis() as u64);
+
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+
+    let header: SessionHeader = loop {
+        line_buf.clear();
+        let bytes = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if bytes == 0 {
+            return None;
+        }
+        trim_crlf(&mut line_buf);
+        if line_buf.is_empty() {
+            continue;
+        }
+        let header: SessionHeader = serde_json::from_slice(&line_buf).ok()?;
+        if header.kind != "session" {
+            return None;
+        }
+        break header;
+    };
+
+    let id = header
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let cwd = header.cwd.unwrap_or_else(|| fallback_cwd.to_path_buf());
+
+    let mut session_name: Option<String> = None;
+    let mut first_user_prompt: Option<String> = None;
+    let mut message_count: usize = 0;
+    let mut items = Vec::new();
+    let mut seq: u64 = 1;
+
+    loop {
+        line_buf.clear();
+        let Ok(bytes) = reader.read_until(b'\n', &mut line_buf) else {
+            break;
+        };
+        if bytes == 0 {
+            break;
+        }
+        trim_crlf(&mut line_buf);
+        if line_buf.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line_buf) else {
+            continue;
+        };
+        let entry_ts = parse_pi_timestamp_ms(entry.get("timestamp"));
+        match entry.get("type").and_then(Value::as_str) {
+            Some("session_info") => {
+                session_name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            Some("message") => {
+                let Some(message) = entry.get("message") else {
+                    continue;
+                };
+                let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+                if role != "system" && !role.is_empty() {
+                    message_count += 1;
+                }
+                if first_user_prompt.is_none()
+                    && role == "user"
+                    && let Some(content) = message.get("content")
+                {
+                    first_user_prompt = extract_prompt_snippet(content);
+                }
+                let msg_id = format!("pi-disk-{seq}");
+                seq += 1;
+                if let Some(item) = super::pi::parse_agent_message(message, &msg_id, false, &cwd) {
+                    items.push(item);
+                }
+            }
+            Some("compaction") => {
+                let summary = entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !summary.trim().is_empty() {
+                    let msg_id = format!("pi-disk-{seq}");
+                    seq += 1;
+                    items.push(super::protocol::TranscriptItem::CompactionSummary {
+                        id: msg_id,
+                        summary,
+                        tokens_before: entry
+                            .get("tokensBefore")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        timestamp_ms: entry_ts,
+                    });
+                }
+            }
+            Some("branch_summary") => {
+                let summary = entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !summary.trim().is_empty() {
+                    let msg_id = format!("pi-disk-{seq}");
+                    seq += 1;
+                    items.push(super::protocol::TranscriptItem::BranchSummary {
+                        id: msg_id,
+                        summary,
+                        timestamp_ms: entry_ts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let title = session_name
+        .or(first_user_prompt)
+        .unwrap_or_else(|| "Untitled session".into());
+
+    let summary = AgentSessionSummary {
+        id,
+        path: path.to_path_buf(),
+        cwd,
+        title,
+        updated_at_ms,
+        message_count,
+        worktree_name: worktree_name.clone(),
+        is_main_worktree,
+    };
+    Some((summary, items, updated_at_ms, size))
+}
+
+#[cfg(feature = "desktop")]
+fn parse_pi_timestamp_ms(val: Option<&Value>) -> Option<u64> {
+    let val = val?;
+    if let Some(ms) = val.as_u64() {
+        return Some(ms);
+    }
+    val.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+}
+
+/// Incrementally indexes local Pi `.jsonl` sessions into `AgentSessionIndex`.
+#[cfg(feature = "desktop")]
+pub(crate) fn index_local_pi_sessions(
+    index: &super::session_index::AgentSessionIndex,
+    profile_id: &str,
+    worktree_roots: &[(PathBuf, Option<String>, bool)],
+    scan_all_projects: bool,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> anyhow::Result<usize> {
+    let Some(sessions_root) = pi_sessions_root(env) else {
+        return Ok(0);
+    };
+    if !sessions_root.is_dir() {
+        return Ok(0);
+    }
+
+    let fingerprints = index.load_disk_fingerprints("local", profile_id)?;
+    let mut missing_paths: Vec<String> = fingerprints
+        .keys()
+        .filter(|path| path.extension().and_then(OsStr::to_str) == Some("jsonl") && !path.exists())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if !missing_paths.is_empty() {
+        missing_paths.sort();
+        missing_paths.dedup();
+        let _ = index.delete_sessions("local", profile_id, &missing_paths);
+    }
+
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut indexed_count = 0usize;
+
+    let mut scan_dir = |dir: &Path,
+                        fallback_cwd: &Path,
+                        worktree_name: &Option<String>,
+                        is_main_worktree: bool| {
+        if !seen_dirs.insert(dir.to_path_buf()) || !dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(OsStr::to_str) != Some("jsonl") {
+                continue;
+            }
+            let canonical_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_files.insert(canonical_file) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            let size = meta.len();
+            if fingerprints.get(&path).is_some_and(|fp| {
+                fp.content_indexed && fp.source_mtime_ms == mtime_ms && fp.source_size == size
+            }) {
+                continue;
+            }
+            if let Some((summary, items, mtime, sz)) =
+                parse_pi_session_transcript(&path, fallback_cwd, worktree_name, is_main_worktree)
+                && index
+                    .upsert_transcript(
+                        "local",
+                        profile_id,
+                        &summary,
+                        &items,
+                        Some(&path),
+                        Some(mtime),
+                        Some(sz),
+                    )
+                    .is_ok()
+            {
+                indexed_count += 1;
+            }
+        }
+    };
+
+    for (worktree_root, worktree_name, is_main_worktree) in worktree_roots {
+        let mut candidate_roots = vec![worktree_root.clone()];
+        if let Ok(canonical) = fs::canonicalize(worktree_root)
+            && canonical != *worktree_root
+        {
+            candidate_roots.push(canonical);
+        }
+        for candidate in candidate_roots {
+            let dir = sessions_root.join(encode_pi_cwd(&candidate));
+            scan_dir(&dir, worktree_root, worktree_name, *is_main_worktree);
+        }
+    }
+
+    if scan_all_projects && let Ok(entries) = fs::read_dir(&sessions_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() {
+                scan_dir(&dir, Path::new(""), &None, false);
+            }
+        }
+    }
+
+    Ok(indexed_count)
+}
+
 fn trim_crlf(buf: &mut Vec<u8>) {
     if buf.ends_with(b"\n") {
         buf.pop();
@@ -713,17 +1000,45 @@ pub(crate) fn read_codex_session_rollout(
     let Some(path) = find_codex_rollout_file(&codex_home, trimmed_id) else {
         return Ok(None);
     };
+    let parsed = parse_codex_rollout_file(&path)?;
+    Ok(Some(CodexReadOnlySession {
+        title: parsed.title,
+        messages: parsed.messages,
+        usage: parsed.usage,
+    }))
+}
 
-    let file = File::open(&path)?;
+#[cfg(feature = "desktop")]
+struct CodexRolloutParsed {
+    session_id: Option<String>,
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+    messages: Vec<super::protocol::TranscriptItem>,
+    usage: Option<super::protocol::AgentUsage>,
+    updated_at_ms: u64,
+}
+
+#[cfg(feature = "desktop")]
+fn parse_codex_rollout_file(path: &Path) -> anyhow::Result<CodexRolloutParsed> {
+    let metadata = fs::metadata(path)?;
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+
+    let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
 
+    let mut session_id: Option<String> = None;
     let mut title: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut usage: Option<super::protocol::AgentUsage> = None;
     let mut messages: Vec<super::protocol::TranscriptItem> = Vec::new();
     let mut pending_blocks: Vec<super::protocol::AssistantBlock> = Vec::new();
     let mut pending_ts: Option<u64> = None;
+    let mut last_ts: Option<u64> = None;
     let mut seq: u64 = 1;
 
     loop {
@@ -741,11 +1056,23 @@ pub(crate) fn read_codex_session_rollout(
         };
 
         let timestamp_ms = parse_codex_timestamp_ms(entry.get("timestamp"));
+        if let Some(ts) = timestamp_ms {
+            last_ts = Some(last_ts.map_or(ts, |prev| prev.max(ts)));
+        }
         let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = entry.get("payload").unwrap_or(&Value::Null);
 
         match entry_type {
             "session_meta" => {
+                if session_id.is_none() {
+                    session_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
                 if cwd.is_none() {
                     cwd = payload
                         .get("cwd")
@@ -968,11 +1295,167 @@ pub(crate) fn read_codex_session_rollout(
         &mut seq,
     );
 
-    Ok(Some(CodexReadOnlySession {
+    Ok(CodexRolloutParsed {
+        session_id,
+        cwd,
         title,
         messages,
         usage,
-    }))
+        updated_at_ms: mtime_ms.max(last_ts.unwrap_or(0)),
+    })
+}
+
+/// Incrementally indexes local Codex rollout `.jsonl` files under `$CODEX_HOME/{sessions,archived_sessions}`.
+#[cfg(all(feature = "desktop", test))]
+pub(crate) fn index_local_codex_sessions(
+    index: &super::session_index::AgentSessionIndex,
+    profile_id: &str,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> anyhow::Result<usize> {
+    index_local_codex_sessions_batch(index, profile_id, env, None).map(|(count, _)| count)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn index_local_codex_sessions_batch(
+    index: &super::session_index::AgentSessionIndex,
+    profile_id: &str,
+    env: Option<&HashMap<OsString, OsString>>,
+    max_files: Option<usize>,
+) -> anyhow::Result<(usize, bool)> {
+    let Some(codex_home) = codex_home_dir(env) else {
+        return Ok((0, false));
+    };
+    let fingerprints = index.load_disk_fingerprints("local", profile_id)?;
+    let mut missing_paths: Vec<String> = fingerprints
+        .keys()
+        .filter(|path| path.extension().and_then(OsStr::to_str) == Some("jsonl") && !path.exists())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if !missing_paths.is_empty() {
+        missing_paths.sort();
+        missing_paths.dedup();
+        let _ = index.delete_sessions("local", profile_id, &missing_paths);
+    }
+
+    let mut candidates: Vec<(PathBuf, u64, u64)> = Vec::new();
+    for subdir in ["sessions", "archived_sessions"] {
+        let root = codex_home.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(OsStr::to_str) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                let size = meta.len();
+                if fingerprints.get(&path).is_some_and(|fp| {
+                    fp.content_indexed && fp.source_mtime_ms == mtime_ms && fp.source_size == size
+                }) {
+                    continue;
+                }
+                candidates.push((path, mtime_ms, size));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let limit = max_files.unwrap_or(usize::MAX);
+    let has_more = candidates.len() > limit;
+    let mut indexed_count = 0usize;
+
+    for (path, mtime_ms, size) in candidates.into_iter().take(limit) {
+        let Ok(parsed) = parse_codex_rollout_file(&path) else {
+            continue;
+        };
+        let sid = parsed
+            .session_id
+            .unwrap_or_else(|| extract_codex_session_id_from_path(&path));
+        if sid.is_empty() {
+            continue;
+        }
+        let title = parsed
+            .title
+            .or_else(|| super::session_index::fallback_title_from_transcript(&parsed.messages))
+            .unwrap_or_else(|| "Untitled session".into());
+        let msg_count = parsed
+            .messages
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    super::protocol::TranscriptItem::User { .. }
+                        | super::protocol::TranscriptItem::Assistant { .. }
+                )
+            })
+            .count();
+        let summary = AgentSessionSummary {
+            id: sid.clone(),
+            path: PathBuf::from(sid),
+            cwd: parsed.cwd.unwrap_or_default(),
+            title,
+            updated_at_ms: parsed.updated_at_ms,
+            message_count: msg_count,
+            worktree_name: None,
+            is_main_worktree: true,
+        };
+        if index
+            .upsert_transcript(
+                "local",
+                profile_id,
+                &summary,
+                &parsed.messages,
+                Some(&path),
+                Some(mtime_ms),
+                Some(size),
+            )
+            .is_ok()
+        {
+            indexed_count += 1;
+        }
+    }
+
+    Ok((indexed_count, has_more))
+}
+
+#[cfg(feature = "desktop")]
+fn extract_codex_session_id_from_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .trim();
+    if stem.is_empty() {
+        return String::new();
+    }
+    // Codex filenames are typically `rollout-<timestamp>-<uuid>.jsonl` (UUID is 36 chars).
+    if stem.len() > 37 && stem.as_bytes()[stem.len() - 37] == b'-' {
+        let candidate = &stem[stem.len() - 36..];
+        if candidate.bytes().filter(|&b| b == b'-').count() == 4 {
+            return candidate.to_owned();
+        }
+    }
+    stem.to_owned()
 }
 
 #[cfg(feature = "desktop")]

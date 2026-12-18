@@ -7,6 +7,8 @@ pub(crate) mod pi;
 #[cfg(feature = "desktop")]
 pub(crate) mod protocol;
 #[cfg(feature = "desktop")]
+pub(crate) mod session_index;
+#[cfg(feature = "desktop")]
 pub(crate) mod transport;
 
 #[cfg(test)]

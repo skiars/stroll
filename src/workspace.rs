@@ -80,8 +80,8 @@ mod window_bounds;
 mod worktree_recovery_tests;
 
 pub use agent_panel::{
-    FocusAgentComposer, NewAgentSession, SendActiveFileToAgent, SendLeanGoalToAgent,
-    SendSelectionToAgent, ToggleAgentPanel,
+    FocusAgentComposer, ManageAgentSessions, NewAgentSession, SendActiveFileToAgent,
+    SendLeanGoalToAgent, SendSelectionToAgent, ToggleAgentPanel,
 };
 pub use app_menu::{
     ClearRecentItems, CloseWindow, CycleTheme, HideApp, MinimizeWindow, NewFile, NewWindow,
@@ -2296,6 +2296,7 @@ impl Render for Workspace {
         let colors = Palette::for_mode(cx.theme().mode);
         let picker_opacity = self.repository_ui.picker_opacity(window, cx);
         let locator_overlay = self.locator_overlay(window, cx);
+        let session_manager_overlay = self.agent_session_manager_overlay(window, cx);
         let vim_overlay = self.vim_overlay(window, cx);
         let vim_ex_overlay = self.vim_ex_completion_overlay(window, cx);
         let switching = self.repository_overlay_open();
@@ -2407,6 +2408,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_terminal_maximized_shortcut))
             .on_action(cx.listener(Self::toggle_agent_panel_action))
             .on_action(cx.listener(Self::new_agent_session_action))
+            .on_action(cx.listener(Self::manage_agent_sessions_action))
             .on_action(cx.listener(Self::focus_agent_composer_action))
             .on_action(cx.listener(Self::send_selection_to_agent_action))
             .on_action(cx.listener(Self::send_active_file_to_agent_action))
@@ -2549,6 +2551,7 @@ impl Render for Workspace {
                 )
             })
             .when_some(locator_overlay, |view, overlay| view.child(overlay))
+            .when_some(session_manager_overlay, |view, overlay| view.child(overlay))
             .when_some(vim_overlay, |view, overlay| view.child(overlay))
             .when_some(vim_ex_overlay, |view, overlay| view.child(overlay))
             .when(
