@@ -15646,3 +15646,755 @@ fn agent_panel_subagents_preserved_across_session_stash_and_restore() -> Result<
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_delete_active_acp_with_draft_replaces_in_place_without_stashing() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        supports_session_delete: true,
+        ..Default::default()
+    });
+
+    let initial_handle_id = visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            let id = h.id;
+            this.attach_agent_handle(h, window, cx);
+            id
+        })
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-active-del".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "Old message".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "acp-active-del ready", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-active-del")
+        })
+    })?;
+
+    let _ = driver.take_commands();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("unsent draft text", window, cx);
+            });
+            this.delete_agent_session_from_picker(PathBuf::from("acp-active-del"), window, cx);
+        });
+    });
+    frame(visual);
+
+    let cmds = driver.take_commands();
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, AgentCommand::DeleteSession { path } if path == Path::new("acp-active-del"))),
+        "expected DeleteSession for active ACP session: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, AgentCommand::NewSession)),
+        "expected NewSession on same handle: {cmds:?}"
+    );
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            ws.agent_panel.background_sessions.is_empty(),
+            "deleted active ACP session must not be stashed into background_sessions"
+        );
+        assert_eq!(
+            ws.agent_panel.active_handle.as_ref().map(|h| h.id),
+            Some(initial_handle_id),
+            "must stay on the same handle so DeleteSession completes cleanly"
+        );
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_ref(),
+            "unsent draft text"
+        );
+        assert!(ws.session.agent_session_path.is_none());
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-fresh-after-del".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "replacement ACP session ready", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-fresh-after-del")
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_read_only_error_clears_refreshing_and_fork_failure_restores_readonly() -> Result<()>
+{
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        supports_session_fork: true,
+        ..Default::default()
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-main".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "acp-main ready", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("acp-main")
+        })
+    })?;
+
+    driver.emit(AgentEvent::SessionOccupied {
+        session_id: "ro-occupied-1".into(),
+        message: "In use".into(),
+        can_read: true,
+    });
+    wait(visual, "read-only entered with refreshing=true", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .read_only_session
+                .as_ref()
+                .is_some_and(|ro| ro.refreshing && ro.can_fork)
+        })
+    })?;
+
+    // Error during _session/read must clear ro.refreshing.
+    driver.emit(AgentEvent::Error("session/read RPC failed".into()));
+    wait(
+        visual,
+        "Error clears read_only_session.refreshing",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel
+                    .read_only_session
+                    .as_ref()
+                    .is_some_and(|ro| !ro.refreshing)
+                    && ws.agent_panel.last_error.as_deref() == Some("session/read RPC failed")
+            })
+        },
+    )?;
+
+    // Forking read-only keeps composer locked while pending and restores read_only_session on ForkFailed.
+    let _ = driver.take_commands();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.fork_read_only_session(window, cx);
+            assert!(this.agent_panel.read_only_session.is_none());
+            assert!(this.agent_panel.pending_fork_read_only_backup.is_some());
+            assert!(this.agent_panel.is_composer_read_only());
+        });
+    });
+    wait(visual, "ForkSession dispatched", |_| {
+        driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ForkSession))
+    })?;
+
+    driver.emit(AgentEvent::ForkFailed {
+        error: "fork rejected".into(),
+    });
+    wait(visual, "ForkFailed restores read_only_session", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel
+                .read_only_session
+                .as_ref()
+                .is_some_and(|ro| ro.session_id == "ro-occupied-1" && ro.can_fork)
+                && ws.agent_panel.pending_fork_read_only_backup.is_none()
+                && ws.agent_panel.is_composer_read_only()
+                && ws.agent_panel.last_error.as_deref() == Some("fork rejected")
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_fresh_empty_acp_does_not_overwrite_last_session_until_prompt_and_config_fallback_clears_old_path()
+-> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    // Part A: Fresh empty ACP session does not overwrite agent_last_sessions on profile switch until a message is sent.
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("README.md"), "# Demo\n")?;
+        init_git_repo(&root)?;
+
+        let (app, workspace, handle) = setup_workspace(
+            &root,
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n[agent.profiles.pi]\nlabel = \"Pi\"\nprotocol = \"pi_rpc\"\ncommand = \"pi\"\n",
+            None,
+        )?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        let project_key = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_deref()
+                .map(ProjectAgentHub::project_key)
+                .unwrap()
+        });
+        let acp_profile = AgentProfile {
+            id: "acp".into(),
+            label: "ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        };
+        let driver = MockBatch2Driver::new(AgentCapabilities {
+            supports_session_switching: true,
+            ..Default::default()
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_open = Some(true);
+                let h = this.agent_panel.hub.insert(
+                    project_key.clone(),
+                    root.clone(),
+                    acp_profile.clone(),
+                    AgentEndpoint::Local,
+                    driver.clone(),
+                );
+                this.attach_agent_handle(h, window, cx);
+            });
+        });
+
+        driver.emit(AgentEvent::Ready {
+            state: AgentSessionSnapshot {
+                session_id: Some("acp-real-1".into()),
+                ..Default::default()
+            },
+            models: Vec::new(),
+            thinking_levels: Vec::new(),
+            messages: vec![TranscriptItem::User {
+                id: "u1".into(),
+                text: "Real session".into(),
+                timestamp_ms: None,
+            }],
+        });
+        wait(visual, "acp-real-1 persisted", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.session.agent_last_sessions.get("acp") == Some(&PathBuf::from("acp-real-1"))
+                    && !ws.agent_panel.session_is_fresh_empty_acp
+            })
+        })?;
+
+        // Start new empty ACP session -> active_session_key is updated, but agent_last_sessions retains acp-real-1.
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.start_new_agent_session(window, cx);
+            });
+        });
+        driver.emit(AgentEvent::Ready {
+            state: AgentSessionSnapshot {
+                session_id: Some("acp-empty-2".into()),
+                ..Default::default()
+            },
+            models: Vec::new(),
+            thinking_levels: Vec::new(),
+            messages: Vec::new(),
+        });
+        wait(visual, "acp-empty-2 ready as fresh empty", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.session_is_fresh_empty_acp
+                    && ws.agent_panel.active_session_key == Some(PathBuf::from("acp-empty-2"))
+                    && ws.session.agent_session_path.is_none()
+                    && ws.session.agent_last_sessions.get("acp")
+                        == Some(&PathBuf::from("acp-real-1"))
+            })
+        })?;
+
+        // Switching to Pi must NOT overwrite agent_last_sessions["acp"] with "acp-empty-2".
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent_profile("pi".into(), window, cx);
+                assert_eq!(
+                    this.session.agent_last_sessions.get("acp"),
+                    Some(&PathBuf::from("acp-real-1"))
+                );
+            });
+        });
+
+        // Re-attach ACP on a fresh empty session and send a prompt -> materializes and persists it.
+        let driver2 = MockBatch2Driver::new(AgentCapabilities {
+            supports_session_switching: true,
+            ..Default::default()
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_profile = Some("acp".into());
+                this.session.agent_session_path = None;
+                let h = this.agent_panel.hub.insert(
+                    project_key.clone(),
+                    root.clone(),
+                    acp_profile.clone(),
+                    AgentEndpoint::Local,
+                    driver2.clone(),
+                );
+                this.agent_panel.reset_session_view_state(cx);
+                this.attach_agent_handle(h, window, cx);
+            });
+        });
+        driver2.emit(AgentEvent::Ready {
+            state: AgentSessionSnapshot {
+                session_id: Some("acp-empty-3".into()),
+                ..Default::default()
+            },
+            models: Vec::new(),
+            thinking_levels: Vec::new(),
+            messages: Vec::new(),
+        });
+        wait(visual, "acp-empty-3 ready as fresh empty", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.session_is_fresh_empty_acp
+                    && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-empty-3")
+            })
+        })?;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.agent_panel.composer_input.update(cx, |input, cx| {
+                    input.set_value("hello materialize", window, cx);
+                });
+                this.send_agent_prompt(crate::agent::protocol::DeliveryMode::Normal, window, cx);
+                assert!(!this.agent_panel.session_is_fresh_empty_acp);
+                assert_eq!(
+                    this.session.agent_session_path,
+                    Some(PathBuf::from("acp-empty-3"))
+                );
+                assert_eq!(
+                    this.session.agent_last_sessions.get("acp"),
+                    Some(&PathBuf::from("acp-empty-3"))
+                );
+            });
+        });
+    }
+
+    // Part B: Deleting active profile in config falls back to default profile without leaking old agent_session_path.
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("README.md"), "# Demo\n")?;
+        init_git_repo(&root)?;
+
+        let pi_log = fixture.path().join("mock_pi_log.jsonl");
+        let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+        let acp_log = fixture.path().join("mock_acp_log.jsonl");
+        let mock_acp = write_mock_acp_shared_pool_script(fixture.path(), &acp_log)?;
+
+        let config_with_temp = format!(
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nlabel = \"Pi\"\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n[agent.profiles.acp_temp]\nlabel = \"Temp ACP\"\nprotocol = \"acp\"\ncommand = {:?}\n",
+            mock_pi.to_string_lossy(),
+            mock_acp.to_string_lossy(),
+        );
+        let config_without_temp = format!(
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nlabel = \"Pi\"\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+            mock_pi.to_string_lossy(),
+        );
+
+        let (app, workspace, handle) = setup_workspace(&root, &config_with_temp, None)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent_profile("acp_temp".into(), window, cx);
+                if !this.agent_panel_open() {
+                    this.toggle_agent_panel(window, cx);
+                }
+            });
+        });
+        wait(visual, "acp_temp idle", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.active_agent_profile().id == "acp_temp"
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+            })
+        })?;
+
+        // Simulate acp_temp having a non-empty persisted session path before it is deleted from config.
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, _| {
+                this.session.agent_session_path = Some(PathBuf::from("acp-temp-session-42"));
+            });
+        });
+
+        let config_path = fixture.path().join("config.toml");
+        fs::write(&config_path, &config_without_temp)?;
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let prev = this.config.clone();
+                this.config.reload().unwrap();
+                this.apply_config(&prev, window, cx);
+                assert_eq!(this.session.agent_profile.as_deref(), Some("pi"));
+                assert_eq!(this.session.agent_session_path, None);
+            });
+        });
+        wait(
+            visual,
+            "pi spawned without leaked acp_temp session path",
+            |visual| {
+                visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.active_agent_profile().id == "pi"
+                        && ws
+                            .agent_panel
+                            .active_handle
+                            .as_ref()
+                            .is_some_and(|h| h.profile.id == "pi")
+                        && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.session.agent_session_path.is_none()
+                        && ws.agent_panel.snapshot.session_file.is_none()
+                })
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_restart_local_pi_clears_deleted_session_file_and_switch_error_rolls_back()
+-> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    // Part A: Restarting a local Pi session whose .jsonl file was deleted clears agent_session_path.
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("README.md"), "# Demo\n")?;
+        init_git_repo(&root)?;
+
+        let stale_session = fixture.path().join("deleted-pi-session.jsonl");
+        fs::write(
+            &stale_session,
+            concat!(
+                "{\"type\":\"session\",\"id\":\"pi-stale\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Hello\",\"timestamp\":1}}\n",
+            ),
+        )?;
+
+        let pi_log = fixture.path().join("mock_pi_log.jsonl");
+        let mock_pi = write_mock_pi_script(fixture.path(), &pi_log, &root)?;
+        let config_toml = format!(
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nlabel = \"Pi\"\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+            mock_pi.to_string_lossy(),
+        );
+
+        let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_session_path = Some(stale_session.clone());
+                if !this.agent_panel_open() {
+                    this.toggle_agent_panel(window, cx);
+                }
+            });
+        });
+        wait(visual, "pi booted with stale_session", |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                    && ws.session.agent_session_path.as_ref() == Some(&stale_session)
+                    && !ws.agent_panel.transcript.is_empty()
+            })
+        })?;
+
+        // Delete the .jsonl file and put the session in Failed state, then click Restart.
+        fs::remove_file(&stale_session)?;
+        visual.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.agent_panel.run_state = AgentRunState::Failed("process exited".into());
+                cx.notify();
+            });
+        });
+        wait(
+            visual,
+            "restart button visible on Failed banner",
+            |visual| visual.debug_bounds("agent-restart-session").is_some(),
+        )?;
+
+        let restart_btn = visual.debug_bounds("agent-restart-session").unwrap();
+        visual.simulate_click(restart_btn.center(), Modifiers::none());
+        wait(
+            visual,
+            "restarted pi cleared deleted session file path",
+            |visual| {
+                visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                        && ws.session.agent_session_path.is_none()
+                        && ws.agent_panel.snapshot.session_file.is_none()
+                })
+            },
+        )?;
+    }
+
+    // Part B: Synchronous send failure in switch_agent_session rolls back active_session_key & agent_session_path.
+    {
+        struct FailingSwitchDriver {
+            _events_tx: async_channel::Sender<AgentEvent>,
+            events_rx: async_channel::Receiver<AgentEvent>,
+        }
+        impl crate::agent::protocol::AgentDriver for FailingSwitchDriver {
+            fn capabilities(&self) -> AgentCapabilities {
+                AgentCapabilities {
+                    supports_session_switching: true,
+                    ..Default::default()
+                }
+            }
+            fn send(&self, command: AgentCommand) -> Result<()> {
+                if matches!(command, AgentCommand::SwitchSession { .. }) {
+                    anyhow::bail!("switch channel closed");
+                }
+                Ok(())
+            }
+            fn events(&self) -> async_channel::Receiver<AgentEvent> {
+                self.events_rx.clone()
+            }
+        }
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("README.md"), "# Demo\n")?;
+        init_git_repo(&root)?;
+
+        let (app, workspace, handle) = setup_workspace(
+            &root,
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+            None,
+        )?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let visual = &mut visual;
+
+        let project_key = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_deref()
+                .map(ProjectAgentHub::project_key)
+                .unwrap()
+        });
+        let profile = AgentProfile {
+            id: "acp".into(),
+            label: "ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        };
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let driver = Arc::new(FailingSwitchDriver {
+            _events_tx: events_tx.clone(),
+            events_rx,
+        });
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_open = Some(true);
+                let h = this.agent_panel.hub.insert(
+                    project_key,
+                    root.clone(),
+                    profile,
+                    AgentEndpoint::Local,
+                    driver.clone(),
+                );
+                this.attach_agent_handle(h, window, cx);
+            });
+        });
+
+        events_tx
+            .try_send(AgentEvent::Ready {
+                state: AgentSessionSnapshot {
+                    session_id: Some("acp-orig-1".into()),
+                    ..Default::default()
+                },
+                models: Vec::new(),
+                thinking_levels: Vec::new(),
+                messages: vec![TranscriptItem::User {
+                    id: "u1".into(),
+                    text: "Existing".into(),
+                    timestamp_ms: None,
+                }],
+            })
+            .unwrap();
+        wait(visual, "acp-orig-1 ready", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .snapshot
+                    .session_id
+                    .as_deref()
+                    == Some("acp-orig-1")
+            })
+        })?;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.switch_agent_session(PathBuf::from("acp-target-bad"), window, cx);
+                assert_eq!(
+                    this.agent_panel.active_session_key,
+                    Some(PathBuf::from("acp-orig-1"))
+                );
+                assert_eq!(
+                    this.session.agent_session_path,
+                    Some(PathBuf::from("acp-orig-1"))
+                );
+                assert!(this.agent_panel.idle_switch_backup.is_none());
+                assert!(matches!(
+                    this.agent_panel.run_state,
+                    AgentRunState::Failed(_)
+                ));
+            });
+        });
+    }
+
+    Ok(())
+}

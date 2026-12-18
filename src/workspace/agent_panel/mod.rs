@@ -226,6 +226,7 @@ pub(crate) struct IdleSwitchBackup {
     pub(crate) subagent_order: Vec<String>,
     pub(crate) focused_subagent_id: Option<String>,
     pub(crate) subagents_strip_collapsed: bool,
+    pub(crate) session_is_fresh_empty_acp: bool,
 }
 
 pub(crate) struct BackgroundAgentSession {
@@ -278,6 +279,7 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) subagents_strip_collapsed: bool,
     pub(crate) main_draft_text: String,
     pub(crate) main_draft_attachments: Vec<ContextAttachment>,
+    pub(crate) session_is_fresh_empty_acp: bool,
 }
 
 impl BackgroundAgentSession {
@@ -639,6 +641,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) pending_edit: Option<PendingMessageEdit>,
     pub(crate) pending_edit_cleanup: Option<PendingEditCleanup>,
     pub(crate) read_only_session: Option<ReadOnlyAgentSession>,
+    pub(crate) pending_fork_read_only_backup: Option<ReadOnlyAgentSession>,
     pub(crate) pending_delete_session: Option<(PathBuf, Instant)>,
     pub(crate) completion: Option<ComposerCompletionState>,
     pub(crate) completion_scroll: ScrollHandle,
@@ -674,6 +677,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) subagents_strip_collapsed: bool,
     pub(crate) main_draft_text: String,
     pub(crate) main_draft_attachments: Vec<ContextAttachment>,
+    pub(crate) session_is_fresh_empty_acp: bool,
 
     event_task: Task<()>,
     probe_task: Task<()>,
@@ -854,6 +858,7 @@ impl AgentPanelState {
             pending_edit: None,
             pending_edit_cleanup: None,
             read_only_session: None,
+            pending_fork_read_only_backup: None,
             pending_delete_session: None,
             completion: None,
             completion_scroll: ScrollHandle::new(),
@@ -887,6 +892,7 @@ impl AgentPanelState {
             subagents_strip_collapsed: false,
             main_draft_text: String::new(),
             main_draft_attachments: Vec::new(),
+            session_is_fresh_empty_acp: false,
             event_task: Task::ready(()),
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
@@ -910,6 +916,7 @@ impl AgentPanelState {
 
     pub(crate) fn is_composer_read_only(&self) -> bool {
         self.read_only_session.is_some()
+            || self.pending_fork_read_only_backup.is_some()
             || self
                 .focused_subagent()
                 .is_some_and(|sub| !sub.info.capabilities.can_prompt)
@@ -1010,6 +1017,7 @@ impl AgentPanelState {
         self.pending_edit = None;
         self.pending_edit_cleanup = None;
         self.read_only_session = None;
+        self.pending_fork_read_only_backup = None;
         self.pending_delete_session = None;
         self.pending_delete_timer = Task::ready(());
         self.read_only_load_task = Task::ready(());
@@ -1033,6 +1041,7 @@ impl AgentPanelState {
         self.subagents_strip_collapsed = false;
         self.main_draft_text.clear();
         self.main_draft_attachments.clear();
+        self.session_is_fresh_empty_acp = false;
         self.transcript_view.update(cx, |view, cx| {
             view.set_streaming(false, cx);
             view.set_editing_from(None, cx);
@@ -2019,11 +2028,12 @@ impl Workspace {
         if selected_deleted {
             let default_id = self.config.current().agent.default_profile().id;
             let had_active = self.agent_panel.active_handle.is_some();
-            if let Some(current_profile_id) = self
-                .agent_panel
-                .active_handle
-                .as_ref()
-                .map(|handle| handle.profile.id.clone())
+            if !self.agent_panel.session_is_fresh_empty_acp
+                && let Some(current_profile_id) = self
+                    .agent_panel
+                    .active_handle
+                    .as_ref()
+                    .map(|handle| handle.profile.id.clone())
                 && let Some(key) = self.current_active_session_key()
                 && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
             {
@@ -2052,16 +2062,18 @@ impl Workspace {
             if let Some(bg_id) = self.latest_background_session_for_profile(&default_id) {
                 self.restore_background_session(bg_id, window, cx);
                 self.refresh_agent_sessions(window, cx);
-            } else if had_active || self.agent_panel_open() {
-                if had_active {
-                    self.agent_panel.attachments.clear();
-                    self.agent_panel.composer_input.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                    });
+            } else {
+                let last_session = self.restorable_last_session_for_profile(&default_id);
+                self.session.agent_session_path = last_session.clone();
+                if had_active || self.agent_panel_open() {
+                    if had_active {
+                        self.agent_panel.attachments.clear();
+                        self.agent_panel.composer_input.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
+                    }
+                    self.spawn_agent_session_preserving_background(last_session, window, cx);
                 }
-                let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
-                let session_path = self.restorable_agent_session_path(is_remote);
-                self.spawn_agent_session_preserving_background(session_path, window, cx);
             }
             cx.notify();
         } else {
@@ -2225,6 +2237,20 @@ impl Workspace {
             self.session.agent_session_path = None;
             self.window_session.session_revision += 1;
             None
+        }
+    }
+
+    fn restorable_last_session_for_profile(&mut self, profile_id: &str) -> Option<PathBuf> {
+        let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
+        let last_session = self.session.agent_last_sessions.get(profile_id).cloned()?;
+        if !is_remote
+            && self.active_agent_profile().protocol == AgentProtocol::PiRpc
+            && !last_session.is_file()
+        {
+            self.session.agent_last_sessions.remove(profile_id);
+            None
+        } else {
+            Some(last_session)
         }
     }
 
@@ -2485,7 +2511,12 @@ impl Workspace {
     }
 
     fn stash_active_session(&mut self, cx: &mut Context<Self>) {
-        let is_read_only = self.agent_panel.read_only_session.take().is_some();
+        let is_read_only = self.agent_panel.read_only_session.take().is_some()
+            | self
+                .agent_panel
+                .pending_fork_read_only_backup
+                .take()
+                .is_some();
         self.agent_panel.read_only_load_task = Task::ready(());
         let Some(handle) = self.agent_panel.active_handle.take() else {
             return;
@@ -2514,6 +2545,7 @@ impl Workspace {
             self.agent_panel.pending_edit = None;
             self.agent_panel.pending_edit_cleanup = None;
             self.agent_panel.idle_switch_backup = None;
+            self.agent_panel.session_is_fresh_empty_acp = false;
             _ = handle.driver.send(AgentCommand::Shutdown);
             self.agent_panel.hub.remove(handle.id);
             return;
@@ -2608,6 +2640,9 @@ impl Workspace {
             ),
             main_draft_text: root_draft_text,
             main_draft_attachments: root_draft_attachments,
+            session_is_fresh_empty_acp: std::mem::take(
+                &mut self.agent_panel.session_is_fresh_empty_acp,
+            ),
         };
         let bg_handle_id = bg.handle.id;
         let bg_timeout = bg
@@ -2690,6 +2725,7 @@ impl Workspace {
         self.agent_panel.subagents_strip_collapsed = bg.subagents_strip_collapsed;
         self.agent_panel.main_draft_text = bg.draft_text;
         self.agent_panel.main_draft_attachments = bg.draft_attachments;
+        self.agent_panel.session_is_fresh_empty_acp = bg.session_is_fresh_empty_acp;
 
         let (composer_draft_text, composer_draft_attachments) = if let Some(sid) =
             self.agent_panel.focused_subagent_id.as_deref()
@@ -2762,29 +2798,36 @@ impl Workspace {
             });
         }
 
-        let locator = self
-            .agent_panel
-            .active_session_key
-            .clone()
-            .or_else(|| self.agent_panel.snapshot.session_file.clone())
-            .or_else(|| {
-                self.agent_panel
-                    .snapshot
-                    .session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
-        if self.session.agent_session_path != locator {
-            self.session.agent_session_path = locator.clone();
-            self.window_session.session_revision += 1;
-        }
-        if let Some(path) = locator
-            && self.session.agent_last_sessions.get(&profile_id) != Some(&path)
-        {
-            self.session.agent_last_sessions.insert(profile_id, path);
-            self.window_session.session_revision += 1;
+        if self.agent_panel.session_is_fresh_empty_acp {
+            if self.session.agent_session_path.is_some() {
+                self.session.agent_session_path = None;
+                self.window_session.session_revision += 1;
+            }
+        } else {
+            let locator = self
+                .agent_panel
+                .active_session_key
+                .clone()
+                .or_else(|| self.agent_panel.snapshot.session_file.clone())
+                .or_else(|| {
+                    self.agent_panel
+                        .snapshot
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                });
+            if self.session.agent_session_path != locator {
+                self.session.agent_session_path = locator.clone();
+                self.window_session.session_revision += 1;
+            }
+            if let Some(path) = locator
+                && self.session.agent_last_sessions.get(&profile_id) != Some(&path)
+            {
+                self.session.agent_last_sessions.insert(profile_id, path);
+                self.window_session.session_revision += 1;
+            }
         }
 
         self.sync_composer_placeholder(window, cx);
@@ -2799,6 +2842,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.spawn_agent_session_internal(session_path, false, window, cx);
+    }
+
+    pub(super) fn restart_active_agent_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
+        let path = self.restorable_agent_session_path(is_remote);
+        self.spawn_agent_session(path, window, cx);
     }
 
     fn spawn_agent_session_preserving_background(
@@ -2819,6 +2872,7 @@ impl Workspace {
     ) {
         let Some(repo) = self.repository.clone() else {
             self.agent_panel.read_only_session = None;
+            self.agent_panel.pending_fork_read_only_backup = None;
             self.agent_panel.read_only_load_task = Task::ready(());
             return;
         };
@@ -2947,6 +3001,10 @@ impl Workspace {
             self.focus_agent_composer(window, cx);
             return;
         }
+        self.reset_or_respawn_new_agent_session(window, cx);
+    }
+
+    fn reset_or_respawn_new_agent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.agent_panel.active_handle.clone()
             && handle.driver.capabilities().supports_session_switching
             && !matches!(
@@ -3153,6 +3211,7 @@ impl Workspace {
                 subagent_order: self.agent_panel.subagent_order.clone(),
                 focused_subagent_id: self.agent_panel.focused_subagent_id.clone(),
                 subagents_strip_collapsed: self.agent_panel.subagents_strip_collapsed,
+                session_is_fresh_empty_acp: self.agent_panel.session_is_fresh_empty_acp,
             };
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.idle_switch_backup = Some(backup);
@@ -3167,7 +3226,14 @@ impl Workspace {
                 .driver
                 .send(AgentCommand::SwitchSession { path: session_path })
             {
-                self.agent_panel.idle_switch_backup = None;
+                if let Some(backup) = self.agent_panel.idle_switch_backup.take() {
+                    self.agent_panel.active_session_key = backup.active_session_key;
+                    if self.session.agent_session_path != backup.agent_session_path {
+                        self.session.agent_session_path = backup.agent_session_path;
+                        self.window_session.session_revision += 1;
+                    }
+                    self.agent_panel.session_is_fresh_empty_acp = backup.session_is_fresh_empty_acp;
+                }
                 self.agent_panel.session_loading = false;
                 self.set_agent_last_error(Some(error.to_string()), cx);
                 self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
@@ -3202,7 +3268,8 @@ impl Workspace {
         {
             self.discard_pending_edit_preserving_original(None, window, cx);
         }
-        if let Some(key) = self.current_active_session_key()
+        if !self.agent_panel.session_is_fresh_empty_acp
+            && let Some(key) = self.current_active_session_key()
             && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
         {
             self.session
@@ -3226,16 +3293,7 @@ impl Workspace {
             self.restore_background_session(bg_id, window, cx);
             self.refresh_agent_sessions(window, cx);
         } else {
-            let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
-            let mut last_session = self.session.agent_last_sessions.get(&profile_id).cloned();
-            if let Some(ref path) = last_session
-                && !is_remote
-                && self.active_agent_profile().protocol == AgentProtocol::PiRpc
-                && !path.is_file()
-            {
-                self.session.agent_last_sessions.remove(&profile_id);
-                last_session = None;
-            }
+            let last_session = self.restorable_last_session_for_profile(&profile_id);
             self.session.agent_session_path = last_session.clone();
             if had_active {
                 self.agent_panel.attachments.clear();
@@ -3489,6 +3547,7 @@ impl Workspace {
             return;
         }
         self.agent_panel.prompt_in_flight = true;
+        self.materialize_fresh_empty_acp_session();
 
         self.agent_panel.record_prompt_history(&history_entry);
         self.agent_panel.attachments.clear();
@@ -4102,7 +4161,8 @@ impl Workspace {
                     self.discard_pending_edit_preserving_original(None, window, cx);
                 }
                 let current_profile_id = self.active_agent_profile().id;
-                if let Some(key) = self.current_active_session_key()
+                if !self.agent_panel.session_is_fresh_empty_acp
+                    && let Some(key) = self.current_active_session_key()
                     && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
                 {
                     self.session
@@ -4975,7 +5035,8 @@ impl Workspace {
                 self.set_agent_last_error(Some(error.to_string()), cx);
             }
             if is_active {
-                self.start_new_agent_session(window, cx);
+                self.agent_panel.session_picker_open = false;
+                self.reset_or_respawn_new_agent_session(window, cx);
             } else if !self.agent_panel.capabilities.supports_session_delete
                 || self.agent_panel.active_handle.is_none()
             {
@@ -5058,10 +5119,13 @@ impl Workspace {
         let Some(handle) = self.agent_panel.active_handle.clone() else {
             return;
         };
-        self.agent_panel.read_only_session = None;
+        self.agent_panel.pending_fork_read_only_backup = self.agent_panel.read_only_session.take();
         self.agent_panel.read_only_load_task = Task::ready(());
         self.sync_composer_placeholder(window, cx);
         if let Err(error) = handle.driver.send(AgentCommand::ForkSession) {
+            self.agent_panel.read_only_session =
+                self.agent_panel.pending_fork_read_only_backup.take();
+            self.sync_composer_placeholder(window, cx);
             self.set_agent_last_error(Some(error.to_string()), cx);
         }
         cx.notify();
@@ -5760,6 +5824,7 @@ impl Workspace {
 
     fn drain_next_local_queued_prompt(&mut self, cx: &mut Context<Self>) {
         if self.agent_panel.read_only_session.is_some()
+            || self.agent_panel.pending_fork_read_only_backup.is_some()
             || self.agent_panel.local_queued_prompts.is_empty()
             || self.agent_panel.is_streaming_or_active()
         {
@@ -5776,6 +5841,7 @@ impl Workspace {
                 self.set_agent_last_error(Some(error.to_string()), cx);
             } else {
                 self.agent_panel.prompt_in_flight = true;
+                self.materialize_fresh_empty_acp_session();
                 self.agent_panel.request_scroll_to_bottom(true, cx);
             }
         } else {
@@ -5799,6 +5865,7 @@ impl Workspace {
             } => {
                 let is_streaming = state.is_streaming;
                 self.agent_panel.idle_switch_backup = None;
+                self.agent_panel.pending_fork_read_only_backup = None;
                 self.agent_panel.session_loading = false;
                 self.agent_panel.prompt_in_flight = false;
                 self.agent_panel.abort_in_flight = false;
@@ -5809,10 +5876,46 @@ impl Workspace {
                 } else {
                     AgentRunState::Idle
                 };
-                self.persist_agent_session_locator(
+                let profile = self.active_agent_profile();
+                let locator = resolve_session_locator(
+                    profile.protocol,
                     state.session_file.as_ref(),
                     state.session_id.as_deref(),
                 );
+                let loaded_requested = self.agent_panel.active_session_key.is_some()
+                    && self.agent_panel.active_session_key == locator;
+                if profile.protocol == AgentProtocol::Acp
+                    && messages.is_empty()
+                    && !loaded_requested
+                {
+                    self.agent_panel.session_is_fresh_empty_acp = true;
+                    if let Some(stale_key) = self
+                        .agent_panel
+                        .active_session_key
+                        .as_ref()
+                        .filter(|key| Some(*key) != locator.as_ref())
+                    {
+                        let mut changed = false;
+                        if self.session.agent_session_path.as_ref() == Some(stale_key) {
+                            self.session.agent_session_path = None;
+                            changed = true;
+                        }
+                        if self.session.agent_last_sessions.get(&profile.id) == Some(stale_key) {
+                            self.session.agent_last_sessions.remove(&profile.id);
+                            changed = true;
+                        }
+                        if changed {
+                            self.window_session.session_revision += 1;
+                        }
+                    }
+                    self.agent_panel.active_session_key = locator;
+                } else {
+                    self.agent_panel.session_is_fresh_empty_acp = false;
+                    self.persist_agent_session_locator(
+                        state.session_file.as_ref(),
+                        state.session_id.as_deref(),
+                    );
+                }
                 self.agent_panel.snapshot = state;
                 self.agent_panel.models = models;
                 self.agent_panel.thinking_levels = thinking_levels;
@@ -5906,6 +6009,7 @@ impl Workspace {
             }
             AgentEvent::MessageStarted { item } => {
                 let was_empty = self.agent_panel.transcript.is_empty();
+                self.materialize_fresh_empty_acp_session();
                 if matches!(item, TranscriptItem::Assistant { .. }) {
                     self.agent_panel.last_submitted_draft = None;
                 }
@@ -5935,6 +6039,7 @@ impl Workspace {
             }
             AgentEvent::MessageEnded { item } => {
                 let was_empty = self.agent_panel.transcript.is_empty();
+                self.materialize_fresh_empty_acp_session();
                 let item_idx = upsert_transcript_item(&mut self.agent_panel.transcript, item);
                 if self.agent_panel.focused_subagent_id.is_none() {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
@@ -6143,6 +6248,7 @@ impl Workspace {
                 session_id,
                 session_file,
             } => {
+                let has_name = name.is_some();
                 if name.is_some() {
                     self.agent_panel.snapshot.session_name = name;
                 }
@@ -6152,9 +6258,21 @@ impl Workspace {
                 if let Some(file) = session_file {
                     self.agent_panel.snapshot.session_file = Some(file);
                 }
-                let file_ref = self.agent_panel.snapshot.session_file.clone();
-                let sid_ref = self.agent_panel.snapshot.session_id.clone();
-                self.persist_agent_session_locator(file_ref.as_ref(), sid_ref.as_deref());
+                if has_name {
+                    self.agent_panel.session_is_fresh_empty_acp = false;
+                }
+                if self.agent_panel.session_is_fresh_empty_acp {
+                    let profile = self.active_agent_profile();
+                    self.agent_panel.active_session_key = resolve_session_locator(
+                        profile.protocol,
+                        self.agent_panel.snapshot.session_file.as_ref(),
+                        self.agent_panel.snapshot.session_id.as_deref(),
+                    );
+                } else {
+                    let file_ref = self.agent_panel.snapshot.session_file.clone();
+                    let sid_ref = self.agent_panel.snapshot.session_id.clone();
+                    self.persist_agent_session_locator(file_ref.as_ref(), sid_ref.as_deref());
+                }
                 self.refresh_agent_sessions(window, cx);
                 self.maybe_run_pending_edit_cleanup(window, cx);
             }
@@ -6448,12 +6566,15 @@ impl Workspace {
                 session_id,
                 session_name,
             } => {
+                self.agent_panel.pending_fork_read_only_backup = None;
+                self.agent_panel.session_is_fresh_empty_acp = false;
                 self.agent_panel.snapshot.session_id = Some(session_id.clone());
                 if let Some(name) = session_name {
                     self.agent_panel.snapshot.session_name = Some(name);
                 }
                 self.persist_agent_session_locator(None, Some(&session_id));
                 self.refresh_agent_sessions(window, cx);
+                self.sync_composer_placeholder(window, cx);
             }
             AgentEvent::SwitchSessionAborted { error } => {
                 self.agent_panel.session_loading = false;
@@ -6488,6 +6609,8 @@ impl Workspace {
                         self.agent_panel.focused_subagent_id = backup.focused_subagent_id;
                         self.agent_panel.subagents_strip_collapsed =
                             backup.subagents_strip_collapsed;
+                        self.agent_panel.session_is_fresh_empty_acp =
+                            backup.session_is_fresh_empty_acp;
                         if self.session.agent_session_path != backup.agent_session_path {
                             self.session.agent_session_path = backup.agent_session_path;
                             self.window_session.session_revision += 1;
@@ -6521,6 +6644,8 @@ impl Workspace {
             } => {
                 self.agent_panel.session_loading = false;
                 self.agent_panel.idle_switch_backup = None;
+                self.agent_panel.pending_fork_read_only_backup = None;
+                self.agent_panel.session_is_fresh_empty_acp = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
                 self.agent_panel.snapshot.session_id = Some(session_id.clone());
                 self.agent_panel.snapshot.is_streaming = false;
@@ -6611,6 +6736,10 @@ impl Workspace {
             AgentEvent::ForkFailed { error } => {
                 if let Some(edit) = &mut self.agent_panel.pending_edit {
                     edit.submitting = None;
+                }
+                if let Some(ro) = self.agent_panel.pending_fork_read_only_backup.take() {
+                    self.agent_panel.read_only_session = Some(ro);
+                    self.sync_composer_placeholder(window, cx);
                 }
                 if !error.trim().is_empty() {
                     self.set_agent_last_error(Some(error), cx);
@@ -6801,6 +6930,9 @@ impl Workspace {
             }
             AgentEvent::Error(message) => {
                 self.agent_panel.session_loading = false;
+                if let Some(ro) = &mut self.agent_panel.read_only_session {
+                    ro.refreshing = false;
+                }
                 self.set_agent_last_error(Some(message), cx);
                 self.agent_panel.request_scroll_to_bottom(false, cx);
             }
@@ -6850,6 +6982,7 @@ impl Workspace {
         let mut notify_workspace = false;
         let mut check_prefs = false;
         let mut locator_update: Option<(String, PathBuf)> = None;
+        let mut stale_locator_clear: Option<(String, PathBuf)> = None;
         let mut sync_paths: Vec<PathBuf> = Vec::new();
         let mut needs_rescan = false;
         let mut deleted_session_id: Option<String> = None;
@@ -6878,13 +7011,31 @@ impl Workspace {
                 } else {
                     AgentRunState::Idle
                 };
-                if let Some(path) = resolve_session_locator(
+                let locator = resolve_session_locator(
                     bg.handle.profile.protocol,
                     state.session_file.as_ref(),
                     state.session_id.as_deref(),
-                ) {
-                    bg.session_key = Some(path.clone());
-                    locator_update = Some((bg.handle.profile.id.clone(), path));
+                );
+                let loaded_requested = bg.session_key.is_some() && bg.session_key == locator;
+                if bg.handle.profile.protocol == AgentProtocol::Acp
+                    && messages.is_empty()
+                    && !loaded_requested
+                {
+                    bg.session_is_fresh_empty_acp = true;
+                    if let Some(stale_key) = bg
+                        .session_key
+                        .take()
+                        .filter(|key| Some(key) != locator.as_ref())
+                    {
+                        stale_locator_clear = Some((bg.handle.profile.id.clone(), stale_key));
+                    }
+                    bg.session_key = locator;
+                } else {
+                    bg.session_is_fresh_empty_acp = false;
+                    if let Some(path) = locator {
+                        bg.session_key = Some(path.clone());
+                        locator_update = Some((bg.handle.profile.id.clone(), path));
+                    }
                 }
                 bg.snapshot = state;
                 bg.models = models;
@@ -6908,6 +7059,17 @@ impl Workspace {
                         bg.last_error = Some(error.to_string());
                     } else {
                         bg.prompt_in_flight = true;
+                        if bg.session_is_fresh_empty_acp {
+                            bg.session_is_fresh_empty_acp = false;
+                            if let Some(path) = resolve_session_locator(
+                                bg.handle.profile.protocol,
+                                bg.snapshot.session_file.as_ref(),
+                                bg.snapshot.session_id.as_deref(),
+                            ) {
+                                bg.session_key = Some(path.clone());
+                                locator_update = Some((bg.handle.profile.id.clone(), path));
+                            }
+                        }
                     }
                 }
                 if let Some(cleanup) = bg.pending_edit_cleanup.as_ref() {
@@ -6956,6 +7118,17 @@ impl Workspace {
             AgentEvent::MessageStarted { item } => {
                 let is_assistant = matches!(item, TranscriptItem::Assistant { .. });
                 let was_unread = bg.has_unread_output;
+                if bg.session_is_fresh_empty_acp {
+                    bg.session_is_fresh_empty_acp = false;
+                    if let Some(path) = resolve_session_locator(
+                        bg.handle.profile.protocol,
+                        bg.snapshot.session_file.as_ref(),
+                        bg.snapshot.session_id.as_deref(),
+                    ) {
+                        bg.session_key = Some(path.clone());
+                        locator_update = Some((bg.handle.profile.id.clone(), path));
+                    }
+                }
                 if is_assistant {
                     bg.last_submitted_draft = None;
                     bg.has_unread_output = true;
@@ -6979,6 +7152,17 @@ impl Workspace {
             }
             AgentEvent::MessageEnded { item } => {
                 let is_assistant = matches!(item, TranscriptItem::Assistant { .. });
+                if bg.session_is_fresh_empty_acp {
+                    bg.session_is_fresh_empty_acp = false;
+                    if let Some(path) = resolve_session_locator(
+                        bg.handle.profile.protocol,
+                        bg.snapshot.session_file.as_ref(),
+                        bg.snapshot.session_id.as_deref(),
+                    ) {
+                        bg.session_key = Some(path.clone());
+                        locator_update = Some((bg.handle.profile.id.clone(), path));
+                    }
+                }
                 if is_assistant {
                     bg.has_unread_output = true;
                     bg.last_active_at = Instant::now();
@@ -7119,6 +7303,7 @@ impl Workspace {
                 session_id,
                 session_file,
             } => {
+                let has_name = name.is_some();
                 if name.is_some() {
                     bg.snapshot.session_name = name;
                 }
@@ -7128,11 +7313,17 @@ impl Workspace {
                 if let Some(file) = session_file {
                     bg.snapshot.session_file = Some(file);
                 }
-                if let Some(path) = resolve_session_locator(
+                if has_name {
+                    bg.session_is_fresh_empty_acp = false;
+                }
+                let locator = resolve_session_locator(
                     bg.handle.profile.protocol,
                     bg.snapshot.session_file.as_ref(),
                     bg.snapshot.session_id.as_deref(),
-                ) {
+                );
+                if bg.session_is_fresh_empty_acp {
+                    bg.session_key = locator;
+                } else if let Some(path) = locator {
                     bg.session_key = Some(path.clone());
                     locator_update = Some((bg.handle.profile.id.clone(), path));
                 }
@@ -7402,6 +7593,7 @@ impl Workspace {
                 session_id,
                 session_name,
             } => {
+                bg.session_is_fresh_empty_acp = false;
                 bg.snapshot.session_id = Some(session_id.clone());
                 if let Some(name) = session_name {
                     bg.snapshot.session_name = Some(name);
@@ -7446,6 +7638,7 @@ impl Workspace {
                         bg.subagent_order = backup.subagent_order;
                         bg.focused_subagent_id = backup.focused_subagent_id;
                         bg.subagents_strip_collapsed = backup.subagents_strip_collapsed;
+                        bg.session_is_fresh_empty_acp = backup.session_is_fresh_empty_acp;
                         if bg.last_error.is_none() {
                             bg.last_error = backup.last_error;
                         }
@@ -7656,6 +7849,12 @@ impl Workspace {
                 .retain(|s| s.id != session_id && s.path != Path::new(&session_id));
             self.refresh_agent_sessions(window, cx);
         }
+        if let Some((profile_id, stale_key)) = stale_locator_clear
+            && self.session.agent_last_sessions.get(&profile_id) == Some(&stale_key)
+        {
+            self.session.agent_last_sessions.remove(&profile_id);
+            self.window_session.session_revision += 1;
+        }
         if let Some((profile_id, path)) = locator_update
             && self.session.agent_last_sessions.get(&profile_id) != Some(&path)
         {
@@ -7673,6 +7872,15 @@ impl Workspace {
         }
         if notify_workspace {
             cx.notify();
+        }
+    }
+
+    fn materialize_fresh_empty_acp_session(&mut self) {
+        if self.agent_panel.session_is_fresh_empty_acp {
+            self.agent_panel.session_is_fresh_empty_acp = false;
+            let session_file = self.agent_panel.snapshot.session_file.clone();
+            let session_id = self.agent_panel.snapshot.session_id.clone();
+            self.persist_agent_session_locator(session_file.as_ref(), session_id.as_deref());
         }
     }
 
@@ -7706,7 +7914,9 @@ impl Workspace {
             } else {
                 t!("agent.subagent_composer_placeholder")
             }
-        } else if self.agent_panel.read_only_session.is_some() {
+        } else if self.agent_panel.read_only_session.is_some()
+            || self.agent_panel.pending_fork_read_only_backup.is_some()
+        {
             t!("agent.readonly_placeholder")
         } else if self.agent_panel.is_streaming_or_active() {
             if self.agent_panel.capabilities.supports_steering {

@@ -461,9 +461,7 @@ impl Workspace {
                                             .disabled(!has_repo)
                                             .on_click(move |_, window, cx| {
                                                 _ = ws_restart.update(cx, |this, cx| {
-                                                    let path =
-                                                        this.session.agent_session_path.clone();
-                                                    this.spawn_agent_session(path, window, cx);
+                                                    this.restart_active_agent_session(window, cx);
                                                 });
                                             }),
                                     );
@@ -1062,8 +1060,7 @@ impl Workspace {
                                         AgentRunState::Failed(_) | AgentRunState::Closed
                                     ) && this.agent_panel.active_handle.is_some()
                                     {
-                                        let path = this.session.agent_session_path.clone();
-                                        this.spawn_agent_session(path, window, cx);
+                                        this.restart_active_agent_session(window, cx);
                                     } else {
                                         this.ensure_agent_started(window, cx);
                                     }
@@ -1248,8 +1245,7 @@ impl Workspace {
                                         .label(t!("agent.restart_session"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.set_agent_last_error(None, cx);
-                                            let path = this.session.agent_session_path.clone();
-                                            this.spawn_agent_session(path, window, cx);
+                                            this.restart_active_agent_session(window, cx);
                                         })),
                                 ),
                         )
@@ -1295,8 +1291,7 @@ impl Workspace {
                             .label(t!("agent.restart_session"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_agent_last_error(None, cx);
-                                let path = this.session.agent_session_path.clone();
-                                this.spawn_agent_session(path, window, cx);
+                                this.restart_active_agent_session(window, cx);
                             })),
                     )
                     .into_any_element(),

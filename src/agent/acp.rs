@@ -1668,6 +1668,28 @@ impl AcpSessionSlot {
         alloc_msg_id(&mut self.next_message_seq)
     }
 
+    fn close_previous_session_if_needed(
+        &self,
+        previous_session_id: Option<String>,
+        current_session_id: Option<&str>,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        if caps.supports_session_close
+            && let Some(prev_sid) = previous_session_id
+            && !prev_sid.is_empty()
+            && Some(prev_sid.as_str()) != current_session_id
+        {
+            rpc.send_rpc_request(
+                None,
+                PendingRpc::CloseSession,
+                "session/close",
+                json!({ "sessionId": prev_sid }),
+                Some(&self.events),
+            );
+        }
+    }
+
     fn send_new_session(&mut self, rpc: &mut RpcMessenger) {
         self.replay_buffer = None;
         rpc.send_rpc_request(
@@ -1923,7 +1945,9 @@ impl AcpSessionSlot {
             }
             AgentCommand::NewSession => {
                 self.cancel_all_pending_permissions(rpc);
+                let previous_session_id = self.session_id.clone();
                 self.reset_conversation_state(caps);
+                self.close_previous_session_if_needed(previous_session_id, None, rpc, caps);
                 self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.send_new_session(rpc);
             }
@@ -2774,11 +2798,7 @@ impl AcpSessionSlot {
             } => {
                 if let Some(err) = error {
                     self.replay_buffer = None;
-                    let lower = err.message.to_ascii_lowercase();
-                    let is_not_found = err.code == -32002
-                        || lower.contains("not found")
-                        || lower.contains("does not exist");
-                    if initial_restore && is_not_found {
+                    if initial_restore && is_session_not_found_error(&err) {
                         self.emit(AgentEvent::Notification {
                             message: "Previous session was not found; started a new session."
                                 .into(),
@@ -2789,6 +2809,14 @@ impl AcpSessionSlot {
                     }
                     let msg = format_session_start_error("session/load", &err);
                     if is_occupied_session_error(&err) {
+                        let prev = previous_session_id.or_else(|| self.session_id.take());
+                        self.session_id = None;
+                        self.close_previous_session_if_needed(
+                            prev,
+                            Some(requested_id.as_str()),
+                            rpc,
+                            caps,
+                        );
                         self.read_only_session_id = Some(requested_id.clone());
                         self.emit(AgentEvent::SessionOccupied {
                             session_id: requested_id,
@@ -2848,18 +2876,12 @@ impl AcpSessionSlot {
                     self.last_usage = Some(usage.clone());
                     self.emit(AgentEvent::UsageUpdated(usage));
                 }
-                if let Some(prev_sid) = previous_session_id
-                    && prev_sid != session_id
-                    && caps.supports_session_close
-                {
-                    rpc.send_rpc_request(
-                        None,
-                        PendingRpc::CloseSession,
-                        "session/close",
-                        json!({ "sessionId": prev_sid }),
-                        Some(&self.events),
-                    );
-                }
+                self.close_previous_session_if_needed(
+                    previous_session_id,
+                    Some(session_id.as_str()),
+                    rpc,
+                    caps,
+                );
             }
             PendingRpc::Prompt {
                 session_id,
@@ -3265,11 +3287,18 @@ impl AcpSessionSlot {
                     self.emit(AgentEvent::Error(msg));
                     return;
                 };
+                let previous_session_id = self.session_id.clone();
                 self.session_id = Some(new_sid.clone());
                 self.read_only_session_id = None;
                 self.is_ready = true;
                 self.session_name = None;
                 self.apply_session_payload(result);
+                self.close_previous_session_if_needed(
+                    previous_session_id,
+                    Some(new_sid.as_str()),
+                    rpc,
+                    caps,
+                );
                 self.emit(AgentEvent::SessionForked {
                     session_id: new_sid.clone(),
                     session_name: None,
@@ -3301,6 +3330,7 @@ impl AcpSessionSlot {
                     self.emit(AgentEvent::Error(msg));
                     return;
                 };
+                let previous_session_id = self.session_id.clone();
                 self.session_id = Some(new_sid.clone());
                 self.read_only_session_id = None;
                 self.session_name = None;
@@ -3311,6 +3341,12 @@ impl AcpSessionSlot {
                 self.streaming_assistant = None;
                 self.active_prompt_turn_idx = None;
                 self.apply_session_payload(result);
+                self.close_previous_session_if_needed(
+                    previous_session_id,
+                    Some(new_sid.as_str()),
+                    rpc,
+                    caps,
+                );
                 self.emit(AgentEvent::TranscriptReplaced(Vec::new()));
                 self.emit(AgentEvent::ForkMessagesUpdated(Vec::new()));
                 self.emit(AgentEvent::Forked { restored_text });
@@ -3372,6 +3408,7 @@ impl AcpSessionSlot {
                     self.emit(AgentEvent::Error(msg));
                     return;
                 };
+                let previous_session_id = self.session_id.clone();
                 self.session_id = Some(new_sid.clone());
                 self.read_only_session_id = None;
                 self.session_name = None;
@@ -3382,6 +3419,12 @@ impl AcpSessionSlot {
                 self.streaming_assistant = None;
                 self.active_prompt_turn_idx = None;
                 self.apply_session_payload(result);
+                self.close_previous_session_if_needed(
+                    previous_session_id,
+                    Some(new_sid.as_str()),
+                    rpc,
+                    caps,
+                );
                 self.emit(AgentEvent::SessionInfoChanged {
                     name: None,
                     session_id: Some(new_sid),
@@ -6524,6 +6567,35 @@ fn parse_session_list(result: &Value) -> Vec<AgentSessionSummary> {
     summaries
 }
 
+fn rpc_error_detail(err: &JsonRpcError) -> Option<&str> {
+    let data = err.data.as_ref()?;
+    match data {
+        Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Value::Object(map) => ["details", "detail", "message", "error"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn error_text_matches(err: &JsonRpcError, mut predicate: impl FnMut(&str) -> bool) -> bool {
+    if predicate(&err.message.to_ascii_lowercase()) {
+        return true;
+    }
+    rpc_error_detail(err).is_some_and(|detail| predicate(&detail.to_ascii_lowercase()))
+}
+
+fn is_session_not_found_error(err: &JsonRpcError) -> bool {
+    err.code == -32002
+        || error_text_matches(err, |lower| {
+            lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("no rollout found")
+        })
+}
+
 fn is_occupied_session_error(err: &JsonRpcError) -> bool {
     if err
         .data
@@ -6534,28 +6606,152 @@ fn is_occupied_session_error(err: &JsonRpcError) -> bool {
     {
         return true;
     }
-    let lower = err.message.to_ascii_lowercase();
-    lower.contains("already has an active writer")
-        || lower.contains("in use by another codex client")
+    error_text_matches(err, |lower| {
+        lower.contains("already has an active writer")
+            || lower.contains("in use by another codex client")
+    })
 }
 
 fn format_rpc_error(prefix: &str, err: &JsonRpcError) -> String {
-    format!("{prefix}: {} (code {})", err.message, err.code)
+    match rpc_error_detail(err) {
+        Some(detail) if !detail.eq_ignore_ascii_case(err.message.trim()) => {
+            format!("{prefix}: {}: {detail} (code {})", err.message, err.code)
+        }
+        _ => format!("{prefix}: {} (code {})", err.message, err.code),
+    }
 }
 
 fn format_session_start_error(method: &str, err: &JsonRpcError) -> String {
-    let lower = err.message.to_ascii_lowercase();
     let is_auth = err.code == -32000
-        || lower.contains("auth")
-        || lower.contains("login")
-        || lower.contains("unauthorized")
-        || lower.contains("credential");
+        || error_text_matches(err, |lower| {
+            lower.contains("auth")
+                || lower.contains("login")
+                || lower.contains("unauthorized")
+                || lower.contains("credential")
+        });
     if is_auth {
+        let detail_suffix = match rpc_error_detail(err) {
+            Some(detail) if !detail.eq_ignore_ascii_case(err.message.trim()) => {
+                format!(": {detail}")
+            }
+            _ => String::new(),
+        };
         format!(
-            "ACP {method} requires authentication. Sign in with your CLI (`agy`, `agy acp --login`, or `codex login`) and retry. ({})",
+            "ACP {method} requires authentication. Sign in with your CLI (`agy`, `agy acp --login`, or `codex login`) and retry. ({}{detail_suffix})",
             err.message
         )
     } else {
         format_rpc_error(&format!("ACP {method} failed"), err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc_err(code: i64, message: &str, data: Option<Value>) -> JsonRpcError {
+        JsonRpcError {
+            code,
+            message: message.to_owned(),
+            data,
+        }
+    }
+
+    #[test]
+    fn session_not_found_matches_codex_missing_rollout_and_standard_errors() {
+        let codex_err = rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({
+                "details": "no rollout found for thread id 01a286e5-8b3a-78a3-b949-975f5aeac136"
+            })),
+        );
+        assert!(is_session_not_found_error(&codex_err));
+
+        assert!(is_session_not_found_error(&rpc_err(
+            -32002,
+            "Resource error",
+            None,
+        )));
+        assert!(is_session_not_found_error(&rpc_err(
+            -32603,
+            "Session not found",
+            None,
+        )));
+        assert!(is_session_not_found_error(&rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({ "details": "thread does not exist" })),
+        )));
+        assert!(!is_session_not_found_error(&rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({ "details": "database lock timeout" })),
+        )));
+    }
+
+    #[test]
+    fn format_rpc_error_includes_distinct_data_details_without_duplication() {
+        let with_details = rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({
+                "details": "no rollout found for thread id 01a286e5-8b3a-78a3-b949-975f5aeac136"
+            })),
+        );
+        assert_eq!(
+            format_rpc_error("ACP session/load failed", &with_details),
+            "ACP session/load failed: Internal error: no rollout found for thread id 01a286e5-8b3a-78a3-b949-975f5aeac136 (code -32603)"
+        );
+
+        let with_string_data = rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!("backend process crashed")),
+        );
+        assert_eq!(
+            format_rpc_error("ACP prompt failed", &with_string_data),
+            "ACP prompt failed: Internal error: backend process crashed (code -32603)"
+        );
+
+        let duplicate_detail = rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({ "details": "internal error" })),
+        );
+        assert_eq!(
+            format_rpc_error("ACP prompt failed", &duplicate_detail),
+            "ACP prompt failed: Internal error (code -32603)"
+        );
+
+        let without_detail_field = rpc_err(
+            -32002,
+            "Session already has an active writer",
+            Some(json!({ "reason": "thread_active_writer" })),
+        );
+        assert_eq!(
+            format_rpc_error("ACP session/load failed", &without_detail_field),
+            "ACP session/load failed: Session already has an active writer (code -32002)"
+        );
+        assert_eq!(
+            format_rpc_error(
+                "ACP prompt failed",
+                &rpc_err(-32603, "Internal error", None)
+            ),
+            "ACP prompt failed: Internal error (code -32603)"
+        );
+    }
+
+    #[test]
+    fn format_session_start_error_detects_auth_in_details_and_formats_detail() {
+        let auth_in_details = rpc_err(
+            -32603,
+            "Internal error",
+            Some(json!({ "details": "codex login required" })),
+        );
+        assert_eq!(
+            format_session_start_error("session/new", &auth_in_details),
+            "ACP session/new requires authentication. Sign in with your CLI (`agy`, `agy acp --login`, or `codex login`) and retry. (Internal error: codex login required)"
+        );
     }
 }

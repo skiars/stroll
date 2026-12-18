@@ -7106,4 +7106,495 @@ for raw in sys.stdin.buffer:
             if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text.contains("Grandchild reply")))
         )));
     }
+
+    #[test]
+    fn acp_initial_load_codex_missing_rollout_falls_back_to_new_session_and_surfaces_error_details()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_codex_missing_rollout.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid in ("missing-codex-initial", "missing-codex-switch"):
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32603,
+                    "message": "Internal error",
+                    "data": {
+                        "details": "no rollout found for thread id 01a286e5-8b3a-78a3-b949-975f5aeac136"
+                    },
+                },
+            })
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "fresh-codex-1"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "codex-missing".into(),
+                    label: "Codex Missing".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: Some(PathBuf::from("missing-codex-initial")),
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let mut saw_notice = false;
+        let mut saw_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_notice && saw_ready) {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err)) => {
+                    panic!(
+                        "missing rollout initial restore must fall back instead of failing: {err}"
+                    );
+                }
+                AgentEvent::Notification {
+                    level: NotifyLevel::Info,
+                    message,
+                } if message.contains("not found") => {
+                    saw_notice = true;
+                }
+                AgentEvent::Ready { state, .. }
+                    if state.session_id.as_deref() == Some("fresh-codex-1") =>
+                {
+                    saw_ready = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_notice, "expected missing-session info notification");
+        assert!(saw_ready, "expected fallback session/new Ready event");
+
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("missing-codex-switch"),
+            })
+            .unwrap();
+
+        let expected_detail = "Internal error: no rollout found for thread id 01a286e5-8b3a-78a3-b949-975f5aeac136 (code -32603)";
+        let mut saw_aborted = false;
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_aborted && saw_error) {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err)) => {
+                    panic!("switch error must not emit RunStateChanged(Failed): {err}");
+                }
+                AgentEvent::SwitchSessionAborted { error: Some(err) }
+                    if err.contains(expected_detail) =>
+                {
+                    saw_aborted = true;
+                }
+                AgentEvent::Error(err) if err.contains(expected_detail) => {
+                    saw_error = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_aborted, "expected SwitchSessionAborted with details");
+        assert!(saw_error, "expected AgentEvent::Error with details");
+    }
+
+    #[test]
+    fn acp_closes_previous_session_on_new_fork_and_occupied_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-close-transitions.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_close_transitions.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+new_seq = 0
+fork_seq = 0
+turn = 0
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"fork": {}, "close": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        new_seq += 1
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": f"new-{new_seq}"}})
+    elif method == "session/prompt":
+        turn += 1
+        sid = params.get("sessionId")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "cursor_update", "cursorId": f"cur-{turn}"}},
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"Reply {turn}"}}},
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/fork":
+        fork_seq += 1
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": f"fork-{fork_seq}"}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "occupied-s":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32002,
+                    "message": "Session already has an active writer",
+                    "data": {"reason": "thread_active_writer"},
+                },
+            })
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-close-trans".into(),
+                    label: "ACP Close Transitions".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("new-1") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 1. NewSession closes `new-1` and opens `new-2`.
+        driver.send(AgentCommand::NewSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("new-2") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 2. ForkSession closes `new-2` and switches to `fork-1`.
+        driver.send(AgentCommand::ForkSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionForked { session_id, .. } if session_id == "fork-1" => Some(()),
+            _ => None,
+        });
+
+        // 3. Prompt twice so turn 2 has prev_cursor_id, then ForkAtMessage closes `fork-1` -> `fork-2`.
+        for text in ["turn 1", "turn 2"] {
+            driver
+                .send(AgentCommand::Prompt {
+                    text: text.into(),
+                    delivery: DeliveryMode::Normal,
+                    images: Vec::new(),
+                })
+                .unwrap();
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::AgentSettled { .. } => Some(()),
+                _ => None,
+            });
+        }
+        driver
+            .send(AgentCommand::Fork {
+                entry_id: "acp-turn-1".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "turn 2" => Some(()),
+            _ => None,
+        });
+
+        // 4. Switching to an occupied session closes `fork-2`.
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("occupied-s"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionOccupied { session_id, .. } if session_id == "occupied-s" => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // Give the driver loop a brief moment to flush the log entries.
+        let expected_closed = ["new-1", "new-2", "fork-1", "fork-2"];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut closed_ids = Vec::new();
+        while Instant::now() < deadline {
+            closed_ids = fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|v| v.get("method").and_then(Value::as_str) == Some("session/close"))
+                .filter_map(|v| {
+                    v.get("params")
+                        .and_then(|p| p.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            if expected_closed
+                .iter()
+                .all(|sid| closed_ids.iter().any(|c| c == sid))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for sid in expected_closed {
+            assert!(
+                closed_ids.iter().any(|c| c == sid),
+                "expected session/close for {sid}, got {closed_ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pi_new_session_errors_and_missing_startup_session_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-fallback-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_fallback.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_PI_LOG"]
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"argv": sys.argv[1:]}) + "\n")
+
+if "--session" in sys.argv[1:]:
+    sys.stderr.write("ENOENT: no such file or directory, open missing.jsonl\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+new_mode = os.environ.get("MOCK_PI_NEW_MODE", "ok")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({
+            "id": cid,
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {"sessionId": "pi-fresh-1", "isStreaming": False, "isCompacting": False},
+        })
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": "get_fork_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+    elif ctype == "new_session":
+        if new_mode == "cancel":
+            emit({"id": cid, "type": "response", "command": "new_session", "success": True, "data": {"cancelled": True}})
+            new_mode = "fail"
+        else:
+            emit({"id": cid, "type": "response", "command": "new_session", "success": False, "error": "new session rejected"})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_PI_NEW_MODE".into(), "cancel".into());
+
+        // 1. Missing --session startup file automatically falls back to a fresh launch without --session.
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-fallback".into(),
+                    label: "Pi Fallback".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: Some(PathBuf::from("/nonexistent/missing.jsonl")),
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let mut saw_notice = false;
+        let mut saw_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_notice && saw_ready) {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err)) => {
+                    panic!("missing Pi session startup must fall back instead of failing: {err}");
+                }
+                AgentEvent::Notification {
+                    level: NotifyLevel::Info,
+                    message,
+                } if message.contains("not found") => {
+                    saw_notice = true;
+                }
+                AgentEvent::Ready { state, .. }
+                    if state.session_id.as_deref() == Some("pi-fresh-1") =>
+                {
+                    saw_ready = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_notice, "expected missing-session info notification");
+        assert!(saw_ready, "expected fallback Pi Ready event");
+
+        // 2. Cancelled NewSession triggers RefreshState -> SessionInfoChanged so UI leaves Starting.
+        driver.send(AgentCommand::NewSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionInfoChanged {
+                session_id: Some(id),
+                ..
+            } if id == "pi-fresh-1" => Some(()),
+            _ => None,
+        });
+
+        // 3. Failed NewSession emits RunStateChanged(Failed) alongside Error.
+        driver.send(AgentCommand::NewSession).unwrap();
+        let mut saw_failed = false;
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_failed && saw_error) {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::RunStateChanged(AgentRunState::Failed(err))
+                    if err == "new session rejected" =>
+                {
+                    saw_failed = true;
+                }
+                AgentEvent::Error(err) if err == "new session rejected" => {
+                    saw_error = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_failed);
+        assert!(saw_error);
+
+        let log_contents = fs::read_to_string(&log_path).unwrap();
+        let spawns: Vec<Value> = log_contents
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        assert_eq!(
+            spawns.len(),
+            2,
+            "expected initial + fallback spawn: {spawns:?}"
+        );
+    }
 }

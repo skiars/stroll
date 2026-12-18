@@ -24,7 +24,10 @@ const STARTUP_COMMANDS: usize = 5;
 #[allow(dead_code)]
 enum SessionInput {
     Command(AgentCommand),
-    Transport(TransportEvent),
+    Transport {
+        transport_id: u64,
+        event: TransportEvent,
+    },
     Stop,
 }
 
@@ -100,45 +103,29 @@ impl PiDriver {
     }
 
     pub(crate) fn start(endpoint: AgentEndpoint, launch: AgentLaunch) -> Result<Self> {
-        let mut command = match &endpoint {
-            AgentEndpoint::Local => {
-                let env = crate::process::shell_environment();
-                let mut cmd = crate::process::background_with_env(
-                    &launch.profile.command,
-                    env.as_deref(),
-                    Some(&launch.profile.env),
-                );
-                cmd.args(super::launch_args(&launch));
-                cmd.current_dir(&launch.cwd);
-                cmd
-            }
-            AgentEndpoint::Remote(ssh) => ssh.agent_command(&launch)?,
-        };
-
         let repo_root = resolve_repo_root(&endpoint, &launch);
         let (input_tx, input_rx) = mpsc::channel::<SessionInput>();
-        let (transport_tx, transport_rx) = mpsc::channel::<TransportEvent>();
+        let initial_transport_id = 1;
+        let transport = spawn_pi_transport(&endpoint, &launch, &input_tx, initial_transport_id)?;
 
-        let transport = Transport::start(&mut command, transport_tx)
-            .with_context(|| format!("Could not start agent profile '{}'", launch.profile.id))?;
-
-        let forward_tx = input_tx.clone();
-        thread::Builder::new()
-            .name("pi-transport-bridge".into())
-            .spawn(move || {
-                while let Ok(event) = transport_rx.recv() {
-                    if forward_tx.send(SessionInput::Transport(event)).is_err() {
-                        break;
-                    }
-                }
-            })?;
+        let initial_fallback = launch.session_path.is_some().then(|| {
+            let mut fallback_launch = launch;
+            fallback_launch.session_path = None;
+            (endpoint, fallback_launch, input_tx.clone())
+        });
 
         let (event_tx, event_rx) = async_channel::unbounded();
-        let session_tx = input_tx.clone();
+        let session_tx = input_tx;
         thread::Builder::new()
             .name("pi-rpc-session".into())
             .spawn(move || {
-                let mut session = PiSession::new(transport, event_tx, repo_root);
+                let mut session = PiSession::new(
+                    transport,
+                    initial_transport_id,
+                    event_tx,
+                    repo_root,
+                    initial_fallback,
+                );
                 session.run(input_rx);
             })?;
 
@@ -171,6 +158,60 @@ impl AgentDriver for PiDriver {
     }
 }
 
+fn spawn_pi_transport(
+    endpoint: &AgentEndpoint,
+    launch: &AgentLaunch,
+    input_tx: &Sender<SessionInput>,
+    transport_id: u64,
+) -> Result<Transport> {
+    let mut command = match endpoint {
+        AgentEndpoint::Local => {
+            let env = crate::process::shell_environment();
+            let mut cmd = crate::process::background_with_env(
+                &launch.profile.command,
+                env.as_deref(),
+                Some(&launch.profile.env),
+            );
+            cmd.args(super::launch_args(launch));
+            cmd.current_dir(&launch.cwd);
+            cmd
+        }
+        AgentEndpoint::Remote(ssh) => ssh.agent_command(launch)?,
+    };
+
+    let (transport_tx, transport_rx) = mpsc::channel::<TransportEvent>();
+    let transport = Transport::start(&mut command, transport_tx)
+        .with_context(|| format!("Could not start agent profile '{}'", launch.profile.id))?;
+
+    let forward_tx = input_tx.clone();
+    thread::Builder::new()
+        .name("pi-transport-bridge".into())
+        .spawn(move || {
+            while let Ok(event) = transport_rx.recv() {
+                if forward_tx
+                    .send(SessionInput::Transport {
+                        transport_id,
+                        event,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+
+    Ok(transport)
+}
+
+fn is_pi_missing_session_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("enoent")
+        || lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("cannot find")
+}
+
 pub(crate) fn resolve_repo_root(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> PathBuf {
     match endpoint {
         AgentEndpoint::Local => launch.repository.clone(),
@@ -183,8 +224,10 @@ pub(crate) fn resolve_repo_root(endpoint: &AgentEndpoint, launch: &AgentLaunch) 
 
 struct PiSession {
     transport: Transport,
+    transport_id: u64,
     events: async_channel::Sender<AgentEvent>,
     repo_root: PathBuf,
+    initial_fallback: Option<(AgentEndpoint, AgentLaunch, Sender<SessionInput>)>,
     pending: HashMap<String, PendingKind>,
     next_request_id: u64,
     next_message_seq: u64,
@@ -199,13 +242,17 @@ struct PiSession {
 impl PiSession {
     fn new(
         transport: Transport,
+        transport_id: u64,
         events: async_channel::Sender<AgentEvent>,
         repo_root: PathBuf,
+        initial_fallback: Option<(AgentEndpoint, AgentLaunch, Sender<SessionInput>)>,
     ) -> Self {
         Self {
             transport,
+            transport_id,
             events,
             repo_root,
+            initial_fallback,
             pending: HashMap::new(),
             next_request_id: 1,
             next_message_seq: 1,
@@ -221,6 +268,40 @@ impl PiSession {
         }
     }
 
+    fn try_initial_missing_session_fallback(&mut self, detail: &str) -> bool {
+        if self.startup.is_none() || !is_pi_missing_session_error(detail) {
+            return false;
+        }
+        let Some((endpoint, fallback_launch, input_tx)) = self.initial_fallback.take() else {
+            return false;
+        };
+        let next_transport_id = self.transport_id + 1;
+        let Ok(new_transport) =
+            spawn_pi_transport(&endpoint, &fallback_launch, &input_tx, next_transport_id)
+        else {
+            return false;
+        };
+
+        self.transport = new_transport;
+        self.transport_id = next_transport_id;
+        self.pending.clear();
+        self.startup = Some(StartupAccumulator {
+            remaining: STARTUP_COMMANDS,
+            ..Default::default()
+        });
+        self.startup_refresh_in_flight = true;
+        self.is_streaming = false;
+        self.is_compacting = false;
+        self.streaming_assistant = None;
+        self.pending_non_assistant_ids.clear();
+        self.emit(AgentEvent::Notification {
+            message: "Previous session was not found; started a new session.".into(),
+            level: NotifyLevel::Info,
+        });
+        self.send_startup_handshake();
+        true
+    }
+
     fn run(&mut self, inputs: mpsc::Receiver<SessionInput>) {
         self.send_startup_handshake();
 
@@ -233,10 +314,22 @@ impl PiSession {
                     }
                     self.handle_command(command);
                 }
-                SessionInput::Transport(TransportEvent::Line(line)) => {
+                SessionInput::Transport {
+                    transport_id,
+                    event: TransportEvent::Line(line),
+                } => {
+                    if transport_id != self.transport_id {
+                        continue;
+                    }
                     self.handle_line(&line);
                 }
-                SessionInput::Transport(TransportEvent::Disconnected(error)) => {
+                SessionInput::Transport {
+                    transport_id,
+                    event: TransportEvent::Disconnected(error),
+                } => {
+                    if transport_id != self.transport_id {
+                        continue;
+                    }
                     let stderr_tail = self.transport.stderr_tail();
                     if let Some(error) = error {
                         let detail = if stderr_tail.is_empty() {
@@ -244,11 +337,19 @@ impl PiSession {
                         } else {
                             format!("{error}\n{stderr_tail}")
                         };
+                        if self.try_initial_missing_session_fallback(&detail) {
+                            continue;
+                        }
                         self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                             detail.clone(),
                         )));
                         self.emit(AgentEvent::Error(detail));
                     } else {
+                        if !stderr_tail.is_empty()
+                            && self.try_initial_missing_session_fallback(&stderr_tail)
+                        {
+                            continue;
+                        }
                         self.emit(AgentEvent::RunStateChanged(AgentRunState::Closed));
                     }
                     self.emit(AgentEvent::Exited { stderr_tail });
@@ -739,6 +840,9 @@ impl PiSession {
 
         match kind {
             PendingKind::StartupState => {
+                if !success && self.try_initial_missing_session_fallback(error) {
+                    return;
+                }
                 let snapshot = if success {
                     data.map(parse_state_snapshot).unwrap_or_default()
                 } else {
@@ -953,6 +1057,9 @@ impl PiSession {
             }
             PendingKind::NewSession => {
                 if !success {
+                    self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
+                        error.to_owned(),
+                    )));
                     self.emit(AgentEvent::Error(error.to_owned()));
                     return;
                 }
@@ -962,8 +1069,8 @@ impl PiSession {
                     .unwrap_or(false);
                 if !cancelled {
                     self.emit(AgentEvent::TranscriptReplaced(Vec::new()));
-                    self.handle_command(AgentCommand::RefreshState);
                 }
+                self.handle_command(AgentCommand::RefreshState);
             }
             PendingKind::SetModel => {
                 if !success {
@@ -1060,6 +1167,7 @@ impl PiSession {
         }
         let startup = self.startup.take().unwrap();
         self.startup_refresh_in_flight = false;
+        self.initial_fallback = None;
         let state = startup.state.unwrap_or_default();
         let run_state = run_state_from_flags(state.is_streaming, state.is_compacting);
         let usage = startup.usage;
