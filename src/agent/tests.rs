@@ -7725,4 +7725,521 @@ for raw in sys.stdin.buffer:
         assert!(more_sessions.is_empty());
         assert_eq!(more_cursor, None);
     }
+
+    #[test]
+    fn agy_cli_delete_profile_eligibility_and_not_found_matching() {
+        use crate::agent::acp::{
+            is_agy_conversation_not_found, profile_eligible_for_agy_cli_delete,
+        };
+
+        let make_profile = |command: &str, args: &[&str]| AgentProfile {
+            id: "test".into(),
+            label: "Test".into(),
+            protocol: AgentProtocol::Acp,
+            command: command.into(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            env: BTreeMap::new(),
+        };
+
+        assert!(profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp"]
+        )));
+        assert!(profile_eligible_for_agy_cli_delete(&make_profile(
+            "/usr/local/bin/agy",
+            &["acp", "--dangerously-skip-permissions"]
+        )));
+        assert!(profile_eligible_for_agy_cli_delete(&make_profile(
+            "AGY.EXE",
+            &["acp"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "codex-acp",
+            &[]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "--app-data-dir", "/tmp/custom"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "--app-data-dir=/tmp/custom"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "--app_data_dir", "/tmp/custom"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "-app-data-dir", "/tmp/custom"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "--gemini-dir", "/tmp/gem"]
+        )));
+        assert!(!profile_eligible_for_agy_cli_delete(&make_profile(
+            "agy",
+            &["acp", "--gemini_dir=/tmp/gem"]
+        )));
+
+        assert!(is_agy_conversation_not_found(
+            r#"Error: conversation "abc-123" not found"#
+        ));
+        assert!(!is_agy_conversation_not_found("sh: agy: command not found"));
+        assert!(!is_agy_conversation_not_found("Error: permission denied"));
+    }
+
+    fn write_mock_agy_binary(dir: &Path) -> PathBuf {
+        write_python_script(
+            dir,
+            "agy",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ.get("MOCK_AGY_LOG")
+repo_root = os.environ.get("MOCK_AGY_ROOT", os.getcwd())
+native_delete = os.environ.get("MOCK_AGY_NATIVE_DELETE") == "1"
+
+def log(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+if len(sys.argv) >= 3 and sys.argv[1] == "conversations" and sys.argv[2] == "clean":
+    args = sys.argv[3:]
+    log({"kind": "cli_clean", "argv": sys.argv[1:]})
+    sid = args[-1] if args else ""
+    if sid == "already-gone":
+        sys.stderr.write(f'Error: conversation "{sid}" not found\n')
+        sys.exit(1)
+    if sid == "perm-fail":
+        sys.stderr.write("Error: permission denied\n")
+        sys.exit(1)
+    sys.stdout.write(f"Deleted 1 conversation(s): {sid}\n")
+    sys.exit(0)
+
+if "--version" in sys.argv:
+    print("agy 1.5.32")
+    sys.exit(0)
+
+if "--help" in sys.argv:
+    print("usage: agy")
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log({"kind": "rpc", "msg": msg})
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        sc = {"list": {}, "close": {}, "fork": {}}
+        if native_delete:
+            sc["delete"] = {}
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.32"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": sc,
+                    "_meta": {"antigravity": {"tier": True}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "agy-active-1"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/delete":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/list":
+        # Intentionally return all IDs every time to simulate agy acp's in-memory session/list cache.
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessions": [
+                    {"sessionId": "agy-active-1", "cwd": repo_root, "title": "Active"},
+                    {"sessionId": "agy-inactive-2", "cwd": repo_root, "title": "Inactive"},
+                    {"sessionId": "already-gone", "cwd": repo_root, "title": "Already Gone"},
+                    {"sessionId": "perm-fail", "cwd": repo_root, "title": "Perm Fail"},
+                ],
+            },
+        })
+"#,
+        )
+    }
+
+    #[test]
+    fn acp_agy_cli_delete_fallback_closes_cleans_and_filters_cached_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("agy-delete-log.jsonl");
+        let agy_bin = write_mock_agy_binary(dir.path());
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_AGY_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_AGY_ROOT".into(), repo.to_string_lossy().into_owned());
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "agy".into(),
+                    label: "Antigravity".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: agy_bin.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: env.clone(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let caps = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_delete => {
+                Some(caps.clone())
+            }
+            _ => None,
+        });
+        assert!(caps.supports_session_delete);
+        assert!(caps.supports_session_close);
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. }
+                if state.session_id.as_deref() == Some("agy-active-1") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 1. Delete active session: must close before CLI clean and omit from cached session/list.
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-active-1"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-active-1" => Some(()),
+            _ => None,
+        });
+
+        // 2. Delete inactive session: CLI clean runs without session/close.
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-inactive-2"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-inactive-2" => Some(()),
+            _ => None,
+        });
+
+        // 3. Delete missing conversation: treated as idempotent success.
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("already-gone"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "already-gone" => Some(()),
+            _ => None,
+        });
+
+        // 4. Delete failing with permission error: surfaces error and keeps session listed.
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("perm-fail"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: Some(err),
+            } if session_id == "perm-fail" && err.contains("permission denied") => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let listed = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let listed_ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(listed_ids, vec!["perm-fail"]);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let close_active_pos = entries
+            .iter()
+            .position(|v| {
+                v["kind"] == "rpc"
+                    && v["msg"]["method"] == "session/close"
+                    && v["msg"]["params"]["sessionId"] == "agy-active-1"
+            })
+            .expect("expected session/close for active session");
+        let clean_active_pos = entries
+            .iter()
+            .position(|v| {
+                v["kind"] == "cli_clean"
+                    && v["argv"] == json!(["conversations", "clean", "-y", "--", "agy-active-1"])
+            })
+            .expect("expected CLI clean for active session");
+        assert!(
+            close_active_pos < clean_active_pos,
+            "session/close must precede CLI clean: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|v| {
+                v["kind"] == "rpc"
+                    && v["msg"]["method"] == "session/close"
+                    && v["msg"]["params"]["sessionId"] == "agy-inactive-2"
+            }),
+            "inactive session must not trigger session/close"
+        );
+        drop(driver);
+
+        // Custom data-dir override disables agy CLI delete fallback.
+        let custom_dir_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "agy-custom".into(),
+                    label: "Antigravity Custom".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: agy_bin.to_string_lossy().into_owned(),
+                    args: vec!["acp".into(), "--app-data-dir".into(), "/tmp/custom".into()],
+                    env: env.clone(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let custom_events = custom_dir_driver.events();
+        let custom_caps = recv_until(&custom_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) => Some(caps.clone()),
+            _ => None,
+        });
+        assert!(!custom_caps.supports_session_delete);
+        drop(custom_dir_driver);
+
+        // Native sessionCapabilities.delete takes precedence over CLI clean.
+        let native_log = dir.path().join("agy-native-log.jsonl");
+        let mut native_env = env;
+        native_env.insert(
+            "MOCK_AGY_LOG".into(),
+            native_log.to_string_lossy().into_owned(),
+        );
+        native_env.insert("MOCK_AGY_NATIVE_DELETE".into(), "1".into());
+        let native_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "agy-native".into(),
+                    label: "Antigravity Native".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: agy_bin.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: native_env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let native_events = native_driver.events();
+        recv_until(&native_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        native_driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-inactive-2"),
+            })
+            .unwrap();
+        recv_until(&native_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-inactive-2" => Some(()),
+            _ => None,
+        });
+        let native_entries: Vec<Value> = fs::read_to_string(&native_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(native_entries.iter().any(|v| {
+            v["kind"] == "rpc"
+                && v["msg"]["method"] == "session/delete"
+                && v["msg"]["params"]["sessionId"] == "agy-inactive-2"
+        }));
+        assert!(!native_entries.iter().any(|v| v["kind"] == "cli_clean"));
+    }
+
+    #[test]
+    fn remote_acp_agy_cli_delete_through_stroll_remote_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(stroll_remote) = find_stroll_remote_binary() else {
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--no-default-features",
+                    "--bin",
+                    "stroll-remote",
+                ])
+                .args(if cfg!(debug_assertions) {
+                    &[][..]
+                } else {
+                    &["--release"][..]
+                })
+                .status()
+                .unwrap();
+            assert!(status.success(), "building stroll-remote failed");
+            return remote_acp_agy_cli_delete_through_stroll_remote_binary();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_repo = dir.path().join("remote-repo");
+        fs::create_dir_all(raw_repo.join("src")).unwrap();
+        init_git_repo(&raw_repo);
+        let repo = raw_repo.canonicalize().unwrap();
+
+        let log_path = dir.path().join("remote-agy.jsonl");
+        let bin_dir = dir.path().join("remote-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let _agy_bin = write_mock_agy_binary(&bin_dir);
+
+        let login_shell = dir.path().join("login-sh");
+        fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nprintf '\\0stroll-env\\0'\nexec env -0\n",
+                bin_dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper = dir.path().join("stroll-remote-wrap");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport SHELL=\"{}\"\nexec \"{}\" \"$@\"\n",
+                login_shell.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = crate::remote::SshTarget {
+            host: "fixture".into(),
+            port: None,
+            path: repo.clone(),
+        };
+        let ssh = crate::remote::SshSession::connect_test_helper_program(target.clone(), &wrapper)
+            .unwrap();
+        let _info: crate::repository::RepositoryInfo = ssh
+            .call(crate::remote::Request::OpenWorkspace(repo.clone()))
+            .unwrap();
+
+        let endpoint = AgentEndpoint::Remote(Arc::new(ssh));
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_AGY_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_AGY_ROOT".into(), repo.to_string_lossy().into_owned());
+        let mut profile = AgentProfile::preset_antigravity();
+        profile.env = env;
+
+        let driver = endpoint
+            .start_driver(AgentLaunch {
+                repository: target.locator(&repo),
+                cwd: target.locator(&repo),
+                profile,
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        let caps = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_delete => {
+                Some(caps.clone())
+            }
+            _ => None,
+        });
+        assert!(caps.supports_session_delete);
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-active-1"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-active-1" => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let listed = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        assert!(
+            !listed.iter().any(|s| s.id == "agy-active-1"),
+            "deleted session must be filtered from remote session/list: {listed:?}"
+        );
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(entries.iter().any(|v| {
+            v["kind"] == "cli_clean"
+                && v["argv"] == json!(["conversations", "clean", "-y", "--", "agy-active-1"])
+        }));
+    }
 }

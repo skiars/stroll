@@ -2917,7 +2917,7 @@ fn agent_panel_streaming_smooth_wheel_scroll_and_scroll_to_bottom_button() -> Re
         frame(visual);
     }
 
-    visual.update(|_, cx| {
+    let scrolled_up_y = visual.update(|_, cx| {
         let list = workspace
             .read(cx)
             .agent_panel
@@ -2933,6 +2933,7 @@ fn agent_panel_streaming_smooth_wheel_scroll_and_scroll_to_bottom_button() -> Re
             current_y > bottom_y + px(30.),
             "expected scroll offset to move up during streaming: bottom={bottom_y:?}, current={current_y:?}"
         );
+        current_y
     });
 
     let btn_bounds = visual
@@ -2940,6 +2941,26 @@ fn agent_panel_streaming_smooth_wheel_scroll_and_scroll_to_bottom_button() -> Re
         .expect("scroll-to-bottom floating button should appear when scrolled up");
     visual.simulate_click(btn_bounds.center(), Modifiers::none());
     frame(visual);
+    frame(visual);
+
+    let mid_y = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        mid_y < scrolled_up_y && mid_y > bottom_y,
+        "scroll-to-bottom button should smoothly animate toward the bottom: scrolled_up={scrolled_up_y:?}, mid={mid_y:?}, bottom={bottom_y:?}"
+    );
+
+    for _ in 0..20 {
+        frame(visual);
+    }
 
     visual.update(|_, cx| {
         let list = workspace

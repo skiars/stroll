@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    io::Read as _,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -155,6 +157,19 @@ pub(crate) struct AcpSessionCapabilities {
     pub meta: Option<Value>,
 }
 
+/// Agent metadata advertised during ACP initialization.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpAgentInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
 /// ACP `initialize` handshake result.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -163,6 +178,8 @@ pub(crate) struct AcpInitializeResult {
     pub protocol_version: u32,
     #[serde(default)]
     pub agent_capabilities: AcpCapabilities,
+    #[serde(default)]
+    pub agent_info: Option<AcpAgentInfo>,
     #[serde(default)]
     pub auth_methods: Vec<Value>,
     #[serde(default, rename = "_meta")]
@@ -218,6 +235,11 @@ enum HostInput {
     },
     Drain,
     ShutdownAll,
+    CliDeleteFinished {
+        slot_id: u64,
+        session_id: String,
+        error: Option<String>,
+    },
     Transport(TransportEvent),
 }
 
@@ -285,6 +307,12 @@ enum PendingRpc {
     },
     DeleteSession {
         session_id: String,
+    },
+    CloseBeforeCliDelete {
+        slot_id: u64,
+        session_id: String,
+        repo_root: PathBuf,
+        cwd: String,
     },
     CloseSession,
 }
@@ -357,6 +385,14 @@ struct InitialSlotConfig {
     initial_session_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SessionDeleteMode {
+    #[default]
+    None,
+    NativeRpc,
+    AgyCli,
+}
+
 #[derive(Clone, Debug, Default)]
 struct HostCapabilities {
     load_session: bool,
@@ -367,9 +403,15 @@ struct HostCapabilities {
     supports_rewind: bool,
     supports_image_prompt: bool,
     supports_compaction: bool,
-    supports_session_delete: bool,
+    session_delete_mode: SessionDeleteMode,
     supports_session_close: bool,
     supports_session_read: bool,
+}
+
+impl HostCapabilities {
+    fn supports_session_delete(&self) -> bool {
+        !matches!(self.session_delete_mode, SessionDeleteMode::None)
+    }
 }
 
 /// Shared pool of warm, multiplexed ACP host processes keyed by endpoint and profile launch settings.
@@ -550,6 +592,9 @@ impl AcpHost {
 
         let loop_alive = Arc::clone(&alive);
         let loop_draining = Arc::clone(&draining);
+        let loop_endpoint = endpoint.clone();
+        let loop_launch = launch.clone();
+        let loop_inputs = input_tx.clone();
         let thread_name = if pooled {
             "acp-pooled-host"
         } else {
@@ -560,6 +605,9 @@ impl AcpHost {
             .spawn(move || {
                 let mut host_loop = AcpHostLoop::new(
                     transport,
+                    loop_endpoint,
+                    loop_launch,
+                    loop_inputs,
                     pooled,
                     loop_alive,
                     loop_draining,
@@ -770,6 +818,10 @@ impl AcpDriver {
     }
 
     pub(crate) fn start(endpoint: AgentEndpoint, launch: AgentLaunch) -> Result<Self> {
+        let launch = match &endpoint {
+            AgentEndpoint::Local => launch,
+            AgentEndpoint::Remote(_) => super::normalize_remote_launch(launch),
+        };
         let repo_root = resolve_repo_root(&endpoint, &launch);
         let cwd = resolve_launch_cwd(&endpoint, &launch);
         let initial_session_id = launch
@@ -865,9 +917,12 @@ impl RpcMessenger {
     }
 
     fn has_pending_close(&self) -> bool {
-        self.pending
-            .values()
-            .any(|(_, kind)| matches!(kind, PendingRpc::CloseSession))
+        self.pending.values().any(|(_, kind)| {
+            matches!(
+                kind,
+                PendingRpc::CloseSession | PendingRpc::CloseBeforeCliDelete { .. }
+            )
+        })
     }
 
     fn send_rpc_request(
@@ -877,7 +932,7 @@ impl RpcMessenger {
         method: &str,
         params: Value,
         error_sink: Option<&async_channel::Sender<AgentEvent>>,
-    ) {
+    ) -> bool {
         let id = self.next_req_id();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -893,7 +948,9 @@ impl RpcMessenger {
                     if let Some(sink) = error_sink {
                         _ = sink.send_blocking(AgentEvent::Error(format!("{error:#}")));
                     }
+                    return false;
                 }
+                true
             }
             Err(error) => {
                 self.pending.remove(&id);
@@ -902,6 +959,7 @@ impl RpcMessenger {
                         "Failed to encode ACP request '{method}': {error}"
                     )));
                 }
+                false
             }
         }
     }
@@ -946,6 +1004,9 @@ impl RpcMessenger {
 
 struct AcpHostLoop {
     rpc: RpcMessenger,
+    endpoint: AgentEndpoint,
+    launch: AgentLaunch,
+    host_inputs: Sender<HostInput>,
     pooled: bool,
     alive: Arc<AtomicBool>,
     draining_flag: Arc<AtomicBool>,
@@ -954,12 +1015,17 @@ struct AcpHostLoop {
     caps: HostCapabilities,
     initialized: bool,
     next_interaction_seq: u64,
+    deleted_session_ids: HashSet<String>,
     slots: BTreeMap<u64, AcpSessionSlot>,
 }
 
 impl AcpHostLoop {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         transport: Transport,
+        endpoint: AgentEndpoint,
+        launch: AgentLaunch,
+        host_inputs: Sender<HostInput>,
         pooled: bool,
         alive: Arc<AtomicBool>,
         draining_flag: Arc<AtomicBool>,
@@ -979,6 +1045,9 @@ impl AcpHostLoop {
         );
         Self {
             rpc: RpcMessenger::new(transport),
+            endpoint,
+            launch,
+            host_inputs,
             pooled,
             alive,
             draining_flag,
@@ -987,6 +1056,7 @@ impl AcpHostLoop {
             caps: HostCapabilities::default(),
             initialized: false,
             next_interaction_seq: 1,
+            deleted_session_ids: HashSet::new(),
             slots,
         }
     }
@@ -1023,8 +1093,24 @@ impl AcpHostLoop {
                     }
                 }
                 HostInput::SlotCommand { slot_id, command } => {
-                    if let Some(slot) = self.slots.get_mut(&slot_id) {
+                    if self.caps.session_delete_mode == SessionDeleteMode::AgyCli
+                        && let AgentCommand::DeleteSession { path } = command
+                    {
+                        self.handle_delete_session_via_agy_cli(slot_id, path);
+                    } else if let Some(slot) = self.slots.get_mut(&slot_id) {
                         slot.handle_command(command, &mut self.rpc, &self.caps, self.initialized);
+                    }
+                }
+                HostInput::CliDeleteFinished {
+                    slot_id,
+                    session_id,
+                    error,
+                } => {
+                    if error.is_none() {
+                        self.deleted_session_ids.insert(session_id.clone());
+                    }
+                    if let Some(slot) = self.slots.get(&slot_id) {
+                        slot.emit(AgentEvent::SessionDeleted { session_id, error });
                     }
                 }
                 HostInput::ShutdownSlot { slot_id } | HostInput::DropSlot { slot_id } => {
@@ -1128,7 +1214,8 @@ impl AcpHostLoop {
                         | HostInput::ShutdownSlot { .. }
                         | HostInput::DropSlot { .. }
                         | HostInput::Drain
-                        | HostInput::ShutdownAll,
+                        | HostInput::ShutdownAll
+                        | HostInput::CliDeleteFinished { .. },
                     ) => {}
                     Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
                 }
@@ -1485,6 +1572,17 @@ impl AcpHostLoop {
                         init.meta.as_ref(),
                     ];
 
+                    let native_delete = capability_enabled(sc.delete.as_ref());
+                    let session_delete_mode = if native_delete {
+                        SessionDeleteMode::NativeRpc
+                    } else if is_antigravity_acp_server(&init, &meta_sources)
+                        && profile_eligible_for_agy_cli_delete(&self.launch.profile)
+                    {
+                        SessionDeleteMode::AgyCli
+                    } else {
+                        SessionDeleteMode::None
+                    };
+
                     self.caps = HostCapabilities {
                         load_session: init.agent_capabilities.load_session,
                         supports_list_sessions: capability_enabled(sc.list.as_ref()),
@@ -1499,7 +1597,7 @@ impl AcpHostLoop {
                             || has_meta_capability(&meta_sources, &["jetbrains", "air", "rewind"]),
                         supports_image_prompt: init.agent_capabilities.prompt_capabilities.image,
                         supports_compaction: false,
-                        supports_session_delete: capability_enabled(sc.delete.as_ref()),
+                        session_delete_mode,
                         supports_session_close: capability_enabled(sc.close.as_ref()),
                         supports_session_read: has_meta_bool(
                             &meta_sources,
@@ -1513,6 +1611,14 @@ impl AcpHostLoop {
                         self.begin_slot_session(slot_id);
                     }
                 }
+                PendingRpc::CloseBeforeCliDelete {
+                    slot_id,
+                    session_id,
+                    repo_root,
+                    cwd,
+                } => {
+                    self.spawn_agy_cli_delete(slot_id, session_id, repo_root, cwd);
+                }
                 PendingRpc::CloseSession => {}
                 _ => {}
             }
@@ -1520,7 +1626,14 @@ impl AcpHostLoop {
         };
 
         if let Some(slot) = self.slots.get_mut(&slot_id) {
-            slot.handle_rpc_response(kind, result, error, &mut self.rpc, &self.caps);
+            slot.handle_rpc_response(
+                kind,
+                result,
+                error,
+                &mut self.rpc,
+                &self.caps,
+                &self.deleted_session_ids,
+            );
         } else if error.is_none()
             && self.caps.supports_session_close
             && !self.draining
@@ -1535,6 +1648,91 @@ impl AcpHostLoop {
             );
         }
         false
+    }
+
+    fn handle_delete_session_via_agy_cli(&mut self, slot_id: u64, path: PathBuf) {
+        let session_id = path.to_string_lossy().trim().to_owned();
+        if session_id.is_empty() {
+            return;
+        }
+        if session_id.contains('\0') || session_id.contains(char::is_control) {
+            if let Some(slot) = self.slots.get(&slot_id) {
+                slot.emit(AgentEvent::SessionDeleted {
+                    session_id,
+                    error: Some("Invalid Antigravity session ID".into()),
+                });
+            }
+            return;
+        }
+        let Some((repo_root, cwd)) = self
+            .slots
+            .get(&slot_id)
+            .map(|slot| (slot.repo_root.clone(), slot.cwd.clone()))
+        else {
+            return;
+        };
+
+        let mut was_open = false;
+        for slot in self.slots.values_mut() {
+            if slot.session_id.as_deref() == Some(session_id.as_str()) {
+                slot.session_id = None;
+                was_open = true;
+            }
+        }
+
+        if was_open && self.caps.supports_session_close {
+            let sent = self.rpc.send_rpc_request(
+                None,
+                PendingRpc::CloseBeforeCliDelete {
+                    slot_id,
+                    session_id: session_id.clone(),
+                    repo_root: repo_root.clone(),
+                    cwd: cwd.clone(),
+                },
+                "session/close",
+                json!({ "sessionId": session_id.clone() }),
+                None,
+            );
+            if sent {
+                return;
+            }
+        }
+
+        self.spawn_agy_cli_delete(slot_id, session_id, repo_root, cwd);
+    }
+
+    fn spawn_agy_cli_delete(
+        &self,
+        slot_id: u64,
+        session_id: String,
+        repo_root: PathBuf,
+        cwd: String,
+    ) {
+        let endpoint = self.endpoint.clone();
+        let launch = self.launch.clone();
+        let host_inputs = self.host_inputs.clone();
+        let sid_for_thread = session_id.clone();
+        let spawned = thread::Builder::new()
+            .name("acp-agy-delete".into())
+            .spawn(move || {
+                let error =
+                    run_agy_cli_delete(&endpoint, &launch, &repo_root, &cwd, &sid_for_thread).err();
+                _ = host_inputs.send(HostInput::CliDeleteFinished {
+                    slot_id,
+                    session_id: sid_for_thread,
+                    error,
+                });
+            });
+        if let Err(err) = spawned
+            && let Some(slot) = self.slots.get(&slot_id)
+        {
+            slot.emit(AgentEvent::SessionDeleted {
+                session_id,
+                error: Some(format!(
+                    "Failed to start Antigravity session cleanup: {err}"
+                )),
+            });
+        }
     }
 }
 
@@ -1743,7 +1941,7 @@ impl AcpSessionSlot {
         caps.supports_session_fork = host_caps.supports_session_fork;
         caps.supports_session_rename = host_caps.supports_set_title;
         caps.supports_modes = !self.modes.is_empty() || self.mode_config_id.is_some();
-        caps.supports_session_delete = host_caps.supports_session_delete;
+        caps.supports_session_delete = host_caps.supports_session_delete();
         caps.supports_session_close = host_caps.supports_session_close;
         caps.supports_session_read = host_caps.supports_session_read;
         caps.supports_in_place_rewind = host_caps.supports_rewind;
@@ -2207,7 +2405,7 @@ impl AcpSessionSlot {
                 if session_id.is_empty() {
                     return;
                 }
-                if !caps.supports_session_delete {
+                if caps.session_delete_mode != SessionDeleteMode::NativeRpc {
                     self.emit(AgentEvent::SessionDeleted {
                         session_id,
                         error: Some("This ACP agent does not support deleting sessions".into()),
@@ -2772,9 +2970,12 @@ impl AcpSessionSlot {
         error: Option<JsonRpcError>,
         rpc: &mut RpcMessenger,
         caps: &HostCapabilities,
+        deleted_session_ids: &HashSet<String>,
     ) {
         match kind {
-            PendingRpc::Initialize | PendingRpc::CloseSession => {}
+            PendingRpc::Initialize
+            | PendingRpc::CloseSession
+            | PendingRpc::CloseBeforeCliDelete { .. } => {}
             PendingRpc::NewSession => {
                 if let Some(err) = error {
                     let msg = format_session_start_error("session/new", &err);
@@ -3472,7 +3673,8 @@ impl AcpSessionSlot {
                     });
                     return;
                 }
-                let sessions = result.map(parse_session_list).unwrap_or_default();
+                let mut sessions = result.map(parse_session_list).unwrap_or_default();
+                sessions.retain(|s| !deleted_session_ids.contains(&s.id));
                 let mut next_cursor = result
                     .and_then(|r| r.get("nextCursor"))
                     .and_then(Value::as_str)
@@ -6065,6 +6267,164 @@ fn parse_config_model_entry(item: &Value, default_provider: &str) -> Option<Agen
         reasoning: None,
         context_window: None,
     })
+}
+
+fn is_custom_agy_dir_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if !trimmed.starts_with('-') {
+        return false;
+    }
+    let name = trimmed.trim_start_matches('-');
+    ["app-data-dir", "app_data_dir", "gemini-dir", "gemini_dir"]
+        .iter()
+        .any(|flag| name == *flag || name.starts_with(&format!("{flag}=")))
+}
+
+pub(super) fn profile_eligible_for_agy_cli_delete(profile: &super::AgentProfile) -> bool {
+    let command = profile.command.trim();
+    let Some(file_name) = Path::new(command).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !file_name.eq_ignore_ascii_case("agy") && !file_name.eq_ignore_ascii_case("agy.exe") {
+        return false;
+    }
+    !profile.args.iter().any(|arg| is_custom_agy_dir_flag(arg))
+}
+
+fn is_antigravity_acp_server(init: &AcpInitializeResult, meta_sources: &[Option<&Value>]) -> bool {
+    has_meta_capability(meta_sources, &["antigravity"])
+        || init
+            .agent_info
+            .as_ref()
+            .is_some_and(|info| info.name.to_ascii_lowercase().contains("antigravity"))
+}
+
+pub(super) fn is_agy_conversation_not_found(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("conversation") && lower.contains("not found")
+}
+
+fn run_agy_cli_delete(
+    endpoint: &AgentEndpoint,
+    base_launch: &AgentLaunch,
+    repo_root: &Path,
+    cwd: &str,
+    session_id: &str,
+) -> std::result::Result<(), String> {
+    const DELETE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    let mut cmd = match endpoint {
+        AgentEndpoint::Local => {
+            let env = crate::process::shell_environment();
+            let mut cmd = crate::process::background_with_env(
+                &base_launch.profile.command,
+                env.as_deref(),
+                Some(&base_launch.profile.env),
+            );
+            cmd.args(["conversations", "clean", "-y", "--", session_id]);
+            if let Some(dir) = dirs::home_dir()
+                .filter(|p| p.is_dir())
+                .or_else(|| base_launch.cwd.is_dir().then(|| base_launch.cwd.clone()))
+            {
+                cmd.current_dir(dir);
+            }
+            cmd
+        }
+        AgentEndpoint::Remote(ssh) => {
+            let mut clean_launch = base_launch.clone();
+            clean_launch.session_path = None;
+            if !repo_root.as_os_str().is_empty() {
+                clean_launch.repository = repo_root.to_path_buf();
+            }
+            if !cwd.is_empty() {
+                clean_launch.cwd = PathBuf::from(cwd);
+            }
+            clean_launch.profile.args = vec![
+                "conversations".into(),
+                "clean".into(),
+                "-y".into(),
+                "--".into(),
+                session_id.to_owned(),
+            ];
+            ssh.agent_command(&clean_launch)
+                .map_err(|err| format!("Failed to prepare remote Antigravity cleanup: {err:#}"))?
+        }
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to run Antigravity session cleanup: {err}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let (status, stdout_bytes, stderr_bytes) = thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout.take() {
+                _ = out.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr.take() {
+                _ = err.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + DELETE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        _ = child.kill();
+                        _ = child.wait();
+                        break Err("Timed out deleting Antigravity session".to_owned());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    _ = child.kill();
+                    _ = child.wait();
+                    break Err(format!(
+                        "Failed waiting for Antigravity session cleanup: {err}"
+                    ));
+                }
+            }
+        };
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        (status, stdout_bytes, stderr_bytes)
+    });
+
+    let status = status?;
+    if status.success() {
+        return Ok(());
+    }
+
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let combined = match (stderr_text.is_empty(), stdout_text.is_empty()) {
+        (false, false) => format!("{stderr_text}\n{stdout_text}"),
+        (false, true) => stderr_text,
+        (true, false) => stdout_text,
+        (true, true) => String::new(),
+    };
+    if is_agy_conversation_not_found(&combined) {
+        return Ok(());
+    }
+    let detail = if combined.is_empty() {
+        status.to_string()
+    } else {
+        combined
+    };
+    Err(format!("Failed to delete Antigravity session: {detail}"))
 }
 
 fn capability_enabled(val: Option<&Value>) -> bool {

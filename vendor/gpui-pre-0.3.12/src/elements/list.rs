@@ -68,6 +68,7 @@ impl List {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let is_end = matches!(request, NavigationRequest::End);
         let (scroll, current, target, destination, preserve_end) = {
             let mut state = self.state.0.borrow_mut();
             let item_width = bounds.size.width - padding.along(Axis::Horizontal);
@@ -87,6 +88,10 @@ impl List {
             let mut preserve_end = false;
             let destination = match request {
                 NavigationRequest::Position(position) => position,
+                NavigationRequest::End => ListOffset {
+                    item_ix: state.items.summary().count,
+                    offset_in_item: px(0.),
+                },
                 NavigationRequest::Distance(distance) => {
                     let origin = state.scroll_top(&state.navigation_scroll_top());
                     let y = (origin + distance).clamp(px(0.), max_scroll(&state));
@@ -164,7 +169,9 @@ impl List {
             };
             let y = state.scroll_top(&destination);
             let max = max_scroll(&state);
-            let target = if preserve_end && state.scroll_past_end {
+            let target = if is_end {
+                max
+            } else if preserve_end && state.scroll_past_end {
                 y.max(px(0.))
             } else {
                 y.clamp(px(0.), max)
@@ -195,6 +202,20 @@ impl List {
         let view = window.current_view();
         let scroll_region =
             matches!(request, NavigationRequest::Reveal { animate: true, .. }).then_some(bounds);
+        if is_end && current == target {
+            scroll.cancel_navigation();
+            let mut state = self.state.0.borrow_mut();
+            let item_count = state.items.summary().count;
+            state.set_scroll_anchor(Some(ListOffset {
+                item_ix: item_count,
+                offset_in_item: px(0.),
+            }));
+            if matches!(state.follow_state, FollowState::Tail { .. }) {
+                state.follow_state = FollowState::Tail { is_following: true };
+            }
+            cx.notify(window.current_view());
+            return;
+        }
         scroll.navigate_in_region(
             current,
             target,
@@ -205,6 +226,38 @@ impl List {
             move |last, next, _, cx| {
                 let state = state.upgrade()?;
                 let mut state = state.borrow_mut();
+                if is_end {
+                    if next == target {
+                        let item_count = state.items.summary().count;
+                        state.set_scroll_anchor(Some(ListOffset {
+                            item_ix: item_count,
+                            offset_in_item: px(0.),
+                        }));
+                        if matches!(state.follow_state, FollowState::Tail { .. }) {
+                            state.follow_state = FollowState::Tail { is_following: true };
+                        }
+                    } else {
+                        let end_padding = if state.scroll_past_end {
+                            (bounds.size.height * 0.5).max(state.scroll_end_padding)
+                        } else {
+                            px(0.)
+                        };
+                        let end = (state.items.summary().height
+                            + padding.top
+                            + padding.bottom
+                            + end_padding
+                            - bounds.size.height)
+                            .max(px(0.));
+                        let start = state.scroll_top(&state.logical_scroll_top());
+                        let fraction = (next.y - last.y) / (target.y - last.y);
+                        let y = (start + (end - start) * fraction).max(px(0.));
+                        let position = state.position_at(y);
+                        state.follow_state.stop_following();
+                        state.set_scroll_anchor(Some(position));
+                    }
+                    cx.notify(view);
+                    return Some(next);
+                }
                 let end = state.scroll_top(&destination);
                 let position = if next == target {
                     state.preserve_end_position |= preserve_end;
@@ -268,6 +321,7 @@ struct StateInner {
 #[derive(Clone, Copy)]
 enum NavigationRequest {
     Position(ListOffset),
+    End,
     Distance(Pixels),
     Reveal {
         item: usize,
@@ -813,6 +867,11 @@ impl ListState {
     /// Align an item-relative position using the viewport's navigation animation.
     pub fn navigate_to(&self, position: ListOffset) {
         self.0.borrow_mut().navigation_request = Some(NavigationRequest::Position(position));
+    }
+
+    /// Scroll smoothly to the very end of the list, re-engaging tail-following on arrival.
+    pub fn navigate_to_end(&self) {
+        self.0.borrow_mut().navigation_request = Some(NavigationRequest::End);
     }
 
     /// Scroll by a distance relative to the latest navigation destination.

@@ -1389,6 +1389,11 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
+    pub(in crate::workspace) fn animate_scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.list_state.navigate_to_end();
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_text_view_count(&self) -> usize {
         self.text_view_cache.len()
@@ -4130,7 +4135,7 @@ impl Render for AgentTranscriptView {
                             .hover(|s| s.bg(colors.hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.scroll_to_bottom(cx);
+                                this.animate_scroll_to_bottom(cx);
                             }))
                             .when(streaming, |btn| {
                                 btn.child(div().size(px(6.)).rounded_full().bg(colors.accent))

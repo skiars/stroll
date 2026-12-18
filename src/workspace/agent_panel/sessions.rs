@@ -6,7 +6,7 @@ use std::{
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme as _, Sizable as _, StyledExt,
-    button::ButtonVariants as _,
+    button::{ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
     popover::PopoverState,
@@ -461,64 +461,92 @@ impl Workspace {
                                 }),
                         )
                         .child(
-                            div()
-                                .text_size(micro_size)
-                                .text_color(colors.muted)
-                                .child(meta_text),
+                            h_flex()
+                                .min_w_0()
+                                .min_h(px(18.))
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(micro_size)
+                                        .text_color(colors.muted)
+                                        .child(meta_text),
+                                )
+                                .when(can_delete, |row| {
+                                    let del_ws = workspace.clone();
+                                    if is_confirm_delete {
+                                        row.child(
+                                            action_button(SharedString::from(format!(
+                                                "agent-session-delete-confirm:{idx}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("agent-session-delete-confirm:{idx}")
+                                            })
+                                            .danger()
+                                            .xsmall()
+                                            .h(px(18.))
+                                            .px_1p5()
+                                            .flex_shrink_0()
+                                            .label(t!("agent.confirm_delete"))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                _ = del_ws.update(cx, |this, cx| {
+                                                    this.request_delete_agent_session_from_picker(
+                                                        del_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    } else {
+                                        row.child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-session-delete:{idx}"
+                                                )),
+                                                IconName::Trash,
+                                                t!("agent.delete_session"),
+                                            )
+                                            .debug_selector(move || {
+                                                format!("agent-session-delete:{idx}")
+                                            })
+                                            .size(px(18.))
+                                            .flex_shrink_0()
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .foreground(colors.danger)
+                                                    .hover(colors.danger.alpha(0.12))
+                                                    .active(colors.danger.alpha(0.20)),
+                                            )
+                                            .opacity(0.45)
+                                            .group_hover(group_id, |b| b.opacity(1.0))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    _ = del_ws.update(cx, |this, cx| {
+                                                    this.request_delete_agent_session_from_picker(
+                                                        del_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                                },
+                                            ),
+                                        )
+                                    }
+                                }),
                         ),
                 )
-                .when(can_delete, |row| {
-                    let del_ws = workspace.clone();
-                    if is_confirm_delete {
-                        row.child(
-                            action_button(SharedString::from(format!(
-                                "agent-session-delete-confirm:{idx}"
-                            )))
-                            .debug_selector(move || format!("agent-session-delete-confirm:{idx}"))
-                            .danger()
-                            .xsmall()
-                            .h(px(20.))
-                            .px_1p5()
-                            .flex_shrink_0()
-                            .label(t!("agent.confirm_delete"))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                _ = del_ws.update(cx, |this, cx| {
-                                    this.request_delete_agent_session_from_picker(
-                                        del_path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        )
-                    } else {
-                        row.child(
-                            compact_icon_button(
-                                SharedString::from(format!("agent-session-delete:{idx}")),
-                                IconName::Trash,
-                                t!("agent.delete_session"),
-                            )
-                            .debug_selector(move || format!("agent-session-delete:{idx}"))
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .opacity(0.45)
-                            .group_hover(group_id, |b| b.opacity(1.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                _ = del_ws.update(cx, |this, cx| {
-                                    this.request_delete_agent_session_from_picker(
-                                        del_path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        )
-                    }
-                })
         };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
