@@ -2505,17 +2505,32 @@ impl Render for Workspace {
                     self.file_drop_area(self.repository_start(window, cx, colors), cx, colors)
                         .into_any_element()
                 } else if self.view == WorkspaceView::Git {
-                    self.file_drop_area(
+                    let git_area = self.file_drop_area(
                         div()
                             .id("git-content")
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
-                            .w_full()
+                            .h_full()
                             .children(self.git.clone()),
                         cx,
                         colors,
-                    )
-                    .into_any_element()
+                    );
+                    if self.agent_panel_open() {
+                        h_flex()
+                            .id("workspace-git-with-inspector")
+                            .debug_selector(|| "workspace-git-with-inspector".into())
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(git_area)
+                            .child(self.render_right_inspector_rail(window, cx, colors))
+                            .into_any_element()
+                    } else {
+                        git_area.w_full().into_any_element()
+                    }
                 } else {
                     self.workspace_body(window, cx, colors).into_any_element()
                 },

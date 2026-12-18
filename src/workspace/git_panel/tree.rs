@@ -813,6 +813,7 @@ impl GitPanel {
         let view = cx.weak_entity();
         let retry_view = view.clone();
         let workspace = self.workspace.clone();
+        let repository = self.repository.clone();
         let mode = detail.comparison.worktree_mode().unwrap_or(Mode::All);
         let historical = detail.comparison.commit_target().is_some() || mode == Mode::Staged;
         let rows = frame.as_ref().map_or(rows, |frame| frame.rows.clone());
@@ -960,7 +961,8 @@ impl GitPanel {
                         let files = files.clone();
                         let context_view = view.clone();
                         let system_workspace = workspace.clone();
-                        tree_row("folder", &path, *depth, colors, stage_slot, selected)
+                        let drag_repository = repository.clone();
+                        let row = tree_row("folder", &path, *depth, colors, stage_slot, selected)
                             .child(icon(
                                 if *closed {
                                     IconName::Folder
@@ -1005,73 +1007,98 @@ impl GitPanel {
                                         this.directories_changed(cx);
                                     }
                                 });
-                            })
-                            .context_menu(move |mut menu, _, cx| {
-                                menu = append_system_menu(
-                                    menu,
-                                    Path::new(&directory),
-                                    true,
-                                    historical,
-                                    &system_workspace,
-                                    cx,
-                                );
-                                let path = directory.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(t!("git.copy_directory"))
-                                        .icon(IconName::Link2)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                path.clone(),
-                                            ));
-                                        }),
-                                );
-                                let mut worktree_items = Vec::new();
-                                for (staged, label) in [
-                                    (true, t!("git.stage_directory")),
-                                    (false, t!("git.unstage_directory")),
-                                ] {
-                                    let paths =
-                                        stage_paths(&menu_detail, &files, staged, stage_allowed);
-                                    if !paths.is_empty() {
-                                        let view = context_view.clone();
-                                        worktree_items.push(
-                                            PopupMenuItem::new(label)
-                                                .icon(if staged {
-                                                    IconName::Plus
-                                                } else {
-                                                    IconName::Minus
-                                                })
-                                                .disabled(stage_busy)
-                                                .on_click(move |_, window, cx| {
-                                                    _ = view.update(cx, |this, cx| {
-                                                        this.stage_files(
-                                                            paths.clone(),
-                                                            staged,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
-                                        );
-                                    }
+                            });
+                        super::super::tree_transfer::tree_path_drag_source(
+                            row,
+                            PathBuf::from(&directory),
+                            true,
+                            &drag_repository,
+                        )
+                        .context_menu(move |mut menu, _, cx| {
+                            menu = append_system_menu(
+                                menu,
+                                Path::new(&directory),
+                                true,
+                                historical,
+                                &system_workspace,
+                                cx,
+                            );
+                            let path = directory.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("git.copy_directory"))
+                                    .icon(IconName::Link2)
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            path.clone(),
+                                        ));
+                                    }),
+                            );
+                            let agent_workspace = system_workspace.clone();
+                            let mut agent_path = directory.clone();
+                            if !agent_path.is_empty() && !agent_path.ends_with('/') {
+                                agent_path.push('/');
+                            }
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("agent.add_to_agent"))
+                                    .icon(IconName::Bot)
+                                    .on_click(move |_, window, cx| {
+                                        _ = agent_workspace.update(cx, |ws, cx| {
+                                            ws.attach_path_to_agent(
+                                                Path::new(&agent_path),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            let mut worktree_items = Vec::new();
+                            for (staged, label) in [
+                                (true, t!("git.stage_directory")),
+                                (false, t!("git.unstage_directory")),
+                            ] {
+                                let paths =
+                                    stage_paths(&menu_detail, &files, staged, stage_allowed);
+                                if !paths.is_empty() {
+                                    let view = context_view.clone();
+                                    worktree_items.push(
+                                        PopupMenuItem::new(label)
+                                            .icon(if staged {
+                                                IconName::Plus
+                                            } else {
+                                                IconName::Minus
+                                            })
+                                            .disabled(stage_busy)
+                                            .on_click(move |_, window, cx| {
+                                                _ = view.update(cx, |this, cx| {
+                                                    this.stage_files(
+                                                        paths.clone(),
+                                                        staged,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                    );
                                 }
-                                worktree_items.extend(worktree_restore_items(
-                                    &context_view,
-                                    &menu_detail,
-                                    &files,
-                                    &directory,
-                                    true,
-                                    cx,
-                                ));
-                                if !worktree_items.is_empty() {
-                                    menu = menu.separator();
-                                    for item in worktree_items {
-                                        menu = menu.item(item);
-                                    }
+                            }
+                            worktree_items.extend(worktree_restore_items(
+                                &context_view,
+                                &menu_detail,
+                                &files,
+                                &directory,
+                                true,
+                                cx,
+                            ));
+                            if !worktree_items.is_empty() {
+                                menu = menu.separator();
+                                for item in worktree_items {
+                                    menu = menu.item(item);
                                 }
-                                menu
-                            })
-                            .into_any_element()
+                            }
+                            menu
+                        })
+                        .into_any_element()
                     }
                     Row::File { ix, depth } => {
                         let ix = *ix;
@@ -1118,7 +1145,8 @@ impl GitPanel {
                         let stage = stage_paths(&detail, &[ix], true, stage_allowed);
                         let unstage = stage_paths(&detail, &[ix], false, stage_allowed);
                         let row_stage_slot = stage_slot.filter(|_| !file.conflict());
-                        tree_row("file", &path, *depth, colors, row_stage_slot, selected)
+                        let drag_repository = repository.clone();
+                        let row = tree_row("file", &path, *depth, colors, row_stage_slot, selected)
                             .child(status_badge(file, colors, file_name_size, cx))
                             .child(
                                 h_flex()
@@ -1197,117 +1225,137 @@ impl GitPanel {
                                     this.tree_followed_row = Some((false, select_path.clone()));
                                     this.reveal_tree_file(&select_path, window, cx)
                                 });
-                            })
-                            .context_menu(move |mut menu, window, cx| {
-                                let can_open = menu_view
-                                    .read_with(cx, |panel, _| {
-                                        panel.openable_review_file(&path).is_some()
-                                    })
-                                    .unwrap_or(false);
+                            });
+                        super::super::tree_transfer::tree_path_drag_source(
+                            row,
+                            PathBuf::from(&path),
+                            false,
+                            &drag_repository,
+                        )
+                        .context_menu(move |mut menu, window, cx| {
+                            let can_open = menu_view
+                                .read_with(cx, |panel, _| {
+                                    panel.openable_review_file(&path).is_some()
+                                })
+                                .unwrap_or(false);
+                            let view = menu_view.clone();
+                            let editor_path = path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("git.open_in_editor"))
+                                    .icon(IconName::FileInput)
+                                    .disabled(!can_open)
+                                    .on_click(move |_, window, cx| {
+                                        _ = view.update(cx, |panel, cx| {
+                                            panel.open_diff_file_in_editor(
+                                                &editor_path,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            if can_open && crate::docs::is_markdown(std::path::Path::new(&path)) {
                                 let view = menu_view.clone();
-                                let editor_path = path.clone();
+                                let docs_path = path.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(t!("git.open_in_editor"))
-                                        .icon(IconName::FileInput)
-                                        .disabled(!can_open)
+                                    PopupMenuItem::new(t!("tabs.open_in_docs"))
+                                        .icon(IconName::BookOpen)
                                         .on_click(move |_, window, cx| {
                                             _ = view.update(cx, |panel, cx| {
-                                                panel.open_diff_file_in_editor(
-                                                    &editor_path,
-                                                    window,
-                                                    cx,
-                                                );
+                                                panel.open_diff_markdown(&docs_path, window, cx);
                                             });
                                         }),
                                 );
-                                if can_open && crate::docs::is_markdown(std::path::Path::new(&path))
-                                {
+                            }
+                            menu = append_system_menu(
+                                menu,
+                                Path::new(&path),
+                                false,
+                                historical,
+                                &system_workspace,
+                                cx,
+                            );
+                            let copy_path = path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("git.copy_file_path"))
+                                    .icon(IconName::Link2)
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_path.clone(),
+                                        ));
+                                    }),
+                            );
+                            let agent_workspace = system_workspace.clone();
+                            let agent_path = path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("agent.add_to_agent"))
+                                    .icon(IconName::Bot)
+                                    .on_click(move |_, window, cx| {
+                                        _ = agent_workspace.update(cx, |ws, cx| {
+                                            ws.attach_path_to_agent(
+                                                Path::new(&agent_path),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            let mut worktree_items = Vec::new();
+                            for (paths, staged, label) in [
+                                (&stage, true, t!("git.stage_file")),
+                                (&unstage, false, t!("git.unstage")),
+                            ] {
+                                if !paths.is_empty() {
                                     let view = menu_view.clone();
-                                    let docs_path = path.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(t!("tabs.open_in_docs"))
-                                            .icon(IconName::BookOpen)
+                                    let paths = paths.clone();
+                                    worktree_items.push(
+                                        PopupMenuItem::new(label)
+                                            .icon(if staged {
+                                                IconName::Plus
+                                            } else {
+                                                IconName::Minus
+                                            })
+                                            .disabled(stage_busy)
                                             .on_click(move |_, window, cx| {
-                                                _ = view.update(cx, |panel, cx| {
-                                                    panel
-                                                        .open_diff_markdown(&docs_path, window, cx);
+                                                _ = view.update(cx, |this, cx| {
+                                                    this.stage_files(
+                                                        paths.clone(),
+                                                        staged,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 });
                                             }),
                                     );
                                 }
-                                menu = append_system_menu(
-                                    menu,
-                                    Path::new(&path),
-                                    false,
-                                    historical,
-                                    &system_workspace,
-                                    cx,
-                                );
-                                let copy_path = path.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(t!("git.copy_file_path"))
-                                        .icon(IconName::Link2)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_path.clone(),
-                                            ));
-                                        }),
-                                );
-                                let mut worktree_items = Vec::new();
-                                for (paths, staged, label) in [
-                                    (&stage, true, t!("git.stage_file")),
-                                    (&unstage, false, t!("git.unstage")),
-                                ] {
-                                    if !paths.is_empty() {
-                                        let view = menu_view.clone();
-                                        let paths = paths.clone();
-                                        worktree_items.push(
-                                            PopupMenuItem::new(label)
-                                                .icon(if staged {
-                                                    IconName::Plus
-                                                } else {
-                                                    IconName::Minus
-                                                })
-                                                .disabled(stage_busy)
-                                                .on_click(move |_, window, cx| {
-                                                    _ = view.update(cx, |this, cx| {
-                                                        this.stage_files(
-                                                            paths.clone(),
-                                                            staged,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
-                                        );
-                                    }
+                            }
+                            worktree_items.extend(worktree_restore_items(
+                                &menu_view,
+                                &menu_detail,
+                                &[ix],
+                                &path,
+                                false,
+                                cx,
+                            ));
+                            let revision_items =
+                                revision_restore_items(&menu_view, &menu_detail, ix, cx);
+                            let has_worktree_items = !worktree_items.is_empty();
+                            if has_worktree_items {
+                                menu = menu.separator();
+                                for item in worktree_items {
+                                    menu = menu.item(item);
                                 }
-                                worktree_items.extend(worktree_restore_items(
-                                    &menu_view,
-                                    &menu_detail,
-                                    &[ix],
-                                    &path,
-                                    false,
-                                    cx,
-                                ));
-                                let revision_items =
-                                    revision_restore_items(&menu_view, &menu_detail, ix, cx);
-                                let has_worktree_items = !worktree_items.is_empty();
-                                if has_worktree_items {
-                                    menu = menu.separator();
-                                    for item in worktree_items {
-                                        menu = menu.item(item);
-                                    }
-                                }
-                                append_revision_restore_submenu(
-                                    menu,
-                                    revision_items,
-                                    !has_worktree_items,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .into_any_element()
+                            }
+                            append_revision_restore_submenu(
+                                menu,
+                                revision_items,
+                                !has_worktree_items,
+                                window,
+                                cx,
+                            )
+                        })
+                        .into_any_element()
                     }
                 })
             },

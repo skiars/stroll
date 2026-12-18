@@ -23,6 +23,7 @@ actions!(
 pub(super) struct TreeDrag {
     pub(super) repo: Arc<Repository>,
     pub(super) path: PathBuf,
+    pub(super) directory: bool,
 }
 
 impl Render for TreeDrag {
@@ -1836,19 +1837,17 @@ mod tests {
     }
 }
 
-pub(super) fn tree_drag_source(
+pub(super) fn tree_path_drag_source(
     row: Stateful<Div>,
-    entry: &Entry,
-    repo: Option<&Arc<Repository>>,
+    path: PathBuf,
+    directory: bool,
+    repo: &Arc<Repository>,
 ) -> Stateful<Div> {
-    let Some(repo) = repo else {
-        return row;
-    };
-    let directory = entry.directory;
     row.on_drag(
         TreeDrag {
             repo: repo.clone(),
-            path: entry.path.clone(),
+            path,
+            directory,
         },
         |drag, _, _, cx| cx.new(|_| drag.clone()),
     )
@@ -1858,10 +1857,22 @@ pub(super) fn tree_drag_source(
             path.symlink_metadata().ok()?;
             let path = paths::simplified(&path);
             Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                path, directory,
+                path,
+                drag.directory,
             )])))
         })
     })
+}
+
+pub(super) fn tree_drag_source(
+    row: Stateful<Div>,
+    entry: &Entry,
+    repo: Option<&Arc<Repository>>,
+) -> Stateful<Div> {
+    let Some(repo) = repo else {
+        return row;
+    };
+    tree_path_drag_source(row, entry.path.clone(), entry.directory, repo)
 }
 
 pub(super) type DropHover = Rc<RefCell<Option<(PathBuf, bool)>>>;

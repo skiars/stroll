@@ -1691,6 +1691,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.view == WorkspaceView::Git {
+            if let Some(fallback) = fallback.filter(|focus| self.focus.contains(focus, window)) {
+                fallback.focus(window, cx);
+            } else if let Some(git) = &self.git {
+                git.update(cx, |panel, cx| panel.focus(window, cx));
+            } else {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         if self.view == WorkspaceView::Docs {
             if let Some(fallback) = fallback.filter(|focus| self.focus.contains(focus, window)) {
                 fallback.focus(window, cx);

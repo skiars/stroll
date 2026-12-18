@@ -1508,6 +1508,12 @@ impl Workspace {
             let path = &self.tree.tree_keyboard_path;
             return (!path.as_os_str().is_empty()).then(|| path.clone());
         }
+        if self.view == WorkspaceView::Git {
+            return self
+                .git
+                .as_ref()
+                .and_then(|panel| panel.read(cx).vim_agent_attach_target(window, cx));
+        }
         if self.view == WorkspaceView::Docs {
             return self
                 .doc
@@ -1797,11 +1803,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.view == WorkspaceView::Git {
-            return self.git.as_ref().is_some_and(|panel| {
+            let moved = self.git.as_ref().is_some_and(|panel| {
                 panel.update(cx, |panel, cx| {
                     panel.vim_focus_adjacent_pane(key, window, cx)
                 })
             });
+            if moved {
+                return true;
+            }
+            if key == "l" && self.agent_panel_open() {
+                self.focus_open_agent_panel(window, cx);
+                return true;
+            }
+            return false;
         }
         let in_tree = self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none();
         let in_source = self.vim_source(window, cx).is_some();
@@ -1895,18 +1909,6 @@ impl Workspace {
             "down" => (Axis::Vertical, PANE_RESIZE_STEP),
             _ => return false,
         };
-        if self.view == WorkspaceView::Git {
-            return axis == Axis::Horizontal
-                && self.git.as_ref().is_some_and(|panel| {
-                    panel.update(cx, |panel, cx| panel.vim_resize_pane(delta, window, cx))
-                });
-        }
-        if self.terminal_focused(window, cx) {
-            return axis == Axis::Vertical
-                && !self.terminal_composing(cx)
-                && self.move_terminal_divider(delta, window, cx);
-        }
-
         if self.agent_panel_focused(window, cx) {
             if self.agent_panel_has_modal_overlay(cx)
                 || self.agent_panel_text_input_focused(window, cx)
@@ -1938,6 +1940,25 @@ impl Workspace {
                 return true;
             }
             return false;
+        }
+        if self.view == WorkspaceView::Git {
+            let agent_width = if self.agent_panel_open() {
+                self.agent_rail_width(window)
+            } else {
+                px(0.)
+            };
+            let available_width = (window.viewport_size().width - agent_width).max(px(0.));
+            return axis == Axis::Horizontal
+                && self.git.as_ref().is_some_and(|panel| {
+                    panel.update(cx, |panel, cx| {
+                        panel.vim_resize_pane(delta, available_width, window, cx)
+                    })
+                });
+        }
+        if self.terminal_focused(window, cx) {
+            return axis == Axis::Vertical
+                && !self.terminal_composing(cx)
+                && self.move_terminal_divider(delta, window, cx);
         }
         let source = self.vim_source(window, cx);
         if source.is_some_and(|file| {
@@ -2045,6 +2066,19 @@ impl Workspace {
             }
             return match key.key.as_str() {
                 "h" => {
+                    if self.view == WorkspaceView::Git {
+                        let available_width = (window.viewport_size().width
+                            - self.agent_rail_width(window))
+                        .max(px(0.));
+                        if let Some(panel) = &self.git {
+                            panel.update(cx, |panel, cx| {
+                                panel.vim_focus_from_right(available_width, window, cx);
+                            });
+                        } else {
+                            self.focus.focus(window, cx);
+                        }
+                        return true;
+                    }
                     let preview = self.view == WorkspaceView::Editor
                         && self.active_editor_preview_mode()
                             == crate::session::EditorPreviewMode::Split;

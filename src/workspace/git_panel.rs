@@ -380,7 +380,7 @@ impl Render for GitPane {
         self.panel
             .update(cx, |panel, cx| {
                 let colors = Palette::for_mode(cx.theme().mode);
-                let layout = panel.layout(window.viewport_size().width);
+                let layout = panel.layout(panel.available_width(window, cx));
                 match self.kind {
                     PaneKind::History => panel
                         .history_panel(
@@ -1637,7 +1637,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.layout(window.viewport_size().width).show_history
+        if self.layout(self.available_width(window, cx)).show_history
             && self.history_page_error.is_none()
             && self.history_error.is_none()
             && self.commits.len() + usize::from(self.show_worktree_history_row()) == count
@@ -1741,16 +1741,30 @@ impl GitPanel {
         true
     }
 
+    pub(super) fn vim_focus_from_right(
+        &mut self,
+        available_width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout(available_width).show_tree {
+            self.focus_vim_file_tree(window, cx);
+        } else {
+            self.focus(window, cx);
+        }
+    }
+
     pub(super) fn vim_resize_pane(
         &mut self,
         delta: Pixels,
+        available_width: Pixels,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.vim_focused(window, cx) {
             return false;
         }
-        let width = window.viewport_size().width;
+        let width = available_width;
         let layout = self.layout(width);
         let edge = if self.history_focus.is_focused(window) {
             HandleEdge::Trailing
@@ -3027,7 +3041,7 @@ impl GitPanel {
             .filter(|_| self.source_history.is_some())
             .and_then(|oid| self.source_history_position(oid));
         self.load_review_at(selection, position.is_some(), position, false, window, cx);
-        if window.viewport_size().width < px(850.) {
+        if self.available_width(window, cx) < px(850.) {
             self.layout.compact_pane = CompactPane::HistoryDismissed;
             cx.notify();
         }
@@ -3127,6 +3141,19 @@ impl GitPanel {
         cx.notify();
     }
 
+    fn available_width(&self, window: &Window, cx: &App) -> Pixels {
+        let viewport = window.viewport_size().width;
+        let agent_width = self
+            .workspace
+            .read_with(cx, |ws, _| {
+                ws.agent_panel_open()
+                    .then(|| ws.agent_rail_width(window))
+                    .unwrap_or(px(0.))
+            })
+            .unwrap_or(px(0.));
+        (viewport - agent_width).max(px(0.))
+    }
+
     fn layout(&self, width: Pixels) -> PaneLayout {
         let history = Self::clamp_history_width(self.layout.history_width, width);
         let tree = Self::clamp_tree_width(self.layout.tree_width, width);
@@ -3155,7 +3182,7 @@ impl GitPanel {
 
 impl Render for GitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = window.viewport_size().width;
+        let width = self.available_width(window, cx);
         let layout = self.layout(width);
         if !layout.show_tree && self.tree_followed_row.take().is_some() {
             App::notify(cx, self.tree_pane.entity_id());

@@ -1394,20 +1394,6 @@ impl Workspace {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
         }
-        let was_git = self.view == WorkspaceView::Git;
-        if was_git {
-            self.switch_view(WorkspaceView::Editor, window, cx);
-        }
-        if was_git && self.agent_panel_open() {
-            if self.session.agent_lean_layout == Some(RightInspectorLayout::Tabbed) {
-                self.session.agent_lean_active_tab = Some(RightInspectorTab::Agent);
-                self.window_session.session_revision += 1;
-            }
-            self.ensure_agent_started(window, cx);
-            self.focus_open_agent_panel(window, cx);
-            cx.notify();
-            return;
-        }
         let opening = !self.agent_panel_open();
         if opening {
             if let Some(prev) = window
@@ -1504,9 +1490,6 @@ impl Workspace {
     ) {
         if self.standalone_state.standalone || self.repository.is_none() {
             return;
-        }
-        if self.view == WorkspaceView::Git {
-            self.switch_view(WorkspaceView::Editor, window, cx);
         }
         if self.session.agent_open != Some(true) {
             if let Some(prev) = window
@@ -1670,7 +1653,7 @@ impl Workspace {
             && self
                 .repository
                 .as_ref()
-                .is_some_and(|repo| Arc::ptr_eq(repo, &drag.repo))
+                .is_some_and(|repo| Arc::ptr_eq(repo, &drag.repo) || repo.same_worktree(&drag.repo))
     }
 
     pub(super) fn accepts_agent_tab_drag(&self, drag: &TabDrag, entity_id: EntityId) -> bool {
@@ -1694,7 +1677,9 @@ impl Workspace {
             return;
         }
         let mut display = self.agent_display_path(&drag.path);
-        if drag.repo.children.contains_key(&drag.path) && !display.ends_with('/') {
+        if (drag.directory || drag.repo.children.contains_key(&drag.path))
+            && !display.ends_with('/')
+        {
             display.push('/');
         }
         self.attach_and_insert_agent_path(display, window, cx);

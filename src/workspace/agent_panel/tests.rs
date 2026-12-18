@@ -3745,26 +3745,69 @@ fn agent_panel_vim_shortcuts_and_focus_restoration() -> Result<()> {
         },
     )?;
 
-    // Switching to Git view and pressing Ctrl+Shift+A returns to Editor keeping Agent panel open.
+    // Switching to Git view keeps Agent panel open inside Git view; toggling closes and restores Git focus.
     visual.simulate_keystrokes("ctrl-3");
-    wait(visual, "switched to git view", |visual| {
-        visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Git)
-    })?;
+    wait(
+        visual,
+        "switched to git view keeping agent panel open",
+        |visual| {
+            visual
+                .debug_bounds("workspace-git-with-inspector")
+                .is_some()
+                && visual.debug_bounds("agent-panel").is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Git && ws.agent_panel_open()
+                })
+        },
+    )?;
     visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "agent panel closed inside git view and focus restored to git panel",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_none()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Git
+                        && !ws.agent_panel_open()
+                        && ws
+                            .git
+                            .as_ref()
+                            .is_some_and(|panel| panel.read(cx).vim_focused(window, cx))
+                })
+        },
+    )?;
+    visual.simulate_keystrokes(toggle_key);
+    wait(
+        visual,
+        "agent panel reopened and focused inside git view",
+        |visual| {
+            visual
+                .debug_bounds("workspace-git-with-inspector")
+                .is_some()
+                && visual.debug_bounds("agent-panel").is_some()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Git
+                        && ws.agent_panel_open()
+                        && ws.agent_panel_focused(window, cx)
+                })
+        },
+    )?;
+
+    // Switching back to Editor keeps Agent panel open, and toggling closes and restores focus to editor.
+    visual.simulate_keystrokes("ctrl-2");
     wait(
         visual,
         "returned to editor from git view keeping agent panel open",
         |visual| {
-            visual.update(|window, cx| {
+            visual.update(|_, cx| {
                 let ws = workspace.read(cx);
-                ws.view == WorkspaceView::Editor
-                    && ws.agent_panel_open()
-                    && ws.agent_panel_focused(window, cx)
+                ws.view == WorkspaceView::Editor && ws.agent_panel_open()
             })
         },
     )?;
-
-    // Pressing Ctrl+Shift+A again closes Agent panel and restores focus to editor.
     visual.simulate_keystrokes(toggle_key);
     wait(
         visual,
@@ -9854,6 +9897,305 @@ fn agent_panel_docs_view_panel_and_docs_tree_drag() -> Result<()> {
                     })
         })
     })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_git_view_panel_tree_drag_and_vim_navigation() -> Result<()> {
+    use gpui::MouseMoveEvent;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("README.md"), "# Project Docs\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+    fs::write(root.join("README.md"), "# Project Docs\n\nUpdated.\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 2 }\n")?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[keyboard]\nvim_mode = true\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    visual.simulate_resize(size(px(1440.), px(720.)));
+    let visual = &mut visual;
+
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent closed before git test", |visual| {
+        visual.debug_bounds("agent-panel").is_none()
+    })?;
+
+    // Switch to Git view and wait for the worktree tree rows to appear.
+    visual.simulate_keystrokes("ctrl-3");
+    wait(visual, "git view and tree rows ready", |visual| {
+        visual.debug_bounds("git-tree-row:folder:src").is_some()
+            && visual
+                .debug_bounds("git-tree-row:file:src/lib.rs")
+                .is_some()
+            && visual.update(|_, cx| workspace.read(cx).view == WorkspaceView::Git)
+    })?;
+    let git_full_width = visual
+        .debug_bounds("file-drop-content")
+        .expect("git file-drop-content bounds present")
+        .size
+        .width;
+
+    // Confirm View menu exposes ToggleAgentPanel unchecked, and open via its action.
+    let toggle_action = visual.update(|_, cx| {
+        let view_menu =
+            crate::workspace::app_menu::build_app_menus_for_workspace(workspace.read(cx), cx)
+                .into_iter()
+                .find(|m| m.name.as_ref() == rust_i18n::t!("menu.view").as_ref())
+                .expect("View menu present");
+        view_menu
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                gpui::MenuItem::Action {
+                    action, checked, ..
+                } if action.as_any().is::<ToggleAgentPanel>() => {
+                    assert!(
+                        !checked,
+                        "ToggleAgentPanel must start unchecked in View menu"
+                    );
+                    Some(action)
+                }
+                _ => None,
+            })
+            .expect("View menu must contain ToggleAgentPanel item")
+    });
+    visual.update(|window, cx| window.dispatch_action(toggle_action.boxed_clone(), cx));
+    wait(
+        visual,
+        "agent panel opens inside Git view without switching to Editor",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_some()
+                && visual
+                    .debug_bounds("workspace-git-with-inspector")
+                    .is_some()
+                && visual
+                    .debug_bounds("git-tree-row:file:src/lib.rs")
+                    .is_some()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    let checked = crate::workspace::app_menu::build_app_menus_for_workspace(ws, cx)
+                        .into_iter()
+                        .find(|m| m.name.as_ref() == rust_i18n::t!("menu.view").as_ref())
+                        .and_then(|m| {
+                            m.items.into_iter().find_map(|item| match item {
+                                gpui::MenuItem::Action {
+                                    action, checked, ..
+                                } if action.as_any().is::<ToggleAgentPanel>() => Some(checked),
+                                _ => None,
+                            })
+                        });
+                    ws.view == WorkspaceView::Git
+                        && ws.agent_panel_open()
+                        && ws.agent_panel_focused(window, cx)
+                        && checked == Some(true)
+                })
+        },
+    )?;
+
+    let git_narrow_width = visual
+        .debug_bounds("file-drop-content")
+        .expect("git file-drop-content bounds present with agent panel")
+        .size
+        .width;
+    assert!(
+        git_narrow_width < git_full_width,
+        "git file-drop-content width must shrink when Agent panel opens ({git_narrow_width:?} < {git_full_width:?})"
+    );
+
+    // 1. Drag a file row from Git's changed-files tree into Agent panel.
+    let file_center = visual
+        .debug_bounds("git-tree-row:file:src/lib.rs")
+        .unwrap()
+        .center();
+    let agent_center = visual.debug_bounds("agent-panel").unwrap().center();
+    visual.simulate_event(MouseDownEvent {
+        position: file_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: point(file_center.x + px(12.), file_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: agent_center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        position: agent_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    wait(visual, "git tree file dropped into agent panel", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Git
+                && ws
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .contains("src/lib.rs ")
+                && ws
+                    .agent_panel
+                    .attachments
+                    .contains(&super::ContextAttachment::File {
+                        path: "src/lib.rs".into(),
+                    })
+        })
+    })?;
+
+    // 2. Drag a folder row from Git's changed-files tree into Agent panel.
+    let folder_center = visual
+        .debug_bounds("git-tree-row:folder:src")
+        .unwrap()
+        .center();
+    let agent_center = visual.debug_bounds("agent-panel").unwrap().center();
+    visual.simulate_event(MouseDownEvent {
+        position: folder_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: point(folder_center.x + px(12.), folder_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseMoveEvent {
+        position: agent_center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        position: agent_center,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    wait(
+        visual,
+        "git tree folder dropped into agent panel",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Git
+                    && ws
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .value()
+                        .contains("src/ ")
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .contains(&super::ContextAttachment::File {
+                            path: "src/".into(),
+                        })
+            })
+        },
+    )?;
+
+    // 3. Vim Ctrl+h moves focus from Agent panel back to Git's rightmost pane (tree), and Ctrl+l returns.
+    visual.simulate_keystrokes("ctrl-h");
+    wait(
+        visual,
+        "ctrl-h moves focus from agent panel back to git panel",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Git
+                    && !ws.agent_panel_focused(window, cx)
+                    && ws
+                        .git
+                        .as_ref()
+                        .is_some_and(|panel| panel.read(cx).vim_focused(window, cx))
+            })
+        },
+    )?;
+    visual.simulate_keystrokes("ctrl-l");
+    wait(
+        visual,
+        "ctrl-l moves focus from git rightmost pane back to agent panel",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Git && ws.agent_panel_focused(window, cx)
+            })
+        },
+    )?;
+
+    // 4. Ctrl+k moves focus to transcript and Ctrl+Left widens the Agent panel inside Git view.
+    let initial_width = visual.update(|window, cx| workspace.read(cx).agent_rail_width(window));
+    visual.simulate_keystrokes("ctrl-k");
+    visual.simulate_keystrokes("ctrl-left");
+    wait(
+        visual,
+        "ctrl-left widens agent panel while staying on git view",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Git && ws.agent_rail_width(window) > initial_width
+            })
+        },
+    )?;
+
+    // 5. attach_path_to_agent from Git view keeps WorkspaceView::Git active.
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.attach_path_to_agent(Path::new("README.md"), true, window, cx);
+        });
+    });
+    wait(
+        visual,
+        "attach_path_to_agent adds attachment while staying on git view",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.view == WorkspaceView::Git
+                    && ws
+                        .agent_panel
+                        .attachments
+                        .contains(&super::ContextAttachment::File {
+                            path: "README.md".into(),
+                        })
+            })
+        },
+    )?;
+
+    // 6. Toggling via View menu action closes Agent panel and restores focus to GitPanel.
+    visual.update(|window, cx| window.dispatch_action(toggle_action.boxed_clone(), cx));
+    wait(
+        visual,
+        "agent panel closes in git view and restores focus to git panel",
+        |visual| {
+            visual.debug_bounds("agent-panel").is_none()
+                && visual.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    ws.view == WorkspaceView::Git
+                        && !ws.agent_panel_open()
+                        && ws
+                            .git
+                            .as_ref()
+                            .is_some_and(|panel| panel.read(cx).vim_focused(window, cx))
+                })
+        },
+    )?;
 
     Ok(())
 }
