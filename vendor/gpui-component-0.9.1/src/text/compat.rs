@@ -296,6 +296,19 @@ impl TextView {
         self.inner = self.inner.on_image_context_menu(f);
         self
     }
+    /// Like [`Self::on_image_context_menu`], with a shared handler.
+    #[doc(hidden)]
+    pub fn shared_image_context_menu_handler(
+        mut self,
+        f: Arc<
+            dyn Fn(&SharedString, Option<&SharedString>, &ClickEvent, &mut Window, &mut App)
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        self.inner = self.inner.shared_image_context_menu_handler(f);
+        self
+    }
     /// Shows an application-supplied tooltip after the pointer rests over a link for 300 ms.
     pub fn link_tooltip<F>(mut self, builder: F) -> Self
     where

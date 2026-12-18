@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::{
     ai::{DocumentTranslations, document_prose_keys},
-    doc_graphics::{self, GraphicKind, Graphics},
+    doc_graphics::{self, DiagramPreviewFn, GraphicDisplayMode, GraphicKind, Graphics},
     paths,
     repository::{
         Entry, Repository, decode_markdown,
@@ -327,7 +327,8 @@ impl PreparedDocument {
         } else {
             Vec::new()
         };
-        let (extensions, graphics) = prepared_markdown_extensions(&ast, &source, false);
+        let (extensions, graphics) =
+            prepared_markdown_extensions(&ast, &source, GraphicDisplayMode::Document);
         let numbers: HashMap<_, _> = headings
             .iter()
             .filter_map(|heading| Some((heading.source.start, heading.number.clone()?)))
@@ -373,7 +374,7 @@ impl PreparedDocument {
 fn prepared_markdown_extensions(
     ast: &Node,
     source: &str,
-    compact: bool,
+    mode: GraphicDisplayMode,
 ) -> (MarkdownExtensions, Arc<Graphics>) {
     let mut graphics = Graphics::default();
     let mut task_cells = HashMap::new();
@@ -394,7 +395,7 @@ fn prepared_markdown_extensions(
         }
     });
     let graphics = Arc::new(graphics);
-    let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone(), compact))
+    let extensions = markdown_alerts::register(doc_graphics::extensions(graphics.clone(), mode))
         .blockquote_left_rule(markdown_alerts::RAIL_WIDTH)
         .plugin(TaskTable(task_cells));
     (extensions, graphics)
@@ -404,9 +405,7 @@ pub(crate) fn needs_rich_markdown_extensions(source: &str) -> bool {
     if source.contains('$') || source.contains("\\[") || source.contains("\\(") {
         return true;
     }
-    if (source.contains("```") && (source.contains("mermaid") || source.contains("svg")))
-        || source.contains("~~~")
-    {
+    if source.contains("```") && source.contains("mermaid") || source.contains("~~~") {
         return true;
     }
     if source.contains("[!NOTE]")
@@ -429,7 +428,8 @@ fn rich_hover_markdown_parts(
         return None;
     }
     let ast = parse_markdown(source).ok()?;
-    let (extensions, graphics) = prepared_markdown_extensions(&ast, source, true);
+    let (extensions, graphics) =
+        prepared_markdown_extensions(&ast, source, GraphicDisplayMode::Hover);
     graphics.observe(move |_, cx| {
         _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
     });
@@ -445,12 +445,26 @@ pub(crate) fn hover_markdown_extensions(
         .unwrap_or_default()
 }
 
-pub(crate) fn build_hover_text_view(
+pub(crate) fn build_panel_text_view(
     source: impl Into<SharedString>,
+    on_graphics_ready: impl Fn(&mut App) + Send + Sync + 'static,
+    on_diagram_preview: Option<Arc<DiagramPreviewFn>>,
     cx: &mut Context<TextViewState>,
 ) -> (TextViewState, MarkdownExtensions) {
     let source = source.into();
-    if let Some((ast, extensions)) = rich_hover_markdown_parts(source.as_ref(), cx.weak_entity()) {
+    if needs_rich_markdown_extensions(source.as_ref())
+        && let Ok(ast) = parse_markdown(source.as_ref())
+    {
+        let (extensions, graphics) =
+            prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
+        if let Some(preview) = on_diagram_preview {
+            graphics.set_diagram_preview(preview);
+        }
+        let text = cx.weak_entity();
+        graphics.observe(move |_, cx| {
+            _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
+            on_graphics_ready(cx);
+        });
         let prepared = PreparedMarkdown::from_mdast(source, ast, extensions.clone());
         return (
             TextViewState::from_prepared_markdown(prepared, cx),
@@ -1421,6 +1435,16 @@ impl DocReader {
         document.graphics.observe(move |offsets, cx| {
             _ = reader.update(cx, |reader, cx| reader.refresh_graphic_layout(offsets, cx));
         });
+        if workspace.upgrade().is_some() {
+            let preview_ws = workspace.clone();
+            document
+                .graphics
+                .set_diagram_preview(Arc::new(move |source, title, window, cx| {
+                    _ = preview_ws.update(cx, |workspace, cx| {
+                        workspace.open_image_preview(source, title, window, cx);
+                    });
+                }));
+        }
         let mut reader = Self {
             typography: crate::config::Docs::default(),
             root,
@@ -2392,7 +2416,7 @@ impl Render for DocReader {
                     code.code(),
                     "docs-code-lang",
                     "docs-copy-code",
-                    false,
+                    true,
                     cx,
                 )
             });
@@ -2520,39 +2544,62 @@ pub(crate) fn code_block_overlay(
     let theme = cx.theme();
     let colors = Palette::for_mode(theme.mode);
     let micro_size = (theme.font_size - px(1.5)).max(px(10.5));
+    let copy_button = compact_icon_button("copy-code", IconName::Copy, t!("docs.copy_code"))
+        .debug_selector(move || copy_selector.into())
+        .size(px(18.))
+        .opacity(0.)
+        .group_hover(gpui_component::text::CODE_BLOCK_HOVER_GROUP, |s| {
+            s.opacity(1.)
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+            if show_toast {
+                crate::workspace::toast::info(window, cx, t!("messages.copied"));
+            }
+        });
+
     h_flex()
         .id("code-block-overlay")
         .items_center()
         .gap_1()
-        .pl_1p5()
-        .pr_0p5()
+        .px(px(2.))
         .py(px(1.))
-        .rounded(px(5.))
-        .opacity(0.42)
-        .hover(move |s| s.opacity(1.0).bg(colors.elevated.opacity(0.86)))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .group_hover(gpui_component::text::CODE_BLOCK_HOVER_GROUP, move |s| {
+            s.bg(colors.elevated.opacity(0.94))
+                .border_color(colors.border)
+        })
+        .hover(move |s| {
+            s.bg(colors.elevated.opacity(0.94))
+                .border_color(colors.border)
+        })
+        .child(copy_button)
         .when_some(lang, |bar, lang| {
             bar.child(
                 div()
                     .debug_selector(move || lang_selector.into())
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(colors.border.opacity(0.55))
+                    .bg(colors.soft.opacity(0.88))
                     .font_family(theme.font_family.clone())
                     .text_size(micro_size)
+                    .line_height(px(14.))
                     .text_color(colors.muted)
+                    .group_hover(gpui_component::text::CODE_BLOCK_HOVER_GROUP, move |s| {
+                        s.bg(transparent_black())
+                            .border_color(transparent_black())
+                            .text_color(colors.ink)
+                    })
                     .child(lang),
             )
         })
-        .child(
-            compact_icon_button("copy-code", IconName::Copy, t!("docs.copy_code"))
-                .debug_selector(move || copy_selector.into())
-                .size(px(18.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                    if show_toast {
-                        crate::workspace::toast::info(window, cx, t!("messages.copied"));
-                    }
-                }),
-        )
         .into_any_element()
 }
 

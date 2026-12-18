@@ -948,25 +948,41 @@ pub(super) fn attach_agent_path_hover(
     line: Option<u32>,
     placement: Placement,
 ) -> Stateful<Div> {
-    trigger.managed_interactive_tooltip(move |bounds, _, _| {
-        let target = match line {
-            Some(line) => format!("{path}#L{line}"),
-            None => path.clone(),
-        };
-        let source = crate::docs::link_preview::LinkPreviewSource::for_agent(
-            repository.clone(),
-            workspace.clone(),
-        );
-        let target_shared = SharedString::from(target);
-        let view = OnceCell::new();
-        Some(
-            TooltipRequest::new(bounds, move |window, cx| {
-                view.get_or_init(|| source.agent_link_tooltip_view(&target_shared, window, cx))
-                    .clone()
-            })
-            .with_placement(placement),
-        )
-    })
+    let menu_ws = workspace.clone();
+    let menu_path = path.clone();
+    trigger
+        .on_aux_click(move |event, window, cx| {
+            if event.is_right_click() {
+                cx.stop_propagation();
+                show_agent_repo_path_context_menu(
+                    menu_ws.clone(),
+                    menu_path.clone(),
+                    line,
+                    event.position(),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .managed_interactive_tooltip(move |bounds, _, _| {
+            let target = match line {
+                Some(line) => format!("{path}#L{line}"),
+                None => path.clone(),
+            };
+            let source = crate::docs::link_preview::LinkPreviewSource::for_agent(
+                repository.clone(),
+                workspace.clone(),
+            );
+            let target_shared = SharedString::from(target);
+            let view = OnceCell::new();
+            Some(
+                TooltipRequest::new(bounds, move |window, cx| {
+                    view.get_or_init(|| source.agent_link_tooltip_view(&target_shared, window, cx))
+                        .clone()
+                })
+                .with_placement(placement),
+            )
+        })
 }
 
 pub(crate) fn clamp_agent_width(
@@ -4671,19 +4687,90 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn open_agent_link(
-        &mut self,
-        href: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn resolve_file_url_target(&self, trimmed: &str) -> AgentTargetResolution {
+        let Some(crate::docs::Destination::Local { path, fragment }) =
+            crate::docs::file_url_destination_for_repo(self.repository.as_deref(), trimmed)
+        else {
+            return AgentTargetResolution::Invalid;
+        };
+        let mut line_1_based = None;
+        let resolved = match self.resolve_local_link_path(path.clone()) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) => {
+                let not_found = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+                if not_found
+                    && fragment.is_none()
+                    && let Some(raw) = path.to_str()
+                    && let (stripped, Some(line)) =
+                        crate::docs::link_preview::split_path_and_line_spec(raw)
+                    && let Ok(fallback) = self.resolve_local_link_path(PathBuf::from(stripped))
+                {
+                    line_1_based = Some(line);
+                    Ok(fallback)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        match resolved {
+            Ok(resolved) => AgentTargetResolution::Resolved(self.build_local_agent_target(
+                resolved,
+                fragment,
+                line_1_based,
+            )),
+            Err(error) => AgentTargetResolution::FileError { path, error },
+        }
+    }
+
+    fn build_local_agent_target(
+        &self,
+        resolved: PathBuf,
+        fragment: Option<String>,
+        line_1_based: Option<u32>,
+    ) -> AgentLinkTarget {
+        let is_directory = if resolved.is_absolute() {
+            resolved.is_dir()
+        } else {
+            self.repository
+                .as_ref()
+                .is_some_and(|repo| repo.children.contains_key(&resolved))
+        };
+        let repo_relative = (!resolved.is_absolute()).then(|| resolved.clone());
+        let absolute = if resolved.is_absolute() {
+            Some(resolved.clone())
+        } else {
+            self.repository
+                .as_ref()
+                .map(|repo| repo.root.join(&resolved))
+        };
+        let is_markdown = !is_directory
+            && (self.is_effective_markdown(&resolved) || crate::docs::is_markdown(&resolved));
+        AgentLinkTarget::Local {
+            open_path: resolved,
+            repo_relative,
+            absolute,
+            fragment,
+            line_1_based,
+            is_directory,
+            is_markdown,
+        }
+    }
+
+    fn resolve_agent_link_target(&self, href: &str) -> AgentTargetResolution {
         let trimmed = href.trim();
         if trimmed.is_empty() {
-            return;
+            return AgentTargetResolution::Invalid;
         }
         if trimmed.starts_with("//") {
-            cx.open_url(&format!("https:{trimmed}"));
-            return;
+            return url::Url::parse(&format!("https:{trimmed}"))
+                .ok()
+                .map_or(AgentTargetResolution::Invalid, |url| {
+                    AgentTargetResolution::Resolved(AgentLinkTarget::External(url))
+                });
         }
         let has_drive = matches!(
             trimmed.as_bytes(),
@@ -4698,71 +4785,13 @@ impl Workspace {
                         .1
                         .is_none()))
         {
-            match url.scheme() {
+            return match url.scheme() {
                 "http" | "https" | "mailto" => {
-                    cx.open_url(url.as_str());
+                    AgentTargetResolution::Resolved(AgentLinkTarget::External(url))
                 }
-                "file" => {
-                    let Some(crate::docs::Destination::Local { path, fragment }) =
-                        crate::docs::file_url_destination_for_repo(
-                            self.repository.as_deref(),
-                            trimmed,
-                        )
-                    else {
-                        toast::warning(window, cx, t!("workspace.link_failed"));
-                        return;
-                    };
-                    let mut line_1_based = None;
-                    let resolved = match self.resolve_local_link_path(path.clone()) {
-                        Ok(resolved) => Ok(resolved),
-                        Err(error) => {
-                            let not_found = error.chain().any(|cause| {
-                                cause
-                                    .downcast_ref::<std::io::Error>()
-                                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                            });
-                            if not_found
-                                && fragment.is_none()
-                                && let Some(raw) = path.to_str()
-                                && let (stripped, Some(line)) =
-                                    crate::docs::link_preview::split_path_and_line_spec(raw)
-                                && let Ok(fallback) =
-                                    self.resolve_local_link_path(PathBuf::from(stripped))
-                            {
-                                line_1_based = Some(line);
-                                Ok(fallback)
-                            } else {
-                                Err(error)
-                            }
-                        }
-                    };
-                    match resolved {
-                        Ok(resolved) => {
-                            self.open_resolved_agent_target(
-                                resolved,
-                                fragment,
-                                line_1_based,
-                                window,
-                                cx,
-                            );
-                        }
-                        Err(error) => {
-                            toast::file_failure(
-                                self,
-                                toast::FileOperation::Open,
-                                &path,
-                                error,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    toast::warning(window, cx, t!("workspace.link_failed"));
-                }
-            }
-            return;
+                "file" => self.resolve_file_url_target(trimmed),
+                _ => AgentTargetResolution::Invalid,
+            };
         }
 
         let (raw_path, raw_fragment) = trimmed
@@ -4786,8 +4815,7 @@ impl Workspace {
             .decode_utf8()
             .unwrap_or(std::borrow::Cow::Borrowed(path_part));
         if decoded.is_empty() || decoded.contains('\0') {
-            toast::warning(window, cx, t!("workspace.link_failed"));
-            return;
+            return AgentTargetResolution::Invalid;
         }
         let target_path = Path::new(decoded.as_ref());
         let resolved = if target_path.is_absolute() {
@@ -4809,26 +4837,99 @@ impl Workspace {
                     {
                         rel
                     } else {
-                        toast::file_failure(
-                            self,
-                            toast::FileOperation::Open,
-                            target_path,
+                        return AgentTargetResolution::FileError {
+                            path: target_path.to_path_buf(),
                             error,
-                            window,
-                            cx,
-                        );
-                        return;
+                        };
                     }
                 }
             }
         } else {
             let Some(normalized) = normalize_agent_relative_path(target_path) else {
-                toast::warning(window, cx, t!("workspace.link_failed"));
-                return;
+                return AgentTargetResolution::Invalid;
             };
             normalized
         };
-        self.open_resolved_agent_target(resolved, fragment, line_1_based, window, cx);
+        AgentTargetResolution::Resolved(self.build_local_agent_target(
+            resolved,
+            fragment,
+            line_1_based,
+        ))
+    }
+
+    fn resolve_agent_repo_target(
+        &self,
+        rel_path: &str,
+        line_1_based: Option<u32>,
+    ) -> AgentTargetResolution {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return AgentTargetResolution::Invalid;
+        }
+        if trimmed
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        {
+            let mut res = self.resolve_file_url_target(trimmed);
+            if let AgentTargetResolution::Resolved(AgentLinkTarget::Local {
+                line_1_based: ref mut existing_line,
+                ..
+            }) = res
+                && existing_line.is_none()
+            {
+                *existing_line = line_1_based;
+            }
+            return res;
+        }
+        if Path::new(trimmed).is_absolute() {
+            let raw = PathBuf::from(trimmed);
+            return match self.resolve_local_link_path(raw.clone()) {
+                Ok(resolved) => AgentTargetResolution::Resolved(self.build_local_agent_target(
+                    resolved,
+                    None,
+                    line_1_based,
+                )),
+                Err(error) => AgentTargetResolution::FileError { path: raw, error },
+            };
+        }
+        let rel = trimmed.trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty() || rel == "." {
+            return AgentTargetResolution::Invalid;
+        }
+        AgentTargetResolution::Resolved(self.build_local_agent_target(
+            PathBuf::from(rel),
+            None,
+            line_1_based,
+        ))
+    }
+
+    pub(crate) fn open_agent_link(
+        &mut self,
+        href: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.resolve_agent_link_target(href) {
+            AgentTargetResolution::Resolved(AgentLinkTarget::External(url)) => {
+                cx.open_url(url.as_str());
+            }
+            AgentTargetResolution::Resolved(AgentLinkTarget::Local {
+                open_path,
+                fragment,
+                line_1_based,
+                ..
+            }) => {
+                self.open_resolved_agent_target(open_path, fragment, line_1_based, window, cx);
+            }
+            AgentTargetResolution::FileError { path, error } => {
+                toast::file_failure(self, toast::FileOperation::Open, &path, error, window, cx);
+            }
+            AgentTargetResolution::Invalid => {
+                if !href.trim().is_empty() {
+                    toast::warning(window, cx, t!("workspace.link_failed"));
+                }
+            }
+        }
     }
 
     pub(in crate::workspace) fn open_agent_repo_path(
@@ -4838,47 +4939,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = rel_path.trim();
-        if trimmed.is_empty() || trimmed == "." {
-            return;
-        }
-        if trimmed
-            .get(..7)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
-        {
-            let Some(crate::docs::Destination::Local { path, fragment }) =
-                crate::docs::file_url_destination_for_repo(self.repository.as_deref(), trimmed)
-            else {
-                toast::warning(window, cx, t!("workspace.link_failed"));
-                return;
-            };
-            match self.resolve_local_link_path(path.clone()) {
-                Ok(resolved) => {
-                    self.open_resolved_agent_target(resolved, fragment, line_1_based, window, cx);
-                }
-                Err(error) => {
-                    toast::file_failure(self, toast::FileOperation::Open, &path, error, window, cx);
-                }
+        match self.resolve_agent_repo_target(rel_path, line_1_based) {
+            AgentTargetResolution::Resolved(AgentLinkTarget::Local {
+                open_path,
+                fragment,
+                line_1_based,
+                ..
+            }) => {
+                self.open_resolved_agent_target(open_path, fragment, line_1_based, window, cx);
             }
-            return;
-        }
-        if Path::new(trimmed).is_absolute() {
-            let raw = PathBuf::from(trimmed);
-            match self.resolve_local_link_path(raw.clone()) {
-                Ok(resolved) => {
-                    self.open_resolved_agent_target(resolved, None, line_1_based, window, cx);
-                }
-                Err(error) => {
-                    toast::file_failure(self, toast::FileOperation::Open, &raw, error, window, cx);
-                }
+            AgentTargetResolution::FileError { path, error } => {
+                toast::file_failure(self, toast::FileOperation::Open, &path, error, window, cx);
             }
-            return;
+            AgentTargetResolution::Resolved(AgentLinkTarget::External(url)) => {
+                cx.open_url(url.as_str());
+            }
+            AgentTargetResolution::Invalid => {}
         }
-        let rel = trimmed.trim_start_matches("./").trim_end_matches('/');
-        if rel.is_empty() || rel == "." {
-            return;
+    }
+
+    fn open_agent_markdown_in_docs(
+        &mut self,
+        target: PathBuf,
+        fragment: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_document(target, fragment, window, cx);
+        if self.standalone_state.standalone {
+            self.sync_standalone_title(window, cx);
+            self.sync_standalone_watcher(window, cx);
         }
-        self.open_resolved_agent_target(PathBuf::from(rel), None, line_1_based, window, cx);
     }
 
     fn open_resolved_agent_target(
@@ -4908,6 +4999,33 @@ impl Workspace {
             }
             return;
         }
+        let flash_line = line_1_based.map(|line| line.max(1)).or_else(|| {
+            let is_md = self.is_effective_markdown(&target) || crate::docs::is_markdown(&target);
+            let frag = fragment.clone()?;
+            let pos = Self::fragment_source_position(is_md, frag)?;
+            match pos {
+                SourcePosition::Lsp(pos) => Some(pos.line + 1),
+                _ => None,
+            }
+        });
+        if self.view == WorkspaceView::Docs
+            && crate::docs::is_markdown(&target)
+            && flash_line.is_none()
+        {
+            self.open_agent_markdown_in_docs(target, fragment, window, cx);
+            return;
+        }
+        self.open_resolved_agent_in_editor(target, fragment, line_1_based, window, cx);
+    }
+
+    fn open_resolved_agent_in_editor(
+        &mut self,
+        target: PathBuf,
+        fragment: Option<String>,
+        line_1_based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut position = line_1_based
             .map(|line| SourcePosition::Lsp(lsp_types::Position::new(line.saturating_sub(1), 0)));
         let mut flash_line = line_1_based.map(|line| line.max(1));
@@ -4919,17 +5037,6 @@ impl Workspace {
             if let Some(SourcePosition::Lsp(pos)) = &position {
                 flash_line = Some(pos.line + 1);
             }
-        }
-        if self.view == WorkspaceView::Docs
-            && crate::docs::is_markdown(&target)
-            && flash_line.is_none()
-        {
-            self.navigate_document(target, fragment, window, cx);
-            if self.standalone_state.standalone {
-                self.sync_standalone_title(window, cx);
-                self.sync_standalone_watcher(window, cx);
-            }
-            return;
         }
         let origin = self
             .editor_preview_history_location(window, cx)
@@ -4954,6 +5061,185 @@ impl Workspace {
         );
         if let Some(line) = flash_line {
             self.try_apply_agent_flash(&target, line, cx);
+        }
+    }
+
+    fn build_agent_link_menu(
+        &self,
+        mut menu: gpui_component::menu::PopupMenu,
+        resolution: AgentTargetResolution,
+        raw_href: &str,
+        workspace: &WeakEntity<Self>,
+    ) -> gpui_component::menu::PopupMenu {
+        use gpui_component::menu::PopupMenuItem;
+
+        match resolution {
+            AgentTargetResolution::Resolved(AgentLinkTarget::External(url)) => {
+                let label = if url.scheme() == "mailto" {
+                    t!("terminal.open_link")
+                } else {
+                    t!("docs.open_in_browser")
+                };
+                let copy_url = url.to_string();
+                menu = menu.item(PopupMenuItem::link(label, url.as_str())).item(
+                    PopupMenuItem::new(t!("terminal.copy_link"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            toast::info(window, cx, t!("messages.copied"));
+                        }),
+                );
+                menu
+            }
+            AgentTargetResolution::Resolved(AgentLinkTarget::Local {
+                open_path,
+                repo_relative,
+                absolute,
+                fragment,
+                line_1_based,
+                is_directory,
+                is_markdown,
+            }) => {
+                if !is_directory {
+                    if is_markdown {
+                        let ws = workspace.clone();
+                        let path = open_path.clone();
+                        let frag = fragment.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(t!("tabs.open_in_docs"))
+                                .icon(IconName::BookOpen)
+                                .on_click(move |_, window, cx| {
+                                    _ = ws.update(cx, |this, cx| {
+                                        this.open_agent_markdown_in_docs(
+                                            path.clone(),
+                                            frag.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    let ws = workspace.clone();
+                    let path = open_path.clone();
+                    let frag = fragment.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("docs.open_in_workspace"))
+                            .icon(IconName::FileInput)
+                            .on_click(move |_, window, cx| {
+                                _ = ws.update(cx, |this, cx| {
+                                    this.open_resolved_agent_in_editor(
+                                        path.clone(),
+                                        frag.clone(),
+                                        line_1_based,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                if let Some(rel) = repo_relative.clone() {
+                    let ws = workspace.clone();
+                    let reveal_rel = rel.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("tabs.reveal_in_tree"))
+                            .icon(IconName::CircleDot)
+                            .on_click(move |_, window, cx| {
+                                _ = ws.update(cx, |this, cx| {
+                                    if this.view != WorkspaceView::Editor {
+                                        this.switch_view(WorkspaceView::Editor, window, cx);
+                                        if this.view != WorkspaceView::Editor {
+                                            return;
+                                        }
+                                    }
+                                    this.reveal_in_file_tree(
+                                        reveal_rel.clone(),
+                                        false,
+                                        false,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                    menu = self.system_tree_menu(menu, &rel, is_directory, false, false);
+                }
+                let copy_line_1_based = line_1_based.or_else(|| {
+                    fragment
+                        .as_deref()
+                        .and_then(crate::docs::line_fragment)
+                        .map(|zero| zero + 1)
+                });
+                if repo_relative.is_some() || absolute.is_some() || copy_line_1_based.is_some() {
+                    menu = menu.separator();
+                }
+                if let Some(rel) = &repo_relative {
+                    let display = crate::paths::display(rel);
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("tabs.copy_relative_path"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                                toast::info(window, cx, t!("messages.copied"));
+                            }),
+                    );
+                }
+                if let Some(line) = copy_line_1_based {
+                    let base = repo_relative.as_deref().unwrap_or(&open_path);
+                    let display = format!("{}:{line}", crate::paths::display(base));
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("editor.copy_path_and_line"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                                toast::path_and_line_copied(&display, window, cx);
+                            }),
+                    );
+                }
+                if let Some(abs) = &absolute {
+                    let display = crate::paths::display(abs);
+                    let label = if repo_relative.is_some() {
+                        t!("tabs.copy_absolute_path")
+                    } else {
+                        t!("docs.copy_path")
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).icon(IconName::Copy).on_click(
+                        move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                            toast::info(window, cx, t!("messages.copied"));
+                        },
+                    ));
+                }
+                if !is_directory && let Some(rel) = repo_relative {
+                    let ws = workspace.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t!("agent.add_to_agent"))
+                            .icon(IconName::Bot)
+                            .on_click(move |_, window, cx| {
+                                _ = ws.update(cx, |this, cx| {
+                                    this.attach_path_to_agent(&rel, true, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            }
+            AgentTargetResolution::FileError { .. } | AgentTargetResolution::Invalid => {
+                let raw = raw_href.trim().to_owned();
+                if !raw.is_empty() {
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("terminal.copy_link"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
+                                toast::info(window, cx, t!("messages.copied"));
+                            }),
+                    );
+                }
+                menu
+            }
         }
     }
 
@@ -7138,6 +7424,76 @@ fn take_fenced_block(input: &str) -> Option<(String, &str)> {
         content,
         after_close.strip_prefix('\n').unwrap_or(after_close),
     ))
+}
+
+enum AgentLinkTarget {
+    External(url::Url),
+    Local {
+        open_path: PathBuf,
+        repo_relative: Option<PathBuf>,
+        absolute: Option<PathBuf>,
+        fragment: Option<String>,
+        line_1_based: Option<u32>,
+        is_directory: bool,
+        is_markdown: bool,
+    },
+}
+
+enum AgentTargetResolution {
+    Resolved(AgentLinkTarget),
+    FileError { path: PathBuf, error: anyhow::Error },
+    Invalid,
+}
+
+pub(super) fn show_agent_link_context_menu(
+    workspace: WeakEntity<Workspace>,
+    href: SharedString,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let ws = workspace.clone();
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
+            let mut slot = Some(menu);
+            _ = ws.read_with(cx, |this, _| {
+                if let Some(menu) = slot.take() {
+                    let resolution = this.resolve_agent_link_target(href.as_ref());
+                    slot = Some(this.build_agent_link_menu(menu, resolution, href.as_ref(), &ws));
+                }
+            });
+            slot.expect("menu slot remains populated")
+        });
+        if !menu.read(cx).is_empty() {
+            gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);
+        }
+    });
+}
+
+pub(super) fn show_agent_repo_path_context_menu(
+    workspace: WeakEntity<Workspace>,
+    path: String,
+    line: Option<u32>,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let ws = workspace.clone();
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
+            let mut slot = Some(menu);
+            _ = ws.read_with(cx, |this, _| {
+                if let Some(menu) = slot.take() {
+                    let resolution = this.resolve_agent_repo_target(&path, line);
+                    slot = Some(this.build_agent_link_menu(menu, resolution, &path, &ws));
+                }
+            });
+            slot.expect("menu slot remains populated")
+        });
+        if !menu.read(cx).is_empty() {
+            gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);
+        }
+    });
 }
 
 fn normalize_agent_relative_path(path: &Path) -> Option<PathBuf> {

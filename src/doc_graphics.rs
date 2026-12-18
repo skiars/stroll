@@ -10,9 +10,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Font, Image, ImageContent, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, ParsedSvg, SharedString, Styled, StyledImage as _, SvgRenderer, Window,
-    canvas, div, img, px,
+    App, ClipboardItem, Font, Image, ImageContent, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, ParsedSvg,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, SvgRenderer, Window,
+    canvas, div, img, px, transparent_black,
 };
 use gpui_component::{
     ActiveTheme, ThemeMode, h_flex,
@@ -22,9 +23,22 @@ use gpui_component::{
         MarkdownPlugin, markdown_ast::Node,
     },
 };
+use gpui_kit_assets::IconName;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_svg::{SvgColorSyntax, SvgOptions, render_to_svg_with_color_syntax};
 use ratex_types::{color::Color, math_style::MathStyle};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GraphicDisplayMode {
+    Document,
+    Panel,
+    Hover,
+}
+
+pub(crate) type DiagramPreviewFn =
+    dyn Fn(ImageSource, SharedString, &mut Window, &mut App) + Send + Sync;
+
+const GRAPHIC_HOVER_GROUP: &str = "doc-graphic-block";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphicKind {
@@ -140,6 +154,7 @@ struct GeneratedGraphics {
     diagrams: HashMap<usize, DiagramPresentation>,
     pending: usize,
     observer: Option<Arc<GraphicObserver>>,
+    diagram_preview: Option<Arc<DiagramPreviewFn>>,
 }
 
 #[derive(Default)]
@@ -161,6 +176,14 @@ impl Graphics {
 
     pub(crate) fn observe(&self, refresh: impl Fn(&[usize], &mut App) + Send + Sync + 'static) {
         self.generated.lock().unwrap().observer = Some(Arc::new(refresh));
+    }
+
+    pub(crate) fn set_diagram_preview(&self, preview: Arc<DiagramPreviewFn>) {
+        self.generated.lock().unwrap().diagram_preview = Some(preview);
+    }
+
+    fn diagram_preview(&self) -> Option<Arc<DiagramPreviewFn>> {
+        self.generated.lock().unwrap().diagram_preview.clone()
     }
 
     pub(crate) fn reuse_ready(&self, previous: &Self, remap: impl Fn(usize) -> Option<usize>) {
@@ -339,7 +362,7 @@ impl Graphics {
     }
 }
 
-pub fn extensions(graphics: Arc<Graphics>, compact: bool) -> MarkdownExtensions {
+pub fn extensions(graphics: Arc<Graphics>, mode: GraphicDisplayMode) -> MarkdownExtensions {
     [
         GraphicKind::Diagram,
         GraphicKind::DisplayMath,
@@ -352,7 +375,7 @@ pub fn extensions(graphics: Arc<Graphics>, compact: bool) -> MarkdownExtensions 
             extensions.plugin(GraphicPlugin {
                 kind,
                 graphics: graphics.clone(),
-                compact,
+                mode,
             })
         },
     )
@@ -361,7 +384,7 @@ pub fn extensions(graphics: Arc<Graphics>, compact: bool) -> MarkdownExtensions 
 struct GraphicPlugin {
     kind: GraphicKind,
     graphics: Arc<Graphics>,
-    compact: bool,
+    mode: GraphicDisplayMode,
 }
 
 impl GraphicPlugin {
@@ -374,6 +397,28 @@ impl GraphicPlugin {
             diagram_fonts: (self.kind == GraphicKind::Diagram)
                 .then(|| DocumentFonts::inherit(window, cx)),
         }
+    }
+
+    fn preview_svg_for_diagram(
+        &self,
+        request: &GraphicRequest,
+        fallback_svg: &Arc<ParsedSvg>,
+    ) -> Arc<ParsedSvg> {
+        let base_request = GraphicRequest {
+            reflowed: false,
+            ..request.clone()
+        };
+        self.graphics
+            .generated
+            .lock()
+            .unwrap()
+            .images
+            .get(&base_request)
+            .and_then(|state| match state {
+                GraphicState::Ready(Ok(picture)) => Some(picture.image.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| fallback_svg.clone())
     }
 
     fn render_diagram(
@@ -399,7 +444,7 @@ impl GraphicPlugin {
         let mut completed = None;
         let picture = match self.graphics.state(&request) {
             GraphicState::Pending => {
-                next = Some(request);
+                next = Some(request.clone());
                 None
             }
             GraphicState::Ready(Ok(original)) if available > 0. => {
@@ -428,7 +473,7 @@ impl GraphicPlugin {
                         scale,
                         width: available,
                         dark: request.dark,
-                        fonts: request.diagram_fonts,
+                        fonts: request.diagram_fonts.clone(),
                     };
                     if next.is_none() {
                         completed = Some(presentation.clone());
@@ -441,11 +486,25 @@ impl GraphicPlugin {
             GraphicState::Ready(Ok(_)) => None,
             state => Some(Err(state)),
         };
-        let picture = match picture.or_else(|| fallback.map(Ok)) {
+        let resolved = picture.or_else(|| fallback.map(Ok));
+        let is_ready = matches!(resolved, Some(Ok(_)));
+        let preview_fn = (self.mode != GraphicDisplayMode::Hover)
+            .then(|| self.graphics.diagram_preview())
+            .flatten();
+        let mut overlay = None;
+        let picture = match resolved {
             None => div().h(px(24.)).into_any_element(),
-            Some(Err(state)) => graphic_error(node.as_text(), state, cx).into_any_element(),
+            Some(Err(state)) => graphic_error(
+                node.as_text(),
+                state,
+                offset,
+                self.mode != GraphicDisplayMode::Hover,
+                cx,
+            )
+            .into_any_element(),
             Some(Ok(diagram)) => {
-                let scale = if self.compact {
+                let is_hover = self.mode == GraphicDisplayMode::Hover;
+                let scale = if is_hover {
                     diagram
                         .scale
                         .min(available.max(1.) / diagram.picture.width)
@@ -455,23 +514,97 @@ impl GraphicPlugin {
                 };
                 let width = diagram.picture.width * scale;
                 let height = diagram.picture.height * scale;
-                let overflows = !self.compact && width > diagram.width + 0.5;
+                let overflows = !is_hover && width > diagram.width + 0.5;
+                let preview_svg = preview_fn
+                    .as_ref()
+                    .map(|_| self.preview_svg_for_diagram(&request, &diagram.picture.image));
+                let mut img_el = diagram
+                    .picture
+                    .element(scale)
+                    .id(("document-mermaid-raster", offset))
+                    .debug_selector(|| "document-mermaid-image".into());
+                if let (Some(preview_fn), Some(preview_svg)) =
+                    (preview_fn.clone(), preview_svg.clone())
+                {
+                    img_el = img_el.cursor_pointer().on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        preview_fn(
+                            ImageContent::svg(preview_svg.clone()).into(),
+                            "Mermaid".into(),
+                            window,
+                            cx,
+                        );
+                    });
+                }
                 let image = div()
                     .flex_shrink_0()
-                    .child(
-                        diagram
-                            .picture
-                            .element(scale)
-                            .id(("document-mermaid-raster", offset))
-                            .debug_selector(|| "document-mermaid-image".into()),
-                    )
+                    .child(img_el)
                     .when(!overflows, |image| image.mx_auto());
                 let body = div()
                     .flex()
                     .w_full()
                     .min_w_0()
                     .h(px(height + if overflows { 8. } else { 0. }));
-                if self.compact {
+                if !is_hover {
+                    let colors = crate::workspace::Palette::for_mode(cx.theme().mode);
+                    let raw_source: SharedString = node.as_text().to_owned().into();
+                    let copy_btn = crate::workspace::compact_icon_button(
+                        ("doc-diagram-copy", offset),
+                        IconName::Copy,
+                        t!("docs.copy_code"),
+                    )
+                    .debug_selector(|| "doc-diagram-copy".into())
+                    .size(px(18.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
+                        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                    });
+                    let preview_btn =
+                        preview_fn
+                            .zip(preview_svg)
+                            .map(|(preview_fn, preview_svg)| {
+                                crate::workspace::compact_icon_button(
+                                    ("doc-diagram-preview", offset),
+                                    IconName::Maximize2,
+                                    t!("docs.preview_diagram"),
+                                )
+                                .debug_selector(|| "doc-diagram-preview".into())
+                                .size(px(18.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    preview_fn(
+                                        ImageContent::svg(preview_svg.clone()).into(),
+                                        "Mermaid".into(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                            });
+                    overlay = Some(
+                        h_flex()
+                            .id(("doc-diagram-overlay", offset))
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .items_center()
+                            .gap_1()
+                            .px(px(2.))
+                            .py(px(1.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.elevated.opacity(0.94))
+                            .opacity(0.)
+                            .group_hover(GRAPHIC_HOVER_GROUP, |s| s.opacity(1.))
+                            .hover(|s| s.opacity(1.))
+                            .children(preview_btn)
+                            .child(copy_btn),
+                    );
+                }
+                if is_hover {
                     body.child(image).into_any_element()
                 } else {
                     body.overflow_x_content_scrollbar()
@@ -510,37 +643,141 @@ impl GraphicPlugin {
         .top_0()
         .left_0()
         .size_full();
-        div()
+        let measured = div()
             .relative()
             .w_full()
             .min_w_0()
             .child(picture)
-            .child(measure)
-            .into_any_element()
+            .child(measure);
+        if self.mode == GraphicDisplayMode::Panel && is_ready {
+            let colors = crate::workspace::Palette::for_mode(cx.theme().mode);
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .group(GRAPHIC_HOVER_GROUP)
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.border.opacity(0.55))
+                .px_2()
+                .py_1p5()
+                .child(measured)
+                .children(overlay)
+                .into_any_element()
+        } else {
+            measured
+                .when(self.mode != GraphicDisplayMode::Hover, |el| {
+                    el.group(GRAPHIC_HOVER_GROUP).children(overlay)
+                })
+                .into_any_element()
+        }
     }
 }
 
-fn graphic_error(source: &str, state: GraphicState, cx: &App) -> impl IntoElement {
-    let error = match state {
+fn graphic_error(
+    source: &str,
+    state: GraphicState,
+    offset: usize,
+    show_controls: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let error: SharedString = match state {
         GraphicState::Ready(Err(error)) => error,
         _ => t!("docs.graphics_limit").into(),
     };
-    div()
+    let colors = crate::workspace::Palette::for_mode(cx.theme().mode);
+    let body = div()
         .w_full()
+        .min_w_0()
+        .rounded(px(8.))
+        .bg(colors.soft.opacity(0.65))
+        .px_3()
+        .py_2()
         .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(t!("docs.render_failed")),
-        )
-        .child(div().mt_1().child(error))
-        .child(
-            div()
-                .mt_2()
-                .font_family(crate::workspace::ui_code_font(cx))
-                .child(source.to_owned()),
-        )
+        .font_family(crate::workspace::ui_code_font(cx))
+        .text_color(colors.muted)
+        .child(source.to_owned());
+
+    if !show_controls {
+        return body.into_any_element();
+    }
+
+    let source_owned: SharedString = source.to_owned().into();
+    let copy_source_btn = crate::workspace::compact_icon_button(
+        ("doc-graphic-copy-source", offset),
+        IconName::Copy,
+        t!("docs.copy_code"),
+    )
+    .debug_selector(|| "doc-graphic-copy-source".into())
+    .size(px(18.))
+    .opacity(0.)
+    .group_hover(GRAPHIC_HOVER_GROUP, |s| s.opacity(1.))
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        cx.write_to_clipboard(ClipboardItem::new_string(source_owned.to_string()));
+        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+    });
+
+    let tooltip_text: SharedString = format!(
+        "{}\n{}\n{}",
+        t!("docs.render_failed"),
+        error,
+        t!("docs.copy_render_error")
+    )
+    .into();
+    let copy_error_btn = crate::workspace::compact_icon_button(
+        ("doc-graphic-copy-error", offset),
+        IconName::CircleAlert,
+        tooltip_text,
+    )
+    .debug_selector(|| "doc-graphic-copy-error".into())
+    .size(px(18.))
+    .rounded(px(5.))
+    .border_1()
+    .border_color(colors.border.opacity(0.55))
+    .bg(colors.soft.opacity(0.88))
+    .group_hover(GRAPHIC_HOVER_GROUP, |s| {
+        s.bg(transparent_black()).border_color(transparent_black())
+    })
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        cx.write_to_clipboard(ClipboardItem::new_string(error.to_string()));
+        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+    });
+
+    let overlay = h_flex()
+        .id(("doc-graphic-error-overlay", offset))
+        .absolute()
+        .top_1p5()
+        .right_1p5()
+        .items_center()
+        .gap_1()
+        .px(px(2.))
+        .py(px(1.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .group_hover(GRAPHIC_HOVER_GROUP, move |s| {
+            s.bg(colors.elevated.opacity(0.94))
+                .border_color(colors.border)
+        })
+        .hover(move |s| {
+            s.bg(colors.elevated.opacity(0.94))
+                .border_color(colors.border)
+        })
+        .child(copy_source_btn)
+        .child(copy_error_btn);
+
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .group(GRAPHIC_HOVER_GROUP)
+        .child(body)
+        .child(overlay)
+        .into_any_element()
 }
 
 impl MarkdownPlugin for GraphicPlugin {
@@ -566,6 +803,7 @@ impl MarkdownPlugin for GraphicPlugin {
         if self.kind == GraphicKind::Diagram {
             return self.render_diagram(node, request, cx);
         }
+        let offset = node.source_range().map_or(0, |range| range.start);
         let inner = match self.graphics.state(&request) {
             GraphicState::Pending => self
                 .graphics
@@ -574,8 +812,7 @@ impl MarkdownPlugin for GraphicPlugin {
             GraphicState::Ready(Ok(picture)) => {
                 let font_size = window.text_style().font_size.to_pixels(window.rem_size());
                 let scale = f32::from(font_size) / MATH_FONT_SIZE;
-                if self.compact {
-                    let offset = node.source_range().map_or(0, |range| range.start);
+                if self.mode == GraphicDisplayMode::Hover {
                     let available = self.graphics.diagram_width(offset);
                     let scale = scale
                         .min(available.max(1.) / picture.width)
@@ -611,26 +848,69 @@ impl MarkdownPlugin for GraphicPlugin {
                         )
                         .into_any_element();
                 }
-                div()
-                    .flex()
+                let colors = crate::workspace::Palette::for_mode(cx.theme().mode);
+                let raw_source: SharedString = node.as_text().to_owned().into();
+                let copy_btn = crate::workspace::compact_icon_button(
+                    ("doc-math-copy", offset),
+                    IconName::Copy,
+                    t!("docs.copy_code"),
+                )
+                .debug_selector(|| "doc-math-copy".into())
+                .size(px(18.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
+                    crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                });
+                let overlay = h_flex()
+                    .id(("doc-math-overlay", offset))
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .items_center()
+                    .px(px(2.))
+                    .py(px(1.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.elevated.opacity(0.94))
+                    .opacity(0.)
+                    .group_hover(GRAPHIC_HOVER_GROUP, |s| s.opacity(1.))
+                    .hover(|s| s.opacity(1.))
+                    .child(copy_btn);
+                return div()
+                    .relative()
                     .w_full()
                     .min_w_0()
-                    .h(px(picture.height * scale + 8.))
-                    .overflow_x_content_scrollbar()
-                    .id((
-                        "document-graphic",
-                        node.source_range().map_or(0, |range| range.start),
-                    ))
+                    .group(GRAPHIC_HOVER_GROUP)
                     .child(
-                        div().mx_auto().flex_shrink_0().child(
-                            picture
-                                .element(scale)
-                                .debug_selector(|| "document-display-math-image".into()),
-                        ),
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(picture.height * scale + 8.))
+                            .overflow_x_content_scrollbar()
+                            .id(("document-graphic", offset))
+                            .child(
+                                div().mx_auto().flex_shrink_0().child(
+                                    picture
+                                        .element(scale)
+                                        .debug_selector(|| "document-display-math-image".into()),
+                                ),
+                            ),
                     )
-                    .into_any_element()
+                    .child(overlay)
+                    .into_any_element();
             }
-            state => graphic_error(node.as_text(), state, cx).into_any_element(),
+            state => graphic_error(
+                node.as_text(),
+                state,
+                offset,
+                self.mode != GraphicDisplayMode::Hover,
+                cx,
+            )
+            .into_any_element(),
         };
         // Display math sits directly on the reading surface.
         h_flex()
@@ -657,7 +937,7 @@ impl MarkdownPlugin for GraphicPlugin {
             ),
             GraphicState::Ready(Ok(picture)) => {
                 let mut scale = font_size / MATH_FONT_SIZE;
-                if self.compact {
+                if self.mode == GraphicDisplayMode::Hover {
                     let available =
                         f32::from(window.viewport_size().width - px(60.)).clamp(1., 220.);
                     scale = scale.min(available / picture.width);

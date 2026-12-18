@@ -633,6 +633,21 @@ impl TextView {
         self
     }
 
+    /// Like [`Self::on_image_context_menu`], with a handler that can be handed to every
+    /// frame.
+    #[doc(hidden)]
+    pub fn shared_image_context_menu_handler(
+        mut self,
+        handler: Arc<
+            dyn Fn(&SharedString, Option<&SharedString>, &ClickEvent, &mut Window, &mut App)
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        self.image_context_menu_handler = Some(handler);
+        self
+    }
+
     /// Show a tooltip beside the pointer after it rests over a link for 300 ms.
     ///
     /// The builder receives the link's URL.

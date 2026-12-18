@@ -20,7 +20,7 @@ use gpui_component::{
 use rust_i18n::t;
 
 use crate::{
-    doc_graphics::Graphics,
+    doc_graphics::{GraphicDisplayMode, Graphics},
     language::resources::LanguageResources,
     repository::{
         Document, Repository, canonical_local_file, decode_markdown, resources::read_local_resource,
@@ -160,7 +160,8 @@ impl LinkPreviewSource {
             let (text, definitions) = markdown_excerpt(&text, fragment)?;
             let markup = format!("{text}\n\n{definitions}");
             let ast = parse_markdown(&markup)?;
-            let (extensions, graphics) = prepared_markdown_extensions(&ast, &markup, true);
+            let (extensions, graphics) =
+                prepared_markdown_extensions(&ast, &markup, GraphicDisplayMode::Hover);
             let markdown = PreparedMarkdown::from_mdast(markup.into(), ast, extensions.clone());
             return Ok(LinkContent::Markdown {
                 path,

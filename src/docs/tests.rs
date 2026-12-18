@@ -3027,3 +3027,115 @@ fn markdown_code_block_renders_language_badge_and_copy_button(cx: &mut TestAppCo
     assert!(visual.debug_bounds("docs-code-lang").is_some());
     assert!(visual.debug_bounds("docs-copy-code").is_some());
 }
+
+#[gpui::test]
+fn mermaid_and_display_math_overlays_copy_raw_source_and_preview_diagram(cx: &mut TestAppContext) {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+    });
+    let mermaid_src = "flowchart LR\nA[Start] --> B[Finish]";
+    let math_src = "\\frac{a + b}{c}";
+    let source = format!("```mermaid\n{mermaid_src}\n```\n\n$$\n{math_src}\n$$\n");
+    let previews: Arc<Mutex<Vec<SharedString>>> = Arc::default();
+    let previews_ref = previews.clone();
+    let (_root, visual) = cx.add_window_view(|window, cx| {
+        let doc = PreparedDocument::new(source).unwrap();
+        doc.graphics
+            .set_diagram_preview(Arc::new(move |_, title, _, _| {
+                previews_ref.lock().unwrap().push(title);
+            }));
+        let reader = cx.new(|cx| {
+            DocReader::new(
+                PathBuf::new(),
+                "graphics.md".into(),
+                doc,
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        gpui_component::Root::new(reader, window, cx)
+    });
+    visual.simulate_resize(size(px(640.), px(640.)));
+    let start = Instant::now();
+    loop {
+        draw_scroll_test_frame(visual);
+        if visual.debug_bounds("doc-diagram-copy").is_some()
+            && visual.debug_bounds("doc-math-copy").is_some()
+            && visual.debug_bounds("doc-diagram-preview").is_some()
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let diagram_copy = visual.debug_bounds("doc-diagram-copy").unwrap();
+    visual.simulate_click(diagram_copy.center(), gpui::Modifiers::none());
+    let copied = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied, mermaid_src);
+
+    let math_copy = visual.debug_bounds("doc-math-copy").unwrap();
+    visual.simulate_click(math_copy.center(), gpui::Modifiers::none());
+    let copied_math = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied_math.trim(), math_src);
+
+    let preview_btn = visual.debug_bounds("doc-diagram-preview").unwrap();
+    visual.simulate_click(preview_btn.center(), gpui::Modifiers::none());
+    assert_eq!(previews.lock().unwrap().as_slice(), &["Mermaid"]);
+}
+
+#[gpui::test]
+fn graphic_render_failure_copies_quiet_source_and_render_error(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+    });
+    let bad_mermaid = "not_a_valid_diagram_syntax ???";
+    let source = format!("```mermaid\n{bad_mermaid}\n```\n");
+    let (_root, visual) = cx.add_window_view(|window, cx| {
+        let reader = cx.new(|cx| {
+            DocReader::new(
+                PathBuf::new(),
+                "bad.md".into(),
+                PreparedDocument::new(source).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        gpui_component::Root::new(reader, window, cx)
+    });
+    visual.simulate_resize(size(px(640.), px(420.)));
+    let start = Instant::now();
+    loop {
+        draw_scroll_test_frame(visual);
+        if visual.debug_bounds("doc-graphic-copy-source").is_some()
+            && visual.debug_bounds("doc-graphic-copy-error").is_some()
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let copy_src = visual.debug_bounds("doc-graphic-copy-source").unwrap();
+    visual.simulate_click(copy_src.center(), gpui::Modifiers::none());
+    let copied_src = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied_src, bad_mermaid);
+
+    let copy_err = visual.debug_bounds("doc-graphic-copy-error").unwrap();
+    visual.simulate_click(copy_err.center(), gpui::Modifiers::none());
+    let copied_err = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(!copied_err.trim().is_empty());
+}

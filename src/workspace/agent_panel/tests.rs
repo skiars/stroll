@@ -14081,3 +14081,230 @@ fn agent_panel_config_change_reconciles_deleted_profile_and_invalidates_acp_pool
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_mermaid_renders_without_220px_squish_copies_source_and_opens_preview() -> Result<()>
+{
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+    fs::write(root.join("README.md"), "# Hello\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let mermaid_src = "flowchart TD\nA[Step 1] --> B[Step 2]\nB --> C[Step 3]\nC --> D[Step 4]\nD --> E[Step 5]\nE --> F[Step 6]";
+    let markdown = format!("```mermaid\n{mermaid_src}\n```\n");
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::Ready {
+                    state: crate::agent::protocol::AgentSessionSnapshot::default(),
+                    models: Vec::new(),
+                    thinking_levels: Vec::new(),
+                    messages: vec![TranscriptItem::Assistant {
+                        id: "asst-mermaid".into(),
+                        blocks: vec![AssistantBlock::Text { text: markdown }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    wait(visual, "agent mermaid diagram rendered", |visual| {
+        visual
+            .debug_bounds("document-mermaid-image")
+            .is_some_and(|b| !b.is_empty())
+            && visual.debug_bounds("doc-diagram-copy").is_some()
+    })?;
+
+    let diagram_bounds = visual.debug_bounds("document-mermaid-image").unwrap();
+    assert!(
+        diagram_bounds.size.height > px(225.),
+        "Panel mode must not squish tall Mermaid into 220px height: {diagram_bounds:?}"
+    );
+
+    let copy_bounds = visual.debug_bounds("doc-diagram-copy").unwrap();
+    visual.simulate_click(copy_bounds.center(), Modifiers::none());
+    let copied = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied, mermaid_src);
+
+    visual.simulate_click(diagram_bounds.center(), Modifiers::none());
+    wait(visual, "mermaid preview modal opened", |visual| {
+        visual.debug_bounds("image-preview-close").is_some()
+            && visual.debug_bounds("image-preview-controls").is_some()
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait(visual, "mermaid preview modal closed", |visual| {
+        visual.debug_bounds("image-preview-close").is_none()
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_link_context_menu_opens_docs_workspace_and_copies_paths() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("README.md"), "# Guide\n\n## Details\nBody\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn one() {}\npub fn two() {}\n",
+    )?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let markdown = "- [README](README.md#details)\n\n- [lib](src/lib.rs:2)\n".to_owned();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::Ready {
+                    state: crate::agent::protocol::AgentSessionSnapshot::default(),
+                    models: Vec::new(),
+                    thinking_levels: Vec::new(),
+                    messages: vec![TranscriptItem::Assistant {
+                        id: "asst-ctx-links".into(),
+                        blocks: vec![AssistantBlock::Text { text: markdown }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    let transcript_links = |visual: &mut VisualTestContext| -> Vec<gpui::Bounds<Pixels>> {
+        let Some(transcript) = visual.debug_bounds("agent-transcript") else {
+            return Vec::new();
+        };
+        visual.update(|window, _| {
+            let mut links: Vec<_> = window
+                .painted_underlines()
+                .into_iter()
+                .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
+                .filter(|bounds| transcript.contains(&bounds.center()))
+                .collect();
+            links.sort_by(|a, b| a.top().as_f32().total_cmp(&b.top().as_f32()));
+            links
+        })
+    };
+
+    wait(visual, "two transcript links rendered", |visual| {
+        transcript_links(visual).len() >= 2
+    })?;
+
+    // 1. Right-click Markdown link -> Open in Docs (first item).
+    let md_link = transcript_links(visual)[0].center();
+    visual.simulate_mouse_down(md_link, MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(md_link, MouseButton::Right, Modifiers::none());
+    wait(visual, "context menu open for markdown link", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("down enter");
+    wait(visual, "opened README.md in Docs view", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Docs
+                && ws
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.read(cx).path == Path::new("README.md"))
+        })
+    })?;
+
+    // 2. Right-click Markdown link again -> Open in Workspace (second item).
+    let md_link = transcript_links(visual)[0].center();
+    visual.simulate_mouse_down(md_link, MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(md_link, MouseButton::Right, Modifiers::none());
+    wait(
+        visual,
+        "context menu open again for markdown link",
+        |visual| visual.debug_bounds("popup-menu-surface").is_some(),
+    )?;
+    visual.simulate_keystrokes("down down enter");
+    wait(visual, "opened README.md in Editor workspace", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Editor
+                && ws
+                    .active_file()
+                    .is_some_and(|file| file.path == Path::new("README.md"))
+        })
+    })?;
+
+    // 3. Right-click code link (src/lib.rs:2) -> Copy Path and Line (3rd from bottom: Add to Agent, Copy Absolute Path, Copy Path and Line).
+    let code_link = transcript_links(visual)[1].center();
+    visual.simulate_mouse_down(code_link, MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(code_link, MouseButton::Right, Modifiers::none());
+    wait(visual, "context menu open for code link", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    visual.simulate_keystrokes("up up up enter");
+    wait(visual, "copied src/lib.rs:2 to clipboard", |visual| {
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref()
+            == Some("src/lib.rs:2")
+    })?;
+
+    Ok(())
+}

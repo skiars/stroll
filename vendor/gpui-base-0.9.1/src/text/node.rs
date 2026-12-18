@@ -2786,6 +2786,10 @@ pub struct CodeBlock {
     pub span: Option<Span>,
 }
 
+/// Group name attached to rendered Markdown code block containers so floating
+/// `code_block_actions` can reveal controls on block hover.
+pub const CODE_BLOCK_HOVER_GROUP: &str = "markdown-code-block";
+
 struct CachedCodeBlockHighlights {
     highlighter: Arc<CodeBlockHighlighterFn>,
     styles: Arc<[(Range<usize>, HighlightStyle)]>,
@@ -3084,6 +3088,7 @@ impl CodeBlock {
                 // pinned to the viewport instead of moving with the code.
                 div()
                     .id(id.clone())
+                    .group(CODE_BLOCK_HOVER_GROUP)
                     .w_full()
                     .min_w_0()
                     .relative()
@@ -3108,6 +3113,7 @@ impl CodeBlock {
                 block.style().overflow.x = None;
                 div()
                     .id(id)
+                    .group(CODE_BLOCK_HOVER_GROUP)
                     .w_full()
                     .min_w_0()
                     .relative()
@@ -3128,7 +3134,11 @@ impl CodeBlock {
             } else {
                 // Without actions nothing under the block needs element state.
                 match actions {
-                    Some(actions) => block.id(id).child(actions).into_any_element(),
+                    Some(actions) => block
+                        .id(id)
+                        .group(CODE_BLOCK_HOVER_GROUP)
+                        .child(actions)
+                        .into_any_element(),
                     None => block.children(lang_label).into_any_element(),
                 }
             };

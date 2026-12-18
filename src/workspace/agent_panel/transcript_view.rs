@@ -4,6 +4,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -20,8 +21,10 @@ use serde_json::Value;
 
 use crate::{
     agent::protocol::{AssistantBlock, ForkMessage, ToolCallStatus, TranscriptItem},
+    doc_graphics::DiagramPreviewFn,
     docs::{
-        DocumentMarkdownStyle, build_hover_text_view, document_markdown_style,
+        Destination, DocumentMarkdownStyle, build_panel_text_view, destination,
+        document_markdown_style,
         link_preview::{LinkPreviewSource, resolve_agent_destination},
         needs_rich_markdown_extensions,
         online_images::{DisplayedImages, DocumentImages, is_data_url},
@@ -35,7 +38,7 @@ use crate::{
     },
 };
 
-use super::attach_agent_path_hover;
+use super::{attach_agent_path_hover, show_agent_link_context_menu};
 
 pub(super) const TRANSCRIPT_OVERDRAW: Pixels = px(240.);
 pub(super) const MAX_TEXT_VIEW_CACHE: usize = 512;
@@ -48,6 +51,7 @@ pub(super) const MAX_INLINE_ARGS_BYTES: usize = 8 * 1024;
 pub(super) const MAX_INLINE_ARGS_LINES: usize = 160;
 pub(super) const MAX_INLINE_THINKING_BYTES: usize = 16 * 1024;
 pub(super) const MAX_INLINE_THINKING_LINES: usize = 240;
+const RUNNING_ACTIVITY_THROTTLE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParsedUserChip {
@@ -232,6 +236,9 @@ type LinkTooltipArc =
 type InteractiveLinkArc = Arc<dyn Fn(&SharedString) -> bool + Send + Sync>;
 type ImageSourceArc = Arc<dyn Fn(&SharedUri, Option<usize>) -> ImageSource + Send + Sync>;
 type ImageClickArc = Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>;
+type ImageContextMenuArc = Arc<
+    dyn Fn(&SharedString, Option<&SharedString>, &ClickEvent, &mut Window, &mut App) + Send + Sync,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HandlerCacheKey {
@@ -249,6 +256,7 @@ struct CachedTextViewHandlers {
     interactive_link: InteractiveLinkArc,
     image_source: Option<ImageSourceArc>,
     image_click: Option<ImageClickArc>,
+    image_context_menu: Option<ImageContextMenuArc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +272,59 @@ struct PooledRowView {
     snapshot: CachedRowSnapshot,
     last_used: u64,
     notified_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ThrottledActivityState {
+    displayed: SharedString,
+    last_changed_at: Instant,
+    pending: Option<SharedString>,
+}
+
+impl ThrottledActivityState {
+    fn new(initial: SharedString, now: Instant) -> Self {
+        Self {
+            displayed: initial,
+            last_changed_at: now,
+            pending: None,
+        }
+    }
+
+    fn update(&mut self, candidate: Option<SharedString>, now: Instant) -> Option<Duration> {
+        let next = candidate?;
+        if next == self.displayed {
+            self.pending = None;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_changed_at);
+        if elapsed >= RUNNING_ACTIVITY_THROTTLE {
+            self.displayed = next;
+            self.last_changed_at = now;
+            self.pending = None;
+            None
+        } else {
+            self.pending = Some(next);
+            Some(RUNNING_ACTIVITY_THROTTLE.saturating_sub(elapsed))
+        }
+    }
+
+    fn flush_if_ready(&mut self, now: Instant) -> (bool, Option<Duration>) {
+        if self.pending.is_none() {
+            return (false, None);
+        }
+        let elapsed = now.saturating_duration_since(self.last_changed_at);
+        if elapsed < RUNNING_ACTIVITY_THROTTLE {
+            return (
+                false,
+                Some(RUNNING_ACTIVITY_THROTTLE.saturating_sub(elapsed)),
+            );
+        }
+        let next = self.pending.take().unwrap();
+        let changed = next != self.displayed;
+        self.displayed = next;
+        self.last_changed_at = now;
+        (changed, None)
+    }
 }
 
 #[derive(Clone)]
@@ -419,6 +480,8 @@ pub(in crate::workspace) struct AgentTranscriptView {
     promoted_groups: HashSet<SharedString>,
     seen_text_keys: HashSet<SharedString>,
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
+    running_activity_states: HashMap<SharedString, ThrottledActivityState>,
+    running_activity_timer: Task<()>,
     text_view_cache: HashMap<SharedString, CachedTextView>,
     row_pool: HashMap<SharedString, PooledRowView>,
     lru_clock: u64,
@@ -480,6 +543,8 @@ impl AgentTranscriptView {
             promoted_groups: HashSet::new(),
             seen_text_keys: HashSet::new(),
             expanded_tool_cache: HashMap::new(),
+            running_activity_states: HashMap::new(),
+            running_activity_timer: Task::ready(()),
             text_view_cache: HashMap::new(),
             row_pool: HashMap::new(),
             lru_clock: 0,
@@ -569,6 +634,8 @@ impl AgentTranscriptView {
         if self.active_streaming != streaming || waiting_changed {
             if self.active_streaming != streaming {
                 if !streaming {
+                    self.running_activity_states.clear();
+                    self.running_activity_timer = Task::ready(());
                     let mut changed_rows = Vec::new();
                     for (row_idx, row) in self.rows.iter_mut().enumerate() {
                         if let TranscriptRow::TurnStepsSummary {
@@ -666,6 +733,8 @@ impl AgentTranscriptView {
         self.promoted_groups.clear();
         self.seen_text_keys.clear();
         self.expanded_tool_cache.clear();
+        self.running_activity_states.clear();
+        self.running_activity_timer = Task::ready(());
         self.text_view_cache.clear();
         self.row_pool.clear();
         self.has_waiting_indicator = false;
@@ -689,7 +758,7 @@ impl AgentTranscriptView {
         let turn_count = turn_ranges.len();
         for (turn_idx, (turn_key, selector_id, item_range)) in turn_ranges.into_iter().enumerate() {
             let is_last_turn = turn_idx + 1 == turn_count;
-            let built_rows = build_turn_rows(
+            let mut built_rows = build_turn_rows(
                 items,
                 item_range.clone(),
                 &turn_key,
@@ -699,6 +768,7 @@ impl AgentTranscriptView {
                 &self.expanded_groups,
                 &self.fork_entry_ids,
             );
+            self.apply_running_activity_throttle(&mut built_rows, cx);
             let row_start = self.rows.len();
             self.rows.extend(built_rows);
             let row_end = self.rows.len();
@@ -734,6 +804,8 @@ impl AgentTranscriptView {
         cx: &mut Context<Self>,
     ) {
         self.active_streaming = false;
+        self.running_activity_states.clear();
+        self.running_activity_timer = Task::ready(());
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
         self.reconcile_waiting_indicator(false);
         if let Some(turn_idx) = self.turns.len().checked_sub(1) {
@@ -1004,13 +1076,118 @@ impl AgentTranscriptView {
         }
     }
 
+    fn apply_running_activity_throttle(
+        &mut self,
+        rows: &mut [TranscriptRow],
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let mut min_delay: Option<Duration> = None;
+
+        for row in rows.iter_mut() {
+            if let TranscriptRow::TurnStepsSummary {
+                group_key,
+                running,
+                running_activity,
+                ..
+            } = row
+            {
+                if !*running {
+                    self.running_activity_states.remove(group_key);
+                    *running_activity = None;
+                    continue;
+                }
+
+                if let Some(state) = self.running_activity_states.get_mut(group_key) {
+                    if let Some(delay) = state.update(running_activity.take(), now) {
+                        min_delay = Some(min_delay.map_or(delay, |min| min.min(delay)));
+                    }
+                    *running_activity = Some(state.displayed.clone());
+                } else {
+                    let initial = running_activity.take().unwrap_or_else(|| {
+                        SharedString::from(t!("agent.thinking_streaming").into_owned())
+                    });
+                    self.running_activity_states.insert(
+                        group_key.clone(),
+                        ThrottledActivityState::new(initial.clone(), now),
+                    );
+                    *running_activity = Some(initial);
+                }
+            }
+        }
+
+        if let Some(delay) = min_delay {
+            self.schedule_running_activity_flush(delay, cx);
+        } else if self.running_activity_states.is_empty() {
+            self.running_activity_timer = Task::ready(());
+        }
+    }
+
+    fn schedule_running_activity_flush(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let weak_view = cx.weak_entity();
+        self.running_activity_timer = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            _ = weak_view.update(cx, |this, cx| {
+                this.flush_pending_running_activities(cx);
+            });
+        });
+    }
+
+    fn flush_pending_running_activities(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut next_delay: Option<Duration> = None;
+        let mut live_keys = HashSet::new();
+
+        for (row_idx, row) in self.rows.iter_mut().enumerate() {
+            if let TranscriptRow::TurnStepsSummary {
+                group_key,
+                running: true,
+                running_activity,
+                ..
+            } = row
+            {
+                live_keys.insert(group_key.clone());
+                if let Some(state) = self.running_activity_states.get_mut(group_key) {
+                    let (row_changed, remaining) = state.flush_if_ready(now);
+                    if let Some(delay) = remaining {
+                        next_delay = Some(next_delay.map_or(delay, |min| min.min(delay)));
+                    }
+                    if row_changed || running_activity.as_ref() != Some(&state.displayed) {
+                        *running_activity = Some(state.displayed.clone());
+                        let pool_key = SharedString::from(format!("steps:{group_key}"));
+                        if let Some(entry) = self.row_pool.get_mut(&pool_key) {
+                            entry.notified_generation = self.notify_generation;
+                            entry.entity.update(cx, |_, cx| cx.notify());
+                        }
+                        self.list_state.remeasure_items(row_idx..row_idx + 1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        self.running_activity_states
+            .retain(|key, _| live_keys.contains(key));
+
+        if let Some(delay) = next_delay {
+            self.schedule_running_activity_flush(delay, cx);
+        } else {
+            self.running_activity_timer = Task::ready(());
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn rebuild_turn(&mut self, turn_idx: usize, items: &[TranscriptItem], cx: &mut Context<Self>) {
         let Some(turn) = self.turns.get(turn_idx).cloned() else {
             return;
         };
         let is_last_turn = turn_idx + 1 == self.turns.len();
         let old_range = turn.row_range.clone();
-        let new_rows = build_turn_rows(
+        let mut new_rows = build_turn_rows(
             items,
             turn.item_range.clone(),
             &turn.turn_key,
@@ -1020,6 +1197,7 @@ impl AgentTranscriptView {
             &self.expanded_groups,
             &self.fork_entry_ids,
         );
+        self.apply_running_activity_throttle(&mut new_rows, cx);
         let old_len = old_range.len();
         let new_len = new_rows.len();
 
@@ -1350,6 +1528,28 @@ impl AgentTranscriptView {
         }
     }
 
+    fn build_panel_state(
+        text: SharedString,
+        transcript: WeakEntity<Self>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<TextViewState>,
+    ) -> (TextViewState, MarkdownExtensions) {
+        let on_graphics_ready = move |cx: &mut App| {
+            _ = transcript.update(cx, |this, cx| {
+                this.invalidate_all_pooled_rows(cx);
+                this.list_state.remeasure();
+                cx.notify();
+            });
+        };
+        let on_diagram_preview: Arc<DiagramPreviewFn> =
+            Arc::new(move |source, title, window, cx| {
+                _ = workspace.update(cx, |this, cx| {
+                    this.open_image_preview(source, title, window, cx);
+                });
+            });
+        build_panel_text_view(text, on_graphics_ready, Some(on_diagram_preview), cx)
+    }
+
     fn get_or_create_text_view(
         &mut self,
         cache_key: &SharedString,
@@ -1359,6 +1559,8 @@ impl AgentTranscriptView {
     ) -> (Entity<TextViewState>, MarkdownExtensions) {
         self.lru_clock += 1;
         let clock = self.lru_clock;
+        let transcript = cx.weak_entity();
+        let workspace = self.workspace.clone();
 
         if let Some(entry) = self.text_view_cache.get_mut(cache_key) {
             entry.last_used = clock;
@@ -1366,7 +1568,12 @@ impl AgentTranscriptView {
                 if needs_rich_markdown_extensions(text.as_ref()) {
                     let mut next_extensions = MarkdownExtensions::default();
                     let next_state = cx.new(|cx| {
-                        let (state, extensions) = build_hover_text_view(text.clone(), cx);
+                        let (state, extensions) = Self::build_panel_state(
+                            text.clone(),
+                            transcript.clone(),
+                            workspace.clone(),
+                            cx,
+                        );
                         next_extensions = extensions;
                         state
                     });
@@ -1388,7 +1595,12 @@ impl AgentTranscriptView {
                 {
                     let mut next_extensions = MarkdownExtensions::default();
                     let next_state = cx.new(|cx| {
-                        let (state, extensions) = build_hover_text_view(text.clone(), cx);
+                        let (state, extensions) = Self::build_panel_state(
+                            text.clone(),
+                            transcript.clone(),
+                            workspace.clone(),
+                            cx,
+                        );
                         next_extensions = extensions;
                         state
                     });
@@ -1409,7 +1621,7 @@ impl AgentTranscriptView {
         let mut extensions = MarkdownExtensions::default();
         let state = cx.new(|cx| {
             if !streaming {
-                let (state, ext) = build_hover_text_view(text.clone(), cx);
+                let (state, ext) = Self::build_panel_state(text.clone(), transcript, workspace, cx);
                 extensions = ext;
                 state
             } else {
@@ -1570,13 +1782,21 @@ impl AgentTranscriptView {
         });
         let workspace = self.workspace.clone();
         let link_click: LinkClickArc = Arc::new(move |href, event, window, cx| {
-            if event.is_right_click()
-                || matches!(
-                    event,
-                    ClickEvent::Mouse(click)
-                        if matches!(click.up.button, MouseButton::Navigate(_))
-                )
-            {
+            if event.is_right_click() {
+                show_agent_link_context_menu(
+                    workspace.clone(),
+                    href.clone(),
+                    event.position(),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if matches!(
+                event,
+                ClickEvent::Mouse(click)
+                    if matches!(click.up.button, MouseButton::Navigate(_))
+            ) {
                 return;
             }
             let href = href.as_ref();
@@ -1592,10 +1812,12 @@ impl AgentTranscriptView {
         let interactive_link: InteractiveLinkArc = Arc::new(move |target| {
             matches!(
                 resolve_agent_destination(repo.as_deref(), target),
-                Some(crate::docs::Destination::Local { .. })
+                Some(Destination::Local { .. })
             )
         });
-        let (image_source, image_click) = if let Some(repo) = self.repository.as_ref() {
+        let (image_source, image_click, image_context_menu) = if let Some(repo) =
+            self.repository.as_ref()
+        {
             let doc_images = DocumentImages {
                 root: repo.root.clone(),
                 document: repo.root.join("AGENTS.md"),
@@ -1606,7 +1828,9 @@ impl AgentTranscriptView {
             };
             let thumbnails = self.image_thumbnails.clone();
             let preview_images = doc_images.clone();
+            let menu_images = doc_images.clone();
             let preview_ws = self.workspace.clone();
+            let menu_ws = self.workspace.clone();
             let source: ImageSourceArc = Arc::new(move |uri, block| {
                 doc_images
                     .source(uri, block)
@@ -1630,9 +1854,126 @@ impl AgentTranscriptView {
                     this.open_image_preview(source, title, window, cx);
                 });
             });
-            (Some(source), Some(click))
+            let context_menu: ImageContextMenuArc =
+                Arc::new(move |uri, link, event, window, cx| {
+                    let uri = uri.clone();
+                    let link = link.cloned();
+                    let position = event.position();
+                    let images = menu_images.clone();
+                    let ws = menu_ws.clone();
+                    window.defer(cx, move |window, cx| {
+                        use gpui_component::menu::{PopupMenu, PopupMenuItem};
+
+                        let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
+                            let mut slot = Some(menu);
+                            if let Some(link) = link.as_ref() {
+                                _ = ws.read_with(cx, |this, _| {
+                                    if let Some(menu) = slot.take() {
+                                        let resolution =
+                                            this.resolve_agent_link_target(link.as_ref());
+                                        slot = Some(this.build_agent_link_menu(
+                                            menu,
+                                            resolution,
+                                            link.as_ref(),
+                                            &ws,
+                                        ));
+                                    }
+                                });
+                            }
+                            let mut menu = slot.expect("menu slot remains populated");
+                            let mut image_items = Vec::new();
+                            if images.can_preview(&uri) {
+                                let images_for_preview = images.clone();
+                                let ws_for_preview = ws.clone();
+                                let preview_uri = uri.clone();
+                                image_items.push(
+                                    PopupMenuItem::new(t!("docs.preview_image"))
+                                        .icon(IconName::Eye)
+                                        .on_click(move |_, window, cx| {
+                                            let images_for_preview = images_for_preview.clone();
+                                            let ws_for_preview = ws_for_preview.clone();
+                                            let preview_uri = preview_uri.clone();
+                                            window.defer(cx, move |window, cx| {
+                                                let Some(source) = images_for_preview
+                                                    .preview_source(&preview_uri, cx)
+                                                else {
+                                                    return;
+                                                };
+                                                let title: SharedString =
+                                                    if is_data_url(&preview_uri) {
+                                                        t!("image.embedded").into_owned().into()
+                                                    } else {
+                                                        preview_uri.clone()
+                                                    };
+                                                _ = ws_for_preview.update(cx, |this, cx| {
+                                                    this.open_image_preview(
+                                                        source, title, window, cx,
+                                                    );
+                                                });
+                                            });
+                                        }),
+                                );
+                            }
+                            if !is_data_url(&uri) {
+                                let doc_path = images.document.clone();
+                                let copy_label = match destination(&doc_path, &uri) {
+                                    Some(Destination::Local { path, .. }) => {
+                                        if crate::image_viewer::is_image(&path) {
+                                            let ws_open = ws.clone();
+                                            let open_uri = uri.clone();
+                                            image_items.push(
+                                                PopupMenuItem::new(t!("docs.open_in_workspace"))
+                                                    .icon(IconName::FileInput)
+                                                    .on_click(move |_, window, cx| {
+                                                        _ = ws_open.update(cx, |this, cx| {
+                                                            this.open_agent_link(
+                                                                &open_uri, window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        t!("docs.copy_image_path")
+                                    }
+                                    Some(Destination::External(url))
+                                        if matches!(url.scheme(), "http" | "https") =>
+                                    {
+                                        image_items.push(PopupMenuItem::link(
+                                            t!("docs.open_in_browser"),
+                                            url.as_str(),
+                                        ));
+                                        t!("docs.copy_image_address")
+                                    }
+                                    _ => t!("docs.copy_image_address"),
+                                };
+                                let copy_uri = uri.clone();
+                                image_items.push(
+                                    PopupMenuItem::new(copy_label)
+                                        .icon(IconName::Copy)
+                                        .on_click(move |_, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_uri.to_string(),
+                                            ));
+                                            toast::info(window, cx, t!("messages.copied"));
+                                        }),
+                                );
+                            }
+                            if !image_items.is_empty() && !menu.is_empty() {
+                                menu = menu.separator();
+                            }
+                            for item in image_items {
+                                menu = menu.item(item);
+                            }
+                            menu
+                        });
+                        if !menu.read(cx).is_empty() {
+                            PopupMenu::show_at(menu, position, window, cx);
+                        }
+                    });
+                });
+            (Some(source), Some(click), Some(context_menu))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let handlers = CachedTextViewHandlers {
@@ -1643,6 +1984,7 @@ impl AgentTranscriptView {
             interactive_link,
             image_source,
             image_click,
+            image_context_menu,
         };
         self.cached_handlers = Some(handlers.clone());
         self.handlers_epoch += 1;
@@ -2644,6 +2986,9 @@ impl CachedRowSnapshot {
             text_view = text_view
                 .shared_image_source(image_source)
                 .shared_image_click_handler(image_click);
+        }
+        if let Some(image_context_menu) = self.handlers.image_context_menu.clone() {
+            text_view = text_view.shared_image_context_menu_handler(image_context_menu);
         }
 
         v_flex()
@@ -4148,43 +4493,56 @@ fn build_turn_rows(
                     }
                 }
 
-                let active_running_tool = steps.iter().rev().find_map(|step| match step {
-                    TurnStep::ToolCall {
-                        name,
-                        arguments,
-                        repo_paths,
-                        status,
-                        ..
-                    } if matches!(
-                        status,
-                        ToolCallStatus::StreamingArgs | ToolCallStatus::Running
-                    ) =>
-                    {
-                        Some((*name, *arguments, *repo_paths))
-                    }
-                    _ => None,
-                });
+                let active_running_tool = steps
+                    .iter()
+                    .rev()
+                    .find_map(|step| match step {
+                        TurnStep::ToolCall {
+                            name,
+                            arguments,
+                            repo_paths,
+                            status: ToolCallStatus::Running,
+                            ..
+                        } => Some((*name, *arguments, *repo_paths)),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        steps.iter().rev().find_map(|step| match step {
+                            TurnStep::ToolCall {
+                                name,
+                                arguments,
+                                repo_paths,
+                                status: ToolCallStatus::StreamingArgs,
+                                ..
+                            } if tool_primary_path(arguments, repo_paths).is_some()
+                                || tool_call_summary(name, arguments, repo_paths).is_some() =>
+                            {
+                                Some((*name, *arguments, *repo_paths))
+                            }
+                            _ => None,
+                        })
+                    });
 
-                let running = active_running_tool.is_some() || (is_tail && turn_is_streaming);
+                let running = active_running_tool.is_some()
+                    || steps.iter().any(|step| {
+                        matches!(
+                            step,
+                            TurnStep::ToolCall {
+                                status: ToolCallStatus::StreamingArgs | ToolCallStatus::Running,
+                                ..
+                            }
+                        )
+                    })
+                    || (is_tail && turn_is_streaming);
                 let running_activity =
                     if let Some((name, arguments, repo_paths)) = active_running_tool {
                         Some(SharedString::from(format_running_tool_activity(
                             name, arguments, repo_paths,
                         )))
-                    } else if running
-                        && let Some(TurnStep::Thinking {
-                            thinking, redacted, ..
-                        }) = steps.last()
-                    {
-                        let label = if !*redacted {
-                            thinking_preview(thinking)
-                                .map(|line| format!("{} · {line}", t!("agent.thinking_streaming")))
-                        } else {
-                            None
-                        };
-                        Some(SharedString::from(label.unwrap_or_else(|| {
-                            t!("agent.thinking_streaming").into_owned()
-                        })))
+                    } else if running && matches!(steps.last(), Some(TurnStep::Thinking { .. })) {
+                        Some(SharedString::from(
+                            t!("agent.thinking_streaming").into_owned(),
+                        ))
                     } else {
                         None
                     };
@@ -5427,6 +5785,113 @@ mod unit_tests {
                 );
             }
             other => panic!("expected second group summary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn running_activity_throttle_coalesces_rapid_changes_and_sticky_holds_gaps() {
+        use crate::agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem};
+        use gpui::SharedString;
+        use rust_i18n::t;
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut state = super::ThrottledActivityState::new(SharedString::from("Edit auth.rs"), t0);
+        assert_eq!(state.displayed.as_ref(), "Edit auth.rs");
+
+        // Gap (`None`) sticky-holds previous displayed activity.
+        assert_eq!(state.update(None, t0 + Duration::from_millis(50)), None);
+        assert_eq!(state.displayed.as_ref(), "Edit auth.rs");
+
+        // Rapid updates within 500ms keep initial displayed text and coalesce to latest pending.
+        let delay1 = state.update(
+            Some(SharedString::from("Read lib.rs")),
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(delay1, Some(Duration::from_millis(400)));
+        assert_eq!(state.displayed.as_ref(), "Edit auth.rs");
+
+        let delay2 = state.update(
+            Some(SharedString::from("Bash cargo test")),
+            t0 + Duration::from_millis(250),
+        );
+        assert_eq!(delay2, Some(Duration::from_millis(250)));
+        assert_eq!(state.displayed.as_ref(), "Edit auth.rs");
+
+        // Not ready yet at 400ms.
+        let (changed_early, remaining) = state.flush_if_ready(t0 + Duration::from_millis(400));
+        assert!(!changed_early);
+        assert_eq!(remaining, Some(Duration::from_millis(100)));
+        assert_eq!(state.displayed.as_ref(), "Edit auth.rs");
+
+        // Ready at 500ms: promotes latest pending activity.
+        let (changed_ready, remaining_done) = state.flush_if_ready(t0 + Duration::from_millis(500));
+        assert!(changed_ready);
+        assert_eq!(remaining_done, None);
+        assert_eq!(state.displayed.as_ref(), "Bash cargo test");
+
+        // Streaming thinking step emits stable localized label without per-token preview text,
+        // and completed tool without next step emits `None` so throttle layer sticky-holds.
+        let thinking_items = vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "go".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![
+                    AssistantBlock::ToolCall {
+                        id: "tc1".into(),
+                        name: "read".into(),
+                        arguments: json!({ "path": "src/lib.rs" }),
+                        arguments_raw: String::new(),
+                        status: ToolCallStatus::Completed,
+                        partial_output: None,
+                        output: Some("ok".into()),
+                        is_error: false,
+                        duration_ms: Some(4),
+                        repo_paths: vec!["src/lib.rs".into()],
+                    },
+                    AssistantBlock::Thinking {
+                        thinking: "First token of thought that keeps changing".into(),
+                        redacted: false,
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: true,
+                timestamp_ms: None,
+            },
+        ];
+        let rows = super::build_turn_rows(
+            &thinking_items,
+            0..thinking_items.len(),
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            true,
+            true,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        match &rows[1] {
+            super::TranscriptRow::TurnStepsSummary {
+                running,
+                running_activity,
+                ..
+            } => {
+                assert!(*running);
+                assert_eq!(
+                    running_activity.as_ref().map(|s| s.as_ref()),
+                    Some(t!("agent.thinking_streaming").as_ref())
+                );
+            }
+            other => panic!("expected TurnStepsSummary, got {other:?}"),
         }
     }
 }

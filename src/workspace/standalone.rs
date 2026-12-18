@@ -1406,7 +1406,7 @@ fn standalone_embedded_images_open_the_original_in_the_preview() -> Result<()> {
                 .image_preview
                 .as_ref()
                 .expect("click should open the image preview");
-            let ImageSource::Render(original) = &preview.image else {
+            let ImageSource::Render(original) = preview.read(cx).image() else {
                 panic!("expected the loaded embedded image");
             };
             assert_eq!(original.size(0).width, gpui::DevicePixels(192));

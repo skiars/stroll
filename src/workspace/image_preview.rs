@@ -21,7 +21,7 @@ use super::{
     Workspace,
     hover_info::{ArrowHover, Card, FileInfo},
 };
-use crate::image_viewer::{self, Preview};
+use crate::image_viewer::{self, Preview, PreviewModal};
 
 impl Workspace {
     pub(crate) fn open_image_preview(
@@ -34,10 +34,23 @@ impl Workspace {
         if self.image_ui.image_preview.is_none() {
             self.image_ui.image_preview_return_focus = window.focused(cx);
         }
-        self.image_ui.image_preview = Some(Preview {
-            title,
-            image: source,
+        let workspace = cx.weak_entity();
+        let focus = self.image_ui.image_preview_focus.clone();
+        let modal = cx.new(|_| {
+            PreviewModal::new(
+                Preview {
+                    title,
+                    image: source,
+                },
+                focus,
+                move |window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        this.close_image_preview(window, cx);
+                    });
+                },
+            )
         });
+        self.image_ui.image_preview = Some(modal);
         self.image_ui.image_preview_focus.focus(window, cx);
         cx.notify();
     }
@@ -52,18 +65,9 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn image_preview_layer(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let preview = self.image_ui.image_preview.as_ref()?;
-        let workspace = cx.weak_entity();
-        Some(image_viewer::preview_layer(
-            preview,
-            &self.image_ui.image_preview_focus,
-            move |window, cx| {
-                _ = workspace.update(cx, |this, cx| {
-                    this.close_image_preview(window, cx);
-                });
-            },
-        ))
+    pub(crate) fn image_preview_layer(&self, _cx: &Context<Self>) -> Option<AnyElement> {
+        let modal = self.image_ui.image_preview.as_ref()?;
+        Some(image_viewer::preview_layer(modal))
     }
 }
 

@@ -169,7 +169,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     config::{ConfigFile, Lsp, Theme as ThemePreference},
     docs::{self, Destination, DocReader, DocumentTree},
-    image_viewer::Preview,
+    image_viewer::PreviewModal,
     lsp::{self, EditorLsp},
     paths,
     repository::{Document, Entry, Location, Repository, Store, WindowGeometry, WindowSlot},
@@ -573,7 +573,7 @@ impl TabBarState {
 }
 
 pub(in crate::workspace) struct ImagePreviewState {
-    pub(in crate::workspace) image_preview: Option<Preview>,
+    pub(in crate::workspace) image_preview: Option<Entity<PreviewModal>>,
     pub(in crate::workspace) image_preview_focus: FocusHandle,
     pub(in crate::workspace) image_viewer_focus: FocusHandle,
     pub(in crate::workspace) image_preview_return_focus: Option<FocusHandle>,

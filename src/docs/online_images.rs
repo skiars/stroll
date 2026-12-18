@@ -132,7 +132,7 @@ impl DocumentImages {
         Some(if let Some(url) = image_url(uri) {
             ImageRequest::Online { url, original }
         } else if is_data_url(uri) {
-            if !self.allow_embedded {
+            if !self.allow_embedded && !(original && is_inline_svg_data_url(uri)) {
                 return None;
             }
             ImageRequest::Embedded(uri.clone())
@@ -159,6 +159,12 @@ impl DocumentImages {
 pub(crate) fn is_data_url(uri: &str) -> bool {
     uri.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+fn is_inline_svg_data_url(uri: &str) -> bool {
+    const PREFIX: &str = "data:image/svg+xml,";
+    uri.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 fn image_url(uri: &str) -> Option<Url> {
@@ -443,7 +449,15 @@ fn use_image(
                 cx.background_executor()
                     .spawn(async move {
                         let image = data_url_image(&uri).context("Invalid embedded image")?;
-                        Ok((decode_known_format(&image, &svg)?, None))
+                        let content = if image.format() == GpuiImageFormat::Svg {
+                            let text =
+                                std::str::from_utf8(image.bytes()).map_err(anyhow::Error::from)?;
+                            let parsed = svg.parse_standalone_svg(text)?;
+                            online_svg(Arc::new(parsed), true)
+                        } else {
+                            decode_known_format(&image, &svg)?
+                        };
+                        Ok((content, None))
                     })
                     .await,
             )
@@ -1147,5 +1161,25 @@ mod tests {
         assert_eq!(layout, gpui::size(gpui::px(8.), gpui::px(4.)));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         Ok(())
+    }
+
+    #[gpui::test]
+    fn inline_svg_data_url_is_previewable_without_allow_embedded(cx: &mut gpui::TestAppContext) {
+        let display = cx.update(DisplayedImages::new);
+        let images = DocumentImages {
+            root: PathBuf::from("/tmp/repo"),
+            document: PathBuf::from("/tmp/repo/AGENTS.md"),
+            remote: None,
+            allow_embedded: false,
+            confined: true,
+            display,
+        };
+        let svg_uri: SharedString =
+            "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3C%2Fsvg%3E".into();
+        let png_uri: SharedString = "data:image/png;base64,AAAA".into();
+
+        assert!(images.source(&svg_uri, None).is_none());
+        assert!(images.can_preview(&svg_uri));
+        assert!(!images.can_preview(&png_uri));
     }
 }
