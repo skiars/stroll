@@ -340,8 +340,57 @@ pub(crate) enum TranscriptItem {
     },
 }
 
+/// Selectable option in a structured `InteractionRequest::Form` field.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FormOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Typed field kind for a structured `InteractionRequest::Form` prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FormFieldKind {
+    SingleSelect {
+        options: Vec<FormOption>,
+        default: Option<String>,
+    },
+    MultiSelect {
+        options: Vec<FormOption>,
+        default: Vec<String>,
+        min_items: Option<usize>,
+        max_items: Option<usize>,
+    },
+    Text {
+        default: Option<String>,
+        min_length: Option<usize>,
+        max_length: Option<usize>,
+        format: Option<String>,
+        secret: bool,
+    },
+    Number {
+        integer: bool,
+        default: Option<f64>,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+    },
+    Boolean {
+        default: Option<bool>,
+    },
+}
+
+/// Single field inside an `InteractionRequest::Form`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FormField {
+    pub name: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub required: bool,
+    pub kind: FormFieldKind,
+}
+
 /// Interactive dialog request initiated by an agent extension.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InteractionRequest {
     Select {
         id: String,
@@ -376,14 +425,38 @@ pub(crate) enum InteractionRequest {
         source_session_id: Option<String>,
         source_session_title: Option<String>,
     },
+    Form {
+        id: String,
+        title: Option<String>,
+        message: String,
+        description: Option<String>,
+        fields: Vec<FormField>,
+        source_session_id: Option<String>,
+        source_session_title: Option<String>,
+    },
 }
 
 /// Client response to an `InteractionRequest`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InteractionResponse {
-    Value { id: String, value: String },
-    Confirm { id: String, confirmed: bool },
-    Cancel { id: String },
+    Value {
+        id: String,
+        value: String,
+    },
+    Confirm {
+        id: String,
+        confirmed: bool,
+    },
+    Cancel {
+        id: String,
+    },
+    FormAccept {
+        id: String,
+        content: serde_json::Map<String, Value>,
+    },
+    FormDecline {
+        id: String,
+    },
 }
 
 /// Placement hint for extension widgets.

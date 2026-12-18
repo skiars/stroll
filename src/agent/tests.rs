@@ -369,8 +369,8 @@ mod desktop_tests {
     use crate::agent::{
         AgentEndpoint, AgentLaunch, ProjectAgentHub,
         acp::{
-            AcpClientCapabilities, AcpClientSessionCapabilities, AcpDriver, AcpFsCapabilities,
-            AcpInitializeParams, JsonRpcRequest,
+            AcpClientCapabilities, AcpClientSessionCapabilities, AcpDriver,
+            AcpElicitationCapabilities, AcpFsCapabilities, AcpInitializeParams, JsonRpcRequest,
         },
         launch_args,
         pi::normalize_repo_path,
@@ -473,6 +473,10 @@ mod desktop_tests {
                             notices: json!({}),
                         }),
                         subagents: Some(json!({})),
+                        elicitation: Some(AcpElicitationCapabilities {
+                            form: Some(json!({})),
+                            url: None,
+                        }),
                     },
                     client_info: None,
                 })
@@ -8730,5 +8734,787 @@ for raw in sys.stdin.buffer:
         assert_eq!(codex_hits[0].summary.id, "codex-111");
         assert_eq!(codex_hits[0].summary.path, PathBuf::from("codex-111"));
         assert_eq!(codex_hits[0].tail_messages.len(), 2);
+    }
+
+    fn write_executable_script(path: &std::path::Path, body: &str) {
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn acp_elicitation_capabilities_form_wire_order_and_responses() {
+        use crate::agent::protocol::{FormFieldKind, FormOption};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-elicit.jsonl");
+        let script_path = dir.path().join("mock-acp-elicit.py");
+
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit_raw(raw_line):
+    sys.stdout.write(raw_line + "\n")
+    sys.stdout.flush()
+
+def emit(obj):
+    emit_raw(json.dumps(obj))
+
+pending_prompt_id = None
+active_sid = "acp-elicit-1"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": active_sid}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt", [])
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        if text == "form-all-types":
+            pending_prompt_id = req_id
+            # Emit raw JSON with explicit non-alphabetical property wire order.
+            emit_raw(
+                '{"jsonrpc":"2.0","id":"elicit-1","method":"elicitation/create","params":{'
+                '"sessionId":"acp-elicit-1",'
+                '"mode":"form",'
+                '"message":"Configure deployment",'
+                '"requestedSchema":{'
+                '"type":"object",'
+                '"title":"Deploy Settings",'
+                '"description":"Provide settings before deploying.",'
+                '"required":["z_single","m_secret"],'
+                '"properties":{'
+                '"z_single":{"type":"string","title":"Target Env","oneOf":[{"const":"opt1","title":"Option One","description":"First choice"},{"const":"opt2","title":"Option Two"}]},'
+                '"a_multi":{"type":"array","title":"Modules","items":{"anyOf":[{"const":"m1","title":"M1"},{"const":"m2","title":"M2"}]},"minItems":1,"maxItems":2,"default":["m1"]},'
+                '"m_secret":{"type":"string","title":"API Key","minLength":3,"maxLength":20,"_meta":{"codex":{"isSecret":true}}},'
+                '"b_num":{"type":"number","title":"Weight","minimum":0.5,"maximum":9.5,"default":2.5},'
+                '"c_int":{"type":"integer","title":"Retries","minimum":1,"maximum":10,"default":3},'
+                '"d_bool":{"type":"boolean","title":"Dry Run","default":true},'
+                '"e_enum":{"enum":["low","high"],"enumNames":["Low Priority","High Priority"]}'
+                '}}}}'
+            )
+        elif text == "form-decline":
+            pending_prompt_id = req_id
+            emit({
+                "jsonrpc": "2.0",
+                "id": "elicit-2",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": active_sid,
+                    "message": "Proceed?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "ok": {"type": "boolean", "title": "Confirm"}
+                        }
+                    }
+                }
+            })
+        elif text == "form-cancel":
+            pending_prompt_id = req_id
+            emit({
+                "jsonrpc": "2.0",
+                "id": "elicit-3",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": active_sid,
+                    "mode": "form",
+                    "message": "Cancel me",
+                    "requestedSchema": {"type": "object", "properties": {}}
+                }
+            })
+        elif text == "form-url":
+            pending_prompt_id = req_id
+            emit({
+                "jsonrpc": "2.0",
+                "id": "elicit-url",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": active_sid,
+                    "mode": "url",
+                    "message": "Open browser",
+                    "url": "https://example.com/auth"
+                }
+            })
+    elif method is None and req_id in ("elicit-1", "elicit-2", "elicit-3", "elicit-url"):
+        if pending_prompt_id is not None:
+            emit({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
+            pending_prompt_id = None
+"#;
+        write_executable_script(&script_path, script);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo,
+            profile: AgentProfile {
+                id: "acp-elicit".into(),
+                label: "ACP Elicit".into(),
+                protocol: AgentProtocol::Acp,
+                command: script_path.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+            session_path: None,
+        };
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        // 1. Check initialize capability negotiation.
+        let logged_init: Value = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("method").and_then(Value::as_str) == Some("initialize"))
+            .expect("initialize logged");
+        let elicit_cap = &logged_init["params"]["clientCapabilities"]["elicitation"];
+        assert_eq!(elicit_cap["form"], json!({}));
+        assert!(elicit_cap.get("url").is_none());
+
+        // 2. form-all-types: verify wire order, schema parsing, and FormAccept response.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "form-all-types".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let form_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Form {
+                id,
+                title,
+                message,
+                description,
+                fields,
+                ..
+            }) => {
+                assert_eq!(title.as_deref(), Some("Deploy Settings"));
+                assert_eq!(message, "Configure deployment");
+                assert_eq!(
+                    description.as_deref(),
+                    Some("Provide settings before deploying.")
+                );
+                let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                assert_eq!(
+                    names,
+                    vec![
+                        "z_single", "a_multi", "m_secret", "b_num", "c_int", "d_bool", "e_enum"
+                    ]
+                );
+                assert!(fields[0].required);
+                assert_eq!(
+                    fields[0].kind,
+                    FormFieldKind::SingleSelect {
+                        options: vec![
+                            FormOption {
+                                value: "opt1".into(),
+                                label: "Option One".into(),
+                                description: Some("First choice".into()),
+                            },
+                            FormOption {
+                                value: "opt2".into(),
+                                label: "Option Two".into(),
+                                description: None,
+                            },
+                        ],
+                        default: None,
+                    }
+                );
+                assert_eq!(
+                    fields[1].kind,
+                    FormFieldKind::MultiSelect {
+                        options: vec![
+                            FormOption {
+                                value: "m1".into(),
+                                label: "M1".into(),
+                                description: None,
+                            },
+                            FormOption {
+                                value: "m2".into(),
+                                label: "M2".into(),
+                                description: None,
+                            },
+                        ],
+                        default: vec!["m1".into()],
+                        min_items: Some(1),
+                        max_items: Some(2),
+                    }
+                );
+                assert!(fields[2].required);
+                assert_eq!(
+                    fields[2].kind,
+                    FormFieldKind::Text {
+                        default: None,
+                        min_length: Some(3),
+                        max_length: Some(20),
+                        format: None,
+                        secret: true,
+                    }
+                );
+                assert_eq!(
+                    fields[3].kind,
+                    FormFieldKind::Number {
+                        integer: false,
+                        default: Some(2.5),
+                        minimum: Some(0.5),
+                        maximum: Some(9.5),
+                    }
+                );
+                assert_eq!(
+                    fields[4].kind,
+                    FormFieldKind::Number {
+                        integer: true,
+                        default: Some(3.0),
+                        minimum: Some(1.0),
+                        maximum: Some(10.0),
+                    }
+                );
+                assert_eq!(
+                    fields[5].kind,
+                    FormFieldKind::Boolean {
+                        default: Some(true)
+                    }
+                );
+                assert_eq!(
+                    fields[6].kind,
+                    FormFieldKind::SingleSelect {
+                        options: vec![
+                            FormOption {
+                                value: "low".into(),
+                                label: "Low Priority".into(),
+                                description: None,
+                            },
+                            FormOption {
+                                value: "high".into(),
+                                label: "High Priority".into(),
+                                description: None,
+                            },
+                        ],
+                        default: None,
+                    }
+                );
+                Some(id.clone())
+            }
+            _ => None,
+        });
+
+        let mut content = serde_json::Map::new();
+        content.insert("z_single".into(), json!("opt2"));
+        content.insert("m_secret".into(), json!("top-secret"));
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::FormAccept {
+                    id: form_id,
+                    content: content.clone(),
+                },
+            ))
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // 3. form-decline (omitted mode with requestedSchema).
+        driver
+            .send(AgentCommand::Prompt {
+                text: "form-decline".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let decline_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Form { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::FormDecline { id: decline_id },
+            ))
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // 4. form-cancel.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "form-cancel".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let cancel_id = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Form { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Cancel { id: cancel_id },
+            ))
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // 5. form-url: unsupported mode returns JSON-RPC -32602 without deadlocking.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "form-url".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let r1 = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("elicit-1")))
+            .expect("elicit-1 response");
+        assert_eq!(r1["result"]["action"], json!("accept"));
+        assert_eq!(r1["result"]["content"], Value::Object(content));
+
+        let r2 = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("elicit-2")))
+            .expect("elicit-2 response");
+        assert_eq!(r2["result"], json!({ "action": "decline" }));
+
+        let r3 = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("elicit-3")))
+            .expect("elicit-3 response");
+        assert_eq!(r3["result"], json!({ "action": "cancel" }));
+
+        let r_url = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("elicit-url")))
+            .expect("elicit-url error");
+        assert_eq!(r_url["error"]["code"], json!(-32602));
+
+        driver.send(AgentCommand::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn acp_elicitation_subagent_metadata_and_cancel_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-elicit-subagent.jsonl");
+        let script_path = dir.path().join("mock-acp-elicit-sub.py");
+
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+prompt_req_id = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "root-1"}})
+    elif method == "session/prompt":
+        prompt_req_id = req_id
+        blocks = params.get("prompt", [])
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        if text == "sub-elicit":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "sub-1",
+                        "title": "Planner",
+                        "capabilities": {"cancel": True},
+                        "state": {"state": "requires_action"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": "sub-elicit-1",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "sub-1",
+                    "mode": "form",
+                    "message": "Subagent question",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"choice": {"type": "string", "title": "Choice"}}
+                    }
+                }
+            })
+        elif text == "root-elicit":
+            emit({
+                "jsonrpc": "2.0",
+                "id": "root-elicit-1",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "root-1",
+                    "mode": "form",
+                    "message": "Root question",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"note": {"type": "string", "title": "Note"}}
+                    }
+                }
+            })
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        if sid == "sub-1":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "sub-1",
+                        "state": {"state": "idle", "stopReason": "cancelled"},
+                    },
+                },
+            })
+            if prompt_req_id is not None:
+                emit({"jsonrpc": "2.0", "id": prompt_req_id, "result": {"stopReason": "end_turn"}})
+                prompt_req_id = None
+        elif sid == "root-1" and prompt_req_id is not None:
+            emit({"jsonrpc": "2.0", "id": prompt_req_id, "result": {"stopReason": "cancelled"}})
+            prompt_req_id = None
+"#;
+        write_executable_script(&script_path, script);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo,
+            profile: AgentProfile {
+                id: "acp-sub".into(),
+                label: "ACP Sub".into(),
+                protocol: AgentProtocol::Acp,
+                command: script_path.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+            session_path: None,
+        };
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "sub-elicit".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Form {
+                message,
+                source_session_id,
+                source_session_title,
+                ..
+            }) => {
+                assert_eq!(message, "Subagent question");
+                assert_eq!(source_session_id.as_deref(), Some("sub-1"));
+                assert_eq!(source_session_title.as_deref(), Some("Planner"));
+                Some(())
+            }
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::CancelSubagent {
+                session_id: "sub-1".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: false } => Some(()),
+            _ => None,
+        });
+
+        // Root elicitation cancelled on Abort.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "root-elicit".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Form {
+                message,
+                source_session_id,
+                ..
+            }) if message == "Root question" && source_session_id.is_none() => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::Abort).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { aborted: true } => Some(()),
+            _ => None,
+        });
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let sub_resp = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("sub-elicit-1")))
+            .expect("sub-elicit-1 cancelled");
+        assert_eq!(sub_resp["result"], json!({ "action": "cancel" }));
+        let root_resp = logged
+            .iter()
+            .find(|v| v.get("id") == Some(&json!("root-elicit-1")))
+            .expect("root-elicit-1 cancelled on Abort");
+        assert_eq!(root_resp["result"], json!({ "action": "cancel" }));
+
+        driver.send(AgentCommand::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn pi_abort_and_switch_session_cancel_dangling_ui_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-ui-cancel.jsonl");
+        let script_path = dir.path().join("mock-pi-ui-cancel.py");
+
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_PI_LOG"]
+repo_root = os.environ["MOCK_PI_ROOT"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+ui_seq = 0
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    cmd = msg.get("type")
+    req_id = msg.get("id")
+
+    if cmd == "get_state":
+        emit({
+            "type": "response",
+            "id": req_id,
+            "command": "get_state",
+            "success": True,
+            "data": {
+                "sessionId": "pi-ui-1",
+                "sessionFile": os.path.join(repo_root, "sess.jsonl"),
+                "isStreaming": False,
+                "isCompacting": False,
+                "autoCompactionEnabled": False,
+                "messageCount": 0,
+                "pendingMessageCount": 0,
+            },
+        })
+    elif cmd in ("get_available_models", "get_messages", "get_commands", "get_fork_messages", "get_available_thinking_levels", "get_session_stats"):
+        data = {"models": []} if cmd == "get_available_models" else {"commands": []} if cmd == "get_commands" else {"levels": []} if cmd == "get_available_thinking_levels" else {} if cmd == "get_session_stats" else {"messages": []}
+        emit({"type": "response", "id": req_id, "command": cmd, "success": True, "data": data})
+    elif cmd == "prompt":
+        ui_seq += 1
+        emit({"type": "response", "id": req_id, "command": "prompt", "success": True})
+        emit({
+            "type": "extension_ui_request",
+            "id": f"ui-dangling-{ui_seq}",
+            "method": "select",
+            "title": "Pick one",
+            "options": ["A", "B"],
+        })
+    elif cmd == "clear_queue":
+        emit({"type": "response", "id": req_id, "command": "clear_queue", "success": True})
+    elif cmd == "abort":
+        emit({"type": "response", "id": req_id, "command": "abort", "success": True})
+        emit({"type": "agent_settled", "aborted": True})
+    elif cmd == "switch_session":
+        emit({"type": "response", "id": req_id, "command": "switch_session", "success": True, "data": {"cancelled": False}})
+"#;
+        write_executable_script(&script_path, script);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert("MOCK_PI_ROOT".into(), repo.to_string_lossy().into_owned());
+        let launch = AgentLaunch {
+            repository: repo.clone(),
+            cwd: repo.clone(),
+            profile: AgentProfile {
+                id: "pi".into(),
+                label: "Pi".into(),
+                protocol: AgentProtocol::PiRpc,
+                command: script_path.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+            session_path: None,
+        };
+        let driver = AgentEndpoint::Local.start_driver(launch).unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        // 1. Abort cancels dangling extension_ui_request.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "ask".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let ui_id_1 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Select { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(ui_id_1, "ui-dangling-1");
+        driver.send(AgentCommand::Abort).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+
+        // 2. SwitchSession cancels dangling extension_ui_request.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "ask".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let ui_id_2 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Select { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(ui_id_2, "ui-dangling-2");
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: repo.join("other.jsonl"),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionInfoChanged { .. } => Some(()),
+            _ => None,
+        });
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        for expected_id in ["ui-dangling-1", "ui-dangling-2"] {
+            assert!(
+                logged.iter().any(|v| {
+                    v.get("type") == Some(&json!("extension_ui_response"))
+                        && v.get("id") == Some(&json!(expected_id))
+                        && v.get("cancelled") == Some(&json!(true))
+                }),
+                "expected extension_ui_response cancelled=true for {expected_id}, logged={logged:?}"
+            );
+        }
+
+        driver.send(AgentCommand::Shutdown).unwrap();
     }
 }

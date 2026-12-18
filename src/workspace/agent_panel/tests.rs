@@ -971,9 +971,19 @@ fn agent_panel_inline_extension_ui_confirm_and_select() -> Result<()> {
 
     wait(visual, "select interaction options", |visual| {
         visual.debug_bounds("agent-interaction-option:1").is_some()
+            && visual.debug_bounds("agent-interaction-submit").is_some()
     })?;
     let opt_bounds = visual.debug_bounds("agent-interaction-option:1").unwrap();
     visual.simulate_click(opt_bounds.center(), Modifiers::none());
+    frame(visual);
+
+    // Clicking an option selects it without submitting until Submit is clicked.
+    visual.update(|_, cx| {
+        assert!(workspace.read(cx).agent_panel.pending_interaction.is_some());
+        assert_eq!(workspace.read(cx).agent_panel.interaction_selected, 1);
+    });
+    let submit_bounds = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_bounds.center(), Modifiers::none());
 
     wait(visual, "select cleared and logged", |visual| {
         visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_none())
@@ -17697,6 +17707,1023 @@ fn agent_panel_pi_session_content_search_and_batch_delete_jsonl() -> Result<()> 
                 })
         },
     )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_form_antigravity_style_select_multi_bool_number_and_validation() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, FormField, FormFieldKind, FormOption,
+            InteractionRequest, InteractionResponse,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile::preset_antigravity();
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("agy-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "antigravity session ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+    let _ = driver.take_commands();
+
+    driver.emit(AgentEvent::InteractionRequested(InteractionRequest::Form {
+        id: "agy-form-1".into(),
+        title: Some("Deploy Plan".into()),
+        message: "Choose deployment parameters".into(),
+        description: Some("Review choices before applying.".into()),
+        fields: vec![
+            FormField {
+                name: "target".into(),
+                title: "Target".into(),
+                description: None,
+                required: true,
+                kind: FormFieldKind::SingleSelect {
+                    options: vec![
+                        FormOption {
+                            value: "staging".into(),
+                            label: "Staging".into(),
+                            description: Some("Pre-prod cluster".into()),
+                        },
+                        FormOption {
+                            value: "prod".into(),
+                            label: "Production".into(),
+                            description: None,
+                        },
+                    ],
+                    default: None,
+                },
+            },
+            FormField {
+                name: "checks".into(),
+                title: "Checks".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::MultiSelect {
+                    options: vec![
+                        FormOption {
+                            value: "lint".into(),
+                            label: "Lint".into(),
+                            description: None,
+                        },
+                        FormOption {
+                            value: "e2e".into(),
+                            label: "E2E".into(),
+                            description: None,
+                        },
+                    ],
+                    default: Vec::new(),
+                    min_items: None,
+                    max_items: None,
+                },
+            },
+            FormField {
+                name: "dry_run".into(),
+                title: "Dry Run".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::Boolean {
+                    default: Some(false),
+                },
+            },
+            FormField {
+                name: "replicas".into(),
+                title: "Replicas".into(),
+                description: None,
+                required: true,
+                kind: FormFieldKind::Number {
+                    integer: true,
+                    default: None,
+                    minimum: Some(1.0),
+                    maximum: Some(10.0),
+                },
+            },
+        ],
+        source_session_id: None,
+        source_session_title: None,
+    }));
+
+    wait(visual, "form fields rendered", |visual| {
+        visual
+            .debug_bounds("agent-interaction-field:0:option:1")
+            .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:3:input")
+                .is_some()
+            && visual.debug_bounds("agent-interaction-submit").is_some()
+    })?;
+
+    // Clicking single-select option selects it without submitting.
+    let opt1 = visual
+        .debug_bounds("agent-interaction-field:0:option:1")
+        .unwrap();
+    visual.simulate_click(opt1.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.pending_interaction.is_some());
+        assert_eq!(
+            ws.agent_panel
+                .interaction_form
+                .as_ref()
+                .and_then(|f| f.single_select.get("target"))
+                .map(String::as_str),
+            Some("prod")
+        );
+    });
+    assert!(driver.take_commands().is_empty());
+
+    // Submit while required Replicas is empty -> validation error, bar stays open.
+    let submit_btn = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_btn.center(), Modifiers::none());
+    wait(visual, "required validation error shown", |visual| {
+        visual
+            .debug_bounds("agent-interaction-validation-error")
+            .is_some()
+    })?;
+    visual.update(|_, cx| {
+        assert!(workspace.read(cx).agent_panel.pending_interaction.is_some());
+    });
+    assert!(driver.take_commands().is_empty());
+
+    // Toggle MultiSelect options and Boolean checkbox.
+    let m0 = visual
+        .debug_bounds("agent-interaction-field:1:option:0")
+        .unwrap();
+    visual.simulate_click(m0.center(), Modifiers::none());
+    let m1 = visual
+        .debug_bounds("agent-interaction-field:1:option:1")
+        .unwrap();
+    visual.simulate_click(m1.center(), Modifiers::none());
+    let toggle = visual
+        .debug_bounds("agent-interaction-field:2:toggle")
+        .unwrap();
+    visual.simulate_click(toggle.center(), Modifiers::none());
+    frame(visual);
+
+    // Entering an out-of-range integer still triggers validation error on submit.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let input = this
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .unwrap()
+                .text_inputs
+                .get("replicas")
+                .unwrap()
+                .clone();
+            input.update(cx, |state, cx| {
+                state.set_value("0", window, cx);
+            });
+        });
+    });
+    frame(visual);
+    let submit_btn = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_btn.center(), Modifiers::none());
+    wait(visual, "min value validation error shown", |visual| {
+        visual
+            .debug_bounds("agent-interaction-validation-error")
+            .is_some()
+    })?;
+    assert!(driver.take_commands().is_empty());
+
+    // Fixing input value via user typing emits InputEvent::Change, clears validation error, and allows Submit.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let input = this
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .unwrap()
+                .text_inputs
+                .get("replicas")
+                .unwrap()
+                .clone();
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("backspace");
+    visual.simulate_input("4");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .and_then(|f| f.validation_error.as_ref()),
+            None
+        );
+    });
+
+    let submit_btn = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_btn.center(), Modifiers::none());
+    wait(visual, "form cleared after submit", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_none())
+    })?;
+
+    let cmds = driver.take_commands();
+    let accepted = cmds
+        .iter()
+        .find_map(|c| match c {
+            AgentCommand::RespondInteraction(InteractionResponse::FormAccept { id, content }) => {
+                Some((id.clone(), content.clone()))
+            }
+            _ => None,
+        })
+        .expect("FormAccept command emitted");
+    assert_eq!(accepted.0, "agy-form-1");
+    assert_eq!(accepted.1.get("target"), Some(&serde_json::json!("prod")));
+    assert_eq!(
+        accepted.1.get("checks"),
+        Some(&serde_json::json!(["lint", "e2e"]))
+    );
+    assert_eq!(accepted.1.get("dry_run"), Some(&serde_json::json!(true)));
+    assert_eq!(accepted.1.get("replicas"), Some(&serde_json::json!(4)));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_form_codex_style_wire_order_decline_and_cancel() -> Result<()> {
+    use crate::agent::protocol::InteractionRequest;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("codex-acp-form.jsonl");
+    let script_path = fixture.path().join("mock-codex-acp.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_CODEX_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit_raw(raw_line):
+    sys.stdout.write(raw_line + "\n")
+    sys.stdout.flush()
+
+def emit(obj):
+    emit_raw(json.dumps(obj))
+
+pending_prompt_id = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "codex-sess-1"}})
+    elif method == "session/prompt":
+        pending_prompt_id = req_id
+        blocks = params.get("prompt", [])
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        if "ask-codex-form" in text:
+            emit_raw(
+                '{"jsonrpc":"2.0","id":"codex-q-1","method":"elicitation/create","params":{'
+                '"sessionId":"codex-sess-1",'
+                '"mode":"form",'
+                '"message":"Answer questions to continue",'
+                '"requestedSchema":{'
+                '"type":"object",'
+                '"title":"Clarification",'
+                '"required":["q1","q2"],'
+                '"properties":{'
+                '"q1":{"type":"string","title":"Cache backend","oneOf":[{"const":"redis","title":"Redis"},{"const":"none","title":"None of the above"}]},'
+                '"q1_note":{"type":"string","title":"Note for Cache backend"},'
+                '"q2":{"type":"string","title":"Scope","oneOf":[{"const":"workspace","title":"Workspace"},{"const":"global","title":"Global"}]}'
+                '}}}}'
+            )
+        elif "ask-decline" in text:
+            emit({
+                "jsonrpc": "2.0",
+                "id": "codex-q-decline",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "codex-sess-1",
+                    "mode": "form",
+                    "message": "Decline test",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string", "title": "A"}}
+                    }
+                }
+            })
+        elif "ask-cancel" in text:
+            emit({
+                "jsonrpc": "2.0",
+                "id": "codex-q-cancel",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "codex-sess-1",
+                    "mode": "form",
+                    "message": "Cancel test",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string", "title": "A"}}
+                    }
+                }
+            })
+    elif method is None and req_id in ("codex-q-1", "codex-q-decline", "codex-q-cancel"):
+        if pending_prompt_id is not None:
+            emit({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
+            pending_prompt_id = None
+"#;
+    fs::write(&script_path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms)?;
+    }
+
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"codex\"\n[agent.profiles.codex]\nlabel = \"Codex\"\nprotocol = \"acp\"\ncommand = {:?}\n[agent.profiles.codex.env]\nMOCK_CODEX_LOG = {:?}\n",
+        script_path.to_string_lossy(),
+        log_path.to_string_lossy(),
+    );
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "codex ACP ready", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.active_handle.is_some()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.snapshot.session_id.as_deref() == Some("codex-sess-1")
+        })
+    })?;
+
+    // 1. Codex multi-question form preserving exact wire order q1, q1_note, q2.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("ask-codex-form", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "codex form fields rendered", |visual| {
+        visual
+            .debug_bounds("agent-interaction-field:0:option:0")
+            .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:1:input")
+                .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:2:option:1")
+                .is_some()
+    })?;
+
+    visual.update(|_, cx| {
+        let Some(InteractionRequest::Form { fields, .. }) =
+            workspace.read(cx).agent_panel.pending_interaction.as_ref()
+        else {
+            panic!("expected InteractionRequest::Form");
+        };
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["q1", "q1_note", "q2"]);
+    });
+
+    let q1_opt0 = visual
+        .debug_bounds("agent-interaction-field:0:option:0")
+        .unwrap();
+    visual.simulate_click(q1_opt0.center(), Modifiers::none());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let input = this
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .unwrap()
+                .text_inputs
+                .get("q1_note")
+                .unwrap()
+                .clone();
+            input.update(cx, |state, cx| {
+                state.set_value("use redis cluster", window, cx);
+            });
+        });
+    });
+    let q2_opt1 = visual
+        .debug_bounds("agent-interaction-field:2:option:1")
+        .unwrap();
+    visual.simulate_click(q2_opt1.center(), Modifiers::none());
+    frame(visual);
+
+    let submit_btn = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_btn.center(), Modifiers::none());
+    wait(visual, "codex form accepted and settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_interaction.is_none() && !ws.agent_panel.is_streaming_or_active()
+        })
+    })?;
+
+    // 2. Decline button sends action: "decline".
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("ask-decline", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "decline form rendered", |visual| {
+        visual.debug_bounds("agent-interaction-decline").is_some()
+    })?;
+    let decline_btn = visual.debug_bounds("agent-interaction-decline").unwrap();
+    visual.simulate_click(decline_btn.center(), Modifiers::none());
+    wait(visual, "decline form settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_interaction.is_none() && !ws.agent_panel.is_streaming_or_active()
+        })
+    })?;
+
+    // 3. Escape sends action: "cancel".
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("ask-cancel", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+    wait(visual, "cancel form rendered", |visual| {
+        visual.debug_bounds("agent-interaction-bar").is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:0:input")
+                .is_some()
+    })?;
+    visual.simulate_keystrokes("escape");
+    wait(visual, "cancel form settled", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_interaction.is_none() && !ws.agent_panel.is_streaming_or_active()
+        })
+    })?;
+
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&log_path)?
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let r1 = logged
+        .iter()
+        .find(|v| v.get("id") == Some(&serde_json::json!("codex-q-1")))
+        .expect("codex-q-1 response");
+    assert_eq!(r1["result"]["action"], serde_json::json!("accept"));
+    assert_eq!(
+        r1["result"]["content"],
+        serde_json::json!({
+            "q1": "redis",
+            "q1_note": "use redis cluster",
+            "q2": "global",
+        })
+    );
+
+    let r_dec = logged
+        .iter()
+        .find(|v| v.get("id") == Some(&serde_json::json!("codex-q-decline")))
+        .expect("codex-q-decline response");
+    assert_eq!(r_dec["result"], serde_json::json!({ "action": "decline" }));
+
+    let r_can = logged
+        .iter()
+        .find(|v| v.get("id") == Some(&serde_json::json!("codex-q-cancel")))
+        .expect("codex-q-cancel response");
+    assert_eq!(r_can["result"], serde_json::json!({ "action": "cancel" }));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_pi_select_vertical_click_and_keyboard_nav() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, InteractionRequest, InteractionResponse,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile::builtin_pi();
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_extension_ui: true,
+        ..Default::default()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("pi-sel-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "pi session ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+    let _ = driver.take_commands();
+
+    // 1. Click option 1, navigate with arrows, then click Submit.
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Select {
+            id: "sel-1".into(),
+            title: "Choose mode".into(),
+            options: vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
+            timeout_ms: None,
+        },
+    ));
+    wait(visual, "vertical select options rendered", |visual| {
+        visual.debug_bounds("agent-interaction-option:0").is_some()
+            && visual.debug_bounds("agent-interaction-option:2").is_some()
+            && visual.debug_bounds("agent-interaction-submit").is_some()
+    })?;
+
+    // Verify vertical stacking (option 1 is below option 0).
+    let b0 = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    let b1 = visual.debug_bounds("agent-interaction-option:1").unwrap();
+    assert!(b1.origin.y > b0.origin.y);
+
+    visual.simulate_click(b1.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.pending_interaction.is_some());
+        assert_eq!(ws.agent_panel.interaction_selected, 1);
+    });
+    assert!(driver.take_commands().is_empty());
+
+    // Focus interaction bar and test arrow navigation + Submit click.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_agent_interaction(window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("down");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).agent_panel.interaction_selected, 2);
+    });
+    visual.simulate_keystrokes("up");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).agent_panel.interaction_selected, 1);
+    });
+
+    let submit_btn = visual.debug_bounds("agent-interaction-submit").unwrap();
+    visual.simulate_click(submit_btn.center(), Modifiers::none());
+    wait(visual, "select submitted via button", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_none())
+    })?;
+    let cmds = driver.take_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AgentCommand::RespondInteraction(InteractionResponse::Value { id, value })
+            if id == "sel-1" && value == "Beta"
+    )));
+
+    // 2. Keyboard Enter submits currently selected option.
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Select {
+            id: "sel-2".into(),
+            title: "Second select".into(),
+            options: vec!["First".into(), "Second".into()],
+            timeout_ms: None,
+        },
+    ));
+    wait(visual, "second select rendered", |visual| {
+        visual.debug_bounds("agent-interaction-option:1").is_some()
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_agent_interaction(window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("down enter");
+    wait(visual, "second select submitted via enter", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.pending_interaction.is_none())
+    })?;
+    let cmds2 = driver.take_commands();
+    assert!(cmds2.iter().any(|c| matches!(
+        c,
+        AgentCommand::RespondInteraction(InteractionResponse::Value { id, value })
+            if id == "sel-2" && value == "Second"
+    )));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_form_draft_persists_across_session_switch_and_subagent_cancel() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentSessionSummary, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, FormField, FormFieldKind, FormOption,
+            InteractionRequest, SubagentCapabilities, SubagentInfo, SubagentState,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"codex\"\n[agent.profiles.codex]\nlabel = \"Codex\"\nprotocol = \"acp\"\ncommand = \"codex-acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile::preset_codex();
+    let driver_a = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..Default::default()
+    });
+    let driver_b = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..Default::default()
+    });
+
+    let sess_a_path = PathBuf::from("codex-sess-a");
+    let sess_b_path = PathBuf::from("codex-sess-b");
+    let mut handle_a_id = 0u64;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h_a = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver_a.clone(),
+            );
+            handle_a_id = h_a.id;
+            this.attach_agent_handle(h_a, window, cx);
+            this.agent_panel.active_session_key = Some(sess_a_path.clone());
+        });
+    });
+    driver_a.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("codex-sess-a".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "session A ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+
+    // Emit subagent metadata + subagent-sourced Form interaction.
+    driver_a.emit(AgentEvent::SubagentUpdated(SubagentInfo {
+        session_id: "sub-1".into(),
+        parent_session_id: "codex-sess-a".into(),
+        title: Some("Researcher".into()),
+        description: None,
+        cwd: None,
+        state: SubagentState::RequiresAction,
+        capabilities: SubagentCapabilities {
+            can_cancel: true,
+            can_prompt: false,
+        },
+        model: None,
+        thinking_level: None,
+    }));
+    driver_a.emit(AgentEvent::InteractionRequested(InteractionRequest::Form {
+        id: "sub-form-1".into(),
+        title: Some("Subagent Question".into()),
+        message: "Confirm approach".into(),
+        description: None,
+        fields: vec![
+            FormField {
+                name: "choice".into(),
+                title: "Choice".into(),
+                description: None,
+                required: true,
+                kind: FormFieldKind::SingleSelect {
+                    options: vec![
+                        FormOption {
+                            value: "opt_a".into(),
+                            label: "Option A".into(),
+                            description: None,
+                        },
+                        FormOption {
+                            value: "opt_b".into(),
+                            label: "Option B".into(),
+                            description: None,
+                        },
+                    ],
+                    default: None,
+                },
+            },
+            FormField {
+                name: "confirm_flag".into(),
+                title: "Confirm Flag".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::Boolean {
+                    default: Some(false),
+                },
+            },
+            FormField {
+                name: "notes".into(),
+                title: "Notes".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::Text {
+                    default: None,
+                    min_length: None,
+                    max_length: None,
+                    format: None,
+                    secret: false,
+                },
+            },
+        ],
+        source_session_id: Some("sub-1".into()),
+        source_session_title: Some("Researcher".into()),
+    }));
+
+    wait(visual, "subagent form rendered with badge", |visual| {
+        visual
+            .debug_bounds("agent-permission-view-subagent:sub-1")
+            .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:0:option:1")
+                .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:1:toggle")
+                .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:2:input")
+                .is_some()
+    })?;
+
+    // Partially fill the form on session A.
+    let opt_b = visual
+        .debug_bounds("agent-interaction-field:0:option:1")
+        .unwrap();
+    visual.simulate_click(opt_b.center(), Modifiers::none());
+    let bool_toggle = visual
+        .debug_bounds("agent-interaction-field:1:toggle")
+        .unwrap();
+    visual.simulate_click(bool_toggle.center(), Modifiers::none());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let input = this
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .unwrap()
+                .text_inputs
+                .get("notes")
+                .unwrap()
+                .clone();
+            input.update(cx, |state, cx| {
+                state.set_value("partial draft", window, cx);
+            });
+        });
+    });
+    frame(visual);
+
+    // Stash session A and attach session B.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.sessions = vec![
+                AgentSessionSummary {
+                    id: "codex-sess-a".into(),
+                    path: sess_a_path.clone(),
+                    cwd: root.clone(),
+                    title: "A".into(),
+                    updated_at_ms: 0,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+                AgentSessionSummary {
+                    id: "codex-sess-b".into(),
+                    path: sess_b_path.clone(),
+                    cwd: root.clone(),
+                    title: "B".into(),
+                    updated_at_ms: 0,
+                    message_count: 1,
+                    worktree_name: None,
+                    is_main_worktree: true,
+                },
+            ];
+            this.stash_active_session(cx);
+            let h_b = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver_b.clone(),
+            );
+            this.attach_agent_handle(h_b, window, cx);
+            this.agent_panel.active_session_key = Some(sess_b_path.clone());
+        });
+    });
+    driver_b.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("codex-sess-b".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "session B active and A stashed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_interaction.is_none()
+                && ws.agent_panel.interaction_form.is_none()
+                && ws
+                    .agent_panel
+                    .background_sessions
+                    .contains_key(&handle_a_id)
+        })
+    })?;
+
+    // Switch back to session A and verify partially filled form values are preserved!
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_agent_session(sess_a_path.clone(), window, cx);
+        });
+    });
+    wait(visual, "session A form restored with draft", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let Some(form) = ws.agent_panel.interaction_form.as_ref() else {
+                return false;
+            };
+            form.single_select.get("choice").map(String::as_str) == Some("opt_b")
+                && form.booleans.get("confirm_flag").copied() == Some(true)
+                && form
+                    .text_inputs
+                    .get("notes")
+                    .is_some_and(|i| i.read(cx).value().as_str() == "partial draft")
+        })
+    })?;
+
+    // Cancelling the source subagent clears the pending form interaction & form state.
+    let _ = driver_a.take_commands();
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.cancel_subagent("sub-1".into(), cx);
+        });
+    });
+    wait(
+        visual,
+        "subagent form cleared on cancel_subagent",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.pending_interaction.is_none()
+                    && ws.agent_panel.interaction_form.is_none()
+            })
+        },
+    )?;
+    let cmds_a = driver_a.take_commands();
+    assert!(cmds_a.iter().any(|c| matches!(
+        c,
+        AgentCommand::CancelSubagent { session_id } if session_id == "sub-1"
+    )));
 
     Ok(())
 }

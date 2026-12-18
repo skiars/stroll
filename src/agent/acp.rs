@@ -22,10 +22,10 @@ use super::{
     protocol::{
         AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice, AgentConfigOption,
         AgentDriver, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo, AgentPlanEntry,
-        AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, ForkMessage,
-        InteractionRequest, InteractionResponse, NotifyLevel, PermissionOption,
-        PermissionOptionKind, SubagentCapabilities, SubagentInfo, SubagentState, ToolCallStatus,
-        TranscriptItem,
+        AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, ForkMessage, FormField,
+        FormFieldKind, FormOption, InteractionRequest, InteractionResponse, NotifyLevel,
+        PermissionOption, PermissionOptionKind, SubagentCapabilities, SubagentInfo, SubagentState,
+        ToolCallStatus, TranscriptItem,
     },
     transport::{Transport, TransportEvent},
 };
@@ -99,6 +99,17 @@ pub(crate) struct AcpClientSessionCapabilities {
     pub notices: Value,
 }
 
+/// Elicitation capabilities advertised by the client during ACP initialization.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpElicitationCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<Value>,
+}
+
 /// Client capability flags advertised during ACP initialization.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -112,6 +123,8 @@ pub(crate) struct AcpClientCapabilities {
     pub session: Option<AcpClientSessionCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagents: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<AcpElicitationCapabilities>,
 }
 
 /// Client metadata advertised during ACP initialization.
@@ -780,6 +793,11 @@ struct PendingPermission {
     session_id: Option<String>,
 }
 
+struct PendingElicitation {
+    rpc_id: Value,
+    session_id: Option<String>,
+}
+
 /// Agent Client Protocol (ACP) JSON-RPC 2.0 driver implementing `AgentDriver`.
 pub(crate) struct AcpDriver {
     slot_id: u64,
@@ -1238,6 +1256,7 @@ impl AcpHostLoop {
         });
         for slot in self.slots.values_mut() {
             slot.pending_permissions.clear();
+            slot.pending_elicitations.clear();
             if let Some(detail) = &detail {
                 slot.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                     detail.clone(),
@@ -1268,6 +1287,10 @@ impl AcpHostLoop {
                     notices: json!({}),
                 }),
                 subagents: Some(json!({})),
+                elicitation: Some(AcpElicitationCapabilities {
+                    form: Some(json!({})),
+                    url: None,
+                }),
             },
             client_info: Some(AcpClientInfo {
                 name: "stroll".into(),
@@ -1293,6 +1316,7 @@ impl AcpHostLoop {
         let stderr_tail = self.rpc.transport.stderr_tail();
         for slot in self.slots.values_mut() {
             slot.pending_permissions.clear();
+            slot.pending_elicitations.clear();
             slot.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                 msg.to_owned(),
             )));
@@ -1348,7 +1372,7 @@ impl AcpHostLoop {
 
         match (method, id) {
             (Some(method), Some(rpc_id)) => {
-                self.handle_agent_request(rpc_id.clone(), method, message.get("params"));
+                self.handle_agent_request(rpc_id.clone(), method, message.get("params"), line);
                 false
             }
             (Some(method), None) => {
@@ -1360,7 +1384,17 @@ impl AcpHostLoop {
         }
     }
 
-    fn handle_agent_request(&mut self, rpc_id: Value, method: &str, params: Option<&Value>) {
+    fn handle_agent_request(
+        &mut self,
+        rpc_id: Value,
+        method: &str,
+        params: Option<&Value>,
+        raw_line: &str,
+    ) {
+        if method == "elicitation/create" {
+            self.handle_elicitation_create(rpc_id, raw_line);
+            return;
+        }
         if method == "session/request_permission" {
             let params = params.unwrap_or(&Value::Null);
             let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
@@ -1485,6 +1519,127 @@ impl AcpHostLoop {
             }),
             None,
         );
+    }
+
+    fn handle_elicitation_create(&mut self, rpc_id: Value, raw_line: &str) {
+        let envelope: ElicitationCreateEnvelope = match serde_json::from_str(raw_line) {
+            Ok(env) => env,
+            Err(error) => {
+                self.rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32602,
+                            "message": format!("Invalid elicitation params: {error}"),
+                        },
+                    }),
+                    None,
+                );
+                return;
+            }
+        };
+
+        let params = envelope.params.unwrap_or_default();
+        let mode_ok = match params.mode.as_deref() {
+            Some("form") => true,
+            None => params.requested_schema.is_some(),
+            Some(_) => false,
+        };
+        if !mode_ok {
+            self.rpc.send_raw_json(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Unsupported elicitation mode",
+                    },
+                }),
+                None,
+            );
+            return;
+        }
+
+        let schema = params.requested_schema.unwrap_or_default();
+        let title = schema.title.as_deref().and_then(trimmed_non_empty);
+        let description = schema.description.as_deref().and_then(trimmed_non_empty);
+        let message = params
+            .message
+            .as_deref()
+            .and_then(trimmed_non_empty)
+            .or_else(|| title.clone())
+            .unwrap_or_else(|| "Input requested".to_owned());
+        let required_set: HashSet<String> = schema.required.into_iter().collect();
+        let fields: Vec<FormField> = schema
+            .properties
+            .map(|p| p.0)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, prop_schema)| {
+                let required = required_set.contains(&name);
+                parse_form_field(name, &prop_schema, required)
+            })
+            .collect();
+
+        let msg_sid = params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_slot_id = if let Some(sid) = msg_sid {
+            self.slots
+                .iter()
+                .find_map(|(&slot_id, slot)| slot.owns_session(sid).then_some(slot_id))
+        } else if self.slots.len() == 1 {
+            self.slots.keys().next().copied()
+        } else {
+            None
+        };
+
+        let Some(slot_id) = target_slot_id else {
+            self.rpc.send_raw_json(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "action": "cancel",
+                    },
+                }),
+                None,
+            );
+            return;
+        };
+
+        let interaction_id = format!("elicit-{}", self.next_interaction_seq);
+        self.next_interaction_seq += 1;
+
+        let slot = self.slots.get_mut(&slot_id).expect("verified slot_id");
+        let (source_session_id, source_session_title) = msg_sid
+            .and_then(|sid| slot.subagents.get(sid))
+            .map(|sub| {
+                (
+                    Some(sub.info.session_id.clone()),
+                    Some(subagent_display_title(&sub.info)),
+                )
+            })
+            .unwrap_or((None, None));
+        slot.pending_elicitations.insert(
+            interaction_id.clone(),
+            PendingElicitation {
+                rpc_id,
+                session_id: msg_sid.map(ToOwned::to_owned),
+            },
+        );
+        slot.emit(AgentEvent::InteractionRequested(InteractionRequest::Form {
+            id: interaction_id,
+            title,
+            message,
+            description,
+            fields,
+            source_session_id,
+            source_session_title,
+        }));
     }
 
     fn handle_agent_notification(&mut self, method: &str, params: Option<&Value>) {
@@ -1788,6 +1943,7 @@ struct AcpSessionSlot {
     last_usage: Option<AgentUsage>,
     replay_buffer: Option<ReplayState>,
     pending_permissions: HashMap<String, PendingPermission>,
+    pending_elicitations: HashMap<String, PendingElicitation>,
     latest_cursor_id: Option<String>,
     last_assistant_message_id: Option<String>,
     user_turns: Vec<AcpUserTurn>,
@@ -1839,6 +1995,7 @@ impl AcpSessionSlot {
             last_usage: None,
             replay_buffer: None,
             pending_permissions: HashMap::new(),
+            pending_elicitations: HashMap::new(),
             latest_cursor_id: None,
             last_assistant_message_id: None,
             user_turns: Vec::new(),
@@ -2722,6 +2879,34 @@ impl AcpSessionSlot {
                 );
             }
         }
+
+        let matching_elicitations: Vec<String> = self
+            .pending_elicitations
+            .iter()
+            .filter_map(|(key, entry)| {
+                entry
+                    .session_id
+                    .as_deref()
+                    .filter(|elicit_sid| {
+                        is_subagent_or_descendant(&self.subagents, elicit_sid, session_id)
+                    })
+                    .map(|_| key.clone())
+            })
+            .collect();
+        for key in matching_elicitations {
+            if let Some(entry) = self.pending_elicitations.remove(&key) {
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": entry.rpc_id,
+                        "result": {
+                            "action": "cancel",
+                        },
+                    }),
+                    None,
+                );
+            }
+        }
     }
 
     fn emit_subagent_histories(&self) {
@@ -2934,8 +3119,8 @@ impl AcpSessionSlot {
                     Some(&self.events),
                 );
             }
-            InteractionResponse::Cancel { id } => {
-                let Some(pending) = self.pending_permissions.remove(&id) else {
+            InteractionResponse::FormAccept { id, content } => {
+                let Some(pending) = self.pending_elicitations.remove(&id) else {
                     return;
                 };
                 rpc.send_raw_json(
@@ -2943,11 +3128,54 @@ impl AcpSessionSlot {
                         "jsonrpc": "2.0",
                         "id": pending.rpc_id,
                         "result": {
-                            "outcome": { "outcome": "cancelled" },
+                            "action": "accept",
+                            "content": content,
                         },
                     }),
                     Some(&self.events),
                 );
+            }
+            InteractionResponse::FormDecline { id } => {
+                let Some(pending) = self.pending_elicitations.remove(&id) else {
+                    return;
+                };
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.rpc_id,
+                        "result": {
+                            "action": "decline",
+                        },
+                    }),
+                    Some(&self.events),
+                );
+            }
+            InteractionResponse::Cancel { id } => {
+                if let Some(pending) = self.pending_permissions.remove(&id) {
+                    rpc.send_raw_json(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": pending.rpc_id,
+                            "result": {
+                                "outcome": { "outcome": "cancelled" },
+                            },
+                        }),
+                        Some(&self.events),
+                    );
+                    return;
+                }
+                if let Some(pending) = self.pending_elicitations.remove(&id) {
+                    rpc.send_raw_json(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": pending.rpc_id,
+                            "result": {
+                                "action": "cancel",
+                            },
+                        }),
+                        Some(&self.events),
+                    );
+                }
             }
         }
     }
@@ -2962,6 +3190,20 @@ impl AcpSessionSlot {
                     "id": entry.rpc_id,
                     "result": {
                         "outcome": { "outcome": "cancelled" },
+                    },
+                }),
+                None,
+            );
+        }
+        let elicitations: Vec<PendingElicitation> =
+            self.pending_elicitations.drain().map(|(_, e)| e).collect();
+        for entry in elicitations {
+            rpc.send_raw_json(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": entry.rpc_id,
+                    "result": {
+                        "action": "cancel",
                     },
                 }),
                 None,
@@ -7055,6 +7297,231 @@ fn format_session_start_error(method: &str, err: &JsonRpcError) -> String {
         )
     } else {
         format_rpc_error(&format!("ACP {method} failed"), err)
+    }
+}
+
+struct OrderedProperties(Vec<(String, Value)>);
+
+impl<'de> serde::Deserialize<'de> for OrderedProperties {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OrderedPropertiesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OrderedPropertiesVisitor {
+            type Value = OrderedProperties;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object of schema properties")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    entries.push((key, value));
+                }
+                Ok(OrderedProperties(entries))
+            }
+        }
+
+        deserializer.deserialize_map(OrderedPropertiesVisitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElicitationRequestedSchema {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    required: Vec<String>,
+    #[serde(default)]
+    properties: Option<OrderedProperties>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElicitationCreateParams {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    requested_schema: Option<ElicitationRequestedSchema>,
+}
+
+#[derive(Deserialize)]
+struct ElicitationCreateEnvelope {
+    #[serde(default)]
+    params: Option<ElicitationCreateParams>,
+}
+
+fn trimmed_non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_schema_options(schema: &Value) -> Vec<FormOption> {
+    if let Some(items) = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+    {
+        return items
+            .iter()
+            .filter_map(|item| {
+                let value = item.get("const").and_then(Value::as_str)?;
+                let label = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .and_then(trimmed_non_empty)
+                    .unwrap_or_else(|| value.to_owned());
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .and_then(trimmed_non_empty);
+                Some(FormOption {
+                    value: value.to_owned(),
+                    label,
+                    description,
+                })
+            })
+            .collect();
+    }
+
+    if let Some(enum_values) = schema.get("enum").and_then(Value::as_array) {
+        let enum_names = schema.get("enumNames").and_then(Value::as_array);
+        return enum_values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, val)| {
+                let value = val.as_str()?;
+                let label = enum_names
+                    .and_then(|names| names.get(idx))
+                    .and_then(Value::as_str)
+                    .and_then(trimmed_non_empty)
+                    .unwrap_or_else(|| value.to_owned());
+                Some(FormOption {
+                    value: value.to_owned(),
+                    label,
+                    description: None,
+                })
+            })
+            .collect();
+    }
+
+    Vec::new()
+}
+
+fn parse_form_field(name: String, prop_schema: &Value, required: bool) -> FormField {
+    let title = prop_schema
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(trimmed_non_empty)
+        .unwrap_or_else(|| name.clone());
+    let description = prop_schema
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(trimmed_non_empty);
+    let secret = prop_schema
+        .get("_meta")
+        .and_then(|meta| meta.get("codex"))
+        .and_then(|codex| codex.get("isSecret"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ty = prop_schema
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim);
+
+    let make_text_kind = || FormFieldKind::Text {
+        default: prop_schema
+            .get("default")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        min_length: prop_schema
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
+        max_length: prop_schema
+            .get("maxLength")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
+        format: prop_schema
+            .get("format")
+            .and_then(Value::as_str)
+            .and_then(trimmed_non_empty),
+        secret,
+    };
+
+    let kind = if ty == Some("array")
+        && let Some(items) = prop_schema.get("items")
+    {
+        let options = parse_schema_options(items);
+        let default = prop_schema
+            .get("default")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let min_items = prop_schema
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let max_items = prop_schema
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        FormFieldKind::MultiSelect {
+            options,
+            default,
+            min_items,
+            max_items,
+        }
+    } else if matches!(ty, None | Some("string")) {
+        let options = parse_schema_options(prop_schema);
+        if !options.is_empty() {
+            let default = prop_schema
+                .get("default")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            FormFieldKind::SingleSelect { options, default }
+        } else {
+            make_text_kind()
+        }
+    } else if ty == Some("boolean") {
+        FormFieldKind::Boolean {
+            default: prop_schema.get("default").and_then(Value::as_bool),
+        }
+    } else if matches!(ty, Some("integer") | Some("number")) {
+        FormFieldKind::Number {
+            integer: ty == Some("integer"),
+            default: prop_schema.get("default").and_then(Value::as_f64),
+            minimum: prop_schema.get("minimum").and_then(Value::as_f64),
+            maximum: prop_schema.get("maximum").and_then(Value::as_f64),
+        }
+    } else {
+        make_text_kind()
+    };
+
+    FormField {
+        name,
+        title,
+        description,
+        required,
+        kind,
     }
 }
 

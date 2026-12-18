@@ -237,6 +237,7 @@ struct PiSession {
     is_compacting: bool,
     streaming_assistant: Option<StreamingAssistant>,
     pending_non_assistant_ids: VecDeque<(String, String)>,
+    pending_ui_requests: HashSet<String>,
 }
 
 impl PiSession {
@@ -265,6 +266,7 @@ impl PiSession {
             is_compacting: false,
             streaming_assistant: None,
             pending_non_assistant_ids: VecDeque::new(),
+            pending_ui_requests: HashSet::new(),
         }
     }
 
@@ -294,6 +296,7 @@ impl PiSession {
         self.is_compacting = false;
         self.streaming_assistant = None;
         self.pending_non_assistant_ids.clear();
+        self.pending_ui_requests.clear();
         self.emit(AgentEvent::Notification {
             message: "Previous session was not found; started a new session.".into(),
             level: NotifyLevel::Info,
@@ -478,12 +481,14 @@ impl PiSession {
                 );
             }
             AgentCommand::Abort => {
+                self.cancel_pending_ui_requests();
                 self.send_rpc(
                     PendingKind::ClearQueueForAbort,
                     json!({ "type": "clear_queue" }),
                 );
             }
             AgentCommand::SwitchSession { path } => {
+                self.cancel_pending_ui_requests();
                 self.send_rpc(
                     PendingKind::SwitchSession,
                     json!({
@@ -493,6 +498,7 @@ impl PiSession {
                 );
             }
             AgentCommand::NewSession => {
+                self.cancel_pending_ui_requests();
                 self.send_rpc(PendingKind::NewSession, json!({ "type": "new_session" }));
             }
             AgentCommand::SetModel { provider, model_id } => {
@@ -517,6 +523,14 @@ impl PiSession {
                 );
             }
             AgentCommand::RespondInteraction(response) => {
+                let id = match &response {
+                    InteractionResponse::Value { id, .. }
+                    | InteractionResponse::Confirm { id, .. }
+                    | InteractionResponse::Cancel { id }
+                    | InteractionResponse::FormAccept { id, .. }
+                    | InteractionResponse::FormDecline { id } => id.as_str(),
+                };
+                self.pending_ui_requests.remove(id);
                 let payload = match response {
                     InteractionResponse::Value { id, value } => json!({
                         "type": "extension_ui_response",
@@ -528,7 +542,9 @@ impl PiSession {
                         "id": id,
                         "confirmed": confirmed,
                     }),
-                    InteractionResponse::Cancel { id } => json!({
+                    InteractionResponse::Cancel { id }
+                    | InteractionResponse::FormAccept { id, .. }
+                    | InteractionResponse::FormDecline { id } => json!({
                         "type": "extension_ui_response",
                         "id": id,
                         "cancelled": true,
@@ -1629,7 +1645,18 @@ impl PiSession {
         });
     }
 
-    fn handle_extension_ui_request(&self, record: &Value) {
+    fn cancel_pending_ui_requests(&mut self) {
+        let ids: Vec<String> = self.pending_ui_requests.drain().collect();
+        for id in ids {
+            self.send_raw_json(json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "cancelled": true,
+            }));
+        }
+    }
+
+    fn handle_extension_ui_request(&mut self, record: &Value) {
         let id = record
             .get("id")
             .and_then(Value::as_str)
@@ -1642,6 +1669,9 @@ impl PiSession {
 
         match method {
             "select" => {
+                if !id.is_empty() {
+                    self.pending_ui_requests.insert(id.clone());
+                }
                 let title = record
                     .get("title")
                     .and_then(Value::as_str)
@@ -1658,6 +1688,9 @@ impl PiSession {
                 ));
             }
             "confirm" => {
+                if !id.is_empty() {
+                    self.pending_ui_requests.insert(id.clone());
+                }
                 let title = record
                     .get("title")
                     .and_then(Value::as_str)
@@ -1678,6 +1711,9 @@ impl PiSession {
                 ));
             }
             "input" => {
+                if !id.is_empty() {
+                    self.pending_ui_requests.insert(id.clone());
+                }
                 let title = record
                     .get("title")
                     .and_then(Value::as_str)
@@ -1697,6 +1733,9 @@ impl PiSession {
                 ));
             }
             "editor" => {
+                if !id.is_empty() {
+                    self.pending_ui_requests.insert(id.clone());
+                }
                 let title = record
                     .get("title")
                     .and_then(Value::as_str)

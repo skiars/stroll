@@ -9,7 +9,7 @@ mod tests;
 
 use std::{
     cell::{Cell, OnceCell},
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -37,8 +37,9 @@ use crate::{
             AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice,
             AgentConfigOption, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo,
             AgentPlanEntry, AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock,
-            DeliveryMode, ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse,
-            NotifyLevel, SubagentInfo, SubagentState, ToolCallStatus, TranscriptItem,
+            DeliveryMode, ExtensionWidget, ForkMessage, FormField, FormFieldKind,
+            InteractionRequest, InteractionResponse, NotifyLevel, SubagentInfo, SubagentState,
+            ToolCallStatus, TranscriptItem,
         },
         session_index::{
             IndexedSessionRecord, SessionIndexStats, endpoint_key_for_endpoint,
@@ -241,6 +242,24 @@ pub(crate) struct IdleSwitchBackup {
     pub(crate) session_is_fresh_empty_acp: bool,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct AgentFormDraft {
+    pub(crate) single_select: HashMap<String, String>,
+    pub(crate) multi_select: HashMap<String, HashSet<String>>,
+    pub(crate) booleans: HashMap<String, bool>,
+    pub(crate) text_values: HashMap<String, String>,
+}
+
+pub(crate) struct AgentInteractionFormState {
+    pub(crate) single_select: HashMap<String, String>,
+    pub(crate) multi_select: HashMap<String, HashSet<String>>,
+    pub(crate) booleans: HashMap<String, bool>,
+    pub(crate) text_inputs: HashMap<String, Entity<InputState>>,
+    #[allow(dead_code)]
+    pub(crate) text_input_subs: Vec<Subscription>,
+    pub(crate) validation_error: Option<String>,
+}
+
 pub(crate) struct BackgroundAgentSession {
     pub(crate) handle: AgentSessionHandle,
     pub(crate) event_task: Task<()>,
@@ -277,6 +296,7 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
     pub(crate) pending_interaction_queue: VecDeque<InteractionRequest>,
+    pub(crate) interaction_form_draft: Option<(String, AgentFormDraft)>,
     pub(crate) interaction_deadline: Option<Instant>,
     pub(crate) interaction_timeout_task: Task<()>,
     pub(crate) extension_statuses: BTreeMap<String, String>,
@@ -608,6 +628,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) pending_interaction_queue: VecDeque<InteractionRequest>,
     pub(crate) interaction_input: Option<Entity<InputState>>,
     pub(crate) interaction_input_sub: Option<Subscription>,
+    pub(crate) interaction_form: Option<AgentInteractionFormState>,
     pub(crate) interaction_deadline: Option<Instant>,
     pub(crate) interaction_focus: FocusHandle,
     pub(crate) panel_focus: FocusHandle,
@@ -878,6 +899,7 @@ impl AgentPanelState {
             pending_interaction_queue: VecDeque::new(),
             interaction_input: None,
             interaction_input_sub: None,
+            interaction_form: None,
             interaction_deadline: None,
             interaction_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
@@ -1074,6 +1096,16 @@ impl AgentPanelState {
         }) + self.pending_interaction_queue.len()
     }
 
+    pub(crate) fn clear_active_interaction(&mut self) {
+        self.pending_interaction = None;
+        self.interaction_input = None;
+        self.interaction_input_sub = None;
+        self.interaction_form = None;
+        self.interaction_deadline = None;
+        self.interaction_timeout_task = Task::ready(());
+        self.interaction_selected = 0;
+    }
+
     fn reset_session_view_state(&mut self, cx: &mut Context<Workspace>) {
         self.run_state = AgentRunState::Idle;
         self.capabilities = AgentCapabilities::default();
@@ -1093,12 +1125,8 @@ impl AgentPanelState {
         self.local_queued_prompts.clear();
         self.usage = None;
         self.fork_messages.clear();
-        self.pending_interaction = None;
+        self.clear_active_interaction();
         self.pending_interaction_queue.clear();
-        self.interaction_input = None;
-        self.interaction_input_sub = None;
-        self.interaction_deadline = None;
-        self.interaction_timeout_task = Task::ready(());
         self.extension_statuses.clear();
         self.extension_widgets.clear();
         self.last_error = None;
@@ -1115,7 +1143,6 @@ impl AgentPanelState {
         self.completion = None;
         self.file_picker_open = false;
         self.tool_repo_paths.clear();
-        self.interaction_selected = 0;
         self.active_session_key = None;
         self.usage_popover_open = false;
         self.abort_in_flight = false;
@@ -1355,6 +1382,15 @@ impl Workspace {
                 .interaction_input
                 .as_ref()
                 .is_some_and(|input| input.read(cx).is_composing())
+            || self
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .is_some_and(|form| {
+                    form.text_inputs
+                        .values()
+                        .any(|input| input.read(cx).is_composing())
+                })
     }
 
     pub(in crate::workspace) fn agent_panel_has_modal_overlay(&self, cx: &App) -> bool {
@@ -1406,6 +1442,15 @@ impl Workspace {
                 .interaction_input
                 .as_ref()
                 .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .agent_panel
+                .interaction_form
+                .as_ref()
+                .is_some_and(|form| {
+                    form.text_inputs
+                        .values()
+                        .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                })
     }
 
     pub(in crate::workspace) fn agent_transcript_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1435,6 +1480,30 @@ impl Workspace {
         }
         if let Some(input) = self.agent_panel.interaction_input.clone() {
             input.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+        } else if let Some(first_input) =
+            self.agent_panel
+                .pending_interaction
+                .as_ref()
+                .and_then(|req| match req {
+                    InteractionRequest::Form { fields, .. } => fields.first().and_then(|field| {
+                        matches!(
+                            field.kind,
+                            FormFieldKind::Text { .. } | FormFieldKind::Number { .. }
+                        )
+                        .then(|| {
+                            self.agent_panel
+                                .interaction_form
+                                .as_ref()
+                                .and_then(|form| form.text_inputs.get(&field.name).cloned())
+                        })
+                        .flatten()
+                    }),
+                    _ => None,
+                })
+        {
+            first_input.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
         } else {
@@ -3198,6 +3267,25 @@ impl Workspace {
         self.agent_panel.interaction_timeout_task = Task::ready(());
         self.agent_panel.interaction_input = None;
         self.agent_panel.interaction_input_sub = None;
+        let interaction_form_draft = match (
+            self.agent_panel.pending_interaction.as_ref(),
+            self.agent_panel.interaction_form.take(),
+        ) {
+            (Some(InteractionRequest::Form { id, .. }), Some(form)) => Some((
+                id.clone(),
+                AgentFormDraft {
+                    single_select: form.single_select,
+                    multi_select: form.multi_select,
+                    booleans: form.booleans,
+                    text_values: form
+                        .text_inputs
+                        .into_iter()
+                        .map(|(name, input)| (name, input.read(cx).value().to_string()))
+                        .collect(),
+                },
+            )),
+            _ => None,
+        };
         let has_unsent_or_active = self.agent_panel.has_active_or_unsent(cx);
         let event_task = std::mem::replace(&mut self.agent_panel.event_task, Task::ready(()));
         let draft_text = self.agent_panel.composer_input.read(cx).value().to_string();
@@ -3213,6 +3301,8 @@ impl Workspace {
                 || has_unsent_or_active);
 
         if !keep {
+            self.agent_panel.clear_active_interaction();
+            self.agent_panel.pending_interaction_queue.clear();
             self.agent_panel.session_loading = false;
             self.agent_panel.prompt_in_flight = false;
             self.agent_panel.pending_edit = None;
@@ -3297,6 +3387,7 @@ impl Workspace {
             pending_interaction_queue: std::mem::take(
                 &mut self.agent_panel.pending_interaction_queue,
             ),
+            interaction_form_draft,
             interaction_deadline,
             interaction_timeout_task: Task::ready(()),
             extension_statuses: std::mem::take(&mut self.agent_panel.extension_statuses),
@@ -3426,13 +3517,13 @@ impl Workspace {
                     .max(1) as u64;
                 set_interaction_request_timeout(&mut req, Some(remaining_ms));
             }
-            self.activate_pending_interaction(req, window, cx);
+            let draft = bg
+                .interaction_form_draft
+                .filter(|(draft_id, _)| draft_id == interaction_request_id(&req))
+                .map(|(_, draft)| draft);
+            self.activate_pending_interaction_with_draft(req, draft, window, cx);
         } else {
-            self.agent_panel.pending_interaction = None;
-            self.agent_panel.interaction_input = None;
-            self.agent_panel.interaction_input_sub = None;
-            self.agent_panel.interaction_deadline = None;
-            self.agent_panel.interaction_timeout_task = Task::ready(());
+            self.agent_panel.clear_active_interaction();
         }
 
         if let Some(sub) = self.agent_panel.focused_subagent().cloned() {
@@ -5066,12 +5157,8 @@ impl Workspace {
             return;
         };
         self.agent_panel.abort_in_flight = true;
-        self.agent_panel.pending_interaction = None;
+        self.agent_panel.clear_active_interaction();
         self.agent_panel.pending_interaction_queue.clear();
-        self.agent_panel.interaction_input = None;
-        self.agent_panel.interaction_input_sub = None;
-        self.agent_panel.interaction_deadline = None;
-        self.agent_panel.interaction_timeout_task = Task::ready(());
         if let Err(error) = handle.driver.send(AgentCommand::Abort) {
             self.agent_panel.abort_in_flight = false;
             self.set_agent_last_error(Some(error.to_string()), cx);
@@ -5252,11 +5339,7 @@ impl Workspace {
                 interaction_belongs_to_subagent(req, &session_id, &self.agent_panel.subagents)
             })
         {
-            self.agent_panel.pending_interaction = None;
-            self.agent_panel.interaction_input = None;
-            self.agent_panel.interaction_input_sub = None;
-            self.agent_panel.interaction_deadline = None;
-            self.agent_panel.interaction_timeout_task = Task::ready(());
+            self.agent_panel.clear_active_interaction();
         }
         if let Err(error) = handle.driver.send(AgentCommand::CancelSubagent {
             session_id: session_id.clone(),
@@ -5275,10 +5358,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.agent_panel.interaction_selected = 0;
-        self.agent_panel.interaction_timeout_task = Task::ready(());
-        self.agent_panel.interaction_deadline = None;
-        self.agent_panel.interaction_input_sub = None;
+        self.activate_pending_interaction_with_draft(req, None, window, cx);
+    }
+
+    fn activate_pending_interaction_with_draft(
+        &mut self,
+        req: InteractionRequest,
+        draft: Option<AgentFormDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel.clear_active_interaction();
 
         let req_id = interaction_request_id(&req).to_owned();
         let timeout_ms = interaction_request_timeout_ms(&req).filter(|ms| *ms > 0);
@@ -5287,64 +5377,177 @@ impl Workspace {
         let should_focus = self.agent_panel_focused(window, cx)
             && !self.agent_panel_has_modal_overlay(cx)
             && !gpui_base::GlobalState::is_in_deferred_context(cx);
-        let needs_input = matches!(
-            req,
-            InteractionRequest::Input { .. } | InteractionRequest::Editor { .. }
-        );
-        if needs_input {
-            let placeholder = match &req {
-                InteractionRequest::Input { placeholder, .. } => placeholder
-                    .clone()
-                    .unwrap_or_else(|| t!("agent.interaction_placeholder").into_owned()),
-                _ => t!("agent.interaction_placeholder").into_owned(),
-            };
-            let prefill = match &req {
-                InteractionRequest::Editor { prefill, .. } => prefill.clone().unwrap_or_default(),
-                _ => String::new(),
-            };
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .default_value(prefill)
-            });
-            let enter_id = req_id.clone();
-            let sub = cx.subscribe_in(
-                &input,
-                window,
-                move |this, input, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter {
-                        secondary: false,
-                        shift: false,
-                    } = event
-                        && this
-                            .agent_panel
-                            .pending_interaction
-                            .as_ref()
-                            .is_some_and(|pending| interaction_request_id(pending) == enter_id)
-                    {
-                        let value = input.read(cx).value().to_string();
-                        this.respond_agent_interaction(
-                            InteractionResponse::Value {
-                                id: enter_id.clone(),
-                                value,
-                            },
-                            window,
-                            cx,
-                        );
+        match &req {
+            InteractionRequest::Input { .. } | InteractionRequest::Editor { .. } => {
+                let placeholder = match &req {
+                    InteractionRequest::Input { placeholder, .. } => placeholder
+                        .clone()
+                        .unwrap_or_else(|| t!("agent.interaction_placeholder").into_owned()),
+                    _ => t!("agent.interaction_placeholder").into_owned(),
+                };
+                let prefill = match &req {
+                    InteractionRequest::Editor { prefill, .. } => {
+                        prefill.clone().unwrap_or_default()
                     }
-                },
-            );
-            if should_focus {
-                input.update(cx, |state, cx| {
-                    state.focus(window, cx);
+                    _ => String::new(),
+                };
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(prefill)
                 });
+                let enter_id = req_id.clone();
+                let sub =
+                    cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, input, event: &InputEvent, window, cx| {
+                            if let InputEvent::PressEnter {
+                                secondary: false,
+                                shift: false,
+                            } = event
+                                && this.agent_panel.pending_interaction.as_ref().is_some_and(
+                                    |pending| interaction_request_id(pending) == enter_id,
+                                )
+                            {
+                                let value = input.read(cx).value().to_string();
+                                this.respond_agent_interaction(
+                                    InteractionResponse::Value {
+                                        id: enter_id.clone(),
+                                        value,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+                if should_focus {
+                    input.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                    });
+                }
+                self.agent_panel.interaction_input = Some(input);
+                self.agent_panel.interaction_input_sub = Some(sub);
             }
-            self.agent_panel.interaction_input = Some(input);
-            self.agent_panel.interaction_input_sub = Some(sub);
-        } else {
-            self.agent_panel.interaction_input = None;
-            if should_focus {
-                self.agent_panel.interaction_focus.focus(window, cx);
+            InteractionRequest::Form { fields, .. } => {
+                let mut single_select = HashMap::new();
+                let mut multi_select = HashMap::new();
+                let mut booleans = HashMap::new();
+                let mut text_inputs = HashMap::new();
+                let mut text_input_subs = Vec::new();
+                let mut first_text_input: Option<Entity<InputState>> = None;
+
+                for (idx, field) in fields.iter().enumerate() {
+                    match &field.kind {
+                        FormFieldKind::SingleSelect { default, .. } => {
+                            if let Some(val) = draft
+                                .as_ref()
+                                .and_then(|d| d.single_select.get(&field.name))
+                                .cloned()
+                                .or_else(|| default.clone())
+                            {
+                                single_select.insert(field.name.clone(), val);
+                            }
+                        }
+                        FormFieldKind::MultiSelect { default, .. } => {
+                            if let Some(vals) = draft
+                                .as_ref()
+                                .and_then(|d| d.multi_select.get(&field.name))
+                                .cloned()
+                            {
+                                multi_select.insert(field.name.clone(), vals);
+                            } else if !default.is_empty() {
+                                multi_select
+                                    .insert(field.name.clone(), default.iter().cloned().collect());
+                            }
+                        }
+                        FormFieldKind::Boolean { default } => {
+                            let val = draft
+                                .as_ref()
+                                .and_then(|d| d.booleans.get(&field.name))
+                                .copied()
+                                .or(*default)
+                                .unwrap_or(false);
+                            booleans.insert(field.name.clone(), val);
+                        }
+                        FormFieldKind::Text {
+                            default,
+                            format,
+                            secret,
+                            ..
+                        } => {
+                            let initial = draft
+                                .as_ref()
+                                .and_then(|d| d.text_values.get(&field.name))
+                                .cloned()
+                                .or_else(|| default.clone())
+                                .unwrap_or_default();
+                            let placeholder = format.clone().unwrap_or_else(|| {
+                                t!("agent.interaction_placeholder").into_owned()
+                            });
+                            let masked = *secret;
+                            let input = cx.new(|cx| {
+                                let state = InputState::new(window, cx)
+                                    .placeholder(placeholder)
+                                    .default_value(initial);
+                                if masked { state.masked(true) } else { state }
+                            });
+                            let sub = self.subscribe_form_text_input(&input, &req_id, window, cx);
+                            if idx == 0 {
+                                first_text_input = Some(input.clone());
+                            }
+                            text_inputs.insert(field.name.clone(), input);
+                            text_input_subs.push(sub);
+                        }
+                        FormFieldKind::Number {
+                            integer, default, ..
+                        } => {
+                            let initial = draft
+                                .as_ref()
+                                .and_then(|d| d.text_values.get(&field.name))
+                                .cloned()
+                                .or_else(|| default.map(|n| format_number_default(n, *integer)))
+                                .unwrap_or_default();
+                            let input = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("0")
+                                    .default_value(initial)
+                            });
+                            let sub = self.subscribe_form_text_input(&input, &req_id, window, cx);
+                            if idx == 0 {
+                                first_text_input = Some(input.clone());
+                            }
+                            text_inputs.insert(field.name.clone(), input);
+                            text_input_subs.push(sub);
+                        }
+                    }
+                }
+
+                self.agent_panel.interaction_form = Some(AgentInteractionFormState {
+                    single_select,
+                    multi_select,
+                    booleans,
+                    text_inputs,
+                    text_input_subs,
+                    validation_error: None,
+                });
+                if should_focus {
+                    if let Some(input) = first_text_input {
+                        input.update(cx, |state, cx| {
+                            state.focus(window, cx);
+                        });
+                    } else {
+                        self.agent_panel.interaction_focus.focus(window, cx);
+                    }
+                }
+            }
+            InteractionRequest::Select { .. }
+            | InteractionRequest::Confirm { .. }
+            | InteractionRequest::Permission { .. } => {
+                if should_focus {
+                    self.agent_panel.interaction_focus.focus(window, cx);
+                }
             }
         }
         self.agent_panel.pending_interaction = Some(req);
@@ -5394,6 +5597,7 @@ impl Workspace {
                     return;
                 }
                 bg.pending_interaction = None;
+                bg.interaction_form_draft = None;
                 bg.interaction_deadline = None;
                 bg.interaction_timeout_task = Task::ready(());
                 _ = bg.handle.driver.send(AgentCommand::RespondInteraction(
@@ -5423,6 +5627,91 @@ impl Workspace {
         }
     }
 
+    fn subscribe_form_text_input(
+        &self,
+        input: &Entity<InputState>,
+        req_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let sub_req_id = req_id.to_owned();
+        cx.subscribe_in(
+            input,
+            window,
+            move |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(form) = &mut this.agent_panel.interaction_form
+                        && form.validation_error.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
+                    if this
+                        .agent_panel
+                        .pending_interaction
+                        .as_ref()
+                        .is_some_and(|pending| interaction_request_id(pending) == sub_req_id)
+                    {
+                        this.submit_agent_form_interaction(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+    }
+
+    pub(in crate::workspace) fn submit_agent_form_interaction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(InteractionRequest::Form { id, fields, .. }) =
+            self.agent_panel.pending_interaction.as_ref()
+        else {
+            return;
+        };
+        let req_id = id.clone();
+        let fields = fields.clone();
+        let Some(form) = self.agent_panel.interaction_form.as_mut() else {
+            return;
+        };
+
+        let mut content = serde_json::Map::new();
+        let mut error_msg: Option<String> = None;
+
+        for field in &fields {
+            match validate_and_collect_form_field(field, form, cx) {
+                Ok(Some(value)) => {
+                    content.insert(field.name.clone(), value);
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    error_msg = Some(msg);
+                    break;
+                }
+            }
+        }
+
+        if let Some(msg) = error_msg {
+            form.validation_error = Some(msg);
+            cx.notify();
+            return;
+        }
+
+        self.respond_agent_interaction(
+            InteractionResponse::FormAccept {
+                id: req_id,
+                content,
+            },
+            window,
+            cx,
+        );
+    }
+
     pub(in crate::workspace) fn respond_agent_interaction(
         &mut self,
         response: InteractionResponse,
@@ -5432,12 +5721,7 @@ impl Workspace {
         let Some(handle) = self.agent_panel.active_handle.clone() else {
             return;
         };
-        self.agent_panel.pending_interaction = None;
-        self.agent_panel.interaction_input = None;
-        self.agent_panel.interaction_input_sub = None;
-        self.agent_panel.interaction_deadline = None;
-        self.agent_panel.interaction_timeout_task = Task::ready(());
-        self.agent_panel.interaction_selected = 0;
+        self.agent_panel.clear_active_interaction();
         if let Err(error) = handle
             .driver
             .send(AgentCommand::RespondInteraction(response))
@@ -7387,12 +7671,8 @@ impl Workspace {
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
                 if aborted {
-                    self.agent_panel.pending_interaction = None;
+                    self.agent_panel.clear_active_interaction();
                     self.agent_panel.pending_interaction_queue.clear();
-                    self.agent_panel.interaction_input = None;
-                    self.agent_panel.interaction_input_sub = None;
-                    self.agent_panel.interaction_deadline = None;
-                    self.agent_panel.interaction_timeout_task = Task::ready(());
                     let queued = std::mem::take(&mut self.agent_panel.local_queued_prompts);
                     if !queued.is_empty() {
                         let current = self.agent_panel.composer_input.read(cx).value().to_string();
@@ -7922,12 +8202,8 @@ impl Workspace {
                 self.agent_panel.abort_in_flight = false;
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.snapshot.is_compacting = false;
-                self.agent_panel.pending_interaction = None;
+                self.agent_panel.clear_active_interaction();
                 self.agent_panel.pending_interaction_queue.clear();
-                self.agent_panel.interaction_input = None;
-                self.agent_panel.interaction_input_sub = None;
-                self.agent_panel.interaction_deadline = None;
-                self.agent_panel.interaction_timeout_task = Task::ready(());
                 if matches!(
                     self.agent_panel.run_state,
                     AgentRunState::Idle
@@ -8473,6 +8749,7 @@ impl Workspace {
                 if aborted {
                     bg.pending_interaction = None;
                     bg.pending_interaction_queue.clear();
+                    bg.interaction_form_draft = None;
                     bg.interaction_deadline = None;
                     bg.interaction_timeout_task = Task::ready(());
                     let queued = std::mem::take(&mut bg.local_queued_prompts);
@@ -8754,6 +9031,7 @@ impl Workspace {
                 bg.snapshot.is_compacting = false;
                 bg.pending_interaction = None;
                 bg.pending_interaction_queue.clear();
+                bg.interaction_form_draft = None;
                 bg.interaction_deadline = None;
                 bg.interaction_timeout_task = Task::ready(());
                 if matches!(
@@ -9315,12 +9593,16 @@ fn interaction_belongs_to_subagent(
     target_sid: &str,
     subagents: &BTreeMap<String, SubagentViewState>,
 ) -> bool {
-    let InteractionRequest::Permission {
-        source_session_id: Some(sid),
-        ..
-    } = req
-    else {
-        return false;
+    let sid = match req {
+        InteractionRequest::Permission {
+            source_session_id: Some(sid),
+            ..
+        }
+        | InteractionRequest::Form {
+            source_session_id: Some(sid),
+            ..
+        } => sid,
+        _ => return false,
     };
     let mut cur = sid.as_str();
     let mut depth = 0usize;
@@ -10248,7 +10530,8 @@ pub(super) fn interaction_request_id(req: &InteractionRequest) -> &str {
         | InteractionRequest::Confirm { id, .. }
         | InteractionRequest::Input { id, .. }
         | InteractionRequest::Editor { id, .. }
-        | InteractionRequest::Permission { id, .. } => id,
+        | InteractionRequest::Permission { id, .. }
+        | InteractionRequest::Form { id, .. } => id,
     }
 }
 
@@ -10258,7 +10541,7 @@ fn interaction_request_timeout_ms(req: &InteractionRequest) -> Option<u64> {
         | InteractionRequest::Confirm { timeout_ms, .. }
         | InteractionRequest::Input { timeout_ms, .. }
         | InteractionRequest::Editor { timeout_ms, .. } => *timeout_ms,
-        InteractionRequest::Permission { .. } => None,
+        InteractionRequest::Permission { .. } | InteractionRequest::Form { .. } => None,
     }
 }
 
@@ -10274,6 +10557,244 @@ fn set_interaction_request_timeout(req: &mut InteractionRequest, next: Option<u6
         | InteractionRequest::Confirm { timeout_ms, .. }
         | InteractionRequest::Input { timeout_ms, .. }
         | InteractionRequest::Editor { timeout_ms, .. } => *timeout_ms = next,
-        InteractionRequest::Permission { .. } => {}
+        InteractionRequest::Permission { .. } | InteractionRequest::Form { .. } => {}
+    }
+}
+
+fn format_number_bound(value: f64) -> String {
+    if value.is_finite()
+        && value.fract() == 0.0
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&value)
+    {
+        format!("{}", value as i64)
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_number_default(value: f64, integer: bool) -> String {
+    if integer
+        && value.is_finite()
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&value)
+    {
+        format!("{}", value.trunc() as i64)
+    } else {
+        format_number_bound(value)
+    }
+}
+
+fn validate_and_collect_form_field(
+    field: &FormField,
+    form: &AgentInteractionFormState,
+    cx: &App,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    match &field.kind {
+        FormFieldKind::SingleSelect { .. } => {
+            if let Some(value) = form.single_select.get(&field.name) {
+                Ok(Some(serde_json::Value::String(value.clone())))
+            } else if field.required {
+                Err(t!("agent.interaction_field_required", field = &field.title).into_owned())
+            } else {
+                Ok(None)
+            }
+        }
+        FormFieldKind::MultiSelect {
+            options,
+            min_items,
+            max_items,
+            ..
+        } => {
+            let selected: Vec<serde_json::Value> = form
+                .multi_select
+                .get(&field.name)
+                .map(|set| {
+                    options
+                        .iter()
+                        .filter(|opt| set.contains(&opt.value))
+                        .map(|opt| serde_json::Value::String(opt.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if field.required && selected.is_empty() {
+                return Err(
+                    t!("agent.interaction_field_required", field = &field.title).into_owned()
+                );
+            }
+            if let Some(min) = *min_items
+                && (!selected.is_empty() || field.required)
+                && selected.len() < min
+            {
+                return Err(t!(
+                    "agent.interaction_min_items",
+                    field = &field.title,
+                    min = min
+                )
+                .into_owned());
+            }
+            if let Some(max) = *max_items
+                && selected.len() > max
+            {
+                return Err(t!(
+                    "agent.interaction_max_items",
+                    field = &field.title,
+                    max = max
+                )
+                .into_owned());
+            }
+            if !selected.is_empty() || *min_items == Some(0) {
+                Ok(Some(serde_json::Value::Array(selected)))
+            } else {
+                Ok(None)
+            }
+        }
+        FormFieldKind::Text {
+            min_length,
+            max_length,
+            format,
+            ..
+        } => {
+            let raw = form
+                .text_inputs
+                .get(&field.name)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default();
+            if field.required && raw.trim().is_empty() {
+                return Err(
+                    t!("agent.interaction_field_required", field = &field.title).into_owned()
+                );
+            }
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            let char_len = raw.chars().count();
+            if let Some(min) = *min_length
+                && char_len < min
+            {
+                return Err(t!(
+                    "agent.interaction_min_length",
+                    field = &field.title,
+                    min = min
+                )
+                .into_owned());
+            }
+            if let Some(max) = *max_length
+                && char_len > max
+            {
+                return Err(t!(
+                    "agent.interaction_max_length",
+                    field = &field.title,
+                    max = max
+                )
+                .into_owned());
+            }
+            if let Some(fmt) = format.as_deref() {
+                let valid = match fmt {
+                    "email" => raw.trim().split_once('@').is_some_and(|(local, domain)| {
+                        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                    }),
+                    "uri" => raw
+                        .trim()
+                        .split_once("://")
+                        .is_some_and(|(scheme, rest)| !scheme.is_empty() && !rest.is_empty()),
+                    _ => true,
+                };
+                if !valid {
+                    return Err(t!(
+                        "agent.interaction_invalid_format",
+                        field = &field.title,
+                        format = fmt
+                    )
+                    .into_owned());
+                }
+            }
+            Ok(Some(serde_json::Value::String(raw)))
+        }
+        FormFieldKind::Number {
+            integer,
+            minimum,
+            maximum,
+            ..
+        } => {
+            let raw = form
+                .text_inputs
+                .get(&field.name)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if field.required {
+                    return Err(
+                        t!("agent.interaction_field_required", field = &field.title).into_owned()
+                    );
+                }
+                return Ok(None);
+            }
+            if *integer {
+                let Ok(val) = trimmed.parse::<i64>() else {
+                    return Err(
+                        t!("agent.interaction_invalid_integer", field = &field.title).into_owned(),
+                    );
+                };
+                let val_f = val as f64;
+                if let Some(min) = *minimum
+                    && val_f < min
+                {
+                    return Err(t!(
+                        "agent.interaction_min_value",
+                        field = &field.title,
+                        min = format_number_bound(min)
+                    )
+                    .into_owned());
+                }
+                if let Some(max) = *maximum
+                    && val_f > max
+                {
+                    return Err(t!(
+                        "agent.interaction_max_value",
+                        field = &field.title,
+                        max = format_number_bound(max)
+                    )
+                    .into_owned());
+                }
+                Ok(Some(serde_json::Value::Number(val.into())))
+            } else {
+                let Ok(val) = trimmed.parse::<f64>() else {
+                    return Err(
+                        t!("agent.interaction_invalid_number", field = &field.title).into_owned()
+                    );
+                };
+                let Some(num) = serde_json::Number::from_f64(val) else {
+                    return Err(
+                        t!("agent.interaction_invalid_number", field = &field.title).into_owned()
+                    );
+                };
+                if let Some(min) = *minimum
+                    && val < min
+                {
+                    return Err(t!(
+                        "agent.interaction_min_value",
+                        field = &field.title,
+                        min = format_number_bound(min)
+                    )
+                    .into_owned());
+                }
+                if let Some(max) = *maximum
+                    && val > max
+                {
+                    return Err(t!(
+                        "agent.interaction_max_value",
+                        field = &field.title,
+                        max = format_number_bound(max)
+                    )
+                    .into_owned());
+                }
+                Ok(Some(serde_json::Value::Number(num)))
+            }
+        }
+        FormFieldKind::Boolean { .. } => {
+            let checked = form.booleans.get(&field.name).copied().unwrap_or(false);
+            Ok(Some(serde_json::Value::Bool(checked)))
+        }
     }
 }

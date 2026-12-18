@@ -4,6 +4,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Placement, Sizable as _, StyledExt,
     button::ButtonVariants as _,
+    checkbox::Checkbox,
     h_flex,
     input::{Escape as InputEscape, Input},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -16,8 +17,8 @@ use rust_i18n::t;
 
 use crate::{
     agent::protocol::{
-        AgentRunState, InteractionRequest, InteractionResponse, PermissionOptionKind,
-        SubagentState, WidgetPlacement,
+        AgentRunState, FormFieldKind, InteractionRequest, InteractionResponse,
+        PermissionOptionKind, SubagentState, WidgetPlacement,
     },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
@@ -2192,12 +2193,15 @@ impl Workspace {
                 id, title, options, ..
             } => {
                 let esc_id = cancel_id.clone();
+                let footer_cancel_id = cancel_id.clone();
+                let submit_id = id.clone();
                 let key_id = id.clone();
                 let key_options = options.clone();
                 let selected = self
                     .agent_panel
                     .interaction_selected
                     .min(options.len().saturating_sub(1));
+                let selected_value = options.get(selected).cloned();
                 v_flex()
                     .id("agent-interaction-bar")
                     .debug_selector(|| "agent-interaction-bar".into())
@@ -2298,37 +2302,72 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
+                        v_flex()
+                            .id("agent-interaction-select-options")
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .gap_1()
                             .children(options.iter().enumerate().map(|(opt_idx, option)| {
-                                let opt_id = id.clone();
-                                let value = option.clone();
                                 let is_selected = opt_idx == selected;
-                                let btn = action_button(SharedString::from(format!(
-                                    "agent-interaction-option:{opt_idx}"
-                                )))
-                                .debug_selector(move || {
-                                    format!("agent-interaction-option:{opt_idx}")
-                                });
-                                let btn = if is_selected {
-                                    btn.primary()
-                                } else {
-                                    btn.secondary()
-                                };
-                                btn.small().label(option.clone()).on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                render_select_option_row(
+                                    SharedString::from(format!(
+                                        "agent-interaction-option:{opt_idx}"
+                                    )),
+                                    format!("agent-interaction-option:{opt_idx}"),
+                                    option.clone(),
+                                    None,
+                                    is_selected,
+                                    false,
+                                    colors,
+                                    cx.theme().button_primary_foreground,
+                                    micro_size,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.agent_panel.interaction_selected = opt_idx;
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                action_button("agent-interaction-cancel")
+                                    .debug_selector(|| "agent-interaction-cancel".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t!("agent.interaction_cancel"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond_agent_interaction(
-                                            InteractionResponse::Value {
-                                                id: opt_id.clone(),
-                                                value: value.clone(),
+                                            InteractionResponse::Cancel {
+                                                id: footer_cancel_id.clone(),
                                             },
                                             window,
                                             cx,
                                         );
-                                    },
-                                ))
-                            })),
+                                    })),
+                            )
+                            .child(
+                                action_button("agent-interaction-submit")
+                                    .debug_selector(|| "agent-interaction-submit".into())
+                                    .primary()
+                                    .small()
+                                    .disabled(selected_value.is_none())
+                                    .label(t!("agent.interaction_submit"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(value) = selected_value.clone() {
+                                            this.respond_agent_interaction(
+                                                InteractionResponse::Value {
+                                                    id: submit_id.clone(),
+                                                    value,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
@@ -2419,70 +2458,12 @@ impl Workspace {
                             .items_center()
                             .justify_between()
                             .gap_1p5()
-                            .when_some(source_session_id.as_ref(), |hdr, sub_id| {
-                                let sub_label = source_session_title
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(ToOwned::to_owned)
-                                    .or_else(|| {
-                                        self.agent_panel
-                                            .subagents
-                                            .get(sub_id)
-                                            .map(|sub| sub.display_title())
-                                    })
-                                    .unwrap_or_else(|| sub_id.clone());
-                                let already_focused =
-                                    self.agent_panel.focused_subagent_id.as_deref()
-                                        == Some(sub_id.as_str());
-                                let view_sid = sub_id.clone();
-                                let view_selector =
-                                    format!("agent-permission-view-subagent:{sub_id}");
-                                hdr.child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .items_center()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(colors.accent.opacity(0.14))
-                                        .child(
-                                            div()
-                                                .max_w(px(140.))
-                                                .truncate()
-                                                .text_size(
-                                                    (cx.theme().font_size - px(2.)).max(px(10.)),
-                                                )
-                                                .font_medium()
-                                                .text_color(colors.accent)
-                                                .child(t!(
-                                                    "agent.subagent_permission_badge",
-                                                    title = sub_label
-                                                )),
-                                        )
-                                        .when(!already_focused, |badge| {
-                                            badge.child(
-                                                action_button(SharedString::from(
-                                                    view_selector.clone(),
-                                                ))
-                                                .debug_selector(move || view_selector.clone())
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(18.))
-                                                .label(t!("agent.subagent_permission_view"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.focus_subagent(
-                                                            view_sid.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            )
-                                        }),
-                                )
-                            })
+                            .children(self.render_interaction_subagent_badge(
+                                source_session_id,
+                                source_session_title,
+                                cx,
+                                colors,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -2624,6 +2605,490 @@ impl Workspace {
                     )
                     .into_any_element()
             }
+            InteractionRequest::Form {
+                id,
+                title,
+                message,
+                description,
+                fields,
+                source_session_id,
+                source_session_title,
+            } => {
+                let esc_action_id = cancel_id.clone();
+                let esc_key_id = cancel_id.clone();
+                let decline_id = id.clone();
+                let footer_cancel_id = cancel_id.clone();
+                let single_select_only = if fields.len() == 1 {
+                    match &fields[0].kind {
+                        FormFieldKind::SingleSelect { options, .. } => Some((
+                            fields[0].name.clone(),
+                            options
+                                .iter()
+                                .map(|opt| opt.value.clone())
+                                .collect::<Vec<_>>(),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let heading = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(message.as_str())
+                    .to_owned();
+                let has_explicit_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let subtitle_message =
+                    (has_explicit_title && !message.trim().is_empty() && message.trim() != heading)
+                        .then(|| message.clone());
+                let subtitle_description = description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && *d != heading && *d != message.trim())
+                    .map(ToOwned::to_owned);
+                let form_state = self.agent_panel.interaction_form.as_ref();
+                let validation_error = form_state.and_then(|f| f.validation_error.clone());
+                let check_mark_color = cx.theme().button_primary_foreground;
+
+                v_flex()
+                    .id("agent-interaction-bar")
+                    .debug_selector(|| "agent-interaction-bar".into())
+                    .track_focus(&self.agent_panel.interaction_focus)
+                    .capture_action(cx.listener(move |this, _: &InputEscape, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.respond_agent_interaction(
+                            InteractionResponse::Cancel {
+                                id: esc_action_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if crate::workspace::vim::is_escape_key(&event.keystroke) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.respond_agent_interaction(
+                                InteractionResponse::Cancel {
+                                    id: esc_key_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if event.keystroke.key == "enter"
+                            && (event.keystroke.modifiers.platform
+                                || event.keystroke.modifiers.control)
+                        {
+                            cx.stop_propagation();
+                            this.submit_agent_form_interaction(window, cx);
+                            return;
+                        }
+                        if let Some((field_name, option_values)) = &single_select_only
+                            && !this.agent_panel_text_input_focused(window, cx)
+                            && !event.keystroke.modifiers.modified()
+                        {
+                            let len = option_values.len();
+                            match event.keystroke.key.as_str() {
+                                "down" | "j" if len > 0 => {
+                                    cx.stop_propagation();
+                                    if let Some(form) = &mut this.agent_panel.interaction_form {
+                                        let cur = form
+                                            .single_select
+                                            .get(field_name)
+                                            .and_then(|val| {
+                                                option_values.iter().position(|v| v == val)
+                                            });
+                                        let next = cur.map_or(0, |idx| (idx + 1) % len);
+                                        form.single_select
+                                            .insert(field_name.clone(), option_values[next].clone());
+                                        form.validation_error = None;
+                                        cx.notify();
+                                    }
+                                }
+                                "up" | "k" if len > 0 => {
+                                    cx.stop_propagation();
+                                    if let Some(form) = &mut this.agent_panel.interaction_form {
+                                        let cur = form
+                                            .single_select
+                                            .get(field_name)
+                                            .and_then(|val| {
+                                                option_values.iter().position(|v| v == val)
+                                            });
+                                        let next = cur.map_or(len - 1, |idx| {
+                                            if idx == 0 { len - 1 } else { idx - 1 }
+                                        });
+                                        form.single_select
+                                            .insert(field_name.clone(), option_values[next].clone());
+                                        form.validation_error = None;
+                                        cx.notify();
+                                    }
+                                }
+                                "enter" => {
+                                    cx.stop_propagation();
+                                    this.submit_agent_form_interaction(window, cx);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }))
+                    .mx_2()
+                    .mb_1p5()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .bg(colors.soft.opacity(0.85))
+                    .border_1()
+                    .border_color(colors.accent.opacity(0.35))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .children(self.render_interaction_subagent_badge(
+                                        source_session_id,
+                                        source_session_title,
+                                        cx,
+                                        colors,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(colors.ink)
+                                            .child(heading),
+                                    )
+                                    .when(queue_total > 1, |hdr| hdr.child(render_queue_pill()))
+                                    .child(
+                                        compact_icon_button(
+                                            "agent-interaction-dismiss",
+                                            IconName::X,
+                                            t!("agent.interaction_cancel"),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.respond_agent_interaction(
+                                                    InteractionResponse::Cancel {
+                                                        id: cancel_id.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    ),
+                            )
+                            .when_some(subtitle_message, |hdr, sub| {
+                                hdr.child(div().text_xs().text_color(colors.muted).child(sub))
+                            })
+                            .when_some(subtitle_description, |hdr, desc| {
+                                hdr.child(
+                                    div()
+                                        .text_size(micro_size)
+                                        .text_color(colors.muted)
+                                        .child(desc),
+                                )
+                            }),
+                    )
+                    .when(!fields.is_empty(), |card| {
+                        card.child(
+                            v_flex()
+                                .id("agent-interaction-form-fields")
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .gap_2p5()
+                                .children(fields.iter().enumerate().map(|(field_idx, field)| {
+                                    let field_desc = field
+                                        .description
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|d| !d.is_empty() && *d != field.title.trim())
+                                        .map(ToOwned::to_owned);
+                                    let control: AnyElement = match &field.kind {
+                                        FormFieldKind::SingleSelect { options, .. } => {
+                                            let selected_val = form_state
+                                                .and_then(|f| f.single_select.get(&field.name))
+                                                .map(String::as_str);
+                                            v_flex()
+                                                .gap_1()
+                                                .children(options.iter().enumerate().map(
+                                                    |(opt_idx, opt)| {
+                                                        let is_selected = selected_val
+                                                            == Some(opt.value.as_str());
+                                                        let field_name = field.name.clone();
+                                                        let opt_value = opt.value.clone();
+                                                        render_select_option_row(
+                                                            SharedString::from(format!(
+                                                                "agent-interaction-field:{field_idx}:option:{opt_idx}"
+                                                            )),
+                                                            format!(
+                                                                "agent-interaction-field:{field_idx}:option:{opt_idx}"
+                                                            ),
+                                                            opt.label.clone(),
+                                                            opt.description.clone(),
+                                                            is_selected,
+                                                            false,
+                                                            colors,
+                                                            check_mark_color,
+                                                            micro_size,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(form) = &mut this
+                                                                    .agent_panel
+                                                                    .interaction_form
+                                                                {
+                                                                    form.single_select.insert(
+                                                                        field_name.clone(),
+                                                                        opt_value.clone(),
+                                                                    );
+                                                                    form.validation_error = None;
+                                                                    cx.notify();
+                                                                }
+                                                            }),
+                                                        )
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                        }
+                                        FormFieldKind::MultiSelect { options, .. } => {
+                                            let selected_set = form_state
+                                                .and_then(|f| f.multi_select.get(&field.name));
+                                            v_flex()
+                                                .gap_1()
+                                                .children(options.iter().enumerate().map(
+                                                    |(opt_idx, opt)| {
+                                                        let is_checked = selected_set.is_some_and(
+                                                            |set| set.contains(&opt.value),
+                                                        );
+                                                        let field_name = field.name.clone();
+                                                        let opt_value = opt.value.clone();
+                                                        render_select_option_row(
+                                                            SharedString::from(format!(
+                                                                "agent-interaction-field:{field_idx}:option:{opt_idx}"
+                                                            )),
+                                                            format!(
+                                                                "agent-interaction-field:{field_idx}:option:{opt_idx}"
+                                                            ),
+                                                            opt.label.clone(),
+                                                            opt.description.clone(),
+                                                            is_checked,
+                                                            true,
+                                                            colors,
+                                                            check_mark_color,
+                                                            micro_size,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(form) = &mut this
+                                                                    .agent_panel
+                                                                    .interaction_form
+                                                                {
+                                                                    let entry = form
+                                                                        .multi_select
+                                                                        .entry(field_name.clone())
+                                                                        .or_default();
+                                                                    if !entry.remove(&opt_value) {
+                                                                        entry.insert(
+                                                                            opt_value.clone(),
+                                                                        );
+                                                                    }
+                                                                    form.validation_error = None;
+                                                                    cx.notify();
+                                                                }
+                                                            }),
+                                                        )
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                        }
+                                        FormFieldKind::Boolean { .. } => {
+                                            let checked = form_state
+                                                .and_then(|f| f.booleans.get(&field.name).copied())
+                                                .unwrap_or(false);
+                                            let field_name = field.name.clone();
+                                            Checkbox::new(SharedString::from(format!(
+                                                "agent-interaction-field:{field_idx}:toggle"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("agent-interaction-field:{field_idx}:toggle")
+                                            })
+                                            .small()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .rounded(px(6.))
+                                            .bg(colors.bg.opacity(0.6))
+                                            .border_1()
+                                            .border_color(if checked {
+                                                colors.accent.opacity(0.55)
+                                            } else {
+                                                colors.border.opacity(0.5)
+                                            })
+                                            .checked(checked)
+                                            .label(field.title.clone())
+                                            .on_change(cx.listener(
+                                                move |this, next_checked: &bool, _, cx| {
+                                                    if let Some(form) =
+                                                        &mut this.agent_panel.interaction_form
+                                                    {
+                                                        form.booleans.insert(
+                                                            field_name.clone(),
+                                                            *next_checked,
+                                                        );
+                                                        form.validation_error = None;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .into_any_element()
+                                        }
+                                        FormFieldKind::Text { secret, .. } => {
+                                            let is_secret = *secret;
+                                            if let Some(input_entity) = form_state
+                                                .and_then(|f| f.text_inputs.get(&field.name))
+                                                .cloned()
+                                            {
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!(
+                                                            "agent-interaction-field:{field_idx}:input"
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Input::new(&input_entity)
+                                                            .small()
+                                                            .when(is_secret, |input| {
+                                                                input.mask_toggle()
+                                                            }),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            }
+                                        }
+                                        FormFieldKind::Number { .. } => {
+                                            if let Some(input_entity) = form_state
+                                                .and_then(|f| f.text_inputs.get(&field.name))
+                                                .cloned()
+                                            {
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!(
+                                                            "agent-interaction-field:{field_idx}:input"
+                                                        )
+                                                    })
+                                                    .child(Input::new(&input_entity).small())
+                                                    .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            }
+                                        }
+                                    };
+
+                                    v_flex()
+                                        .gap_1()
+                                        .debug_selector(move || {
+                                            format!("agent-interaction-field:{field_idx}")
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(colors.ink)
+                                                        .child(field.title.clone()),
+                                                )
+                                                .when(field.required, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(colors.danger)
+                                                            .child("*"),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(field_desc, |col, desc| {
+                                            col.child(
+                                                div()
+                                                    .text_size(micro_size)
+                                                    .text_color(colors.muted)
+                                                    .child(desc),
+                                            )
+                                        })
+                                        .child(control)
+                                })),
+                        )
+                    })
+                    .when_some(validation_error, |card, err| {
+                        card.child(
+                            div()
+                                .debug_selector(|| "agent-interaction-validation-error".into())
+                                .text_xs()
+                                .text_color(colors.danger)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                action_button("agent-interaction-decline")
+                                    .debug_selector(|| "agent-interaction-decline".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t!("agent.interaction_decline"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.respond_agent_interaction(
+                                            InteractionResponse::FormDecline {
+                                                id: decline_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                action_button("agent-interaction-cancel")
+                                    .debug_selector(|| "agent-interaction-cancel".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t!("agent.interaction_cancel"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.respond_agent_interaction(
+                                            InteractionResponse::Cancel {
+                                                id: footer_cancel_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                action_button("agent-interaction-submit")
+                                    .debug_selector(|| "agent-interaction-submit".into())
+                                    .primary()
+                                    .small()
+                                    .label(t!("agent.interaction_submit"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.submit_agent_form_interaction(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
             InteractionRequest::Input { id, title, .. }
             | InteractionRequest::Editor { id, title, .. } => {
                 let submit_id = id.clone();
@@ -2744,6 +3209,181 @@ impl Workspace {
 
         Some(bar)
     }
+
+    fn render_interaction_subagent_badge(
+        &self,
+        source_session_id: &Option<String>,
+        source_session_title: &Option<String>,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let sub_id = source_session_id.as_ref()?;
+        let sub_label = source_session_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.agent_panel
+                    .subagents
+                    .get(sub_id)
+                    .map(|sub| sub.display_title())
+            })
+            .unwrap_or_else(|| sub_id.clone());
+        let already_focused =
+            self.agent_panel.focused_subagent_id.as_deref() == Some(sub_id.as_str());
+        let view_sid = sub_id.clone();
+        let view_selector = format!("agent-permission-view-subagent:{sub_id}");
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(colors.accent.opacity(0.14))
+                .child(
+                    div()
+                        .max_w(px(140.))
+                        .truncate()
+                        .text_size((cx.theme().font_size - px(2.)).max(px(10.)))
+                        .font_medium()
+                        .text_color(colors.accent)
+                        .child(t!("agent.subagent_permission_badge", title = sub_label)),
+                )
+                .when(!already_focused, |badge| {
+                    badge.child(
+                        action_button(SharedString::from(view_selector.clone()))
+                            .debug_selector(move || view_selector.clone())
+                            .ghost()
+                            .xsmall()
+                            .h(px(18.))
+                            .label(t!("agent.subagent_permission_view"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_subagent(view_sid.clone(), window, cx);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_select_option_row(
+    id: SharedString,
+    selector: String,
+    label: String,
+    description: Option<String>,
+    selected: bool,
+    multi: bool,
+    colors: Palette,
+    check_mark_color: Hsla,
+    micro_size: Pixels,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let desc = description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != label.trim())
+        .map(ToOwned::to_owned);
+    let indicator = if multi {
+        div()
+            .flex_shrink_0()
+            .mt(px(1.))
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if selected {
+                colors.accent
+            } else {
+                colors.control
+            })
+            .bg(if selected {
+                colors.accent
+            } else {
+                transparent_black()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |box_el| {
+                box_el.child(icon(IconName::Check, check_mark_color, 10.))
+            })
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .mt(px(1.))
+            .size(px(14.))
+            .rounded_full()
+            .border_1()
+            .border_color(if selected {
+                colors.accent
+            } else {
+                colors.control
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |circle| {
+                circle.child(div().size(px(7.)).rounded_full().bg(colors.accent))
+            })
+            .into_any_element()
+    };
+
+    h_flex()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .items_start()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if selected {
+            colors.accent.opacity(0.6)
+        } else {
+            colors.border.opacity(0.45)
+        })
+        .bg(if selected {
+            colors.accent.opacity(0.1)
+        } else {
+            colors.bg.opacity(0.6)
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(if selected {
+                colors.accent.opacity(0.14)
+            } else {
+                colors.hover
+            })
+        })
+        .on_click(on_click)
+        .child(indicator)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(colors.ink)
+                        .child(label),
+                )
+                .when_some(desc, |col, d| {
+                    col.child(
+                        div()
+                            .text_size(micro_size)
+                            .text_color(colors.muted)
+                            .child(d),
+                    )
+                }),
+        )
+        .into_any_element()
 }
 
 fn copy_login_command_button(

@@ -2112,6 +2112,15 @@ impl Workspace {
                             .as_ref()
                             .is_some_and(|input| {
                                 input.read(cx).focus_handle(cx).is_focused(window)
+                            })
+                        || self
+                            .agent_panel
+                            .interaction_form
+                            .as_ref()
+                            .is_some_and(|form| {
+                                form.text_inputs
+                                    .values()
+                                    .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
                             });
                     if composer_focused {
                         if !self.focus_agent_interaction(window, cx) {
@@ -2130,6 +2139,15 @@ impl Workspace {
                             .as_ref()
                             .is_some_and(|input| {
                                 input.read(cx).focus_handle(cx).is_focused(window)
+                            })
+                        || self
+                            .agent_panel
+                            .interaction_form
+                            .as_ref()
+                            .is_some_and(|form| {
+                                form.text_inputs
+                                    .values()
+                                    .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
                             });
                     if self.agent_transcript_focused(window, cx) {
                         if !self.focus_agent_interaction(window, cx)
