@@ -82,11 +82,17 @@ pub(super) enum TranscriptRow {
     },
     TurnStepsSummary {
         turn_key: SharedString,
+        group_key: SharedString,
         selector_id: SharedString,
+        first_item_idx: usize,
         step_count: usize,
         thinking_count: usize,
         tool_count: usize,
+        edit_count: usize,
+        edited_files: Arc<[SharedString]>,
         error_count: usize,
+        running: bool,
+        running_activity: Option<SharedString>,
         expanded: bool,
     },
     AssistantTextChunk {
@@ -109,6 +115,7 @@ pub(super) enum TranscriptRow {
         is_last_in_turn: bool,
     },
     AssistantToolCall {
+        item_idx: usize,
         call_id: SharedString,
         display_name: SharedString,
         summary: Option<SharedString>,
@@ -250,7 +257,6 @@ struct TurnEntry {
     selector_id: SharedString,
     item_range: Range<usize>,
     row_range: Range<usize>,
-    collapsed: bool,
 }
 
 struct PooledRowView {
@@ -399,7 +405,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     workspace: WeakEntity<Workspace>,
     list_state: ListState,
     rows: Vec<TranscriptRow>,
-    item_row_ranges: Vec<Range<usize>>,
+    synced_item_count: usize,
     turns: Vec<TurnEntry>,
     has_waiting_indicator: bool,
     active_streaming: bool,
@@ -407,9 +413,11 @@ pub(in crate::workspace) struct AgentTranscriptView {
     editing_from_item: Option<usize>,
     can_fork: bool,
     fork_entry_ids: HashMap<usize, SharedString>,
-    expanded_turns: HashSet<SharedString>,
+    expanded_groups: HashSet<SharedString>,
     expanded_thinking: HashSet<SharedString>,
     expanded_tools: HashSet<SharedString>,
+    promoted_groups: HashSet<SharedString>,
+    seen_text_keys: HashSet<SharedString>,
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
     text_view_cache: HashMap<SharedString, CachedTextView>,
     row_pool: HashMap<SharedString, PooledRowView>,
@@ -458,7 +466,7 @@ impl AgentTranscriptView {
             workspace,
             list_state,
             rows: Vec::new(),
-            item_row_ranges: Vec::new(),
+            synced_item_count: 0,
             turns: Vec::new(),
             has_waiting_indicator: false,
             active_streaming: false,
@@ -466,9 +474,11 @@ impl AgentTranscriptView {
             editing_from_item: None,
             can_fork: false,
             fork_entry_ids: HashMap::new(),
-            expanded_turns: HashSet::new(),
+            expanded_groups: HashSet::new(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
+            promoted_groups: HashSet::new(),
+            seen_text_keys: HashSet::new(),
             expanded_tool_cache: HashMap::new(),
             text_view_cache: HashMap::new(),
             row_pool: HashMap::new(),
@@ -558,6 +568,25 @@ impl AgentTranscriptView {
         let waiting_changed = self.reconcile_waiting_indicator(should_wait);
         if self.active_streaming != streaming || waiting_changed {
             if self.active_streaming != streaming {
+                if !streaming {
+                    let mut changed_rows = Vec::new();
+                    for (row_idx, row) in self.rows.iter_mut().enumerate() {
+                        if let TranscriptRow::TurnStepsSummary {
+                            running,
+                            running_activity,
+                            ..
+                        } = row
+                            && (*running || running_activity.is_some())
+                        {
+                            *running = false;
+                            *running_activity = None;
+                            changed_rows.push(row_idx);
+                        }
+                    }
+                    for row_idx in changed_rows {
+                        self.list_state.remeasure_items(row_idx..row_idx + 1);
+                    }
+                }
                 self.invalidate_all_pooled_rows(cx);
             }
             self.active_streaming = streaming;
@@ -629,12 +658,13 @@ impl AgentTranscriptView {
         cx: &mut Context<Self>,
     ) {
         self.rows.clear();
-        self.item_row_ranges.clear();
-        self.item_row_ranges.resize(items.len(), 0..0);
+        self.synced_item_count = items.len();
         self.turns.clear();
-        self.expanded_turns.clear();
+        self.expanded_groups.clear();
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
+        self.promoted_groups.clear();
+        self.seen_text_keys.clear();
         self.expanded_tool_cache.clear();
         self.text_view_cache.clear();
         self.row_pool.clear();
@@ -642,31 +672,41 @@ impl AgentTranscriptView {
         self.editing_from_item = None;
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
 
+        for (item_idx, item) in items.iter().enumerate() {
+            if let TranscriptItem::Assistant { id, blocks, .. } = item {
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    if let AssistantBlock::Text { text } = block
+                        && !text.trim().is_empty()
+                    {
+                        self.seen_text_keys
+                            .insert(text_block_key(id, item_idx, block_idx));
+                    }
+                }
+            }
+        }
+
         let turn_ranges = partition_turns(items);
         let turn_count = turn_ranges.len();
         for (turn_idx, (turn_key, selector_id, item_range)) in turn_ranges.into_iter().enumerate() {
             let is_last_turn = turn_idx + 1 == turn_count;
-            let built = build_turn_rows(
+            let built_rows = build_turn_rows(
                 items,
                 item_range.clone(),
                 &turn_key,
                 &selector_id,
                 is_last_turn,
                 self.active_streaming,
-                &self.expanded_turns,
+                &self.expanded_groups,
                 &self.fork_entry_ids,
-                self.rows.len(),
-                &mut self.item_row_ranges,
             );
             let row_start = self.rows.len();
-            self.rows.extend(built.rows);
+            self.rows.extend(built_rows);
             let row_end = self.rows.len();
             self.turns.push(TurnEntry {
                 turn_key,
                 selector_id,
                 item_range,
                 row_range: row_start..row_end,
-                collapsed: built.collapsed,
             });
         }
 
@@ -690,17 +730,13 @@ impl AgentTranscriptView {
     pub(in crate::workspace) fn on_turn_settled(
         &mut self,
         items: &[TranscriptItem],
-        aborted: bool,
+        _aborted: bool,
         cx: &mut Context<Self>,
     ) {
         self.active_streaming = false;
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
         self.reconcile_waiting_indicator(false);
-        if let Some(last_turn) = self.turns.last() {
-            let turn_idx = self.turns.len() - 1;
-            if aborted {
-                self.expanded_turns.insert(last_turn.turn_key.clone());
-            }
+        if let Some(turn_idx) = self.turns.len().checked_sub(1) {
             self.rebuild_turn(turn_idx, items, cx);
         } else {
             cx.notify();
@@ -713,85 +749,27 @@ impl AgentTranscriptView {
         item_idx: usize,
         cx: &mut Context<Self>,
     ) {
-        if item_idx > self.item_row_ranges.len() || item_idx >= items.len() {
+        if item_idx > self.synced_item_count || item_idx >= items.len() {
             return;
         }
 
         let item = &items[item_idx];
         self.refresh_expanded_tools_for_item(item);
 
-        if item_idx == self.item_row_ranges.len() {
+        if item_idx == self.synced_item_count {
             if matches!(item, TranscriptItem::User { .. }) || self.turns.is_empty() {
                 let (turn_key, selector_id) = turn_identity(item_idx, item);
-                let mut new_rows = Vec::new();
-                build_rows_for_item(
-                    item_idx,
-                    item,
-                    self.fork_entry_ids.get(&item_idx).cloned(),
-                    &mut new_rows,
-                );
                 let insert_at = self.content_row_end();
-                let new_len = new_rows.len();
-                let hints: Vec<Pixels> = new_rows
-                    .iter()
-                    .map(|row| self.estimate_current_row_height(row))
-                    .collect();
-                self.rows.splice(insert_at..insert_at, new_rows);
-                self.item_row_ranges.push(insert_at..insert_at + new_len);
                 self.turns.push(TurnEntry {
                     turn_key,
                     selector_id,
                     item_range: item_idx..item_idx + 1,
-                    row_range: insert_at..insert_at + new_len,
-                    collapsed: false,
+                    row_range: insert_at..insert_at,
                 });
-                self.list_state
-                    .splice_with_height_hints(insert_at..insert_at, hints);
-                if insert_at > 0 && new_len > 0 && !self.has_waiting_indicator {
-                    if let Some(key) = self.rows.get(insert_at - 1).and_then(row_pool_key) {
-                        self.invalidate_pooled_row(&key, cx);
-                    }
-                    self.list_state.remeasure_items(insert_at - 1..insert_at);
-                }
-                self.sync_waiting_indicator_for_items(items);
-                cx.notify();
-                return;
+            } else if let Some(last_turn) = self.turns.last_mut() {
+                last_turn.item_range.end = item_idx + 1;
             }
-
-            let last_turn_idx = self.turns.len() - 1;
-            self.turns[last_turn_idx].item_range.end = item_idx + 1;
-            self.item_row_ranges.push(0..0);
-
-            if self.turns[last_turn_idx].collapsed {
-                self.rebuild_turn(last_turn_idx, items, cx);
-                self.sync_waiting_indicator_for_items(items);
-                return;
-            }
-
-            let mut new_rows = Vec::new();
-            build_rows_for_item(
-                item_idx,
-                item,
-                self.fork_entry_ids.get(&item_idx).cloned(),
-                &mut new_rows,
-            );
-            let insert_at = self.content_row_end();
-            let new_len = new_rows.len();
-            let hints: Vec<Pixels> = new_rows
-                .iter()
-                .map(|row| self.estimate_current_row_height(row))
-                .collect();
-            self.rows.splice(insert_at..insert_at, new_rows);
-            self.item_row_ranges[item_idx] = insert_at..insert_at + new_len;
-            self.turns[last_turn_idx].row_range.end += new_len;
-            self.list_state
-                .splice_with_height_hints(insert_at..insert_at, hints);
-            if insert_at > 0 && new_len > 0 && !self.has_waiting_indicator {
-                self.list_state.remeasure_items(insert_at - 1..insert_at);
-            }
-            self.sync_waiting_indicator_for_items(items);
-            cx.notify();
-            return;
+            self.synced_item_count += 1;
         }
 
         let Some(turn_idx) = self
@@ -802,106 +780,30 @@ impl AgentTranscriptView {
             return;
         };
 
-        if self.turns[turn_idx].collapsed {
-            self.rebuild_turn(turn_idx, items, cx);
-            self.sync_waiting_indicator_for_items(items);
-            return;
-        }
-
-        let mut new_rows = Vec::new();
-        build_rows_for_item(
-            item_idx,
-            item,
-            self.fork_entry_ids.get(&item_idx).cloned(),
-            &mut new_rows,
-        );
-
-        let old_range = self.item_row_ranges[item_idx].clone();
-        let old_len = old_range.len();
-        let new_len = new_rows.len();
-
-        if old_len == new_len {
-            let mut changed_any = false;
-            for (offset, new_row) in new_rows.into_iter().enumerate() {
-                let row_idx = old_range.start + offset;
-                if self.rows[row_idx] != new_row {
-                    if let Some(key) = row_pool_key(&self.rows[row_idx]) {
-                        self.invalidate_pooled_row(&key, cx);
-                    }
-                    if let Some(key) = row_pool_key(&new_row) {
-                        self.invalidate_pooled_row(&key, cx);
-                    }
-                    self.sync_cached_text_for_row(&new_row, cx);
-                    self.rows[row_idx] = new_row;
-                    self.list_state.remeasure_items(row_idx..row_idx + 1);
-                    changed_any = true;
+        let mut saw_new_text = false;
+        if let TranscriptItem::Assistant { id, blocks, .. } = item {
+            for (block_idx, block) in blocks.iter().enumerate() {
+                if let AssistantBlock::Text { text } = block
+                    && !text.trim().is_empty()
+                    && self
+                        .seen_text_keys
+                        .insert(text_block_key(id, item_idx, block_idx))
+                {
+                    saw_new_text = true;
                 }
             }
-            let waiting_changed = self.sync_waiting_indicator_for_items(items);
-            if changed_any || waiting_changed {
-                cx.notify();
-            }
-            return;
         }
 
-        let common_prefix = self.rows[old_range.clone()]
-            .iter()
-            .zip(new_rows.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-
-        let splice_start = old_range.start + common_prefix;
-        let splice_end = old_range.end;
-        let tail_new: Vec<TranscriptRow> = new_rows.into_iter().skip(common_prefix).collect();
-        for row in &tail_new {
-            self.sync_cached_text_for_row(row, cx);
-            if let Some(key) = row_pool_key(row) {
-                self.invalidate_pooled_row(&key, cx);
-            }
-        }
-        for idx in splice_start..splice_end {
-            if let Some(key) = row_pool_key(&self.rows[idx]) {
-                self.invalidate_pooled_row(&key, cx);
-            }
-        }
-        let hints: Vec<Pixels> = tail_new
-            .iter()
-            .map(|row| self.estimate_current_row_height(row))
-            .collect();
-        let inserted = tail_new.len();
-        let removed = splice_end - splice_start;
-
-        self.rows.splice(splice_start..splice_end, tail_new);
-        let updated_end = old_range.start + new_len;
-        self.item_row_ranges[item_idx].end = updated_end;
-
-        let delta = inserted as isize - removed as isize;
-        if delta != 0 {
-            for range in &mut self.item_row_ranges[item_idx + 1..] {
-                range.start = range.start.saturating_add_signed(delta);
-                range.end = range.end.saturating_add_signed(delta);
-            }
-            self.turns[turn_idx].row_range.end = self.turns[turn_idx]
-                .row_range
-                .end
-                .saturating_add_signed(delta);
-            for turn in &mut self.turns[turn_idx + 1..] {
-                turn.row_range.start = turn.row_range.start.saturating_add_signed(delta);
-                turn.row_range.end = turn.row_range.end.saturating_add_signed(delta);
-            }
+        if saw_new_text {
+            self.auto_collapse_expanded_details(turn_idx, items, cx);
+        } else {
+            self.promote_expanded_single_step_groups(turn_idx, items);
         }
 
-        self.list_state
-            .splice_with_height_hints(splice_start..splice_end, hints);
-        if old_len == 0 && new_len > 0 && splice_start > 0 {
-            if let Some(key) = self.rows.get(splice_start - 1).and_then(row_pool_key) {
-                self.invalidate_pooled_row(&key, cx);
-            }
-            self.list_state
-                .remeasure_items(splice_start - 1..splice_start);
+        self.rebuild_turn(turn_idx, items, cx);
+        if self.sync_waiting_indicator_for_items(items) {
+            cx.notify();
         }
-        self.sync_waiting_indicator_for_items(items);
-        cx.notify();
     }
 
     pub(in crate::workspace) fn sync_tool_call(
@@ -989,54 +891,206 @@ impl AgentTranscriptView {
         }
     }
 
+    fn auto_collapse_expanded_details(
+        &mut self,
+        current_turn_idx: usize,
+        items: &[TranscriptItem],
+        cx: &mut Context<Self>,
+    ) {
+        if self.list_state.is_following_tail() {
+            let earlier_turns: Vec<usize> = self
+                .turns
+                .iter()
+                .enumerate()
+                .filter(|(idx, turn)| {
+                    *idx != current_turn_idx
+                        && self
+                            .expanded_groups
+                            .iter()
+                            .any(|key| key.starts_with(turn.turn_key.as_ref()))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+
+            let thinking_keys: Vec<SharedString> = self.expanded_thinking.drain().collect();
+            let tool_keys: Vec<SharedString> = self.expanded_tools.drain().collect();
+            self.expanded_tool_cache.clear();
+            self.expanded_groups.clear();
+            self.promoted_groups.clear();
+
+            for key in thinking_keys {
+                let pool_key = SharedString::from(format!("think:{key}"));
+                self.invalidate_pooled_row(&pool_key, cx);
+                if let Some(row_idx) = self.find_thinking_row_index(&key) {
+                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                }
+            }
+            for call_id in tool_keys {
+                let pool_key = SharedString::from(format!("tool:{call_id}"));
+                self.invalidate_pooled_row(&pool_key, cx);
+                if let Some(row_idx) = self.find_tool_row_index(&call_id) {
+                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                }
+            }
+            for earlier_idx in earlier_turns {
+                self.rebuild_turn(earlier_idx, items, cx);
+            }
+            return;
+        }
+
+        let Some(turn) = self.turns.get(current_turn_idx) else {
+            return;
+        };
+        let turn_prefix = format!("{}:", turn.turn_key);
+        self.expanded_groups
+            .retain(|key| !key.starts_with(&turn_prefix));
+        self.promoted_groups
+            .retain(|key| !key.starts_with(&turn_prefix));
+
+        let item_range = turn.item_range.clone();
+        for item_idx in item_range {
+            if let Some(TranscriptItem::Assistant { id, blocks, .. }) = items.get(item_idx) {
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    match block {
+                        AssistantBlock::Thinking { .. } => {
+                            let key = thinking_block_key(id, item_idx, block_idx);
+                            if self.expanded_thinking.remove(&key) {
+                                let pool_key = SharedString::from(format!("think:{key}"));
+                                self.invalidate_pooled_row(&pool_key, cx);
+                                if let Some(row_idx) = self.find_thinking_row_index(&key) {
+                                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                                }
+                            }
+                        }
+                        AssistantBlock::ToolCall { id: call_id, .. } => {
+                            let key = SharedString::from(call_id.as_str());
+                            if self.expanded_tools.remove(&key) {
+                                self.expanded_tool_cache.remove(&key);
+                                let pool_key = SharedString::from(format!("tool:{key}"));
+                                self.invalidate_pooled_row(&pool_key, cx);
+                                if let Some(row_idx) = self.find_tool_row_index(call_id) {
+                                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                                }
+                            }
+                        }
+                        AssistantBlock::Text { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn promote_expanded_single_step_groups(&mut self, turn_idx: usize, items: &[TranscriptItem]) {
+        let Some(turn) = self.turns.get(turn_idx) else {
+            return;
+        };
+        let is_last_turn = turn_idx + 1 == self.turns.len();
+        for segment in segment_turn_items(
+            items,
+            turn.item_range.clone(),
+            is_last_turn,
+            self.active_streaming,
+        ) {
+            if let TurnSegment::Steps(steps, _) = segment
+                && steps.len() >= 2
+            {
+                let group_key = steps[0].group_key(&turn.turn_key);
+                if steps[0].is_expanded(&self.expanded_thinking, &self.expanded_tools)
+                    && self.promoted_groups.insert(group_key.clone())
+                {
+                    self.expanded_groups.insert(group_key);
+                }
+            }
+        }
+    }
+
     fn rebuild_turn(&mut self, turn_idx: usize, items: &[TranscriptItem], cx: &mut Context<Self>) {
         let Some(turn) = self.turns.get(turn_idx).cloned() else {
             return;
         };
         let is_last_turn = turn_idx + 1 == self.turns.len();
         let old_range = turn.row_range.clone();
-        let built = build_turn_rows(
+        let new_rows = build_turn_rows(
             items,
             turn.item_range.clone(),
             &turn.turn_key,
             &turn.selector_id,
             is_last_turn,
             self.active_streaming,
-            &self.expanded_turns,
+            &self.expanded_groups,
             &self.fork_entry_ids,
-            old_range.start,
-            &mut self.item_row_ranges,
         );
-        for row in &built.rows {
+        let old_len = old_range.len();
+        let new_len = new_rows.len();
+
+        if old_len == new_len {
+            let mut changed_any = false;
+            for (offset, new_row) in new_rows.into_iter().enumerate() {
+                let row_idx = old_range.start + offset;
+                if self.rows[row_idx] != new_row {
+                    if let Some(key) = row_pool_key(&self.rows[row_idx]) {
+                        self.invalidate_pooled_row(&key, cx);
+                    }
+                    if let Some(key) = row_pool_key(&new_row) {
+                        self.invalidate_pooled_row(&key, cx);
+                    }
+                    self.sync_cached_text_for_row(&new_row, cx);
+                    self.rows[row_idx] = new_row;
+                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                    changed_any = true;
+                }
+            }
+            if changed_any {
+                cx.notify();
+            }
+            return;
+        }
+
+        let common_prefix = self.rows[old_range.clone()]
+            .iter()
+            .zip(new_rows.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let remaining_old = old_len - common_prefix;
+        let remaining_new = new_len - common_prefix;
+        let common_suffix = self.rows[old_range.start + common_prefix..old_range.end]
+            .iter()
+            .rev()
+            .zip(new_rows[common_prefix..].iter().rev())
+            .take(remaining_old.min(remaining_new))
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let splice_start = old_range.start + common_prefix;
+        let splice_end = old_range.end - common_suffix;
+        let middle_end_in_new = new_len - common_suffix;
+        let middle_new: Vec<TranscriptRow> = new_rows
+            .into_iter()
+            .skip(common_prefix)
+            .take(middle_end_in_new - common_prefix)
+            .collect();
+
+        for row in &middle_new {
             self.sync_cached_text_for_row(row, cx);
             if let Some(key) = row_pool_key(row) {
                 self.invalidate_pooled_row(&key, cx);
             }
         }
-        for idx in old_range.clone() {
+        for idx in splice_start..splice_end {
             if let Some(key) = row_pool_key(&self.rows[idx]) {
                 self.invalidate_pooled_row(&key, cx);
             }
         }
-        let new_len = built.rows.len();
-        let old_len = old_range.len();
-        let hints: Vec<Pixels> = built
-            .rows
+        let hints: Vec<Pixels> = middle_new
             .iter()
             .map(|row| self.estimate_current_row_height(row))
             .collect();
 
-        self.rows.splice(old_range.clone(), built.rows);
+        self.rows.splice(splice_start..splice_end, middle_new);
         self.turns[turn_idx].row_range = old_range.start..old_range.start + new_len;
-        self.turns[turn_idx].collapsed = built.collapsed;
 
         let delta = new_len as isize - old_len as isize;
         if delta != 0 {
-            let next_item_start = turn.item_range.end;
-            for range in &mut self.item_row_ranges[next_item_start..] {
-                range.start = range.start.saturating_add_signed(delta);
-                range.end = range.end.saturating_add_signed(delta);
-            }
             for later_turn in &mut self.turns[turn_idx + 1..] {
                 later_turn.row_range.start =
                     later_turn.row_range.start.saturating_add_signed(delta);
@@ -1044,13 +1098,26 @@ impl AgentTranscriptView {
             }
         }
 
-        self.list_state.splice_with_height_hints(old_range, hints);
+        self.list_state
+            .splice_with_height_hints(splice_start..splice_end, hints);
+        if old_len == 0 && new_len > 0 && splice_start > 0 && !self.has_waiting_indicator {
+            if let Some(key) = self.rows.get(splice_start - 1).and_then(row_pool_key) {
+                self.invalidate_pooled_row(&key, cx);
+            }
+            self.list_state
+                .remeasure_items(splice_start - 1..splice_start);
+        }
         cx.notify();
     }
 
-    fn toggle_turn_steps(&mut self, turn_key: SharedString, cx: &mut Context<Self>) {
-        if !self.expanded_turns.remove(&turn_key) {
-            self.expanded_turns.insert(turn_key.clone());
+    fn toggle_step_group(
+        &mut self,
+        turn_key: SharedString,
+        group_key: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_groups.remove(&group_key) {
+            self.expanded_groups.insert(group_key);
         }
         let Some(turn_idx) = self.turns.iter().position(|turn| turn.turn_key == turn_key) else {
             return;
@@ -1131,6 +1198,43 @@ impl AgentTranscriptView {
     #[cfg(test)]
     pub(crate) fn is_tool_expanded(&self, call_id: &str) -> bool {
         self.expanded_tools.contains(call_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_thinking_expanded(&self, key: &str) -> bool {
+        self.expanded_thinking.contains(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_group_expanded(&self, selector_id: &str) -> bool {
+        self.rows.iter().any(|row| {
+            matches!(
+                row,
+                TranscriptRow::TurnStepsSummary {
+                    selector_id: sid,
+                    expanded: true,
+                    ..
+                } if sid.as_ref() == selector_id
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn summary_info(&self, selector_id: &str) -> Option<(usize, Vec<String>, bool)> {
+        self.rows.iter().find_map(|row| match row {
+            TranscriptRow::TurnStepsSummary {
+                selector_id: sid,
+                step_count,
+                edited_files,
+                running,
+                ..
+            } if sid.as_ref() == selector_id => Some((
+                *step_count,
+                edited_files.iter().map(|s| s.to_string()).collect(),
+                *running,
+            )),
+            _ => None,
+        })
     }
 
     #[cfg(test)]
@@ -1576,25 +1680,19 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
-    fn row_item_index(&self, index: usize, row: &TranscriptRow) -> Option<usize> {
+    fn row_item_index(&self, _index: usize, row: &TranscriptRow) -> Option<usize> {
         match row {
             TranscriptRow::User { item_idx, .. }
             | TranscriptRow::AssistantTextChunk { item_idx, .. }
             | TranscriptRow::AssistantThinking { item_idx, .. }
+            | TranscriptRow::AssistantToolCall { item_idx, .. }
             | TranscriptRow::AssistantError { item_idx, .. }
             | TranscriptRow::Compaction { item_idx, .. }
             | TranscriptRow::BranchSummary { item_idx, .. }
             | TranscriptRow::BashExecution { item_idx, .. }
             | TranscriptRow::Custom { item_idx, .. }
             | TranscriptRow::SystemNotice { item_idx, .. } => Some(*item_idx),
-            TranscriptRow::AssistantToolCall { .. } => {
-                self.item_row_ranges.iter().position(|r| r.contains(&index))
-            }
-            TranscriptRow::TurnStepsSummary { .. } => self
-                .turns
-                .iter()
-                .find(|t| t.row_range.contains(&index))
-                .map(|t| t.item_range.start),
+            TranscriptRow::TurnStepsSummary { first_item_idx, .. } => Some(*first_item_idx),
             TranscriptRow::WaitingIndicator => None,
         }
     }
@@ -1693,19 +1791,8 @@ impl AgentTranscriptView {
 
     fn compute_dim_for_edit(&self, index: usize, row: &TranscriptRow) -> bool {
         self.editing_from_item.is_some_and(|edit_target| {
-            if matches!(row, TranscriptRow::TurnStepsSummary { .. }) {
-                self.turns
-                    .iter()
-                    .find(|t| t.row_range.contains(&index))
-                    .is_some_and(|t| {
-                        t.item_range.start > edit_target
-                            || (t.item_range.start == edit_target
-                                && t.item_range.end > edit_target + 1)
-                    })
-            } else {
-                self.row_item_index(index, row)
-                    .is_some_and(|idx| idx > edit_target)
-            }
+            self.row_item_index(index, row)
+                .is_some_and(|idx| idx > edit_target)
         })
     }
 
@@ -1923,8 +2010,8 @@ fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
         TranscriptRow::User { item_idx, id, .. } => {
             SharedString::from(format!("user:{item_idx}:{id}"))
         }
-        TranscriptRow::TurnStepsSummary { turn_key, .. } => {
-            SharedString::from(format!("steps:{turn_key}"))
+        TranscriptRow::TurnStepsSummary { group_key, .. } => {
+            SharedString::from(format!("steps:{group_key}"))
         }
         TranscriptRow::AssistantTextChunk { cache_key, .. } => {
             SharedString::from(format!("asst:{cache_key}"))
@@ -1972,19 +2059,30 @@ impl CachedRowSnapshot {
             } => self.render_user_row(*item_idx, id, chips, body, raw_text, fork_entry_id.as_ref()),
             TranscriptRow::TurnStepsSummary {
                 turn_key,
+                group_key,
                 selector_id,
                 step_count,
                 thinking_count,
                 tool_count,
+                edit_count,
+                edited_files,
                 error_count,
+                running,
+                running_activity,
                 expanded,
+                ..
             } => self.render_turn_steps_summary_row(
                 turn_key,
+                group_key,
                 selector_id,
                 *step_count,
                 *thinking_count,
                 *tool_count,
+                *edit_count,
+                edited_files,
                 *error_count,
+                *running,
+                running_activity.as_ref(),
                 *expanded,
             ),
             TranscriptRow::AssistantTextChunk {
@@ -2355,42 +2453,72 @@ impl CachedRowSnapshot {
     fn render_turn_steps_summary_row(
         &self,
         turn_key: &SharedString,
+        group_key: &SharedString,
         selector_id: &SharedString,
         step_count: usize,
         thinking_count: usize,
         tool_count: usize,
+        edit_count: usize,
+        edited_files: &[SharedString],
         error_count: usize,
+        running: bool,
+        running_activity: Option<&SharedString>,
         expanded: bool,
     ) -> AnyElement {
         let colors = self.colors;
-        let mut details = Vec::new();
-        if thinking_count > 0 {
-            details.push(t!("agent.turn_steps_thinking", count = thinking_count).into_owned());
-        }
-        if tool_count > 0 {
-            details.push(t!("agent.turn_steps_tools", count = tool_count).into_owned());
-        }
+        let edit_summary = format_edited_files_summary(edited_files, edit_count);
         let base = t!("agent.turn_steps_summary", count = step_count).into_owned();
-        let summary_text = if details.is_empty() {
-            base
+        let settled_text = if let Some(edits) = &edit_summary {
+            format!("{base} · {edits}")
         } else {
-            format!("{base} ({})", details.join(" · "))
+            let mut details = Vec::new();
+            if thinking_count > 0 {
+                details.push(t!("agent.turn_steps_thinking", count = thinking_count).into_owned());
+            }
+            if tool_count > 0 {
+                details.push(t!("agent.turn_steps_tools", count = tool_count).into_owned());
+            }
+            if details.is_empty() {
+                base.clone()
+            } else {
+                format!("{base} ({})", details.join(" · "))
+            }
         };
-        let toggle_key = turn_key.clone();
+
+        let show_step_count_badge = running && running_activity.is_some();
+        let running_edit_badge = if running && let Some(activity) = running_activity {
+            format_running_edit_badge(edited_files, edit_count, activity.as_ref())
+        } else {
+            None
+        };
+        let summary_text = if running && let Some(activity) = running_activity {
+            activity.to_string()
+        } else {
+            settled_text
+        };
+
+        let toggle_turn_key = turn_key.clone();
+        let toggle_group_key = group_key.clone();
         let sel_id = selector_id.clone();
+        let edits_sel_id = selector_id.clone();
+        let count_sel_id = selector_id.clone();
+        let err_sel_id = selector_id.clone();
         let transcript = self.transcript.clone();
         let meta_size = self.meta_size;
         let micro_size = self.micro_size;
 
         h_flex()
-            .id(SharedString::from(format!("agent-turn-steps:{turn_key}")))
+            .id(SharedString::from(format!("agent-turn-steps:{group_key}")))
             .debug_selector(move || format!("agent-turn-steps:{sel_id}"))
             .w_full()
-            .h(px(26.))
+            .min_w_0()
+            .min_h(px(26.))
+            .py_1()
             .px_2()
             .gap_1p5()
             .items_center()
             .rounded(px(7.))
+            .overflow_hidden()
             .bg(if error_count > 0 {
                 colors.danger.opacity(0.08)
             } else {
@@ -2407,7 +2535,7 @@ impl CachedRowSnapshot {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 _ = transcript.update(cx, |this, cx| {
-                    this.toggle_turn_steps(toggle_key.clone(), cx);
+                    this.toggle_step_group(toggle_turn_key.clone(), toggle_group_key.clone(), cx);
                 });
             })
             .child(icon(
@@ -2419,6 +2547,13 @@ impl CachedRowSnapshot {
                 colors.muted,
                 11.,
             ))
+            .when(running, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Spinner::new().with_size(Size::XSmall).color(colors.accent)),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2428,9 +2563,37 @@ impl CachedRowSnapshot {
                     .text_color(colors.muted)
                     .child(summary_text),
             )
+            .when_some(running_edit_badge, |row, badge| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("agent-turn-steps-edits:{edits_sel_id}"))
+                        .flex_shrink_0()
+                        .max_w(px(108.))
+                        .min_w_0()
+                        .truncate()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(colors.bg.opacity(0.65))
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(badge),
+                )
+            })
+            .when(show_step_count_badge, |row| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("agent-turn-steps-count:{count_sel_id}"))
+                        .flex_shrink_0()
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(t!("agent.turn_steps_summary", count = step_count)),
+                )
+            })
             .when(error_count > 0, |row| {
                 row.child(
                     div()
+                        .debug_selector(move || format!("agent-turn-steps-errors:{err_sel_id}"))
                         .flex_shrink_0()
                         .px_1p5()
                         .py(px(1.))
@@ -2565,9 +2728,9 @@ impl CachedRowSnapshot {
         let transcript = self.transcript.clone();
         let copy_text = thinking.clone();
         let lead_icon = if streaming && !redacted {
-            Spinner::new()
-                .with_size(Size::XSmall)
-                .color(colors.muted)
+            div()
+                .flex_shrink_0()
+                .child(Spinner::new().with_size(Size::XSmall).color(colors.muted))
                 .into_any_element()
         } else {
             icon(IconName::Brain, colors.muted, 12.).into_any_element()
@@ -2577,16 +2740,21 @@ impl CachedRowSnapshot {
             .id(SharedString::from(format!("agent-thinking:{key}")))
             .debug_selector(move || format!("agent-thinking:{item_idx}:{block_idx}"))
             .w_full()
+            .min_w_0()
             .rounded(px(8.))
+            .overflow_hidden()
             .when(expanded, |card| card.bg(colors.soft.opacity(0.35)))
             .child(
                 h_flex()
                     .id(SharedString::from(format!("agent-thinking-toggle:{key}")))
+                    .w_full()
+                    .min_w_0()
                     .px_2()
                     .py_1()
                     .gap_1p5()
                     .items_center()
                     .rounded(px(7.))
+                    .overflow_hidden()
                     .when(!redacted, |hdr| {
                         hdr.cursor_pointer()
                             .hover(|s| s.bg(colors.hover.opacity(0.45)))
@@ -2694,6 +2862,8 @@ impl CachedRowSnapshot {
 
         let toggle_id = call_id.clone();
         let debug_call_id = call_id.clone();
+        let dur_call_id = call_id.clone();
+        let chev_call_id = call_id.clone();
         let expanded_content = if expanded {
             self.tool_views
                 .as_ref()
@@ -2709,12 +2879,92 @@ impl CachedRowSnapshot {
         } else {
             None
         };
-        let has_spacer = primary_path.is_none() && summary.is_none();
+
+        let left_group = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .overflow_hidden()
+            .child(status_el)
+            .child(
+                div()
+                    .min_w_0()
+                    .when(primary_path.is_none() && summary.is_none(), |el| {
+                        el.flex_1()
+                    })
+                    .when(primary_path.is_some() || summary.is_some(), |el| {
+                        el.flex_shrink(1.)
+                    })
+                    .truncate()
+                    .text_size(meta_size)
+                    .font_semibold()
+                    .text_color(colors.ink)
+                    .child(display_name.clone()),
+            )
+            .when_some(primary_path.cloned(), |row, path| {
+                let click_path = path.to_string();
+                let label = file_name(std::path::Path::new(path.as_ref())).to_owned();
+                let selector_path = path.to_string();
+                let ws = workspace.clone();
+                let hover_path = path.to_string();
+                let chip_el = h_flex()
+                    .id(SharedString::from(format!("agent-tool-path:{call_id}")))
+                    .debug_selector(move || format!("agent-tool-path:{selector_path}"))
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .max_w(px(180.))
+                    .px_1p5()
+                    .py(px(1.))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .bg(colors.bg.opacity(0.8))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        _ = ws.update(cx, |this, cx| {
+                            this.open_agent_repo_path(&click_path, target_line, window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(micro_size)
+                            .text_color(colors.accent)
+                            .child(label),
+                    );
+                row.child(attach_agent_path_hover(
+                    chip_el,
+                    workspace.clone(),
+                    self.repository.clone(),
+                    hover_path,
+                    target_line,
+                    Placement::Left,
+                ))
+            })
+            .when_some(summary.cloned(), |row, summary| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(code_font.clone())
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(summary),
+                )
+            });
 
         v_flex()
             .id(SharedString::from(format!("agent-tool:{call_id}")))
             .debug_selector(move || format!("agent-tool-card:{debug_call_id}"))
             .w_full()
+            .min_w_0()
             .rounded(px(8.))
             .bg(if is_error {
                 colors.danger.opacity(0.08)
@@ -2725,10 +2975,14 @@ impl CachedRowSnapshot {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("agent-tool-hdr:{call_id}")))
-                    .h(px(28.))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(28.))
+                    .py_1()
                     .px_2()
                     .gap_1p5()
                     .items_center()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.5)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2737,70 +2991,7 @@ impl CachedRowSnapshot {
                             this.toggle_tool_call(toggle_id.clone(), cx);
                         });
                     })
-                    .child(status_el)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(meta_size)
-                            .font_semibold()
-                            .text_color(colors.ink)
-                            .child(display_name.clone()),
-                    )
-                    .when_some(primary_path.cloned(), |row, path| {
-                        let click_path = path.to_string();
-                        let label = file_name(std::path::Path::new(path.as_ref())).to_owned();
-                        let selector_path = path.to_string();
-                        let ws = workspace.clone();
-                        let hover_path = path.to_string();
-                        let chip_el = h_flex()
-                            .id(SharedString::from(format!("agent-tool-path:{call_id}")))
-                            .debug_selector(move || format!("agent-tool-path:{selector_path}"))
-                            .flex_shrink_0()
-                            .max_w(px(180.))
-                            .px_1p5()
-                            .py(px(1.))
-                            .gap_1()
-                            .items_center()
-                            .rounded(px(5.))
-                            .bg(colors.bg.opacity(0.8))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(colors.hover))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                _ = ws.update(cx, |this, cx| {
-                                    this.open_agent_repo_path(&click_path, target_line, window, cx);
-                                });
-                            })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(micro_size)
-                                    .text_color(colors.accent)
-                                    .child(label),
-                            );
-                        row.child(attach_agent_path_hover(
-                            chip_el,
-                            workspace.clone(),
-                            self.repository.clone(),
-                            hover_path,
-                            target_line,
-                            Placement::Left,
-                        ))
-                    })
-                    .when_some(summary.cloned(), |row, summary| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(code_font.clone())
-                                .text_size(micro_size)
-                                .text_color(colors.muted)
-                                .child(summary),
-                        )
-                    })
-                    .when(has_spacer, |row| row.child(div().flex_1()))
+                    .child(left_group)
                     .when_some(duration_ms, |row, ms| {
                         let text = if ms >= 1000 {
                             format!("{:.1}s", ms as f64 / 1000.0)
@@ -2809,21 +3000,29 @@ impl CachedRowSnapshot {
                         };
                         row.child(
                             div()
+                                .debug_selector(move || {
+                                    format!("agent-tool-duration:{dur_call_id}")
+                                })
                                 .flex_shrink_0()
                                 .text_size(micro_size)
                                 .text_color(colors.muted)
                                 .child(text),
                         )
                     })
-                    .child(icon(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        colors.muted,
-                        11.,
-                    )),
+                    .child(
+                        div()
+                            .debug_selector(move || format!("agent-tool-chevron:{chev_call_id}"))
+                            .flex_shrink_0()
+                            .child(icon(
+                                if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                colors.muted,
+                                11.,
+                            )),
+                    ),
             )
             .when_some(
                 expanded_content,
@@ -3363,26 +3562,378 @@ fn trailing_conclusion_block_start(blocks: &[AssistantBlock]) -> Option<usize> {
     has_non_empty.then_some(start)
 }
 
-struct BuiltTurnRows {
-    rows: Vec<TranscriptRow>,
-    collapsed: bool,
+fn thinking_block_key(id: &str, item_idx: usize, block_idx: usize) -> SharedString {
+    if id.is_empty() {
+        SharedString::from(format!("idx-{item_idx}:{block_idx}"))
+    } else {
+        SharedString::from(format!("{id}:{block_idx}"))
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_turn_rows(
-    items: &[TranscriptItem],
+fn text_block_key(id: &str, item_idx: usize, block_idx: usize) -> SharedString {
+    if id.is_empty() {
+        SharedString::from(format!("idx-{item_idx}:{block_idx}"))
+    } else {
+        SharedString::from(format!("{id}:{block_idx}"))
+    }
+}
+
+pub(super) fn is_file_editing_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "edit" | "write" | "patch" | "apply_patch" | "multiedit" | "notebookedit"
+    ) {
+        return true;
+    }
+    let mut has_create = false;
+    let mut has_file = false;
+    for token in lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(
+            token,
+            "edit"
+                | "editing"
+                | "write"
+                | "writing"
+                | "patch"
+                | "patching"
+                | "apply_patch"
+                | "multiedit"
+                | "notebookedit"
+                | "delete"
+                | "deleting"
+                | "rename"
+                | "renaming"
+                | "move"
+                | "moving"
+                | "replace"
+                | "replacing"
+        ) {
+            return true;
+        }
+        if token == "create" || token == "creating" {
+            has_create = true;
+        } else if token == "file" || token == "files" {
+            has_file = true;
+        }
+    }
+    has_create && has_file
+}
+
+fn tool_primary_path<'a>(arguments: &'a Value, repo_paths: &'a [String]) -> Option<&'a str> {
+    if let Some(first) = repo_paths
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(first);
+    }
+    for key in [
+        "path",
+        "file_path",
+        "filePath",
+        "TargetFile",
+        "target_file",
+        "filename",
+    ] {
+        if let Some(path) = arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn collect_edited_file_names(
+    name: &str,
+    arguments: &Value,
+    repo_paths: &[String],
+    out: &mut Vec<SharedString>,
+) {
+    if !is_file_editing_tool(name) {
+        return;
+    }
+    let mut push_path = |raw: &str| {
+        let name_only = file_name(std::path::Path::new(raw));
+        if !name_only.is_empty() && !out.iter().any(|existing| existing.as_ref() == name_only) {
+            out.push(SharedString::from(name_only.to_owned()));
+        }
+    };
+    let mut saw_repo_path = false;
+    for path in repo_paths {
+        if !path.is_empty() {
+            saw_repo_path = true;
+            push_path(path);
+        }
+    }
+    if !saw_repo_path && let Some(path) = tool_primary_path(arguments, repo_paths) {
+        push_path(path);
+    }
+}
+
+pub(super) fn format_edited_files_summary(
+    edited_files: &[SharedString],
+    edit_count: usize,
+) -> Option<String> {
+    match edited_files {
+        [] if edit_count > 0 => {
+            Some(t!("agent.turn_steps_edited_count", count = edit_count).into_owned())
+        }
+        [] => None,
+        [file] => Some(t!("agent.turn_steps_edited_one", file = file.as_ref()).into_owned()),
+        [first, second] => Some(
+            t!(
+                "agent.turn_steps_edited_two",
+                first = first.as_ref(),
+                second = second.as_ref()
+            )
+            .into_owned(),
+        ),
+        [first, ..] => Some(
+            t!(
+                "agent.turn_steps_edited_many",
+                first = first.as_ref(),
+                count = edited_files.len()
+            )
+            .into_owned(),
+        ),
+    }
+}
+
+pub(super) fn format_running_edit_badge(
+    edited_files: &[SharedString],
+    edit_count: usize,
+    activity: &str,
+) -> Option<String> {
+    if edited_files.len() == 1 && activity.contains(edited_files[0].as_ref()) {
+        return None;
+    }
+    match edited_files {
+        [] if edit_count > 0 => {
+            Some(t!("agent.turn_steps_edited_count", count = edit_count).into_owned())
+        }
+        [] => None,
+        [file] => Some(t!("agent.turn_steps_edited_one", file = file.as_ref()).into_owned()),
+        [_, ..] => Some(
+            t!(
+                "agent.turn_steps_edited_files_count",
+                count = edited_files.len()
+            )
+            .into_owned(),
+        ),
+    }
+}
+
+fn format_running_tool_activity(name: &str, arguments: &Value, repo_paths: &[String]) -> String {
+    let disp = display_tool_name(name);
+    if let Some(path) = tool_primary_path(arguments, repo_paths) {
+        let fname = file_name(std::path::Path::new(path));
+        if !fname.is_empty() {
+            if disp.contains(fname) {
+                return disp;
+            }
+            return format!("{disp} {fname}");
+        }
+    }
+    if let Some(summary) = tool_call_summary(name, arguments, repo_paths) {
+        return format!("{disp} {summary}");
+    }
+    disp
+}
+
+enum TurnStep<'a> {
+    Thinking {
+        item_idx: usize,
+        item_id: &'a str,
+        block_idx: usize,
+        key: SharedString,
+        thinking: &'a str,
+        redacted: bool,
+        streaming: bool,
+    },
+    ToolCall {
+        item_idx: usize,
+        item_id: &'a str,
+        block_idx: usize,
+        id: &'a str,
+        name: &'a str,
+        arguments: &'a Value,
+        repo_paths: &'a [String],
+        status: ToolCallStatus,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    },
+    BashExecution {
+        item_idx: usize,
+        id: &'a str,
+        command: &'a str,
+        output: &'a str,
+        exit_code: Option<i32>,
+        cancelled: bool,
+    },
+}
+
+impl TurnStep<'_> {
+    fn first_item_idx(&self) -> usize {
+        match self {
+            Self::Thinking { item_idx, .. }
+            | Self::ToolCall { item_idx, .. }
+            | Self::BashExecution { item_idx, .. } => *item_idx,
+        }
+    }
+
+    fn group_key(&self, turn_key: &SharedString) -> SharedString {
+        match self {
+            Self::Thinking {
+                item_idx,
+                item_id,
+                block_idx,
+                ..
+            }
+            | Self::ToolCall {
+                item_idx,
+                item_id,
+                block_idx,
+                ..
+            } => {
+                if item_id.is_empty() {
+                    SharedString::from(format!("{turn_key}:g:idx-{item_idx}:{block_idx}"))
+                } else {
+                    SharedString::from(format!("{turn_key}:g:{item_id}:{block_idx}"))
+                }
+            }
+            Self::BashExecution { item_idx, id, .. } => {
+                if id.is_empty() {
+                    SharedString::from(format!("{turn_key}:g:bash:idx-{item_idx}"))
+                } else {
+                    SharedString::from(format!("{turn_key}:g:bash:{id}:{item_idx}"))
+                }
+            }
+        }
+    }
+
+    fn is_expanded(
+        &self,
+        expanded_thinking: &HashSet<SharedString>,
+        expanded_tools: &HashSet<SharedString>,
+    ) -> bool {
+        match self {
+            Self::Thinking { key, redacted, .. } => !*redacted && expanded_thinking.contains(key),
+            Self::ToolCall { id, .. } => expanded_tools.contains(*id),
+            Self::BashExecution { .. } => false,
+        }
+    }
+
+    fn push_row(&self, out: &mut Vec<TranscriptRow>) {
+        match self {
+            Self::Thinking {
+                item_idx,
+                block_idx,
+                key,
+                thinking,
+                redacted,
+                streaming,
+                ..
+            } => {
+                let bounded = if *redacted {
+                    SharedString::default()
+                } else {
+                    truncate_inline_display(
+                        thinking,
+                        MAX_INLINE_THINKING_BYTES,
+                        MAX_INLINE_THINKING_LINES,
+                    )
+                };
+                out.push(TranscriptRow::AssistantThinking {
+                    item_idx: *item_idx,
+                    block_idx: *block_idx,
+                    key: key.clone(),
+                    thinking: bounded,
+                    redacted: *redacted,
+                    streaming: *streaming,
+                    is_last_in_turn: false,
+                });
+            }
+            Self::ToolCall {
+                item_idx,
+                id,
+                name,
+                arguments,
+                repo_paths,
+                status,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                out.push(TranscriptRow::AssistantToolCall {
+                    item_idx: *item_idx,
+                    call_id: SharedString::from(*id),
+                    display_name: SharedString::from(display_tool_name(name)),
+                    summary: tool_call_summary(name, arguments, repo_paths).map(SharedString::from),
+                    primary_path: repo_paths.first().cloned().map(SharedString::from),
+                    target_line: tool_target_line(arguments),
+                    status: *status,
+                    is_error: *is_error,
+                    duration_ms: *duration_ms,
+                    is_last_in_turn: false,
+                });
+            }
+            Self::BashExecution {
+                item_idx,
+                id,
+                command,
+                output,
+                exit_code,
+                cancelled,
+            } => {
+                out.push(TranscriptRow::BashExecution {
+                    item_idx: *item_idx,
+                    id: SharedString::from(*id),
+                    command: SharedString::from(*command),
+                    output: truncate_inline_display(
+                        output,
+                        MAX_INLINE_OUTPUT_BYTES,
+                        MAX_INLINE_OUTPUT_LINES,
+                    ),
+                    exit_code: *exit_code,
+                    cancelled: *cancelled,
+                });
+            }
+        }
+    }
+}
+
+enum TurnSegment<'a> {
+    Steps(Vec<TurnStep<'a>>, bool),
+    Item(usize),
+    TextBlock {
+        item_idx: usize,
+        item_id: &'a str,
+        block_idx: usize,
+        text: &'a str,
+        streaming: bool,
+    },
+    AssistantError {
+        item_idx: usize,
+        item_id: &'a str,
+        message: &'a str,
+    },
+}
+
+fn segment_turn_items<'a>(
+    items: &'a [TranscriptItem],
     item_range: Range<usize>,
-    turn_key: &SharedString,
-    selector_id: &SharedString,
     is_last_turn: bool,
     active_streaming: bool,
-    expanded_turns: &HashSet<SharedString>,
-    fork_entry_ids: &HashMap<usize, SharedString>,
-    base_row_offset: usize,
-    item_row_ranges: &mut [Range<usize>],
-) -> BuiltTurnRows {
+) -> Vec<TurnSegment<'a>> {
     let slice = &items[item_range.clone()];
-    let has_streaming = (active_streaming && is_last_turn)
+    let turn_is_streaming = (active_streaming && is_last_turn)
         || slice.iter().any(|item| {
             matches!(
                 item,
@@ -3392,215 +3943,342 @@ fn build_turn_rows(
                 }
             )
         });
-    let has_error = slice.iter().any(|item| {
-        matches!(
-            item,
-            TranscriptItem::Assistant {
-                error_message: Some(_),
-                ..
+
+    let mut segments = Vec::new();
+    let mut pending_steps = Vec::new();
+    let flush_steps =
+        |pending: &mut Vec<TurnStep<'a>>, is_tail: bool, out: &mut Vec<TurnSegment<'a>>| {
+            if !pending.is_empty() {
+                out.push(TurnSegment::Steps(std::mem::take(pending), is_tail));
             }
-        )
-    });
+        };
 
-    let conclusion = if !has_streaming && !has_error {
-        slice
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, item)| !matches!(item, TranscriptItem::SystemNotice { .. }))
-            .and_then(|(rel_idx, item)| match item {
-                TranscriptItem::Assistant { blocks, .. } => trailing_conclusion_block_start(blocks)
-                    .map(|block_start| (item_range.start + rel_idx, block_start)),
-                _ => None,
-            })
-    } else {
-        None
-    };
-
-    let mut step_count = 0usize;
-    let mut thinking_count = 0usize;
-    let mut tool_count = 0usize;
-    let mut error_count = 0usize;
-
-    if let Some((conclusion_item_idx, conclusion_block_start)) = conclusion {
-        for idx in item_range.clone() {
-            match &items[idx] {
-                TranscriptItem::Assistant { blocks, .. } => {
-                    let end_block = if idx == conclusion_item_idx {
-                        conclusion_block_start
-                    } else {
-                        blocks.len()
-                    };
-                    for block in &blocks[..end_block] {
-                        match block {
-                            AssistantBlock::Thinking { thinking, redacted } => {
-                                if *redacted || !thinking.trim().is_empty() {
-                                    thinking_count += 1;
-                                    step_count += 1;
-                                }
+    for idx in item_range {
+        match &items[idx] {
+            TranscriptItem::Assistant {
+                id,
+                blocks,
+                error_message,
+                streaming,
+                ..
+            } => {
+                let effective_streaming = *streaming || turn_is_streaming;
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    match block {
+                        AssistantBlock::Thinking { thinking, redacted } => {
+                            if !*redacted && !effective_streaming && thinking.trim().is_empty() {
+                                continue;
                             }
-                            AssistantBlock::ToolCall { is_error, .. } => {
-                                tool_count += 1;
-                                step_count += 1;
-                                if *is_error {
-                                    error_count += 1;
-                                }
+                            pending_steps.push(TurnStep::Thinking {
+                                item_idx: idx,
+                                item_id: id,
+                                block_idx,
+                                key: thinking_block_key(id, idx, block_idx),
+                                thinking,
+                                redacted: *redacted,
+                                streaming: *streaming,
+                            });
+                        }
+                        AssistantBlock::ToolCall {
+                            id: call_id,
+                            name,
+                            arguments,
+                            repo_paths,
+                            status,
+                            is_error,
+                            duration_ms,
+                            ..
+                        } => {
+                            pending_steps.push(TurnStep::ToolCall {
+                                item_idx: idx,
+                                item_id: id,
+                                block_idx,
+                                id: call_id,
+                                name,
+                                arguments,
+                                repo_paths,
+                                status: *status,
+                                is_error: *is_error,
+                                duration_ms: *duration_ms,
+                            });
+                        }
+                        AssistantBlock::Text { text } => {
+                            if text.trim().is_empty() {
+                                continue;
                             }
-                            AssistantBlock::Text { text } => {
-                                if !text.trim().is_empty() {
-                                    step_count += 1;
-                                }
+                            flush_steps(&mut pending_steps, false, &mut segments);
+                            segments.push(TurnSegment::TextBlock {
+                                item_idx: idx,
+                                item_id: id,
+                                block_idx,
+                                text,
+                                streaming: *streaming,
+                            });
+                        }
+                    }
+                }
+                if let Some(message) = error_message {
+                    flush_steps(&mut pending_steps, false, &mut segments);
+                    segments.push(TurnSegment::AssistantError {
+                        item_idx: idx,
+                        item_id: id,
+                        message,
+                    });
+                }
+            }
+            TranscriptItem::BashExecution {
+                id,
+                command,
+                output,
+                exit_code,
+                cancelled,
+                ..
+            } => {
+                pending_steps.push(TurnStep::BashExecution {
+                    item_idx: idx,
+                    id,
+                    command,
+                    output,
+                    exit_code: *exit_code,
+                    cancelled: *cancelled,
+                });
+            }
+            TranscriptItem::User { .. }
+            | TranscriptItem::CompactionSummary { .. }
+            | TranscriptItem::BranchSummary { .. }
+            | TranscriptItem::Custom { .. }
+            | TranscriptItem::SystemNotice { .. } => {
+                flush_steps(&mut pending_steps, false, &mut segments);
+                segments.push(TurnSegment::Item(idx));
+            }
+        }
+    }
+
+    flush_steps(&mut pending_steps, true, &mut segments);
+    segments
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_turn_rows(
+    items: &[TranscriptItem],
+    item_range: Range<usize>,
+    turn_key: &SharedString,
+    turn_selector_id: &SharedString,
+    is_last_turn: bool,
+    active_streaming: bool,
+    expanded_groups: &HashSet<SharedString>,
+    fork_entry_ids: &HashMap<usize, SharedString>,
+) -> Vec<TranscriptRow> {
+    let slice = &items[item_range.clone()];
+    let turn_is_streaming = (active_streaming && is_last_turn)
+        || slice.iter().any(|item| {
+            matches!(
+                item,
+                TranscriptItem::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        });
+
+    let segments = segment_turn_items(items, item_range, is_last_turn, active_streaming);
+    let mut rows = Vec::new();
+    let mut group_counter = 0usize;
+
+    for segment in segments {
+        match segment {
+            TurnSegment::Steps(steps, is_tail) => {
+                if steps.len() == 1 {
+                    steps[0].push_row(&mut rows);
+                    continue;
+                }
+
+                let group_key = steps[0].group_key(turn_key);
+                let selector_id = if group_counter == 0 {
+                    turn_selector_id.clone()
+                } else {
+                    SharedString::from(format!("{turn_selector_id}:{group_counter}"))
+                };
+                group_counter += 1;
+
+                let first_item_idx = steps[0].first_item_idx();
+                let step_count = steps.len();
+                let mut thinking_count = 0usize;
+                let mut tool_count = 0usize;
+                let mut edit_count = 0usize;
+                let mut edited_files = Vec::new();
+                let mut error_count = 0usize;
+
+                for step in &steps {
+                    match step {
+                        TurnStep::Thinking { .. } => {
+                            thinking_count += 1;
+                        }
+                        TurnStep::ToolCall {
+                            name,
+                            arguments,
+                            repo_paths,
+                            is_error,
+                            ..
+                        } => {
+                            tool_count += 1;
+                            if *is_error {
+                                error_count += 1;
+                            }
+                            if is_file_editing_tool(name) {
+                                edit_count += 1;
+                                collect_edited_file_names(
+                                    name,
+                                    arguments,
+                                    repo_paths,
+                                    &mut edited_files,
+                                );
+                            }
+                        }
+                        TurnStep::BashExecution {
+                            exit_code,
+                            cancelled,
+                            ..
+                        } => {
+                            tool_count += 1;
+                            if *cancelled || exit_code.is_some_and(|c| c != 0) {
+                                error_count += 1;
                             }
                         }
                     }
                 }
-                TranscriptItem::BashExecution {
-                    exit_code,
-                    cancelled,
-                    ..
-                } => {
-                    tool_count += 1;
-                    step_count += 1;
-                    if *cancelled || exit_code.is_some_and(|c| c != 0) {
-                        error_count += 1;
+
+                let active_running_tool = steps.iter().rev().find_map(|step| match step {
+                    TurnStep::ToolCall {
+                        name,
+                        arguments,
+                        repo_paths,
+                        status,
+                        ..
+                    } if matches!(
+                        status,
+                        ToolCallStatus::StreamingArgs | ToolCallStatus::Running
+                    ) =>
+                    {
+                        Some((*name, *arguments, *repo_paths))
+                    }
+                    _ => None,
+                });
+
+                let running = active_running_tool.is_some() || (is_tail && turn_is_streaming);
+                let running_activity =
+                    if let Some((name, arguments, repo_paths)) = active_running_tool {
+                        Some(SharedString::from(format_running_tool_activity(
+                            name, arguments, repo_paths,
+                        )))
+                    } else if running
+                        && let Some(TurnStep::Thinking {
+                            thinking, redacted, ..
+                        }) = steps.last()
+                    {
+                        let label = if !*redacted {
+                            thinking_preview(thinking)
+                                .map(|line| format!("{} · {line}", t!("agent.thinking_streaming")))
+                        } else {
+                            None
+                        };
+                        Some(SharedString::from(label.unwrap_or_else(|| {
+                            t!("agent.thinking_streaming").into_owned()
+                        })))
+                    } else {
+                        None
+                    };
+
+                let expanded = expanded_groups.contains(&group_key);
+                rows.push(TranscriptRow::TurnStepsSummary {
+                    turn_key: turn_key.clone(),
+                    group_key,
+                    selector_id,
+                    first_item_idx,
+                    step_count,
+                    thinking_count,
+                    tool_count,
+                    edit_count,
+                    edited_files: Arc::from(edited_files),
+                    error_count,
+                    running,
+                    running_activity,
+                    expanded,
+                });
+
+                if expanded {
+                    for step in &steps {
+                        step.push_row(&mut rows);
                     }
                 }
-                _ => {}
             }
-        }
-    }
-
-    let collapsible = conclusion.is_some() && step_count > 0;
-    if !collapsible {
-        let mut rows = Vec::new();
-        for idx in item_range {
-            let start = base_row_offset + rows.len();
-            build_rows_for_item(
-                idx,
-                &items[idx],
-                fork_entry_ids.get(&idx).cloned(),
-                &mut rows,
-            );
-            let end = base_row_offset + rows.len();
-            item_row_ranges[idx] = start..end;
-        }
-        return BuiltTurnRows {
-            rows,
-            collapsed: false,
-        };
-    }
-
-    let (conclusion_item_idx, conclusion_block_start) = conclusion.unwrap();
-    let collapsed = !expanded_turns.contains(turn_key);
-    let mut rows = Vec::new();
-
-    // Emit user & non-step system/summary items outside the collapsed steps block.
-    for idx in item_range.clone() {
-        if matches!(
-            items[idx],
-            TranscriptItem::User { .. }
-                | TranscriptItem::CompactionSummary { .. }
-                | TranscriptItem::BranchSummary { .. }
-                | TranscriptItem::Custom { .. }
-                | TranscriptItem::SystemNotice { .. }
-        ) {
-            let start = base_row_offset + rows.len();
-            build_rows_for_item(
-                idx,
-                &items[idx],
-                fork_entry_ids.get(&idx).cloned(),
-                &mut rows,
-            );
-            let end = base_row_offset + rows.len();
-            item_row_ranges[idx] = start..end;
-        }
-    }
-
-    let summary_row_idx = base_row_offset + rows.len();
-    rows.push(TranscriptRow::TurnStepsSummary {
-        turn_key: turn_key.clone(),
-        selector_id: selector_id.clone(),
-        step_count,
-        thinking_count,
-        tool_count,
-        error_count,
-        expanded: !collapsed,
-    });
-
-    if collapsed {
-        for idx in item_range.clone() {
-            if matches!(
-                items[idx],
-                TranscriptItem::Assistant { .. } | TranscriptItem::BashExecution { .. }
-            ) {
-                item_row_ranges[idx] = summary_row_idx..summary_row_idx;
+            TurnSegment::Item(idx) => {
+                build_rows_for_item(
+                    idx,
+                    &items[idx],
+                    fork_entry_ids.get(&idx).cloned(),
+                    &mut rows,
+                );
             }
-        }
-    } else {
-        for idx in item_range.clone() {
-            match &items[idx] {
-                TranscriptItem::Assistant {
-                    id,
-                    blocks,
-                    streaming,
-                    ..
-                } => {
-                    let end_block = if idx == conclusion_item_idx {
-                        conclusion_block_start
-                    } else {
-                        blocks.len()
-                    };
-                    let start = base_row_offset + rows.len();
-                    build_assistant_blocks_range(
-                        idx,
-                        id,
-                        &blocks[..end_block],
-                        0,
-                        *streaming,
-                        false,
-                        &mut rows,
-                    );
-                    let end = base_row_offset + rows.len();
-                    item_row_ranges[idx] = start..end;
+            TurnSegment::TextBlock {
+                item_idx,
+                item_id,
+                block_idx,
+                text,
+                streaming,
+            } => {
+                let item_key = if item_id.is_empty() {
+                    format!("idx-{item_idx}")
+                } else {
+                    item_id.to_owned()
+                };
+                let chunks = split_large_markdown(text);
+                let chunk_count = chunks.len();
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+                    rows.push(TranscriptRow::AssistantTextChunk {
+                        item_idx,
+                        block_idx,
+                        chunk_idx,
+                        cache_key: SharedString::from(format!(
+                            "agent-md:{item_key}:{block_idx}:{chunk_idx}"
+                        )),
+                        text: SharedString::from(chunk.to_owned()),
+                        streaming,
+                        is_last_chunk_of_block: chunk_idx + 1 == chunk_count,
+                        is_last_in_turn: false,
+                    });
                 }
-                TranscriptItem::BashExecution { .. } => {
-                    let start = base_row_offset + rows.len();
-                    build_rows_for_item(idx, &items[idx], None, &mut rows);
-                    let end = base_row_offset + rows.len();
-                    item_row_ranges[idx] = start..end;
-                }
-                _ => {}
+            }
+            TurnSegment::AssistantError {
+                item_idx,
+                item_id,
+                message,
+            } => {
+                rows.push(TranscriptRow::AssistantError {
+                    item_idx,
+                    id: SharedString::from(item_id),
+                    message: SharedString::from(message),
+                });
             }
         }
     }
 
-    // Emit the final conclusion text chunks at the end of the turn.
-    if let TranscriptItem::Assistant {
-        id,
-        blocks,
-        streaming,
-        ..
-    } = &items[conclusion_item_idx]
-    {
-        let start = base_row_offset + rows.len();
-        build_assistant_blocks_range(
-            conclusion_item_idx,
-            id,
-            &blocks[conclusion_block_start..],
-            conclusion_block_start,
-            *streaming,
-            true,
-            &mut rows,
-        );
-        let end = base_row_offset + rows.len();
-        if collapsed {
-            item_row_ranges[conclusion_item_idx] = start..end;
-        } else {
-            item_row_ranges[conclusion_item_idx].end = end;
+    if let Some(last) = rows.last_mut() {
+        match last {
+            TranscriptRow::AssistantTextChunk {
+                is_last_in_turn, ..
+            }
+            | TranscriptRow::AssistantThinking {
+                is_last_in_turn, ..
+            }
+            | TranscriptRow::AssistantToolCall {
+                is_last_in_turn, ..
+            } => *is_last_in_turn = true,
+            _ => {}
         }
     }
 
-    BuiltTurnRows { rows, collapsed }
+    rows
 }
 
 fn find_tool_call_in_transcript(
@@ -3689,6 +4367,11 @@ fn build_assistant_blocks_range(
         let block_idx = block_offset + rel_idx;
         match block {
             AssistantBlock::Text { text } => {
+                let item_key = if id.is_empty() {
+                    format!("idx-{item_idx}")
+                } else {
+                    id.to_owned()
+                };
                 let chunks = split_large_markdown(text);
                 let chunk_count = chunks.len();
                 for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
@@ -3697,7 +4380,7 @@ fn build_assistant_blocks_range(
                         block_idx,
                         chunk_idx,
                         cache_key: SharedString::from(format!(
-                            "agent-md:{id}:{block_idx}:{chunk_idx}"
+                            "agent-md:{item_key}:{block_idx}:{chunk_idx}"
                         )),
                         text: SharedString::from(chunk.to_owned()),
                         streaming,
@@ -3722,7 +4405,7 @@ fn build_assistant_blocks_range(
                 out.push(TranscriptRow::AssistantThinking {
                     item_idx,
                     block_idx,
-                    key: SharedString::from(format!("{id}:{block_idx}")),
+                    key: thinking_block_key(id, item_idx, block_idx),
                     thinking: bounded,
                     redacted: *redacted,
                     streaming,
@@ -3740,6 +4423,7 @@ fn build_assistant_blocks_range(
                 ..
             } => {
                 out.push(TranscriptRow::AssistantToolCall {
+                    item_idx,
                     call_id: SharedString::from(call_id.as_str()),
                     display_name: SharedString::from(display_tool_name(name)),
                     summary: tool_call_summary(name, arguments, repo_paths).map(SharedString::from),
@@ -4529,5 +5213,220 @@ mod unit_tests {
             true,
             &[user_item, tool_assistant]
         ));
+    }
+
+    #[test]
+    fn file_editing_tool_classification_and_summary_formatting() {
+        assert!(super::is_file_editing_tool("edit"));
+        assert!(super::is_file_editing_tool("Write"));
+        assert!(super::is_file_editing_tool("apply_patch"));
+        assert!(super::is_file_editing_tool("Editing src/lib.rs"));
+        assert!(super::is_file_editing_tool("Create file foo.rs"));
+        assert!(!super::is_file_editing_tool("read"));
+        assert!(!super::is_file_editing_tool("Read src/editor.rs"));
+        assert!(!super::is_file_editing_tool("bash"));
+        assert!(!super::is_file_editing_tool("grep"));
+
+        assert_eq!(super::format_edited_files_summary(&[], 0), None);
+        let one = [gpui::SharedString::from("auth.rs")];
+        assert!(super::format_edited_files_summary(&one, 1).is_some());
+        let two = [
+            gpui::SharedString::from("auth.rs"),
+            gpui::SharedString::from("lib.rs"),
+        ];
+        assert!(super::format_edited_files_summary(&two, 2).is_some());
+        let three = [
+            gpui::SharedString::from("auth.rs"),
+            gpui::SharedString::from("lib.rs"),
+            gpui::SharedString::from("mod.rs"),
+        ];
+        assert!(super::format_edited_files_summary(&three, 3).is_some());
+        assert!(super::format_edited_files_summary(&[], 2).is_some());
+
+        assert_eq!(
+            super::format_running_edit_badge(&one, 1, "Edit auth.rs"),
+            None
+        );
+        assert!(super::format_running_edit_badge(&one, 1, "Bash cargo test --release").is_some());
+        assert!(super::format_running_edit_badge(&three, 3, "Edit auth.rs").is_some());
+        assert!(super::format_running_edit_badge(&[], 2, "Bash cargo test").is_some());
+        assert_eq!(
+            super::format_running_edit_badge(&[], 0, "Bash cargo test"),
+            None
+        );
+    }
+
+    #[test]
+    fn build_turn_rows_segments_process_groups_flattens_single_steps_and_keeps_summaries() {
+        use crate::agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem};
+        use gpui::SharedString;
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+
+        let tool =
+            |id: &str, name: &str, path: &str, status: ToolCallStatus| AssistantBlock::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: json!({ "path": path }),
+                arguments_raw: String::new(),
+                status,
+                partial_output: None,
+                output: None,
+                is_error: false,
+                duration_ms: None,
+                repo_paths: vec![path.into()],
+            };
+
+        // 1. Single step does NOT wrap in TurnStepsSummary (no nesting doll).
+        let single_items = vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "check".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "only one thought".into(),
+                        redacted: false,
+                    },
+                    AssistantBlock::Text {
+                        text: "Done.".into(),
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+        ];
+        let single_rows = super::build_turn_rows(
+            &single_items,
+            0..single_items.len(),
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(single_rows.len(), 3);
+        assert!(matches!(
+            single_rows[1],
+            super::TranscriptRow::AssistantThinking { .. }
+        ));
+        assert!(matches!(
+            single_rows[2],
+            super::TranscriptRow::AssistantTextChunk { .. }
+        ));
+
+        // 2. Multi-phase turn across multiple Assistant items segments into Group 1 -> Text 1 -> Group 2 -> Text 2,
+        // deduplicates edited files, and preserves intermediate summary text.
+        let multi_items = vec![
+            TranscriptItem::User {
+                id: "u2".into(),
+                text: "fix bug".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a2".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "Inspecting auth".into(),
+                        redacted: false,
+                    },
+                    tool("tc1", "edit", "src/auth.rs", ToolCallStatus::Completed),
+                    tool("tc2", "edit", "src/auth.rs", ToolCallStatus::Completed),
+                    AssistantBlock::Text {
+                        text: "Found race condition.".into(),
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a3".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "Running tests".into(),
+                        redacted: false,
+                    },
+                    tool("tc3", "edit", "src/lib.rs", ToolCallStatus::Running),
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: true,
+                timestamp_ms: None,
+            },
+        ];
+
+        let multi_rows = super::build_turn_rows(
+            &multi_items,
+            0..multi_items.len(),
+            &SharedString::from("u2:0"),
+            &SharedString::from("u2"),
+            true,
+            true,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(multi_rows.len(), 4);
+        match &multi_rows[1] {
+            super::TranscriptRow::TurnStepsSummary {
+                selector_id,
+                step_count,
+                edit_count,
+                edited_files,
+                running,
+                ..
+            } => {
+                assert_eq!(selector_id.as_ref(), "u2");
+                assert_eq!(*step_count, 3);
+                assert_eq!(*edit_count, 2);
+                assert_eq!(edited_files.len(), 1);
+                assert_eq!(edited_files[0].as_ref(), "auth.rs");
+                assert!(!*running);
+            }
+            other => panic!("expected first group summary, got {other:?}"),
+        }
+        assert!(matches!(
+            &multi_rows[2],
+            super::TranscriptRow::AssistantTextChunk { text, .. } if text.as_ref() == "Found race condition."
+        ));
+        match &multi_rows[3] {
+            super::TranscriptRow::TurnStepsSummary {
+                selector_id,
+                step_count,
+                edit_count,
+                edited_files,
+                running,
+                running_activity,
+                ..
+            } => {
+                assert_eq!(selector_id.as_ref(), "u2:1");
+                assert_eq!(*step_count, 2);
+                assert_eq!(*edit_count, 1);
+                assert_eq!(edited_files.len(), 1);
+                assert_eq!(edited_files[0].as_ref(), "lib.rs");
+                assert!(*running);
+                assert_eq!(
+                    running_activity.as_ref().map(|s| s.as_ref()),
+                    Some("Edit lib.rs")
+                );
+            }
+            other => panic!("expected second group summary, got {other:?}"),
+        }
     }
 }

@@ -11481,3 +11481,658 @@ fn agent_panel_vim_space_a_visual_selection_and_jump_history() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_collapses_streaming_process_groups_and_auto_collapses_on_new_text() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    fs::write(root.join("src/auth.rs"), "pub fn login() {}\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let edit_tool = |id: &str, path: &str, status: ToolCallStatus| AssistantBlock::ToolCall {
+        id: id.into(),
+        name: "edit".into(),
+        arguments: serde_json::json!({ "path": path, "oldText": "a", "newText": "b" }),
+        arguments_raw: String::new(),
+        status,
+        partial_output: None,
+        output: (status == ToolCallStatus::Completed).then(|| "ok".into()),
+        is_error: false,
+        duration_ms: (status == ToolCallStatus::Completed).then_some(5),
+        repo_paths: vec![path.into()],
+    };
+
+    // Start streaming Turn 1: User + [Thinking, Edit auth.rs]
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u1".into(),
+                        text: "Fix auth".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a1".into(),
+                        blocks: vec![
+                            AssistantBlock::Thinking {
+                                thinking: "Checking auth.rs".into(),
+                                redacted: false,
+                            },
+                            edit_tool("tc1", "src/auth.rs", ToolCallStatus::Running),
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    // 1. Streaming process group is collapsed by default and shows file edit summary.
+    assert!(
+        visual.debug_bounds("agent-turn-steps:u1").is_some(),
+        "process group summary should render while streaming"
+    );
+    assert!(
+        visual.debug_bounds("agent-tool-card:tc1").is_none(),
+        "tool call inside streaming process group should be collapsed by default"
+    );
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        let (steps, edited_files, running) = tv.summary_info("u1").expect("u1 summary");
+        assert_eq!(steps, 2);
+        assert_eq!(edited_files, vec!["auth.rs".to_owned()]);
+        assert!(running);
+    });
+
+    // 2. Click summary to expand live process group, then click inner thinking & tool to expand details.
+    let g1_bounds = visual.debug_bounds("agent-turn-steps:u1").unwrap();
+    visual.simulate_click(g1_bounds.center(), Modifiers::none());
+    frame(visual);
+    assert!(visual.debug_bounds("agent-tool-card:tc1").is_some());
+
+    let think_bounds = visual.debug_bounds("agent-thinking:1:0").unwrap();
+    visual.simulate_click(
+        point(think_bounds.center().x, think_bounds.top() + px(10.)),
+        Modifiers::none(),
+    );
+    frame(visual);
+
+    let tc1_bounds = visual.debug_bounds("agent-tool-card:tc1").unwrap();
+    visual.simulate_click(
+        point(tc1_bounds.center().x, tc1_bounds.top() + px(14.)),
+        Modifiers::none(),
+    );
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(tv.is_group_expanded("u1"));
+        assert!(tv.is_thinking_expanded("a1:0"));
+        assert!(tv.is_tool_expanded("tc1"));
+    });
+
+    // 3. First non-empty summary text block arrives -> auto-collapses expanded Group 1 & inner tool.
+    let group1_blocks_done = vec![
+        AssistantBlock::Thinking {
+            thinking: "Checking auth.rs".into(),
+            redacted: false,
+        },
+        edit_tool("tc1", "src/auth.rs", ToolCallStatus::Completed),
+    ];
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut blocks = group1_blocks_done.clone();
+            blocks.push(AssistantBlock::Text {
+                text: "Intermediate summary".into(),
+            });
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a1".into(),
+                    blocks,
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    assert!(
+        visual.debug_bounds("agent-tool-card:tc1").is_none(),
+        "new summary text should auto-collapse previously expanded process group"
+    );
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(!tv.is_group_expanded("u1"));
+        assert!(!tv.is_thinking_expanded("a1:0"));
+        assert!(!tv.is_tool_expanded("tc1"));
+        assert!(
+            tv.row_index_of_assistant_text_containing("Intermediate summary")
+                .is_some()
+        );
+    });
+
+    // 4. User re-expands Group 1 while summary text continues streaming -> subsequent deltas do NOT re-collapse it.
+    let g1_bounds = visual.debug_bounds("agent-turn-steps:u1").unwrap();
+    visual.simulate_click(g1_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut blocks = group1_blocks_done.clone();
+            blocks.push(AssistantBlock::Text {
+                text: "Intermediate summary with more streamed tokens.".into(),
+            });
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a1".into(),
+                    blocks,
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    assert!(
+        visual.debug_bounds("agent-tool-card:tc1").is_some(),
+        "streaming deltas on the same text block must not re-collapse user-opened group"
+    );
+
+    // 5. Phase 2 process group ([Thinking, Edit lib.rs]) starts -> collapsed by default; expand it, then final text collapses all.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut blocks = group1_blocks_done.clone();
+            blocks.push(AssistantBlock::Text {
+                text: "Intermediate summary with more streamed tokens.".into(),
+            });
+            blocks.push(AssistantBlock::Thinking {
+                thinking: "Updating lib.rs".into(),
+                redacted: false,
+            });
+            blocks.push(edit_tool("tc2", "src/lib.rs", ToolCallStatus::Completed));
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a1".into(),
+                    blocks,
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-turn-steps:u1:1").is_some());
+    assert!(visual.debug_bounds("agent-tool-card:tc2").is_none());
+
+    let g2_bounds = visual.debug_bounds("agent-turn-steps:u1:1").unwrap();
+    visual.simulate_click(g2_bounds.center(), Modifiers::none());
+    frame(visual);
+    assert!(visual.debug_bounds("agent-tool-card:tc2").is_some());
+
+    // Final answer arrives -> auto-collapses both Group 1 and Group 2.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut blocks = group1_blocks_done.clone();
+            blocks.push(AssistantBlock::Text {
+                text: "Intermediate summary with more streamed tokens.".into(),
+            });
+            blocks.push(AssistantBlock::Thinking {
+                thinking: "Updating lib.rs".into(),
+                redacted: false,
+            });
+            blocks.push(edit_tool("tc2", "src/lib.rs", ToolCallStatus::Completed));
+            let long_final_answer = format!(
+                "Final answer complete.\n\n{}",
+                "Detail line explaining the fix across modules.\n\n".repeat(35)
+            );
+            blocks.push(AssistantBlock::Text {
+                text: long_final_answer,
+            });
+            this.apply_agent_event(
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant {
+                        id: "a1".into(),
+                        blocks,
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: Some("end_turn".into()),
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(AgentEvent::AgentSettled { aborted: false }, window, cx);
+        });
+    });
+    frame(visual);
+
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(!tv.is_group_expanded("u1"));
+        assert!(!tv.is_group_expanded("u1:1"));
+        assert!(
+            tv.row_index_of_assistant_text_containing("Intermediate summary")
+                .is_some()
+        );
+        assert!(
+            tv.row_index_of_assistant_text_containing("Final answer complete.")
+                .is_some()
+        );
+    });
+
+    // 6. Scroll up (unfollow tail): Turn 2 new text collapses Turn 2 without collapsing Turn 1's expanded group.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.transcript_view.update(cx, |tv, cx| {
+                tv.scroll_to_top(cx);
+            });
+        });
+    });
+    wait(visual, "scrolled back to top", |visual| {
+        visual.debug_bounds("agent-turn-steps:u1").is_some()
+    })?;
+    let g1_bounds = visual.debug_bounds("agent-turn-steps:u1").unwrap();
+    visual.simulate_click(g1_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.transcript_view.update(cx, |tv, cx| {
+                assert!(
+                    tv.list_state().max_offset_for_scrollbar().y > px(0.),
+                    "transcript should overflow viewport before testing scrolled-up isolation"
+                );
+                assert!(
+                    !tv.list_state().is_following_tail(),
+                    "transcript should remain unfollowed after scroll_to_top + frame"
+                );
+                let _ = cx;
+            });
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u2".into(),
+                        text: "Next turn".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a2".into(),
+                        blocks: vec![
+                            AssistantBlock::Thinking {
+                                thinking: "Step 1".into(),
+                                redacted: false,
+                            },
+                            edit_tool("tc3", "src/lib.rs", ToolCallStatus::Completed),
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a2".into(),
+                    blocks: vec![
+                        AssistantBlock::Thinking {
+                            thinking: "Step 1".into(),
+                            redacted: false,
+                        },
+                        edit_tool("tc3", "src/lib.rs", ToolCallStatus::Completed),
+                        AssistantBlock::Text {
+                            text: "Turn 2 reply.".into(),
+                        },
+                    ],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(AgentEvent::AgentSettled { aborted: true }, window, cx);
+        });
+    });
+    frame(visual);
+
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(
+            tv.is_group_expanded("u1"),
+            "Turn 1 expanded group must stay open when user scrolled up"
+        );
+        assert!(
+            !tv.is_group_expanded("u2"),
+            "Turn 2 must stay collapsed including on abort"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_collapsed_rows_do_not_overflow_or_clip_at_min_width() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/very_long_repository_module_name_for_overflow_check.rs"),
+        "pub fn ok() {}\n",
+    )?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let viewport = window.viewport_size().width;
+            let tree = this.visible_file_tree_width(viewport);
+            this.set_agent_rail_width(super::MIN_AGENT_WIDTH, viewport, tree);
+            cx.notify();
+        });
+        window.dispatch_action(Box::new(ToggleAgentPanel), cx);
+    });
+    wait(visual, "narrow agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let long_file = "src/very_long_repository_module_name_for_overflow_check.rs";
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u-narrow-1".into(),
+                        text: "Check narrow layout".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a-narrow-1".into(),
+                        blocks: vec![
+                            AssistantBlock::Thinking {
+                                thinking: "Inspecting very_long_repository_module_name_for_overflow_check across multiple workspace layers".into(),
+                                redacted: false,
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-edit-1".into(),
+                                name: "edit".into(),
+                                arguments: serde_json::json!({ "path": long_file }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("ok".into()),
+                                is_error: false,
+                                duration_ms: Some(12),
+                                repo_paths: vec![long_file.into()],
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-edit-2".into(),
+                                name: "write".into(),
+                                arguments: serde_json::json!({ "path": "src/beta_module.rs" }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Error,
+                                partial_output: None,
+                                output: Some("failed".into()),
+                                is_error: true,
+                                duration_ms: Some(45),
+                                repo_paths: vec!["src/beta_module.rs".into()],
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-edit-3".into(),
+                                name: "edit".into(),
+                                arguments: serde_json::json!({ "path": "src/gamma_module.rs" }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("ok".into()),
+                                is_error: false,
+                                duration_ms: Some(8),
+                                repo_paths: vec!["src/gamma_module.rs".into()],
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-bash-running".into(),
+                                name: "bash".into(),
+                                arguments: serde_json::json!({
+                                    "command": "cargo test --release --locked --lib very_long_test_filter_name_that_would_otherwise_overflow"
+                                }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Running,
+                                partial_output: None,
+                                output: None,
+                                is_error: false,
+                                duration_ms: None,
+                                repo_paths: vec![],
+                            },
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u-narrow-2".into(),
+                        text: "Single tool call".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a-narrow-2".into(),
+                        blocks: vec![
+                            AssistantBlock::ToolCall {
+                                id: "tc-acp-long".into(),
+                                name: "Execute comprehensive workspace verification command with long title".into(),
+                                arguments: serde_json::json!({ "path": long_file }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("ok".into()),
+                                is_error: false,
+                                duration_ms: Some(123),
+                                repo_paths: vec![long_file.into()],
+                            },
+                            AssistantBlock::Text {
+                                text: "Tool completed.".into(),
+                            },
+                            AssistantBlock::Thinking {
+                                thinking: "Single thinking block with an extremely long first line that must truncate cleanly at minimum agent panel width without overflowing".into(),
+                                redacted: false,
+                            },
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: Some("end_turn".into()),
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let transcript_bounds = visual
+        .debug_bounds("agent-transcript")
+        .expect("transcript bounds");
+    assert!(
+        transcript_bounds.size.width <= px(super::MIN_AGENT_WIDTH + 2.0),
+        "expected narrow transcript width <= MIN_AGENT_WIDTH, got {:?}",
+        transcript_bounds.size.width
+    );
+
+    let summary_bounds = visual
+        .debug_bounds("agent-turn-steps:u-narrow-1")
+        .expect("running summary row");
+    let edits_bounds = visual
+        .debug_bounds("agent-turn-steps-edits:u-narrow-1")
+        .expect("running edits badge");
+    let count_bounds = visual
+        .debug_bounds("agent-turn-steps-count:u-narrow-1")
+        .expect("running step count badge");
+    let errors_bounds = visual
+        .debug_bounds("agent-turn-steps-errors:u-narrow-1")
+        .expect("running error badge");
+
+    for (label, b) in [
+        ("summary", summary_bounds),
+        ("edits", edits_bounds),
+        ("count", count_bounds),
+        ("errors", errors_bounds),
+    ] {
+        assert!(
+            b.size.width > px(0.),
+            "{label} badge must have positive width"
+        );
+        assert!(
+            b.right() <= transcript_bounds.right() + px(0.5)
+                && b.right() <= summary_bounds.right() + px(0.5),
+            "{label} badge overflowed: {b:?} vs summary={summary_bounds:?} transcript={transcript_bounds:?}"
+        );
+    }
+
+    let tool_card = visual
+        .debug_bounds("agent-tool-card:tc-acp-long")
+        .expect("standalone long ACP tool card");
+    let tool_duration = visual
+        .debug_bounds("agent-tool-duration:tc-acp-long")
+        .expect("tool duration");
+    let tool_chevron = visual
+        .debug_bounds("agent-tool-chevron:tc-acp-long")
+        .expect("tool chevron");
+
+    for (label, b) in [
+        ("tool_card", tool_card),
+        ("tool_duration", tool_duration),
+        ("tool_chevron", tool_chevron),
+    ] {
+        assert!(b.size.width > px(0.), "{label} must have positive width");
+        assert!(
+            b.right() <= transcript_bounds.right() + px(0.5)
+                && b.right() <= tool_card.right() + px(0.5),
+            "{label} clipped or overflowed: {b:?} vs card={tool_card:?} transcript={transcript_bounds:?}"
+        );
+    }
+
+    let thinking_bounds = visual
+        .debug_bounds("agent-thinking:3:2")
+        .expect("standalone thinking row");
+    assert!(
+        thinking_bounds.right() <= transcript_bounds.right() + px(0.5),
+        "thinking row overflowed: {thinking_bounds:?} vs {transcript_bounds:?}"
+    );
+
+    Ok(())
+}
